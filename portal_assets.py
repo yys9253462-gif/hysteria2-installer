@@ -435,7 +435,7 @@ footer{display:flex;justify-content:space-between;margin-top:32px;color:#879996;
 .awg-hint { font-size: 11.5px; color: var(--muted); margin: 10px 0 0; line-height: 1.6; }
 @media(max-width: 600px) { .awg-add-form { flex-direction: column; } .awg-add-form .awg-input { width: 100%; } }
 
-/* ===== 节点总流量限额与自动硬熔断卡片（门户 2.76） ===== */
+/* ===== 节点总流量限额与自动硬熔断卡片（门户 2.77） ===== */
 .quota-alert-banner { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; margin: 0 0 18px; padding: 14px 18px; border-radius: 14px; background: #fff1f0; border: 1.5px solid #f5b8b4; color: #8c1d18; box-shadow: 0 6px 18px rgba(207, 60, 60, 0.12); }
 .quota-alert-body { flex: 1; min-width: 220px; }
 .quota-alert-title { font-size: 14px; font-weight: 800; color: #b42318; margin-bottom: 4px; }
@@ -471,6 +471,13 @@ footer{display:flex;justify-content:space-between;margin-top:32px;color:#879996;
 .nq-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 18px; }
 .nq-form-grid select { height: 42px; padding: 0 12px; border: 1px solid var(--line); border-radius: 9px; font-size: 13px; background: #fff; color: var(--ink); outline: none; }
 .nq-form-grid select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(8, 127, 116, 0.12); }
+.nq-time-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; font-weight: 700; color: var(--ink); }
+.nq-time-head span { font-size: 11px; font-weight: 500; color: var(--muted); }
+.nq-time-row { display: grid; grid-template-columns: 1fr auto 1fr; gap: 8px; align-items: end; }
+.nq-time-col { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.nq-time-col label { font-size: 11px !important; font-weight: 600 !important; color: var(--muted) !important; }
+.nq-time-col select { width: 100%; }
+.nq-time-sep { font-size: 16px; font-weight: 800; color: var(--muted); padding-bottom: 10px; line-height: 1; }
 .nq-toggle-row { padding: 8px 12px; background: #fff; border: 1px solid var(--line); border-radius: 10px; }
 .nq-check-label { display: flex !important; justify-content: flex-start !important; align-items: center; gap: 9px; cursor: pointer; font-size: 13px !important; font-weight: 700 !important; color: var(--ink) !important; }
 .nq-check-label input[type="checkbox"] { width: 17px; height: 17px; padding: 0; accent-color: var(--accent); cursor: pointer; }
@@ -4400,8 +4407,13 @@ const nqEls = {
   limitGb: document.getElementById('nq-limit-gb'),
   mode: document.getElementById('nq-mode'),
   resetMode: document.getElementById('nq-reset-mode'),
+  resetTzWrap: document.getElementById('nq-reset-tz-wrap'),
+  resetTz: document.getElementById('nq-reset-tz'),
   resetDayWrap: document.getElementById('nq-reset-day-wrap'),
   resetDay: document.getElementById('nq-reset-day'),
+  resetTimeWrap: document.getElementById('nq-reset-time-wrap'),
+  resetHour: document.getElementById('nq-reset-hour'),
+  resetMinute: document.getElementById('nq-reset-minute'),
   calibrateGb: document.getElementById('nq-calibrate-gb'),
   btnSave: document.getElementById('btn-nq-save'),
   btnReset: document.getElementById('btn-nq-reset'),
@@ -4435,11 +4447,22 @@ function nqSetMsg(text, kind) {
   nqEls.msg.className = 'nq-msg' + (kind ? (' ' + kind) : '');
 }
 
+function nqPad2(val) {
+  const n = Number(val);
+  const safe = Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0;
+  return safe < 10 ? ('0' + safe) : String(safe);
+}
+
 function nqSyncResetDayVisibility() {
   if (!nqEls.resetMode) return;
   const isMonthly = nqEls.resetMode.value !== 'cumulative';
+  if (nqEls.resetTzWrap) nqEls.resetTzWrap.style.display = isMonthly ? '' : 'none';
   if (nqEls.resetDayWrap) nqEls.resetDayWrap.style.display = isMonthly ? '' : 'none';
+  if (nqEls.resetTimeWrap) nqEls.resetTimeWrap.style.display = isMonthly ? '' : 'none';
+  if (nqEls.resetTz) nqEls.resetTz.disabled = !isMonthly;
   if (nqEls.resetDay) nqEls.resetDay.disabled = !isMonthly;
+  if (nqEls.resetHour) nqEls.resetHour.disabled = !isMonthly;
+  if (nqEls.resetMinute) nqEls.resetMinute.disabled = !isMonthly;
 }
 
 function fillNodeQuotaForm(q) {
@@ -4451,9 +4474,33 @@ function fillNodeQuotaForm(q) {
   }
   if (nqEls.mode && typeof q.mode === 'string') nqEls.mode.value = q.mode;
   if (nqEls.resetMode && typeof q.reset_mode === 'string') nqEls.resetMode.value = q.reset_mode;
+  if (nqEls.resetTz) {
+    const tzVal = (typeof q.reset_tz === 'string' && q.reset_tz) ? q.reset_tz : 'Asia/Shanghai';
+    if (nqEls.resetTz.options && nqEls.resetTz.options.length > 0) {
+      let matched = false;
+      for (let i = 0; i < nqEls.resetTz.options.length; i++) {
+        if (nqEls.resetTz.options[i].value === tzVal) { matched = true; break; }
+      }
+      if (!matched && typeof document.createElement === 'function') {
+        const opt = document.createElement('option');
+        opt.value = tzVal;
+        opt.textContent = tzVal;
+        nqEls.resetTz.appendChild(opt);
+      }
+    }
+    nqEls.resetTz.value = tzVal;
+  }
   if (nqEls.resetDay) {
     const day = Number(q.reset_day || 1);
     nqEls.resetDay.value = (Number.isFinite(day) && day >= 1 && day <= 31) ? String(Math.floor(day)) : '1';
+  }
+  if (nqEls.resetHour) {
+    const hr = Number(q.reset_hour);
+    nqEls.resetHour.value = (Number.isFinite(hr) && hr >= 0 && hr <= 23) ? String(Math.floor(hr)) : '0';
+  }
+  if (nqEls.resetMinute) {
+    const mn = Number(q.reset_minute);
+    nqEls.resetMinute.value = (Number.isFinite(mn) && mn >= 0 && mn <= 59) ? String(Math.floor(mn)) : '0';
   }
   nqSyncResetDayVisibility();
   nqFormSynced = true;
@@ -4549,8 +4596,23 @@ function renderNodeQuotaSummary(q, syncForm) {
   }
   if (nqEls.metaReset) {
     if (q.reset_mode === 'monthly') {
-      const nextTxt = typeof q.next_reset_text === 'string' && q.next_reset_text ? q.next_reset_text : '自动计算';
-      nqEls.metaReset.textContent = '每月 ' + (q.reset_day || 1) + ' 日重置 · 下次: ' + nextTxt;
+      const dayNum = Number(q.reset_day || 1);
+      const hrRaw = Number(q.reset_hour);
+      const mnRaw = Number(q.reset_minute);
+      const hrNum = (Number.isFinite(hrRaw) && hrRaw >= 0 && hrRaw <= 23) ? Math.floor(hrRaw) : 0;
+      const mnNum = (Number.isFinite(mnRaw) && mnRaw >= 0 && mnRaw <= 59) ? Math.floor(mnRaw) : 0;
+      const tzLabel = (typeof q.reset_tz_label === 'string' && q.reset_tz_label)
+        ? q.reset_tz_label
+        : ((typeof q.reset_tz === 'string' && q.reset_tz) ? q.reset_tz : '北京时间');
+      const nextTxt = (typeof q.next_reset_display === 'string' && q.next_reset_display)
+        ? q.next_reset_display
+        : ((typeof q.next_reset_text === 'string' && q.next_reset_text) ? q.next_reset_text : '自动计算');
+      let line = '每月 ' + dayNum + ' 日 ' + nqPad2(hrNum) + ':' + nqPad2(mnNum)
+        + '（' + tzLabel + '）· 下次：' + nextTxt;
+      if (typeof q.next_reset_beijing_display === 'string' && q.next_reset_beijing_display) {
+        line += '（约北京时间 ' + q.next_reset_beijing_display + '）';
+      }
+      nqEls.metaReset.textContent = line;
     } else {
       nqEls.metaReset.textContent = '累计上限（不自动重置，需手动清零）';
     }
@@ -4638,7 +4700,10 @@ if (nqEls.btnSave) {
     const limitVal = nqEls.limitGb ? String(nqEls.limitGb.value || '').trim() : '0';
     const modeVal = nqEls.mode ? String(nqEls.mode.value || 'iface_tx') : 'iface_tx';
     const resetModeVal = nqEls.resetMode ? String(nqEls.resetMode.value || 'monthly') : 'monthly';
+    const resetTzVal = nqEls.resetTz ? String(nqEls.resetTz.value || 'Asia/Shanghai').trim() : 'Asia/Shanghai';
     const resetDayVal = nqEls.resetDay ? String(nqEls.resetDay.value || '1').trim() : '1';
+    const resetHourVal = nqEls.resetHour ? String(nqEls.resetHour.value || '0').trim() : '0';
+    const resetMinuteVal = nqEls.resetMinute ? String(nqEls.resetMinute.value || '0').trim() : '0';
     const calVal = nqEls.calibrateGb ? String(nqEls.calibrateGb.value || '').trim() : '';
 
     if (enabled) {
@@ -4651,7 +4716,21 @@ if (nqEls.btnSave) {
     if (resetModeVal === 'monthly') {
       const dNum = Number(resetDayVal);
       if (!/^[1-9][0-9]?$/.test(resetDayVal) || dNum < 1 || dNum > 31) {
-        nqSetMsg('每月账单日必须为 1 至 31 的整数', 'err');
+        nqSetMsg('每月重置日必须为 1 至 31 的整数', 'err');
+        return;
+      }
+      const hNum = Number(resetHourVal);
+      if (!/^[0-9]{1,2}$/.test(resetHourVal) || hNum < 0 || hNum > 23) {
+        nqSetMsg('重置小时必须为 0 至 23 的整数', 'err');
+        return;
+      }
+      const mNum = Number(resetMinuteVal);
+      if (!/^[0-9]{1,2}$/.test(resetMinuteVal) || mNum < 0 || mNum > 59) {
+        nqSetMsg('重置分钟必须为 0 至 59 的整数', 'err');
+        return;
+      }
+      if (!resetTzVal) {
+        nqSetMsg('请选择合法的结算时区', 'err');
         return;
       }
     }
@@ -4674,9 +4753,12 @@ if (nqEls.btnSave) {
         reset_mode: resetModeVal,
         calibrate_used_gb: calVal,
       };
-      // 仅按月重置模式才携带账单日，避免累计模式隐藏禁用该控件后残留脏值触发 400
+      // 仅按月重置模式才携带时区/重置日/重置时分，避免累计模式隐藏控件后残留脏值触发 400
       if (resetModeVal === 'monthly') {
+        payloadMap.reset_tz = resetTzVal;
         payloadMap.reset_day = resetDayVal || '1';
+        payloadMap.reset_hour = resetHourVal || '0';
+        payloadMap.reset_minute = resetMinuteVal || '0';
       }
       const body = new URLSearchParams(payloadMap);
       const res = await fetch(location.pathname + 'node-traffic-quota', {

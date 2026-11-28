@@ -180,9 +180,10 @@ class NodeQuotaPureEngineTests(unittest.TestCase):
         self.assertEqual(start, _utc_ts(2026, 1, 31, 0))
         self.assertEqual(nxt, _utc_ts(2026, 2, 28, 0))
 
-        # 2 月 27 日 23:59:59 仍在 2026-01-31 周期，不触发重置
+        # 2 月 27 日 23:59:59 仍在 2026-01-31 周期，不触发重置（显式指定 UTC 场景）
         q = portal.default_node_traffic_quota()
         q.update(enabled=True, mode='iface_tx', limit_bytes=10 * GIB, reset_mode='monthly', reset_day=31,
+                 reset_hour=0, reset_minute=0, reset_tz='UTC',
                  cycle_key='2026-01-31', cycle_start_ts=_utc_ts(2026, 1, 31, 0),
                  iface_tx_accum=12 * GIB, iface_baseline_ready=True, last_boot_id='b1', last_raw_tx=50 * GIB,
                  tripped=True, tripped_at=_utc_ts(2026, 2, 20, 0))
@@ -232,6 +233,7 @@ class NodeQuotaPureEngineTests(unittest.TestCase):
     def test_corrupt_quota_data_is_sanitized_without_crashing(self):
         """磁盘上损坏的 node_traffic_quota 字段必须安全降级而不抛异常。"""
         for bad in (None, 123, 'broken', ['x'], {'enabled': 'yes', 'mode': 'bad', 'reset_day': True,
+                                                 'reset_hour': True, 'reset_minute': 99, 'reset_tz': 'Mars/Olympus',
                                                  'limit_bytes': float('nan'), 'iface_tx_accum': -9,
                                                  'last_interfaces': [123, 'bad\nname', 'eth0']}):
             q = portal.normalize_node_traffic_quota(bad)
@@ -239,7 +241,219 @@ class NodeQuotaPureEngineTests(unittest.TestCase):
             self.assertIn(q['mode'], portal.NODE_TRAFFIC_QUOTA_MODES)
             self.assertIn(q['reset_mode'], portal.NODE_TRAFFIC_QUOTA_RESETS)
             self.assertTrue(1 <= q['reset_day'] <= 31)
+            self.assertTrue(0 <= q['reset_hour'] <= 23)
+            self.assertTrue(0 <= q['reset_minute'] <= 59)
+            self.assertTrue(portal._is_valid_quota_tz(q['reset_tz']))
             self.assertGreaterEqual(q['used_bytes'], 0)
+
+    def test_beijing_midnight_and_custom_day_hour_minute_auto_reset(self):
+        """北京时间跨零点与自定义几号几点几分均能精准触发自动清零并清除熔断。"""
+        # 1) 北京时间每月 1 日 00:00（对应 UTC 上月最后一天 16:00）
+        q = portal.default_node_traffic_quota()
+        self.assertEqual(q['reset_tz'], 'Asia/Shanghai')
+        self.assertEqual(q['reset_hour'], 0)
+        self.assertEqual(q['reset_minute'], 0)
+        ck0, start0, nxt0 = portal.node_quota_cycle_window(
+            _utc_ts(2026, 11, 30, 15, 59, 59), 1, 0, 0, 'Asia/Shanghai')
+        self.assertEqual(ck0, '2026-11-01')
+        self.assertEqual(start0, _utc_ts(2026, 10, 31, 16, 0, 0))
+        self.assertEqual(nxt0, _utc_ts(2026, 11, 30, 16, 0, 0))
+
+        q.update(enabled=True, mode='iface_tx', limit_bytes=10 * GIB, reset_mode='monthly',
+                 reset_day=1, reset_hour=0, reset_minute=0, reset_tz='Asia/Shanghai',
+                 cycle_key=ck0, cycle_start_ts=start0,
+                 iface_tx_accum=12 * GIB, iface_baseline_ready=True, last_boot_id='b1', last_raw_tx=50 * GIB,
+                 tripped=True, tripped_at=_utc_ts(2026, 11, 20, 0))
+        c = {'tx_bytes': 50 * GIB, 'rx_bytes': 0, 'interfaces': ['eth0'], 'boot_id': 'b1'}
+        q_before, ev_before = portal.advance_node_traffic_quota(q, c, {}, _utc_ts(2026, 11, 30, 15, 59, 59))
+        self.assertFalse(ev_before['did_reset'])
+        self.assertTrue(q_before['tripped'])
+
+        # 北京时间 2026-12-01 00:00:00（即 2026-11-30 16:00:00 UTC）触发自动归零并清除 tripped
+        q_after, ev_after = portal.advance_node_traffic_quota(q_before, c, {}, _utc_ts(2026, 11, 30, 16, 0, 0))
+        self.assertTrue(ev_after['did_reset'])
+        self.assertEqual(q_after['cycle_key'], '2026-12-01')
+        self.assertEqual(q_after['used_bytes'], 0)
+        self.assertFalse(q_after['tripped'])
+
+        # 2) 自定义北京时间每月 15 日 08:35（即 UTC 00:35）
+        ck1, start1, nxt1 = portal.node_quota_cycle_window(
+            _utc_ts(2026, 11, 15, 0, 34, 59), 15, 8, 35, 'Asia/Shanghai')
+        self.assertEqual(ck1, '2026-10-15')
+        self.assertEqual(nxt1, _utc_ts(2026, 11, 15, 0, 35, 0))
+        ck2, start2, nxt2 = portal.node_quota_cycle_window(
+            _utc_ts(2026, 11, 15, 0, 35, 0), 15, 8, 35, 'Asia/Shanghai')
+        self.assertEqual(ck2, '2026-11-15')
+        self.assertEqual(start2, _utc_ts(2026, 11, 15, 0, 35, 0))
+        self.assertEqual(nxt2, _utc_ts(2026, 12, 15, 0, 35, 0))
+
+    def test_dst_timezones_and_missing_tzdata_fallback_are_exact(self):
+        """无 tzdata 环境下北美/欧洲夏令时规则、春跳与秋叠解析零异常且与冬夏偏移精准一致。"""
+        # 强制模拟缺少 tzdata（ZoneInfo 不可用或抛 ZoneInfoNotFoundError）
+        for patch_target in (None, mock.Mock(side_effect=portal.ZoneInfoNotFoundError('no tzdata'))):
+            with mock.patch.object(portal, 'ZoneInfo', patch_target):
+                # 1) 全部 10 个常用命名时区绝不抛异常
+                for tz_id, _, _, _, _ in portal.NODE_TRAFFIC_QUOTA_NAMED_TZS:
+                    tz_obj = portal._resolve_quota_tzinfo(tz_id)
+                    self.assertIsNotNone(tz_obj)
+                    dt_probe = datetime.datetime.fromtimestamp(_utc_ts(2026, 7, 1, 0), tz=tz_obj)
+                    self.assertIsNotNone(dt_probe.utcoffset())
+
+                # 2) 美国太平洋时间（谷歌云免费层）：冬令时 UTC-8，夏令时 UTC-7
+                ck_win, start_win, nxt_win = portal.node_quota_cycle_window(
+                    _utc_ts(2026, 11, 15, 12, 0, 0), 1, 0, 0, 'America/Los_Angeles')
+                self.assertEqual(ck_win, '2026-11-01')
+                # 2026-11-01 00:00 PDT（尚未到 02:00 秋叠回拨，仍为 UTC-7 => 07:00 UTC）
+                self.assertEqual(start_win, _utc_ts(2026, 11, 1, 7, 0, 0))
+                # 2026-12-01 00:00 PST（冬令时 UTC-8 => 08:00 UTC）
+                self.assertEqual(nxt_win, _utc_ts(2026, 12, 1, 8, 0, 0))
+
+                ck_sum, start_sum, nxt_sum = portal.node_quota_cycle_window(
+                    _utc_ts(2026, 7, 15, 12, 0, 0), 1, 0, 0, 'America/Los_Angeles')
+                self.assertEqual(ck_sum, '2026-07-01')
+                # 2026-07-01 00:00 PDT（夏令时 UTC-7 => 07:00 UTC）
+                self.assertEqual(start_sum, _utc_ts(2026, 7, 1, 7, 0, 0))
+                self.assertEqual(nxt_sum, _utc_ts(2026, 8, 1, 7, 0, 0))
+
+                # 3) 跨春跳窗口：2 月 20 日处于冬令时 UTC-8，下次重置 3 月 15 日已进入夏令时 UTC-7
+                q_la = portal.default_node_traffic_quota()
+                q_la.update(enabled=True, reset_mode='monthly', reset_day=15,
+                            reset_hour=0, reset_minute=0, reset_tz='America/Los_Angeles')
+                s_feb = portal.node_traffic_quota_summary(q_la, {}, now_ts=_utc_ts(2026, 2, 20, 12, 0, 0))
+                self.assertEqual(s_feb['reset_tz_offset'], 'UTC-08:00')
+                self.assertEqual(s_feb['next_reset_display'], '2026-03-15 00:00 (UTC-07:00)')
+                self.assertEqual(s_feb['next_reset_beijing_display'], '2026-03-15 15:00')
+
+                # 4) 夏令时春跳不存在时刻（2026-03-08 02:30 洛杉矶）：向前落至有效时刻且 next_ts > start_ts
+                ck_gap, start_gap, nxt_gap = portal.node_quota_cycle_window(
+                    _utc_ts(2026, 3, 8, 10, 30, 0), 8, 2, 30, 'America/Los_Angeles')
+                self.assertEqual(ck_gap, '2026-03-08')
+                self.assertEqual(start_gap, _utc_ts(2026, 3, 8, 10, 30, 0))
+                self.assertGreater(nxt_gap, start_gap)
+                la_tz = portal._resolve_quota_tzinfo('America/Los_Angeles')
+                resolved_gap = datetime.datetime.fromtimestamp(start_gap, tz=la_tz)
+                self.assertEqual((resolved_gap.hour, resolved_gap.minute), (3, 30))
+                self.assertEqual(resolved_gap.utcoffset(), datetime.timedelta(hours=-7))
+
+                # 5) 夏令时秋叠重复时刻（2026-11-01 01:30 洛杉矶）：fold=0 确定性落于 08:30 UTC（PDT）；
+                #    当时间走到 09:15 UTC（当地 01:15 PST fold=1，墙钟看似早于 01:30）时，必须已判定进入新周期！
+                ck_ov, start_ov, nxt_ov = portal.node_quota_cycle_window(
+                    _utc_ts(2026, 11, 1, 9, 15, 0), 1, 1, 30, 'America/Los_Angeles')
+                self.assertEqual(ck_ov, '2026-11-01')
+                self.assertEqual(start_ov, _utc_ts(2026, 11, 1, 8, 30, 0))
+                self.assertGreater(nxt_ov, start_ov)
+
+                # 6) 欧洲夏令时（伦敦与柏林）：3 月最后一个周日 01:00 UTC -> 10 月最后一个周日 01:00 UTC
+                lon_tz = portal._resolve_quota_tzinfo('Europe/London')
+                ber_tz = portal._resolve_quota_tzinfo('Europe/Berlin')
+                self.assertEqual(datetime.datetime.fromtimestamp(_utc_ts(2026, 3, 29, 0, 59), tz=lon_tz).utcoffset(),
+                                 datetime.timedelta(hours=0))
+                self.assertEqual(datetime.datetime.fromtimestamp(_utc_ts(2026, 3, 29, 1, 0), tz=lon_tz).utcoffset(),
+                                 datetime.timedelta(hours=1))
+                self.assertEqual(datetime.datetime.fromtimestamp(_utc_ts(2026, 10, 25, 0, 59), tz=ber_tz).utcoffset(),
+                                 datetime.timedelta(hours=2))
+                self.assertEqual(datetime.datetime.fromtimestamp(_utc_ts(2026, 10, 25, 1, 0), tz=ber_tz).utcoffset(),
+                                 datetime.timedelta(hours=1))
+
+    def test_custom_fixed_offsets_short_months_and_cross_year_boundaries(self):
+        """固定偏移（如 UTC+05:30/UTC-08:00/UTC+14:00）、短月+时分钳制与跨年窗口切换精准无误。"""
+        # 1) UTC+05:30（印度标准时间）：2026-11-10 08:15 +05:30 = 2026-11-10 02:45 UTC
+        ck_in, start_in, nxt_in = portal.node_quota_cycle_window(
+            _utc_ts(2026, 11, 10, 2, 45, 0), 10, 8, 15, 'UTC+05:30')
+        self.assertEqual(ck_in, '2026-11-10')
+        self.assertEqual(start_in, _utc_ts(2026, 11, 10, 2, 45, 0))
+        self.assertEqual(nxt_in, _utc_ts(2026, 12, 10, 2, 45, 0))
+
+        # 2) 极值固定偏移 UTC-12:00 与 UTC+14:00
+        _, s_min, _ = portal.node_quota_cycle_window(_utc_ts(2026, 6, 1, 12, 0, 0), 1, 0, 0, 'UTC-12:00')
+        self.assertEqual(s_min, _utc_ts(2026, 6, 1, 12, 0, 0))
+        _, s_max, _ = portal.node_quota_cycle_window(_utc_ts(2026, 5, 31, 10, 0, 0), 1, 0, 0, 'UTC+14:00')
+        self.assertEqual(s_max, _utc_ts(2026, 5, 31, 10, 0, 0))
+
+        # 3) 短月 + 自定义时分：31 日 23:45（北京时间），非闰年 2 月钳制为 28 日 23:45，闰年钳制为 29 日 23:45
+        ck_feb26, _, nxt_feb26 = portal.node_quota_cycle_window(
+            _utc_ts(2026, 2, 28, 15, 44, 59), 31, 23, 45, 'Asia/Shanghai')
+        self.assertEqual(ck_feb26, '2026-01-31')
+        self.assertEqual(nxt_feb26, _utc_ts(2026, 2, 28, 15, 45, 0))
+        ck_feb24, _, nxt_feb24 = portal.node_quota_cycle_window(
+            _utc_ts(2024, 2, 28, 16, 0, 0), 31, 23, 45, 'Asia/Shanghai')
+        self.assertEqual(ck_feb24, '2024-01-31')
+        self.assertEqual(nxt_feb24, _utc_ts(2024, 2, 29, 15, 45, 0))
+
+        # 4) 跨年边界：1 月初退上一年 12 月，12 月底进次年 1 月
+        ck_jan, start_jan, nxt_jan = portal.node_quota_cycle_window(
+            _utc_ts(2026, 1, 5, 0, 0, 0), 15, 9, 30, 'Asia/Shanghai')
+        self.assertEqual(ck_jan, '2025-12-15')
+        self.assertEqual(start_jan, _utc_ts(2025, 12, 15, 1, 30, 0))
+        self.assertEqual(nxt_jan, _utc_ts(2026, 1, 15, 1, 30, 0))
+
+        ck_dec, start_dec, nxt_dec = portal.node_quota_cycle_window(
+            _utc_ts(2026, 12, 20, 0, 0, 0), 15, 9, 30, 'Asia/Shanghai')
+        self.assertEqual(ck_dec, '2026-12-15')
+        self.assertEqual(start_dec, _utc_ts(2026, 12, 15, 1, 30, 0))
+        self.assertEqual(nxt_dec, _utc_ts(2027, 1, 15, 1, 30, 0))
+
+    def test_legacy_config_compat_utc_and_fresh_config_default_beijing(self):
+        """存量 2.76 无 reset_tz 配置自动兼容 UTC 00:00 不漂移；全新配置默认北京时间 Asia/Shanghai。"""
+        # 1) 全新配置（None / 空字典）默认 Asia/Shanghai 00:00
+        for fresh in (None, {}):
+            q_fresh = portal.normalize_node_traffic_quota(fresh)
+            self.assertEqual(q_fresh['reset_tz'], 'Asia/Shanghai')
+            self.assertEqual(q_fresh['reset_hour'], 0)
+            self.assertEqual(q_fresh['reset_minute'], 0)
+
+        # 2) 存量 2.76 旧配置（含旧字段但不含 reset_tz）自动兼容 UTC 00:00，绝不因升级而静默漂移周期
+        legacy_raw = {
+            'enabled': True, 'mode': 'iface_tx', 'limit_bytes': 100 * GIB,
+            'reset_mode': 'monthly', 'reset_day': 1,
+            'cycle_key': '2026-11-01', 'cycle_start_ts': _utc_ts(2026, 11, 1, 0),
+            'iface_tx_accum': 40 * GIB, 'iface_baseline_ready': True,
+            'last_boot_id': 'b1', 'last_raw_tx': 40 * GIB,
+        }
+        q_legacy = portal.normalize_node_traffic_quota(legacy_raw)
+        self.assertEqual(q_legacy['reset_tz'], 'UTC')
+        self.assertEqual(q_legacy['reset_hour'], 0)
+        self.assertEqual(q_legacy['reset_minute'], 0)
+        # 2026-11-30 17:00 UTC（北京时间已是 12-01 01:00，但 UTC 仍在 11 月）：存量老配置绝不提前误清零！
+        c = {'tx_bytes': 40 * GIB, 'rx_bytes': 0, 'interfaces': ['eth0'], 'boot_id': 'b1'}
+        q_after, ev = portal.advance_node_traffic_quota(q_legacy, c, {}, _utc_ts(2026, 11, 30, 17, 0, 0))
+        self.assertFalse(ev['did_reset'])
+        self.assertEqual(q_after['used_bytes'], 40 * GIB)
+
+    def test_summary_fields_and_beijing_equivalent_display(self):
+        """摘要正确返回时区标签、实时偏移、下次重置显示与非北京时间时的折合北京时间。"""
+        # 1) 北京时间：无时差，不重复附带折合北京时间
+        q_bj = portal.default_node_traffic_quota()
+        q_bj.update(enabled=True, limit_bytes=100 * GIB, reset_mode='monthly',
+                    reset_day=5, reset_hour=8, reset_minute=30, reset_tz='Asia/Shanghai')
+        s_bj = portal.node_traffic_quota_summary(q_bj, {}, now_ts=_utc_ts(2026, 11, 10, 0, 0, 0))
+        self.assertEqual(s_bj['reset_hour'], 8)
+        self.assertEqual(s_bj['reset_minute'], 30)
+        self.assertEqual(s_bj['reset_tz'], 'Asia/Shanghai')
+        self.assertEqual(s_bj['reset_tz_label'], '北京时间')
+        self.assertEqual(s_bj['reset_tz_offset'], 'UTC+08:00')
+        self.assertEqual(s_bj['next_reset_display'], '2026-12-05 08:30 (UTC+08:00)')
+        self.assertEqual(s_bj['next_reset_beijing_display'], '')
+
+        # 2) UTC+08:00 固定偏移或新加坡时间：偏移同为 +08:00，也不重复显示折合北京时间
+        q_sg = dict(q_bj, reset_tz='Asia/Singapore')
+        s_sg = portal.node_traffic_quota_summary(q_sg, {}, now_ts=_utc_ts(2026, 11, 10, 0, 0, 0))
+        self.assertEqual(s_sg['next_reset_beijing_display'], '')
+
+        # 3) 美国太平洋时间（冬令时 12 月 UTC-8）：精确附带折合北京时间（+16 小时）
+        q_la = dict(q_bj, reset_day=1, reset_hour=0, reset_minute=0, reset_tz='America/Los_Angeles')
+        s_la = portal.node_traffic_quota_summary(q_la, {}, now_ts=_utc_ts(2026, 11, 10, 0, 0, 0))
+        self.assertEqual(s_la['reset_tz_label'], '美国太平洋时间')
+        self.assertEqual(s_la['reset_tz_offset'], 'UTC-08:00')
+        self.assertEqual(s_la['next_reset_display'], '2026-12-01 00:00 (UTC-08:00)')
+        self.assertEqual(s_la['next_reset_beijing_display'], '2026-12-01 16:00')
+
+        # 4) 固定半点偏移 UTC+05:30（如 08:00 -> 北京时间 10:30）
+        q_in = dict(q_bj, reset_day=1, reset_hour=8, reset_minute=0, reset_tz='UTC+05:30')
+        s_in = portal.node_traffic_quota_summary(q_in, {}, now_ts=_utc_ts(2026, 11, 10, 0, 0, 0))
+        self.assertEqual(s_in['reset_tz_offset'], 'UTC+05:30')
+        self.assertEqual(s_in['next_reset_display'], '2026-12-01 08:00 (UTC+05:30)')
+        self.assertEqual(s_in['next_reset_beijing_display'], '2026-12-01 10:30')
 
 
 class HardTripAntiReviveAndReasonsCoexistenceTests(unittest.TestCase):
@@ -490,6 +704,30 @@ class RouteHandlerAndCliMergeTests(unittest.TestCase):
             {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'calibrate_used_gb': 'inf'},
             {'action': 'save', 'enabled': 'true', 'limit_gb': '1000001'},
             {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_mode': 'cumulative', 'reset_day': '99'},
+            # 新增小时 / 分钟 / 结算时区边界非法值
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_hour': '-1'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_hour': '24'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_hour': '008'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_hour': '1.5'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_hour': '８'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_hour': ''},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_minute': '-1'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_minute': '60'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_minute': '005'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_minute': '2.5'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_minute': '５'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_minute': ''},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_tz': ''},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_tz': 'Mars/Olympus'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_tz': 'UTC+15:00'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_tz': 'UTC+14:15'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_tz': 'UTC-12:15'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_tz': 'UTC+08:10'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_tz': 'UTC-00:00'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_tz': 'UTC+8:00'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_mode': 'cumulative', 'reset_hour': '25'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_mode': 'cumulative', 'reset_minute': '70'},
+            {'action': 'save', 'enabled': 'true', 'limit_gb': '10', 'reset_mode': 'cumulative', 'reset_tz': 'Bad/Zone'},
         ]
         for form in bad_payloads:
             with self.subTest(form=form):
@@ -498,9 +736,29 @@ class RouteHandlerAndCliMergeTests(unittest.TestCase):
                 self.assertEqual(code, 400, f'非法入参应返回 400: {form} -> {payload}')
                 self.assertFalse(payload['ok'])
 
-        # 累计模式省略或传空 reset_day 必须合法并保留旧账单日
-        data_cum = {'users': {}, 'node_traffic_quota': {'reset_day': 18}}
-        for extra in ({}, {'reset_day': ''}):
+        # JSON 布尔值 / 浮点 / 非字符串型 reset_hour / reset_minute / reset_tz 同样必须返 400
+        for bad_json in (
+            {'action': 'save', 'enabled': True, 'limit_gb': 10, 'reset_hour': True},
+            {'action': 'save', 'enabled': True, 'limit_gb': 10, 'reset_hour': 1.5},
+            {'action': 'save', 'enabled': True, 'limit_gb': 10, 'reset_minute': False},
+            {'action': 'save', 'enabled': True, 'limit_gb': 10, 'reset_minute': 30.5},
+            {'action': 'save', 'enabled': True, 'limit_gb': 10, 'reset_tz': 8},
+            {'action': 'save', 'enabled': True, 'limit_gb': 10, 'reset_tz': True},
+        ):
+            with self.subTest(bad_json=bad_json):
+                raw_j = json.dumps(bad_json).encode('utf-8')
+                code, payload, _, _ = self._call_post(
+                    data, raw_j,
+                    headers={'Content-Length': str(len(raw_j)), 'Content-Type': 'application/json'},
+                )
+                self.assertEqual(code, 400, f'非法 JSON 参数应返回 400: {bad_json} -> {payload}')
+                self.assertFalse(payload['ok'])
+
+        # 累计模式省略或传空 reset_day/reset_hour/reset_minute/reset_tz 必须合法并保留旧计划
+        data_cum = {'users': {}, 'node_traffic_quota': {
+            'reset_day': 18, 'reset_hour': 9, 'reset_minute': 45, 'reset_tz': 'America/Los_Angeles',
+        }}
+        for extra in ({}, {'reset_day': '', 'reset_hour': '', 'reset_minute': '', 'reset_tz': ''}):
             form_ok = {'action': 'save', 'enabled': 'true', 'mode': 'iface_tx',
                        'limit_gb': '50', 'reset_mode': 'cumulative'}
             form_ok.update(extra)
@@ -508,6 +766,94 @@ class RouteHandlerAndCliMergeTests(unittest.TestCase):
             self.assertEqual(code, 200, payload)
             self.assertEqual(payload['quota']['reset_mode'], 'cumulative')
             self.assertEqual(payload['quota']['reset_day'], 18)
+            self.assertEqual(payload['quota']['reset_hour'], 9)
+            self.assertEqual(payload['quota']['reset_minute'], 45)
+            self.assertEqual(payload['quota']['reset_tz'], 'America/Los_Angeles')
+
+    def test_changing_schedule_tz_or_time_never_clears_usage_and_resets_at_new_boundary(self):
+        """修改结算时区或重置时分保存时绝不误清零本周期已用，跨过新定时边界后立刻归零并恢复熔断。"""
+        base_ts = _utc_ts(2026, 11, 28, 14, 30, 20)  # 北京时间 2026-11-28 22:30:20
+        counters = {'tx_bytes': 200 * GIB, 'rx_bytes': 0, 'interfaces': ['ens4'], 'boot_id': 'b1'}
+        data = {
+            'users': {},
+            'node_traffic_quota': {
+                'enabled': True, 'mode': 'iface_tx', 'limit_bytes': 50 * GIB,
+                'reset_mode': 'monthly', 'reset_day': 1, 'reset_hour': 0, 'reset_minute': 0,
+                'reset_tz': 'UTC', 'cycle_key': '2026-11-01', 'cycle_start_ts': _utc_ts(2026, 11, 1, 0),
+                'iface_tx_accum': 60 * GIB, 'iface_baseline_ready': True,
+                'last_boot_id': 'b1', 'last_raw_tx': 200 * GIB, 'tripped': True, 'tripped_at': base_ts - 600,
+            },
+            'traffic_suspend': {'suspended': True, 'units': ['hysteria-server'], 'since': base_ts - 600, 'reasons': ['local_quota']},
+        }
+        # 1) 在北京时间 22:30:20 把定时规则改为「北京时间 每月 28 日 22:31」保存：绝不误清零 60 GB，保持熔断
+        form = urllib.parse.urlencode({
+            'action': 'save', 'enabled': 'true', 'mode': 'iface_tx', 'limit_gb': '50',
+            'reset_mode': 'monthly', 'reset_day': '28', 'reset_hour': '22', 'reset_minute': '31',
+            'reset_tz': 'Asia/Shanghai', 'calibrate_used_gb': '',
+        }).encode('utf-8')
+        with mock.patch.object(portal.time, 'time', return_value=base_ts):
+            code, payload, _, _ = self._call_post(data, form, counters=counters, active_units=set())
+        self.assertEqual(code, 200, payload)
+        self.assertEqual(payload['quota']['used_bytes'], 60 * GIB, '改时区与重置时间绝不可误清零已用流量')
+        self.assertTrue(payload['quota']['tripped'])
+        self.assertEqual(payload['quota']['reset_tz'], 'Asia/Shanghai')
+        self.assertEqual(payload['quota']['reset_hour'], 22)
+        self.assertEqual(payload['quota']['reset_minute'], 31)
+        self.assertEqual(payload['quota']['next_reset_display'], '2026-11-28 22:31 (UTC+08:00)')
+
+        # 2) 守护线程在 22:30:55 巡检：未到 22:31，绝不误清零，保持 60 GB 超限
+        q_wait, ev_wait = portal.advance_node_traffic_quota(
+            data['node_traffic_quota'], counters, {}, _utc_ts(2026, 11, 28, 14, 30, 55))
+        self.assertFalse(ev_wait['did_reset'])
+        self.assertEqual(q_wait['used_bytes'], 60 * GIB)
+        self.assertTrue(ev_wait['over_limit'])
+
+        # 3) 跨过北京时间 22:31:00（14:31:02 UTC）：守护线程立即自动归零并清除 tripped！
+        q_done, ev_done = portal.advance_node_traffic_quota(
+            q_wait, counters, {}, _utc_ts(2026, 11, 28, 14, 31, 2))
+        self.assertTrue(ev_done['did_reset'])
+        self.assertEqual(q_done['used_bytes'], 0)
+        self.assertFalse(q_done['tripped'])
+        self.assertFalse(ev_done['over_limit'])
+        self.assertEqual(q_done['cycle_key'], '2026-11-28')
+
+        # 4) 保持 reset_day 与 reset_mode 完全不变，分别仅改 reset_tz / 仅改 reset_hour / 仅改 reset_minute
+        #    （新周期起点均晚于旧周期起点）：保存必须重对齐周期锚点，随后守护线程绝不得误清零已用 40 GB！
+        mid_ts = _utc_ts(2026, 11, 15, 10, 0, 0)
+        for label, init_sched, new_sched in (
+            ('仅改时区', {'reset_day': 1, 'reset_hour': 0, 'reset_minute': 0, 'reset_tz': 'Asia/Shanghai'},
+             {'reset_day': '1', 'reset_hour': '0', 'reset_minute': '0', 'reset_tz': 'UTC'}),
+            ('仅改小时', {'reset_day': 1, 'reset_hour': 0, 'reset_minute': 0, 'reset_tz': 'Asia/Shanghai'},
+             {'reset_day': '1', 'reset_hour': '8', 'reset_minute': '0', 'reset_tz': 'Asia/Shanghai'}),
+            ('仅改分钟', {'reset_day': 1, 'reset_hour': 8, 'reset_minute': 0, 'reset_tz': 'Asia/Shanghai'},
+             {'reset_day': '1', 'reset_hour': '8', 'reset_minute': '30', 'reset_tz': 'Asia/Shanghai'}),
+        ):
+            with self.subTest(case=label):
+                init_ck, init_start, _ = portal.node_quota_cycle_window(
+                    mid_ts, init_sched['reset_day'], init_sched['reset_hour'],
+                    init_sched['reset_minute'], init_sched['reset_tz'])
+                d_iso = {
+                    'users': {},
+                    'node_traffic_quota': dict(
+                        enabled=True, mode='iface_tx', limit_bytes=100 * GIB, reset_mode='monthly',
+                        cycle_key=init_ck, cycle_start_ts=init_start,
+                        iface_tx_accum=40 * GIB, iface_baseline_ready=True,
+                        last_boot_id='b1', last_raw_tx=200 * GIB,
+                        **init_sched,
+                    ),
+                }
+                body_iso = urllib.parse.urlencode(dict(
+                    action='save', enabled='true', mode='iface_tx', limit_gb='100',
+                    reset_mode='monthly', calibrate_used_gb='', **new_sched,
+                )).encode('utf-8')
+                with mock.patch.object(portal.time, 'time', return_value=mid_ts):
+                    c_iso, p_iso, _, _ = self._call_post(d_iso, body_iso, counters=counters)
+                self.assertEqual(c_iso, 200, p_iso)
+                self.assertEqual(p_iso['quota']['used_bytes'], 40 * GIB, f'{label}保存瞬间误清零')
+                q_next, ev_next = portal.advance_node_traffic_quota(
+                    d_iso['node_traffic_quota'], counters, {}, mid_ts + 5)
+                self.assertFalse(ev_next['did_reset'], f'{label}后守护线程 5 秒巡检误清零本周期已用')
+                self.assertEqual(q_next['used_bytes'], 40 * GIB)
 
     def test_post_save_calibrate_immediate_trip_raise_limit_and_reset_recovery(self):
         """校准已用流量留空不变、填超限立即硬熔断、调高限额恢复、手动清零恢复。"""
@@ -579,7 +925,8 @@ class RouteHandlerAndCliMergeTests(unittest.TestCase):
         """merge_cli_owned_state / refresh / adopt 绝不可清除已配置的 node_traffic_quota 与 traffic_suspend。"""
         quota_cfg = {
             'enabled': True, 'mode': 'iface_tx', 'limit_bytes': 120 * GIB,
-            'reset_mode': 'monthly', 'reset_day': 10, 'iface_tx_accum': 45 * GIB,
+            'reset_mode': 'monthly', 'reset_day': 10, 'reset_hour': 8, 'reset_minute': 30,
+            'reset_tz': 'America/Los_Angeles', 'iface_tx_accum': 45 * GIB,
             'tripped': False,
         }
         susp_cfg = {'suspended': True, 'units': ['hysteria-server'], 'since': 1700000000, 'reasons': ['local_quota']}
@@ -680,10 +1027,12 @@ class RouteHandlerAndCliMergeTests(unittest.TestCase):
                 self.assertEqual(j['quota']['mode'], 'iface_tx')
                 self.assertEqual(j['quota']['reset_mode'], 'monthly')
 
-                # 3) 已鉴权 POST 保存配置并校准已用流量，随后 traffic-speed 同步返回新摘要
+                # 3) 已鉴权 POST 保存多时区与精确时分并校准已用流量，随后 traffic-speed 同步返回新摘要
                 form = urllib.parse.urlencode({
                     'action': 'save', 'enabled': 'true', 'mode': 'users_total',
-                    'limit_gb': '200', 'reset_mode': 'monthly', 'reset_day': '5', 'calibrate_used_gb': '50',
+                    'limit_gb': '200', 'reset_mode': 'monthly', 'reset_day': '5',
+                    'reset_hour': '8', 'reset_minute': '45', 'reset_tz': 'America/Los_Angeles',
+                    'calibrate_used_gb': '50',
                 }).encode('utf-8')
                 st, raw = req('POST', prefix + 'node-traffic-quota', form, headers={
                     'Authorization': basic, 'Content-Type': 'application/x-www-form-urlencoded'})
@@ -692,6 +1041,11 @@ class RouteHandlerAndCliMergeTests(unittest.TestCase):
                 self.assertTrue(pj['ok'])
                 self.assertEqual(pj['quota']['used_bytes'], 50 * GIB)
                 self.assertEqual(pj['quota']['percent'], 25.0)
+                self.assertEqual(pj['quota']['reset_hour'], 8)
+                self.assertEqual(pj['quota']['reset_minute'], 45)
+                self.assertEqual(pj['quota']['reset_tz'], 'America/Los_Angeles')
+                self.assertEqual(pj['quota']['reset_tz_label'], '美国太平洋时间')
+                self.assertTrue(pj['quota']['next_reset_beijing_display'])
 
                 st, raw = req('GET', prefix + 'traffic-speed', headers={'Authorization': basic})
                 self.assertEqual(st, 200, raw)
@@ -700,6 +1054,9 @@ class RouteHandlerAndCliMergeTests(unittest.TestCase):
                 self.assertEqual(sj['node_traffic_quota']['used_bytes'], 50 * GIB)
                 self.assertEqual(sj['node_traffic_quota']['limit_bytes'], 200 * GIB)
                 self.assertEqual(sj['node_traffic_quota']['mode'], 'users_total')
+                self.assertEqual(sj['node_traffic_quota']['reset_tz'], 'America/Los_Angeles')
+                self.assertEqual(sj['node_traffic_quota']['reset_hour'], 8)
+                self.assertEqual(sj['node_traffic_quota']['reset_minute'], 45)
             finally:
                 proc.terminate()
                 try:
@@ -725,12 +1082,24 @@ class FrontendQuotaUiAndCspTests(unittest.TestCase):
         self.assertEqual(re.findall(r'\{[A-Za-z_][A-Za-z0-9_]*\}', html_part), [])
         # 无内联事件处理器（CSP 红线）
         self.assertIsNone(re.search(r'\son(?:click|change|submit|input)\s*=', html_part, re.I))
-        # 必需 DOM 节点齐全
+        # 必需 DOM 节点齐全（含结算时区、重置日、重置小时、重置分钟下拉与可达标签）
         for eid in ('node-quota-alert-banner', 'btn-quota-banner-goto', 'node-quota-header-badge',
                     'node-quota-card', 'nq-progress-bar', 'nq-enabled', 'nq-limit-gb',
-                    'nq-mode', 'nq-reset-mode', 'nq-reset-day', 'nq-calibrate-gb',
+                    'nq-mode', 'nq-reset-mode', 'nq-reset-tz-wrap', 'nq-reset-tz',
+                    'nq-reset-day-wrap', 'nq-reset-day', 'nq-reset-time-wrap',
+                    'nq-reset-hour', 'nq-reset-minute', 'nq-calibrate-gb',
                     'btn-nq-save', 'btn-nq-reset'):
             self.assertIn(f'id="{eid}"', html_part, f'首页缺少必要节点 id={eid}')
+        for ctl_id in ('nq-reset-tz', 'nq-reset-day', 'nq-reset-hour', 'nq-reset-minute'):
+            self.assertIn(f'for="{ctl_id}"', html_part, f'控件缺少无障碍 label for={ctl_id}')
+        self.assertIn('每月定时自动重置（到期自动清零并恢复）', html_part)
+        self.assertIn('value="Asia/Shanghai" selected', html_part)
+        self.assertIn('value="America/Los_Angeles"', html_part)
+        self.assertIn('value="UTC+05:30"', html_part)
+        self.assertIn('<optgroup label="全球固定时区偏移（无夏令时）">', html_part)
+        self.assertIn('>23 时</option>', html_part)
+        self.assertIn('>59 分</option>', html_part)
+        self.assertIn('>每月 31 日</option>', html_part)
 
         # CSP 哈希必须覆盖 SCRIPT 且不允许 unsafe-inline
         policy = portal.content_policy()
@@ -753,7 +1122,11 @@ async ctx => {
     enabled: true, mode: 'iface_tx', mode_label: '物理出口网卡（仅出站）',
     limit_bytes: 100 * 1073741824, limit_gb: 100, used_bytes: 100 * 1073741824,
     percent: 100.0, remaining_bytes: 0, reset_mode: 'monthly', reset_day: 15,
-    next_reset_text: '2026-12-15 00:00 UTC', interfaces: ['ens4'],
+    reset_hour: 8, reset_minute: 30, reset_tz: 'America/Los_Angeles',
+    reset_tz_label: '美国太平洋时间', reset_tz_offset: 'UTC-08:00',
+    next_reset_display: '2026-12-15 08:30 (UTC-08:00)',
+    next_reset_beijing_display: '2026-12-16 00:30',
+    next_reset_text: '2026-12-15 08:30 (UTC-08:00)', interfaces: ['ens4'],
     tripped: true, tripped_at: 1763200000, suspended: true,
     suspend_reasons: ['local_quota'], controller_suspended: false,
   };
@@ -779,6 +1152,10 @@ async ctx => {
           limit_gb: Number(params.get('limit_gb') || 0),
           limit_bytes: Number(params.get('limit_gb') || 0) * 1073741824,
           reset_mode: params.get('reset_mode') || 'monthly',
+          reset_day: params.has('reset_day') ? Number(params.get('reset_day')) : currentQuota.reset_day,
+          reset_hour: params.has('reset_hour') ? Number(params.get('reset_hour')) : currentQuota.reset_hour,
+          reset_minute: params.has('reset_minute') ? Number(params.get('reset_minute')) : currentQuota.reset_minute,
+          reset_tz: params.has('reset_tz') ? params.get('reset_tz') : currentQuota.reset_tz,
           used_bytes: 20 * 1073741824, percent: 10.0, tripped: false, suspended: false,
         });
       }
@@ -787,7 +1164,7 @@ async ctx => {
     return new Response(JSON.stringify({ok: true}), {status: 200});
   });
 
-  // 触发一次限额加载与轮询刷新，确认红色横幅、徽章、进度条立即渲染
+  // 触发一次限额加载与轮询刷新，确认红色横幅、徽章、进度条以及折合北京时间状态栏立即渲染
   await ctx.sandbox.loadNodeQuota(true);
   await ctx.sandbox.pollTrafficSpeed();
   const trippedView = {
@@ -795,6 +1172,13 @@ async ctx => {
     badgeText: ctx.els['node-quota-header-badge'].textContent,
     progressWidth: ctx.els['nq-progress-bar'].style.width,
     ifacesText: ctx.els['nq-meta-ifaces'].textContent,
+    metaResetText: ctx.els['nq-meta-reset'].textContent,
+    formSynced: {
+      tz: ctx.els['nq-reset-tz'].value,
+      day: ctx.els['nq-reset-day'].value,
+      hour: ctx.els['nq-reset-hour'].value,
+      minute: ctx.els['nq-reset-minute'].value,
+    },
   };
 
   // 点击顶部红色横幅跳转按钮应切到 users 页签
@@ -802,11 +1186,29 @@ async ctx => {
   await ctx.tick();
   const tabAfterGoto = ctx.state().tab;
 
-  // 切换为累计模式时隐藏账单日输入框；即使旧账单日框里残留非法值 99，保存也不得附带脏 reset_day
+  // 先在 monthly 模式下修改时区、日、时、分并保存，确认完整透传 4 个定时参数
+  ctx.els['nq-reset-mode'].value = 'monthly';
+  ctx.els['nq-reset-mode'].dispatch('change');
+  ctx.els['nq-reset-tz'].value = 'Asia/Shanghai';
+  ctx.els['nq-reset-day'].value = '20';
+  ctx.els['nq-reset-hour'].value = '9';
+  ctx.els['nq-reset-minute'].value = '45';
+  ctx.els['nq-limit-gb'].value = '150';
+  ctx.els['btn-nq-save'].click();
+  await ctx.tick();
+
+  // 切换为累计模式时隐藏全部按月控件；即使隐藏控件残留非法值，保存也不得附带任何脏定时参数
   ctx.els['nq-reset-day'].value = '99';
+  ctx.els['nq-reset-hour'].value = '99';
+  ctx.els['nq-reset-minute'].value = '99';
+  ctx.els['nq-reset-tz'].value = 'Bad/Zone';
   ctx.els['nq-reset-mode'].value = 'cumulative';
   ctx.els['nq-reset-mode'].dispatch('change');
-  const dayHiddenWhenCumulative = ctx.els['nq-reset-day-wrap'].style.display;
+  const hiddenWhenCumulative = {
+    tz: ctx.els['nq-reset-tz-wrap'].style.display,
+    day: ctx.els['nq-reset-day-wrap'].style.display,
+    time: ctx.els['nq-reset-time-wrap'].style.display,
+  };
 
   // 修改表单并点击保存（含校准值），保存后校准框应自动清空且熔断横幅消失
   ctx.els['nq-enabled'].checked = true;
@@ -840,7 +1242,7 @@ async ctx => {
   await ctx.tick();
   const refresh401 = {text: ctx.els['nq-msg'].textContent, cls: ctx.els['nq-msg'].className};
 
-  return {trippedView, tabAfterGoto, dayHiddenWhenCumulative, afterSave, afterReset, refresh500, refresh401};
+  return {trippedView, tabAfterGoto, hiddenWhenCumulative, afterSave, afterReset, refresh500, refresh401};
 }
 """
         report = run_portal_page(page_model(), '', after=after)
@@ -850,16 +1252,29 @@ async ctx => {
         self.assertIn('已熔断停服', out['trippedView']['badgeText'])
         self.assertEqual(out['trippedView']['progressWidth'], '100%')
         self.assertEqual(out['trippedView']['ifacesText'], 'ens4')
+        self.assertIn('每月 15 日 08:30（美国太平洋时间）', out['trippedView']['metaResetText'])
+        self.assertIn('约北京时间 2026-12-16 00:30', out['trippedView']['metaResetText'])
+        self.assertEqual(out['trippedView']['formSynced'], {
+            'tz': 'America/Los_Angeles', 'day': '15', 'hour': '8', 'minute': '30',
+        })
         self.assertEqual(out['tabAfterGoto'], ['pane-users'])
-        self.assertEqual(out['dayHiddenWhenCumulative'], 'none')
+        self.assertEqual(out['hiddenWhenCumulative'], {'tz': 'none', 'day': 'none', 'time': 'none'})
         self.assertEqual(out['afterSave']['calibrateAfter'], '')
         self.assertEqual(out['afterSave']['bannerDisplay'], 'none')
         self.assertIn('200', out['afterSave']['badgeText'])
         self.assertEqual(out['afterReset']['progressWidth'], '0%')
-        self.assertEqual(len(out['afterReset']['posted']), 2)
-        self.assertIn('action=save', out['afterReset']['posted'][0])
-        self.assertNotIn('reset_day=', out['afterReset']['posted'][0])
-        self.assertIn('action=reset', out['afterReset']['posted'][1])
+        self.assertEqual(len(out['afterReset']['posted']), 3)
+        # 第 1 次保存（monthly）必须完整携带 4 个定时字段
+        self.assertIn('reset_tz=Asia%2FShanghai', out['afterReset']['posted'][0])
+        self.assertIn('reset_day=20', out['afterReset']['posted'][0])
+        self.assertIn('reset_hour=9', out['afterReset']['posted'][0])
+        self.assertIn('reset_minute=45', out['afterReset']['posted'][0])
+        # 第 2 次保存（cumulative）绝不携带任何隐藏控件脏字段
+        self.assertIn('action=save', out['afterReset']['posted'][1])
+        for omit_k in ('reset_day=', 'reset_hour=', 'reset_minute=', 'reset_tz='):
+            self.assertNotIn(omit_k, out['afterReset']['posted'][1])
+        # 第 3 次为手动清零
+        self.assertIn('action=reset', out['afterReset']['posted'][2])
         self.assertIn('err', out['refresh500']['cls'])
         self.assertIn('后端读取超时', out['refresh500']['text'])
         self.assertIn('err', out['refresh401']['cls'])

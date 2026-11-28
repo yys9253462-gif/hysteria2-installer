@@ -49,6 +49,12 @@ try:
 except ImportError:  # Windows 非服务开发环境；生产部署使用 Linux flock。
     fcntl = None
 
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+except Exception:  # 兼容缺失 zoneinfo / tzdata 的极简运行环境
+    ZoneInfo = None
+    ZoneInfoNotFoundError = KeyError
+
 # 前端资源（CSS / 内嵌 JS）拆到了独立模块 portal_assets.py。
 # ⚠️ 部署时门户是**六个文件**：portal.py + portal_assets.py + 四个计量模块
 # （见 PORTAL_BUNDLE_FILES）。它们必须整组存在、整组更新 ——
@@ -313,7 +319,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.76'
+PORTAL_VERSION = '2.77'
 
 # ---------------------------------------------------------------------------
 # 流媒体 / AI 解锁检测（2.8，GET /api/v1/unlock-check）
@@ -3373,6 +3379,11 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
 </section>
 """
 
+    nq_tz_options = _quota_tz_options_html()
+    nq_day_options = _quota_day_options_html()
+    nq_hour_options = _quota_hour_options_html()
+    nq_minute_options = _quota_minute_options_html()
+
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>HY2 · 节点与集群中心</title><style>{STYLE}</style></head><body><main>
 <nav class="topbar" aria-label="页面标识"><div class="brand"><span class="logo">H₂</span> HYSTERIA <span> / 控制中心</span></div><span class="private">● 集群运行中</span></nav>
 <header class="hero"><div class="eyebrow">HYSTERIA 2 NODE DASHBOARD</div><h1>{html.escape(host)}</h1><p>官方核心驱动 · 极速 QUIC 代理 · 多用户开户与流量/IP限制{fake_sni_hint}</p>
@@ -3477,7 +3488,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
         <div class="nq-meta-grid">
           <div class="nq-meta-item"><span>统计口径</span><strong id="nq-meta-mode">物理出口网卡（仅出站）</strong></div>
           <div class="nq-meta-item"><span>监控网卡</span><strong id="nq-meta-ifaces">自动探测中</strong></div>
-          <div class="nq-meta-item"><span>周期与下次重置</span><strong id="nq-meta-reset">每月 1 日自动重置（UTC）</strong></div>
+          <div class="nq-meta-item"><span>周期与下次重置</span><strong id="nq-meta-reset">每月 1 日 00:00（北京时间）· 下次重置自动计算</strong></div>
         </div>
       </div>
 
@@ -3510,16 +3521,46 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
         <div class="form-field">
           <label for="nq-reset-mode">周期重置模式 <span>默认按月自动清零</span></label>
           <select id="nq-reset-mode">
-            <option value="monthly">每月账单日自动重置（UTC+00:00，到期自动恢复）</option>
+            <option value="monthly">每月定时自动重置（到期自动清零并恢复）</option>
             <option value="cumulative">累计上限（不自动重置，超额后需手动清零）</option>
           </select>
           <small>若同时被外部主控制台停用，本机重置不会越权拉起服务</small>
         </div>
 
+        <div class="form-field" id="nq-reset-tz-wrap">
+          <label for="nq-reset-tz">结算时区 <span>默认北京时间</span></label>
+          <select id="nq-reset-tz">
+            {nq_tz_options}
+          </select>
+          <small>支持北京时间、美国太平洋时间（谷歌云自动夏令时）及全球固定偏移时区</small>
+        </div>
+
         <div class="form-field" id="nq-reset-day-wrap">
-          <label for="nq-reset-day">每月账单日 (1–31) <span>UTC+00:00</span></label>
-          <input id="nq-reset-day" type="number" min="1" max="31" value="1" placeholder="1">
+          <label for="nq-reset-day">每月重置日 (1–31 日) <span>短月自动对齐月末</span></label>
+          <select id="nq-reset-day">
+            {nq_day_options}
+          </select>
           <small>2 月等短月自动钳制到当月最后一天（如 31 日对齐 2 月 28/29 日）</small>
+        </div>
+
+        <div class="form-field" id="nq-reset-time-wrap">
+          <div class="nq-time-head">重置时间（24 小时制） <span>精确到分钟</span></div>
+          <div class="nq-time-row">
+            <div class="nq-time-col">
+              <label for="nq-reset-hour">重置小时（00–23 时）</label>
+              <select id="nq-reset-hour">
+                {nq_hour_options}
+              </select>
+            </div>
+            <div class="nq-time-sep" aria-hidden="true">:</div>
+            <div class="nq-time-col">
+              <label for="nq-reset-minute">重置分钟（00–59 分）</label>
+              <select id="nq-reset-minute">
+                {nq_minute_options}
+              </select>
+            </div>
+          </div>
+          <small>到达所选结算时区的该日该时刻后，守护线程将在 5 秒内自动清零并恢复代理</small>
         </div>
 
         <div class="form-field form-field-full">
@@ -5837,12 +5878,267 @@ NODE_TRAFFIC_QUOTA_MODE_LABELS = {
 }
 NODE_TRAFFIC_QUOTA_RESETS = ('monthly', 'cumulative')
 NODE_TRAFFIC_QUOTA_RESET_LABELS = {
-    'monthly': '每月账单日自动重置',
+    'monthly': '每月定时自动重置',
     'cumulative': '累计上限（不自动重置）',
 }
 NODE_TRAFFIC_QUOTA_MAX_GB = 1000000.0
 GIB_BYTES = 1024 ** 3
 NODE_QUOTA_SAVE_INTERVAL = 60
+NODE_TRAFFIC_QUOTA_DEFAULT_TZ = 'Asia/Shanghai'
+NODE_TRAFFIC_QUOTA_LEGACY_TZ = 'UTC'
+# 常用命名结算时区表：(时区标识, 简短中文名, 下拉展示名, 标准偏移分钟数, 夏令时规则)
+NODE_TRAFFIC_QUOTA_NAMED_TZS = (
+    ('Asia/Shanghai', '北京时间', '北京时间（中国标准时间 · UTC+08:00）', 480, None),
+    ('UTC', '协调世界时', '协调世界时（UTC · UTC+00:00）', 0, None),
+    ('America/Los_Angeles', '美国太平洋时间', '美国太平洋时间（谷歌云免费层计费 · 自动夏令时）', -480, 'us'),
+    ('America/New_York', '美国东部时间', '美国东部时间（美东 · 自动夏令时）', -300, 'us'),
+    ('Asia/Tokyo', '日本东京时间', '日本东京时间（UTC+09:00）', 540, None),
+    ('Asia/Singapore', '新加坡时间', '新加坡时间（UTC+08:00）', 480, None),
+    ('Asia/Hong_Kong', '中国香港时间', '中国香港时间（UTC+08:00）', 480, None),
+    ('Asia/Taipei', '中国台北时间', '中国台北时间（UTC+08:00）', 480, None),
+    ('Europe/London', '英国伦敦时间', '英国伦敦时间（自动夏令时）', 0, 'eu'),
+    ('Europe/Berlin', '欧洲中部时间', '欧洲中部 / 法兰克福时间（自动夏令时）', 60, 'eu'),
+)
+_NODE_QUOTA_NAMED_TZ_MAP = {row[0]: row for row in NODE_TRAFFIC_QUOTA_NAMED_TZS}
+_NODE_QUOTA_FIXED_TZ_RE = re.compile(r'^UTC([+-])([0-9]{2}):([0-9]{2})$')
+# 网页下拉展示的完整固定偏移列表（涵盖 UTC-12:00 至 UTC+14:00 全部整点与全球常见半点/刻钟）
+NODE_TRAFFIC_QUOTA_FIXED_OFFSETS = (
+    ('UTC-12:00', 'UTC-12:00（固定偏移 · 国际日期变更线西）'),
+    ('UTC-11:00', 'UTC-11:00（固定偏移 · 萨摩亚）'),
+    ('UTC-10:00', 'UTC-10:00（固定偏移 · 夏威夷）'),
+    ('UTC-09:30', 'UTC-09:30（固定偏移 · 马克萨斯群岛）'),
+    ('UTC-09:00', 'UTC-09:00（固定偏移 · 阿拉斯加标准）'),
+    ('UTC-08:00', 'UTC-08:00（固定偏移 · 太平洋标准）'),
+    ('UTC-07:00', 'UTC-07:00（固定偏移 · 山地标准）'),
+    ('UTC-06:00', 'UTC-06:00（固定偏移 · 中部标准）'),
+    ('UTC-05:00', 'UTC-05:00（固定偏移 · 东部标准）'),
+    ('UTC-04:00', 'UTC-04:00（固定偏移 · 大西洋标准）'),
+    ('UTC-03:30', 'UTC-03:30（固定偏移 · 纽芬兰标准）'),
+    ('UTC-03:00', 'UTC-03:00（固定偏移 · 圣保罗 / 布宜诺斯艾利斯）'),
+    ('UTC-02:00', 'UTC-02:00（固定偏移 · 中大西洋）'),
+    ('UTC-01:00', 'UTC-01:00（固定偏移 · 亚速尔群岛）'),
+    ('UTC+00:00', 'UTC+00:00（固定偏移 · 格林尼治标准）'),
+    ('UTC+01:00', 'UTC+01:00（固定偏移 · 中欧标准）'),
+    ('UTC+02:00', 'UTC+02:00（固定偏移 · 东欧标准）'),
+    ('UTC+03:00', 'UTC+03:00（固定偏移 · 莫斯科 / 利雅得）'),
+    ('UTC+03:30', 'UTC+03:30（固定偏移 · 德黑兰）'),
+    ('UTC+04:00', 'UTC+04:00（固定偏移 · 迪拜）'),
+    ('UTC+04:30', 'UTC+04:30（固定偏移 · 喀布尔）'),
+    ('UTC+05:00', 'UTC+05:00（固定偏移 · 伊斯兰堡 / 塔什干）'),
+    ('UTC+05:30', 'UTC+05:30（固定偏移 · 印度 / 斯里兰卡）'),
+    ('UTC+05:45', 'UTC+05:45（固定偏移 · 尼泊尔）'),
+    ('UTC+06:00', 'UTC+06:00（固定偏移 · 达卡 / 阿拉木图）'),
+    ('UTC+06:30', 'UTC+06:30（固定偏移 · 仰光）'),
+    ('UTC+07:00', 'UTC+07:00（固定偏移 · 曼谷 / 雅加达 / 河内）'),
+    ('UTC+08:00', 'UTC+08:00（固定偏移 · 东八区）'),
+    ('UTC+08:45', 'UTC+08:45（固定偏移 · 澳中西部）'),
+    ('UTC+09:00', 'UTC+09:00（固定偏移 · 首尔 / 东京）'),
+    ('UTC+09:30', 'UTC+09:30（固定偏移 · 阿德莱德标准）'),
+    ('UTC+10:00', 'UTC+10:00（固定偏移 · 悉尼标准 / 关岛）'),
+    ('UTC+10:30', 'UTC+10:30（固定偏移 · 豪勋爵岛标准）'),
+    ('UTC+11:00', 'UTC+11:00（固定偏移 · 所罗门群岛）'),
+    ('UTC+12:00', 'UTC+12:00（固定偏移 · 奥克兰标准）'),
+    ('UTC+12:45', 'UTC+12:45（固定偏移 · 查塔姆群岛标准）'),
+    ('UTC+13:00', 'UTC+13:00（固定偏移 · 汤加）'),
+    ('UTC+14:00', 'UTC+14:00（固定偏移 · 莱恩群岛）'),
+)
+_NODE_QUOTA_BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
+_NODE_QUOTA_LEGACY_KEYS = (
+    'enabled', 'mode', 'limit_bytes', 'reset_mode', 'reset_day',
+    'cycle_key', 'cycle_start_ts', 'used_bytes', 'iface_tx_accum',
+    'iface_rx_accum', 'users_accum', 'tripped',
+)
+
+
+class _QuotaRuleDstTz(datetime.tzinfo):
+    """零外部依赖的内置夏令时规则实现（在缺失系统 tzdata 时精准接管北美与欧洲时区）。
+
+    规则严格对齐现行法定标准与 PEP 495（fold=0/1）：
+    - 北美规则（us）：3 月第 2 个周日当地 02:00 进入夏令时，11 月第 1 个周日当地 02:00 回拨至 01:00；
+    - 欧洲规则（eu）：3 月最后一个周日 01:00 UTC 进入夏令时，10 月最后一个周日 01:00 UTC 结束夏令时。
+    """
+
+    def __init__(self, tz_id, std_offset_minutes, rule):
+        self._tz_id = tz_id
+        self._std_offset = datetime.timedelta(minutes=std_offset_minutes)
+        self._rule = rule
+
+    @staticmethod
+    def _nth_sunday(year, month, nth):
+        first_wd = calendar.monthrange(year, month)[0]  # 0=周一 .. 6=周日
+        first_sun = 1 + (6 - first_wd) % 7
+        return first_sun + (nth - 1) * 7
+
+    @staticmethod
+    def _last_sunday(year, month):
+        last_day = calendar.monthrange(year, month)[1]
+        last_wd = datetime.date(year, month, last_day).weekday()
+        return last_day - (last_wd + 1) % 7
+
+    def _transitions_utc(self, year):
+        if self._rule == 'us':
+            start_day = self._nth_sunday(year, 3, 2)
+            end_day = self._nth_sunday(year, 11, 1)
+            # 3 月当地标准时间 02:00 跳变，11 月当地夏令时 02:00（即标准时间 01:00）回拨
+            start_utc = datetime.datetime(year, 3, start_day, 2, 0, 0) - self._std_offset
+            end_utc = datetime.datetime(year, 11, end_day, 1, 0, 0) - self._std_offset
+            return start_utc, end_utc
+        # 欧洲规则：3 月最后一个周日 01:00 UTC 开始，10 月最后一个周日 01:00 UTC 结束
+        start_day = self._last_sunday(year, 3)
+        end_day = self._last_sunday(year, 10)
+        return (
+            datetime.datetime(year, 3, start_day, 1, 0, 0),
+            datetime.datetime(year, 10, end_day, 1, 0, 0),
+        )
+
+    def dst(self, dt):
+        if dt is None:
+            return datetime.timedelta(0)
+        naive = dt.replace(tzinfo=None)
+        start_utc, end_utc = self._transitions_utc(naive.year)
+        one_hour = datetime.timedelta(hours=1)
+        gap_start = start_utc + self._std_offset
+        gap_end = gap_start + one_hour
+        ov_start = end_utc + self._std_offset
+        ov_end = ov_start + one_hour
+        if naive < gap_start or naive >= ov_end:
+            return datetime.timedelta(0)
+        if gap_end <= naive < ov_start:
+            return one_hour
+        if ov_start <= naive < ov_end:
+            # 秋叠窗口：fold=0 对应第一次出现（夏令时），fold=1 对应第二次出现（标准时间）
+            return one_hour if dt.fold == 0 else datetime.timedelta(0)
+        # 春跳间隙：遵循 PEP 495，fold=0 取跳转前标准偏移（解析后向前落入有效夏令时刻）
+        return datetime.timedelta(0) if dt.fold == 0 else one_hour
+
+    def utcoffset(self, dt):
+        return self._std_offset + self.dst(dt)
+
+    def tzname(self, dt):
+        return _format_quota_utc_offset(self.utcoffset(dt))
+
+    def fromutc(self, dt):
+        if dt.tzinfo is not self:
+            raise ValueError('dt.tzinfo 与当前时区对象不匹配')
+        utc_naive = dt.replace(tzinfo=None)
+        start_utc, end_utc = self._transitions_utc(utc_naive.year)
+        one_hour = datetime.timedelta(hours=1)
+        is_dst = start_utc <= utc_naive < end_utc
+        offset = self._std_offset + (one_hour if is_dst else datetime.timedelta(0))
+        fold = 1 if (end_utc <= utc_naive < end_utc + one_hour) else 0
+        return (utc_naive + offset).replace(tzinfo=self, fold=fold)
+
+
+def _format_quota_utc_offset(delta):
+    """将 timedelta 偏移格式化为标准 UTC±HH:MM 文本。"""
+    if not isinstance(delta, datetime.timedelta):
+        return 'UTC+00:00'
+    total_min = int(round(delta.total_seconds() / 60))
+    sign = '+' if total_min >= 0 else '-'
+    abs_min = abs(total_min)
+    hh, mm = divmod(abs_min, 60)
+    return f'UTC{sign}{hh:02d}:{mm:02d}'
+
+
+def _parse_quota_fixed_tz_minutes(tz_id):
+    """解析合法固定偏移字符串（UTC-12:00 至 UTC+14:00，分钟限 00/15/30/45），合法返回总分钟数否则返回 None。"""
+    if not isinstance(tz_id, str):
+        return None
+    m = _NODE_QUOTA_FIXED_TZ_RE.fullmatch(tz_id)
+    if not m:
+        return None
+    sign_ch, hh_str, mm_str = m.group(1), m.group(2), m.group(3)
+    hh, mm = int(hh_str), int(mm_str)
+    if mm not in (0, 15, 30, 45):
+        return None
+    if sign_ch == '-' and hh == 0 and mm == 0:
+        return None
+    total = (hh * 60 + mm) * (1 if sign_ch == '+' else -1)
+    if -720 <= total <= 840:
+        return total
+    return None
+
+
+def _is_valid_quota_tz(tz_id):
+    """判断结算时区标识是否位于命名白名单或合法固定偏移范围内。"""
+    if not isinstance(tz_id, str) or not tz_id or len(tz_id) > 64:
+        return False
+    if tz_id in _NODE_QUOTA_NAMED_TZ_MAP:
+        return True
+    return _parse_quota_fixed_tz_minutes(tz_id) is not None
+
+
+def _resolve_quota_tzinfo(tz_id):
+    """纯函数解析结算时区为 datetime.tzinfo，零外部依赖且在缺失系统 tzdata 时绝不抛异常。"""
+    if tz_id == 'UTC' or tz_id == 'UTC+00:00':
+        return datetime.timezone.utc
+    fixed_min = _parse_quota_fixed_tz_minutes(tz_id)
+    if fixed_min is not None:
+        return datetime.timezone(datetime.timedelta(minutes=fixed_min))
+    meta = _NODE_QUOTA_NAMED_TZ_MAP.get(tz_id)
+    if meta is not None:
+        _, _, _, std_min, dst_rule = meta
+        if ZoneInfo is not None:
+            try:
+                return ZoneInfo(tz_id)
+            except (ZoneInfoNotFoundError, KeyError, OSError, ValueError):
+                pass
+        if dst_rule in ('us', 'eu'):
+            return _QuotaRuleDstTz(tz_id, std_min, dst_rule)
+        return datetime.timezone(datetime.timedelta(minutes=std_min))
+    return datetime.timezone.utc
+
+
+def _quota_tz_label(tz_id):
+    """返回结算时区的简洁中文展示名称。"""
+    meta = _NODE_QUOTA_NAMED_TZ_MAP.get(tz_id)
+    if meta is not None:
+        return meta[1]
+    if _parse_quota_fixed_tz_minutes(tz_id) is not None:
+        return tz_id
+    return '协调世界时'
+
+
+def _quota_tz_options_html():
+    """生成网页端结算时区下拉框的分组 HTML 选项（首位默认北京时间）。"""
+    named_opts = []
+    for tz_id, _, display_label, _, _ in NODE_TRAFFIC_QUOTA_NAMED_TZS:
+        sel = ' selected' if tz_id == NODE_TRAFFIC_QUOTA_DEFAULT_TZ else ''
+        named_opts.append(
+            f'<option value="{html.escape(tz_id, quote=True)}"{sel}>{html.escape(display_label)}</option>'
+        )
+    fixed_opts = [
+        f'<option value="{html.escape(tz_id, quote=True)}">{html.escape(display_label)}</option>'
+        for tz_id, display_label in NODE_TRAFFIC_QUOTA_FIXED_OFFSETS
+    ]
+    return (
+        '<optgroup label="常用结算时区">' + ''.join(named_opts) + '</optgroup>'
+        '<optgroup label="全球固定时区偏移（无夏令时）">' + ''.join(fixed_opts) + '</optgroup>'
+    )
+
+
+def _quota_day_options_html():
+    """生成网页端每月重置日（1 日至 31 日）下拉 HTML 选项。"""
+    return ''.join(
+        f'<option value="{d}"{" selected" if d == 1 else ""}>每月 {d} 日</option>'
+        for d in range(1, 32)
+    )
+
+
+def _quota_hour_options_html():
+    """生成网页端重置小时（00 时至 23 时）下拉 HTML 选项。"""
+    return ''.join(
+        f'<option value="{h}"{" selected" if h == 0 else ""}>{h:02d} 时</option>'
+        for h in range(24)
+    )
+
+
+def _quota_minute_options_html():
+    """生成网页端重置分钟（00 分至 59 分）下拉 HTML 选项。"""
+    return ''.join(
+        f'<option value="{m}"{" selected" if m == 0 else ""}>{m:02d} 分</option>'
+        for m in range(60)
+    )
 
 
 def suspend_state(data):
@@ -5903,13 +6199,16 @@ def suspend_reasons(state):
 
 
 def default_node_traffic_quota():
-    """返回节点总流量限额的默认配置与状态结构（默认关闭、物理网卡出站、每月 1 日重置）。"""
+    """返回节点总流量限额的默认配置与状态结构（默认关闭、物理网卡出站、北京时间每月 1 日 00:00 重置）。"""
     return {
         'enabled': False,
         'mode': 'iface_tx',
         'limit_bytes': 0,
         'reset_mode': 'monthly',
         'reset_day': 1,
+        'reset_hour': 0,
+        'reset_minute': 0,
+        'reset_tz': NODE_TRAFFIC_QUOTA_DEFAULT_TZ,
         'cycle_key': '',
         'cycle_start_ts': 0,
         'used_bytes': 0,
@@ -5931,30 +6230,48 @@ def default_node_traffic_quota():
     }
 
 
-def node_quota_cycle_window(now_ts, reset_day):
-    """按 UTC+00:00 计算账单日对应的当前周期窗口，返回 (周期标识, 起始时间戳, 下次重置时间戳)。
+def _quota_local_anchor_ts(year, month, day, hour, minute, tz):
+    """计算目标时区某年某月锚点时刻的整数时间戳，返回 (钳制后的日, UTC 秒级时间戳)。
 
-    对 2 月、4 月等短月自动将账单日钳制到当月最后一天（例如 31 日在非闰年 2 月对齐 28 日、闰年对齐 29 日）。
+    - 短月（如 2 月、4 月）自动将重置日钳制至当月最后一天；
+    - 夏令时春跳（不存在时刻）与秋叠（重复时刻）统一按 fold=0 确定性解析：
+      春跳自动向前落至有效时刻，秋叠固定落于第一次出现时刻，且严格保证与系统 ZoneInfo 一致。
+    """
+    clamped_day = min(day, calendar.monthrange(year, month)[1])
+    anchor_dt = datetime.datetime(year, month, clamped_day, hour, minute, 0, tzinfo=tz, fold=0)
+    return clamped_day, int(anchor_dt.timestamp())
+
+
+def node_quota_cycle_window(now_ts, reset_day, reset_hour=0, reset_minute=0, reset_tz='UTC'):
+    """按指定结算时区与每月重置日/时/分计算当前周期窗口，返回 (周期标识, 起始时间戳, 下次重置时间戳)。
+
+    新参数全部自带默认值且默认沿用 UTC 00:00，保持与旧版双参数调用签名 100% 兼容。
+    全程采用 UTC 整数时间戳比对锚点边界，避免 PEP 495 同 tzinfo 秋叠墙钟比较偏差。
     """
     ts = int(now_ts) if (isinstance(now_ts, (int, float)) and not isinstance(now_ts, bool)
                          and math.isfinite(now_ts) and now_ts >= 0) else int(time.time())
     day = int(reset_day) if (isinstance(reset_day, int) and not isinstance(reset_day, bool)
                              and 1 <= reset_day <= 31) else 1
-    now_dt = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+    hour = int(reset_hour) if (isinstance(reset_hour, int) and not isinstance(reset_hour, bool)
+                               and 0 <= reset_hour <= 23) else 0
+    minute = int(reset_minute) if (isinstance(reset_minute, int) and not isinstance(reset_minute, bool)
+                                   and 0 <= reset_minute <= 59) else 0
+    tz_id = reset_tz if _is_valid_quota_tz(reset_tz) else NODE_TRAFFIC_QUOTA_LEGACY_TZ
+    tz = _resolve_quota_tzinfo(tz_id)
+
+    now_dt = datetime.datetime.fromtimestamp(ts, tz=tz)
     y, m = now_dt.year, now_dt.month
-    cur_bill_day = min(day, calendar.monthrange(y, m)[1])
-    cur_bill_dt = datetime.datetime(y, m, cur_bill_day, 0, 0, 0, tzinfo=datetime.timezone.utc)
-    if now_dt >= cur_bill_dt:
-        start_dt = cur_bill_dt
+    cur_day, cur_ts = _quota_local_anchor_ts(y, m, day, hour, minute, tz)
+    if ts >= cur_ts:
+        start_y, start_m, start_d, start_ts = y, m, cur_day, cur_ts
         ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
-        next_day = min(day, calendar.monthrange(ny, nm)[1])
-        next_dt = datetime.datetime(ny, nm, next_day, 0, 0, 0, tzinfo=datetime.timezone.utc)
+        _, next_ts = _quota_local_anchor_ts(ny, nm, day, hour, minute, tz)
     else:
         py, pm = (y - 1, 12) if m == 1 else (y, m - 1)
-        prev_day = min(day, calendar.monthrange(py, pm)[1])
-        start_dt = datetime.datetime(py, pm, prev_day, 0, 0, 0, tzinfo=datetime.timezone.utc)
-        next_dt = cur_bill_dt
-    return start_dt.strftime('%Y-%m-%d'), int(start_dt.timestamp()), int(next_dt.timestamp())
+        prev_day, start_ts = _quota_local_anchor_ts(py, pm, day, hour, minute, tz)
+        start_y, start_m, start_d = py, pm, prev_day
+        next_ts = cur_ts
+    return f'{start_y:04d}-{start_m:02d}-{start_d:02d}', start_ts, next_ts
 
 
 def _quota_nonneg_int(value):
@@ -5976,9 +6293,15 @@ def quota_current_used_bytes(q):
 
 
 def normalize_node_traffic_quota(raw):
-    """清洗并规范化节点总流量限额配置，任何损坏值均安全降级为合法默认项。"""
+    """清洗并规范化节点总流量限额配置，任何损坏值均安全降级为合法默认项。
+
+    向后兼容约定：
+    - 当 raw 为 None、非字典或空字典 {} 时，视为全新配置，默认结算时区为北京时间（Asia/Shanghai）；
+    - 当 raw 为含老字段（如 enabled/limit_bytes/reset_day/cycle_key 等）却缺少 reset_tz 的存量旧配置时，
+      自动兼容为 UTC 00:00，绝不静默漂移老节点现有周期。
+    """
     q = default_node_traffic_quota()
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or not raw:
         return q
     q['enabled'] = raw.get('enabled') is True
     mode = raw.get('mode')
@@ -5990,6 +6313,18 @@ def normalize_node_traffic_quota(raw):
     raw_day = raw.get('reset_day')
     if isinstance(raw_day, int) and not isinstance(raw_day, bool) and 1 <= raw_day <= 31:
         q['reset_day'] = raw_day
+    raw_hour = raw.get('reset_hour')
+    if isinstance(raw_hour, int) and not isinstance(raw_hour, bool) and 0 <= raw_hour <= 23:
+        q['reset_hour'] = raw_hour
+    raw_minute = raw.get('reset_minute')
+    if isinstance(raw_minute, int) and not isinstance(raw_minute, bool) and 0 <= raw_minute <= 59:
+        q['reset_minute'] = raw_minute
+    if 'reset_tz' in raw:
+        ok_tz, clean_tz, _ = _quota_parse_reset_tz(raw.get('reset_tz'))
+        if ok_tz:
+            q['reset_tz'] = clean_tz
+    elif any(k in raw for k in _NODE_QUOTA_LEGACY_KEYS):
+        q['reset_tz'] = NODE_TRAFFIC_QUOTA_LEGACY_TZ
     for k in ('limit_bytes', 'cycle_start_ts', 'iface_tx_accum', 'iface_rx_accum',
               'last_raw_tx', 'last_raw_rx', 'users_accum', 'tripped_at',
               'last_reset_at', 'last_sample_at', 'updated_at'):
@@ -6053,6 +6388,60 @@ def _quota_parse_reset_day(raw):
             return True, day, ''
         return False, 1, '账单日必须在 1 到 31 之间'
     return False, 1, '账单日必须为 1-31 的整数'
+
+
+def _quota_parse_reset_hour(raw):
+    """严格解析重置小时（0-23 整数，拒绝布尔、小数、非 ASCII 数字与超长字符串）。"""
+    if isinstance(raw, bool):
+        return False, 0, '重置小时必须为 0 到 23 的整数'
+    if isinstance(raw, int):
+        if 0 <= raw <= 23:
+            return True, raw, ''
+        return False, 0, '重置小时必须在 0 到 23 之间'
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or len(s) > 2 or not s.isascii() or not s.isdigit():
+            return False, 0, '重置小时必须为 0 到 23 的整数'
+        hour = int(s)
+        if 0 <= hour <= 23:
+            return True, hour, ''
+        return False, 0, '重置小时必须在 0 到 23 之间'
+    return False, 0, '重置小时必须为 0 到 23 的整数'
+
+
+def _quota_parse_reset_minute(raw):
+    """严格解析重置分钟（0-59 整数，拒绝布尔、小数、非 ASCII 数字与超长字符串）。"""
+    if isinstance(raw, bool):
+        return False, 0, '重置分钟必须为 0 到 59 的整数'
+    if isinstance(raw, int):
+        if 0 <= raw <= 59:
+            return True, raw, ''
+        return False, 0, '重置分钟必须在 0 到 59 之间'
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or len(s) > 2 or not s.isascii() or not s.isdigit():
+            return False, 0, '重置分钟必须为 0 到 59 的整数'
+        minute = int(s)
+        if 0 <= minute <= 59:
+            return True, minute, ''
+        return False, 0, '重置分钟必须在 0 到 59 之间'
+    return False, 0, '重置分钟必须为 0 到 59 的整数'
+
+
+def _quota_parse_reset_tz(raw):
+    """严格解析结算时区（仅接受白名单命名时区或合法固定偏移 UTC±HH:MM）。"""
+    if not isinstance(raw, str):
+        return False, NODE_TRAFFIC_QUOTA_DEFAULT_TZ, '结算时区必须为合法的时区字符串'
+    s = raw.strip()
+    if not s or len(s) > 64 or any(ord(ch) <= 32 or ord(ch) == 127 for ch in s):
+        return False, NODE_TRAFFIC_QUOTA_DEFAULT_TZ, '结算时区格式不合法'
+    if _is_valid_quota_tz(s):
+        return True, s, ''
+    return (
+        False,
+        NODE_TRAFFIC_QUOTA_DEFAULT_TZ,
+        '不支持该结算时区，请选择常用时区或合法固定偏移（UTC-12:00 至 UTC+14:00，分钟支持 00/15/30/45）',
+    )
 
 
 def _quota_parse_gb_value(raw, *, allow_empty=False, allow_zero=True, label='流量数值'):
@@ -6125,7 +6514,9 @@ def advance_node_traffic_quota(q, counters, users_map, now_ts, *, allow_auto_res
 
     # 1. 月度周期检查（仅 monthly 模式且允许自动重置时触发）
     if st['reset_mode'] == 'monthly':
-        cur_key, cur_start, _ = node_quota_cycle_window(ts, st['reset_day'])
+        cur_key, cur_start, _ = node_quota_cycle_window(
+            ts, st['reset_day'], st['reset_hour'], st['reset_minute'], st['reset_tz']
+        )
         if st['cycle_start_ts'] <= 0 or not st['cycle_key']:
             st['cycle_key'] = cur_key
             st['cycle_start_ts'] = cur_start
@@ -6251,14 +6642,31 @@ def node_traffic_quota_summary(raw_quota, raw_suspend, now_ts=None, live_counter
         percent = 0.0
         remaining_bytes = 0
 
+    reset_tz = view_q['reset_tz']
+    reset_tz_obj = _resolve_quota_tzinfo(reset_tz)
+    reset_tz_label = _quota_tz_label(reset_tz)
+    now_local_dt = datetime.datetime.fromtimestamp(ts, tz=reset_tz_obj)
+    reset_tz_offset = _format_quota_utc_offset(now_local_dt.utcoffset())
+
     if view_q['reset_mode'] == 'monthly':
-        cycle_key, cycle_start_ts, next_reset_ts = node_quota_cycle_window(ts, view_q['reset_day'])
-        next_dt = datetime.datetime.fromtimestamp(next_reset_ts, tz=datetime.timezone.utc)
-        next_reset_text = next_dt.strftime('%Y-%m-%d 00:00 UTC')
+        cycle_key, cycle_start_ts, next_reset_ts = node_quota_cycle_window(
+            ts, view_q['reset_day'], view_q['reset_hour'], view_q['reset_minute'], reset_tz
+        )
+        next_dt = datetime.datetime.fromtimestamp(next_reset_ts, tz=reset_tz_obj)
+        next_offset_str = _format_quota_utc_offset(next_dt.utcoffset())
+        next_reset_display = f"{next_dt.strftime('%Y-%m-%d %H:%M')} ({next_offset_str})"
+        next_reset_text = next_reset_display
+        if next_dt.utcoffset() != datetime.timedelta(hours=8):
+            bj_dt = datetime.datetime.fromtimestamp(next_reset_ts, tz=_NODE_QUOTA_BEIJING_TZ)
+            next_reset_beijing_display = bj_dt.strftime('%Y-%m-%d %H:%M')
+        else:
+            next_reset_beijing_display = ''
     else:
         cycle_key = view_q['cycle_key'] or 'cumulative'
         cycle_start_ts = view_q['cycle_start_ts']
         next_reset_ts = 0
+        next_reset_display = ''
+        next_reset_beijing_display = ''
         next_reset_text = '不自动重置（需手动清零）'
 
     live_ifaces = []
@@ -6289,10 +6697,17 @@ def node_traffic_quota_summary(raw_quota, raw_suspend, now_ts=None, live_counter
         'reset_mode': view_q['reset_mode'],
         'reset_mode_label': NODE_TRAFFIC_QUOTA_RESET_LABELS.get(view_q['reset_mode'], view_q['reset_mode']),
         'reset_day': view_q['reset_day'],
+        'reset_hour': view_q['reset_hour'],
+        'reset_minute': view_q['reset_minute'],
+        'reset_tz': reset_tz,
+        'reset_tz_label': reset_tz_label,
+        'reset_tz_offset': reset_tz_offset,
         'cycle_key': cycle_key,
         'cycle_start_ts': cycle_start_ts,
         'next_reset_ts': next_reset_ts,
         'next_reset_text': next_reset_text,
+        'next_reset_display': next_reset_display,
+        'next_reset_beijing_display': next_reset_beijing_display,
         'interfaces': interfaces,
         'boot_id': boot_id,
         'tripped': tripped,
@@ -19369,6 +19784,33 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                         if not ok_day:
                             return self.reply_json(400, {'ok': False, 'error': err_day})
 
+                    raw_reset_hour = params.get('reset_hour', None)
+                    if reset_mode == 'cumulative' and (raw_reset_hour is None or (isinstance(raw_reset_hour, str) and not raw_reset_hour.strip())):
+                        reset_hour = old_q['reset_hour']
+                    else:
+                        ok_hour, reset_hour, err_hour = _quota_parse_reset_hour(
+                            old_q['reset_hour'] if raw_reset_hour is None else raw_reset_hour)
+                        if not ok_hour:
+                            return self.reply_json(400, {'ok': False, 'error': err_hour})
+
+                    raw_reset_minute = params.get('reset_minute', None)
+                    if reset_mode == 'cumulative' and (raw_reset_minute is None or (isinstance(raw_reset_minute, str) and not raw_reset_minute.strip())):
+                        reset_minute = old_q['reset_minute']
+                    else:
+                        ok_minute, reset_minute, err_minute = _quota_parse_reset_minute(
+                            old_q['reset_minute'] if raw_reset_minute is None else raw_reset_minute)
+                        if not ok_minute:
+                            return self.reply_json(400, {'ok': False, 'error': err_minute})
+
+                    raw_reset_tz = params.get('reset_tz', None)
+                    if reset_mode == 'cumulative' and (raw_reset_tz is None or (isinstance(raw_reset_tz, str) and not raw_reset_tz.strip())):
+                        reset_tz = old_q['reset_tz']
+                    else:
+                        ok_tz, reset_tz, err_tz = _quota_parse_reset_tz(
+                            old_q['reset_tz'] if raw_reset_tz is None else raw_reset_tz)
+                        if not ok_tz:
+                            return self.reply_json(400, {'ok': False, 'error': err_tz})
+
                     raw_limit_gb = params.get('limit_gb', None)
                     if enabled:
                         ok_lim, limit_bytes, err_lim = _quota_parse_gb_value(
@@ -19396,13 +19838,24 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     new_q['limit_bytes'] = limit_bytes
                     new_q['reset_mode'] = reset_mode
                     new_q['reset_day'] = reset_day
+                    new_q['reset_hour'] = reset_hour
+                    new_q['reset_minute'] = reset_minute
+                    new_q['reset_tz'] = reset_tz
                     if ifaces:
                         new_q['last_interfaces'] = list(ifaces)
 
                     if reset_mode == 'monthly':
-                        ck, cstart, _ = node_quota_cycle_window(now_ts, reset_day)
-                        # 初次设置或修改账单日/重置模式时对齐当前账单周期，避免保存瞬间误触发跨月清零
-                        if not new_q['cycle_key'] or new_q['cycle_start_ts'] <= 0 or reset_day != old_q['reset_day'] or reset_mode != old_q['reset_mode']:
+                        ck, cstart, _ = node_quota_cycle_window(
+                            now_ts, reset_day, reset_hour, reset_minute, reset_tz)
+                        schedule_changed = (
+                            reset_day != old_q['reset_day']
+                            or reset_hour != old_q['reset_hour']
+                            or reset_minute != old_q['reset_minute']
+                            or reset_tz != old_q['reset_tz']
+                            or reset_mode != old_q['reset_mode']
+                        )
+                        # 初次设置或修改重置日/时分/时区/模式时重新对齐当前周期，绝不在保存瞬间误清零本周期已用流量
+                        if not new_q['cycle_key'] or new_q['cycle_start_ts'] <= 0 or schedule_changed:
                             new_q['cycle_key'] = ck
                             new_q['cycle_start_ts'] = cstart
                     else:
@@ -19486,7 +19939,8 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     new_q['last_user_bytes'] = dict(users_map)
                     new_q['users_baseline_ready'] = True
                     if new_q['reset_mode'] == 'monthly':
-                        ck, cstart, _ = node_quota_cycle_window(now_ts, new_q['reset_day'])
+                        ck, cstart, _ = node_quota_cycle_window(
+                            now_ts, new_q['reset_day'], new_q['reset_hour'], new_q['reset_minute'], new_q['reset_tz'])
                         new_q['cycle_key'] = ck
                         new_q['cycle_start_ts'] = cstart
                     new_q['tripped'] = False
