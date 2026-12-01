@@ -319,7 +319,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.77'
+PORTAL_VERSION = '2.78'
 
 # ---------------------------------------------------------------------------
 # 流媒体 / AI 解锁检测（2.8，GET /api/v1/unlock-check）
@@ -3470,112 +3470,128 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     <!-- 节点总流量限额与自动硬熔断卡片（防云服务器超量计费） -->
     <div class="nq-card" id="node-quota-card">
       <div class="nq-head">
-        <div>
-          <h3 class="nq-title">🛡️ 节点总流量限额与自动熔断（防 VPS 超量）</h3>
-          <p class="nq-sub">独立守护线程每 5 秒检测，触达上限立即关停全部对外代理服务并持续防复活，始终保留控制中心与远程登录</p>
+        <div class="nq-head-left">
+          <div class="nq-title-row">
+            <h3 class="nq-title">🛡️ 节点总流量限额与自动熔断</h3>
+            <span class="status-pill nq-pill" id="nq-status-pill">未启用</span>
+          </div>
+          <p class="nq-sub">每 5 秒检测，触达上限立即停服并防复活，始终保留控制中心与远程登录</p>
         </div>
-        <span class="status-pill nq-pill" id="nq-status-pill">未启用</span>
+        <div class="nq-head-actions">
+          <button class="nq-ghost-btn" type="button" id="btn-nq-refresh">🔄 刷新</button>
+          <button class="nq-toggle-btn" type="button" id="btn-nq-toggle-settings" aria-expanded="false" aria-controls="nq-settings-panel"><span id="nq-toggle-label">⚙️ 修改设置</span><span class="nq-toggle-arrow" aria-hidden="true">▾</span></button>
+        </div>
       </div>
 
       <div class="nq-meter">
         <div class="nq-meter-top">
-          <div class="nq-usage-main" id="nq-usage-text">0 B / 未设置上限</div>
-          <div class="nq-percent" id="nq-percent-text">0.0%</div>
+          <div class="nq-usage-main" id="nq-usage-text"><strong class="nq-usage-used" id="nq-usage-used">0 B</strong><span class="nq-usage-sep"> / </span><span class="nq-usage-limit" id="nq-usage-limit">未设置上限</span></div>
+          <div class="nq-meter-right">
+            <span class="nq-remaining" id="nq-remaining-text">暂未限额</span>
+            <span class="nq-percent" id="nq-percent-text">0.0%</span>
+          </div>
         </div>
         <div class="nq-progress-track">
           <div class="nq-progress-fill" id="nq-progress-bar" style="width:0%"></div>
         </div>
-        <div class="nq-meta-grid">
-          <div class="nq-meta-item"><span>统计口径</span><strong id="nq-meta-mode">物理出口网卡（仅出站）</strong></div>
-          <div class="nq-meta-item"><span>监控网卡</span><strong id="nq-meta-ifaces">自动探测中</strong></div>
-          <div class="nq-meta-item"><span>周期与下次重置</span><strong id="nq-meta-reset">每月 1 日 00:00（北京时间）· 下次重置自动计算</strong></div>
+        <div class="nq-meta-bar">
+          <div class="nq-meta-item nq-meta-compact"><span class="nq-meta-k">口径</span><strong class="nq-meta-v" id="nq-meta-mode">物理出口网卡（仅出站）</strong></div>
+          <div class="nq-meta-item nq-meta-compact"><span class="nq-meta-k">网卡</span><strong class="nq-meta-v" id="nq-meta-ifaces">自动探测中</strong></div>
+          <div class="nq-meta-item nq-meta-wide"><span class="nq-meta-k">重置</span><strong class="nq-meta-v nq-meta-reset-val" id="nq-meta-reset">每月 1 日 00:00（北京时间）· 下次重置自动计算</strong></div>
         </div>
       </div>
 
       <div class="nq-trip-notice" id="nq-trip-notice" style="display:none"></div>
 
-      <div class="nq-form-grid">
-        <div class="form-field form-field-full nq-toggle-row">
-          <label class="nq-check-label" for="nq-enabled">
-            <input id="nq-enabled" type="checkbox">
-            <span>启用节点总流量限额与自动硬熔断（到达上限立即停服）</span>
-          </label>
-        </div>
-
-        <div class="form-field">
-          <label for="nq-limit-gb">节点总流量上限 (GB) <span>启用时须大于 0</span></label>
-          <input id="nq-limit-gb" type="number" step="any" min="0" max="1000000" value="0" placeholder="例如 180">
-          <small>建议设为云商免费额度或月包额度的 85%–95%，预留缓冲余量</small>
-        </div>
-
-        <div class="form-field">
-          <label for="nq-mode">流量统计口径 <span>默认物理网卡出站</span></label>
-          <select id="nq-mode">
-            <option value="iface_tx">物理出口网卡 · 仅出站（推荐，贴合云商出站计费）</option>
-            <option value="users_total">所有用户累计总流量（与右上角总已用流量同源）</option>
-            <option value="iface_both">物理出口网卡 · 双向总计（入站 + 出站）</option>
-          </select>
-          <small>物理网卡自动排除隧道与虚拟网卡，重启与删用户均不丢累计</small>
-        </div>
-
-        <div class="form-field">
-          <label for="nq-reset-mode">周期重置模式 <span>默认按月自动清零</span></label>
-          <select id="nq-reset-mode">
-            <option value="monthly">每月定时自动重置（到期自动清零并恢复）</option>
-            <option value="cumulative">累计上限（不自动重置，超额后需手动清零）</option>
-          </select>
-          <small>若同时被外部主控制台停用，本机重置不会越权拉起服务</small>
-        </div>
-
-        <div class="form-field" id="nq-reset-tz-wrap">
-          <label for="nq-reset-tz">结算时区 <span>默认北京时间</span></label>
-          <select id="nq-reset-tz">
-            {nq_tz_options}
-          </select>
-          <small>支持北京时间、美国太平洋时间（谷歌云自动夏令时）及全球固定偏移时区</small>
-        </div>
-
-        <div class="form-field" id="nq-reset-day-wrap">
-          <label for="nq-reset-day">每月重置日 (1–31 日) <span>短月自动对齐月末</span></label>
-          <select id="nq-reset-day">
-            {nq_day_options}
-          </select>
-          <small>2 月等短月自动钳制到当月最后一天（如 31 日对齐 2 月 28/29 日）</small>
-        </div>
-
-        <div class="form-field" id="nq-reset-time-wrap">
-          <div class="nq-time-head">重置时间（24 小时制） <span>精确到分钟</span></div>
-          <div class="nq-time-row">
-            <div class="nq-time-col">
-              <label for="nq-reset-hour">重置小时（00–23 时）</label>
-              <select id="nq-reset-hour">
-                {nq_hour_options}
-              </select>
-            </div>
-            <div class="nq-time-sep" aria-hidden="true">:</div>
-            <div class="nq-time-col">
-              <label for="nq-reset-minute">重置分钟（00–59 分）</label>
-              <select id="nq-reset-minute">
-                {nq_minute_options}
-              </select>
-            </div>
+      <div class="nq-settings-panel" id="nq-settings-panel" hidden>
+        <div class="nq-form-grid">
+          <div class="nq-field nq-field-full">
+            <label class="nq-switch-row" for="nq-enabled">
+              <span class="nq-switch-copy">
+                <strong class="nq-switch-title">启用节点总流量限额与自动硬熔断</strong>
+                <span class="nq-switch-hint">到达上限立即停服并持续防复活，保留控制中心与远程登录</span>
+              </span>
+              <span class="nq-switch">
+                <input id="nq-enabled" class="nq-switch-input" type="checkbox">
+                <span class="nq-switch-track" aria-hidden="true"><span class="nq-switch-thumb"></span></span>
+              </span>
+            </label>
           </div>
-          <small>到达所选结算时区的该日该时刻后，守护线程将在 5 秒内自动清零并恢复代理</small>
+
+          <div class="nq-field">
+            <label class="nq-field-label" for="nq-limit-gb">节点总流量上限 (GB)</label>
+            <input id="nq-limit-gb" type="number" step="any" min="0" max="1000000" value="0" placeholder="例如 180">
+            <small class="nq-field-note">启用时须大于 0，建议设为月包额度的 85%–95%</small>
+          </div>
+
+          <div class="nq-field">
+            <label class="nq-field-label" for="nq-mode">流量统计口径</label>
+            <select id="nq-mode">
+              <option value="iface_tx">物理出口网卡 · 仅出站（推荐，贴合云商出站计费）</option>
+              <option value="users_total">所有用户累计总流量（与右上角总已用流量同源）</option>
+              <option value="iface_both">物理出口网卡 · 双向总计（入站 + 出站）</option>
+            </select>
+            <small class="nq-field-note">物理网卡自动排除隧道与虚拟接口，重启不丢累计</small>
+          </div>
+
+          <div class="nq-field">
+            <label class="nq-field-label" for="nq-reset-mode">周期重置模式</label>
+            <select id="nq-reset-mode">
+              <option value="monthly">每月定时自动重置（到期自动清零并恢复）</option>
+              <option value="cumulative">累计上限（不自动重置，超额后需手动清零）</option>
+            </select>
+          </div>
+
+          <div class="nq-field" id="nq-reset-tz-wrap">
+            <label class="nq-field-label" for="nq-reset-tz">结算时区</label>
+            <select id="nq-reset-tz">
+              {nq_tz_options}
+            </select>
+          </div>
+
+          <div class="nq-field" id="nq-reset-day-wrap">
+            <label class="nq-field-label" for="nq-reset-day">每月重置日</label>
+            <select id="nq-reset-day">
+              {nq_day_options}
+            </select>
+            <small class="nq-field-note">短月自动对齐当月最后一天（如 2 月 28/29 日）</small>
+          </div>
+
+          <div class="nq-field" id="nq-reset-time-wrap">
+            <span class="nq-field-label" id="nq-reset-time-label">重置时间（24 小时制）</span>
+            <div class="nq-time-row" role="group" aria-labelledby="nq-reset-time-label">
+              <div class="nq-time-col">
+                <label class="sr-only" for="nq-reset-hour">重置小时（00–23 时）</label>
+                <select id="nq-reset-hour">
+                  {nq_hour_options}
+                </select>
+              </div>
+              <span class="nq-time-sep" aria-hidden="true">:</span>
+              <div class="nq-time-col">
+                <label class="sr-only" for="nq-reset-minute">重置分钟（00–59 分）</label>
+                <select id="nq-reset-minute">
+                  {nq_minute_options}
+                </select>
+              </div>
+            </div>
+            <small class="nq-field-note">到点后 5 秒内自动清零并恢复（主控停用除外）</small>
+          </div>
+
+          <div class="nq-field nq-field-full">
+            <label class="nq-field-label" for="nq-calibrate-gb">校准当前周期已用流量 (GB) <span class="nq-label-opt">可选，留空不变</span></label>
+            <input id="nq-calibrate-gb" type="number" step="any" min="0" max="1000000" value="" placeholder="留空保持不变；如需对齐云商本月已用可填例如 80">
+            <small class="nq-field-note">填写后立即对齐当前统计口径的本周期累计值，并即时重判熔断或恢复状态</small>
+          </div>
         </div>
 
-        <div class="form-field form-field-full">
-          <label for="nq-calibrate-gb">可选：校准当前周期已用流量 (GB) <span>留空保持当前累计不变</span></label>
-          <input id="nq-calibrate-gb" type="number" step="any" min="0" max="1000000" value="" placeholder="留空不变；如需对齐云商本月已用可填例如 80">
-          <small>填写后会立即把当前口径的本周期累计值校准为该值，并马上重新判定是否触发或解除熔断</small>
+        <div class="nq-actions">
+          <button class="button primary" type="button" id="btn-nq-save">💾 保存限额设置</button>
+          <button class="button danger" type="button" id="btn-nq-reset">🧹 清零本周期已用</button>
+          <button class="nq-collapse-btn" type="button" id="btn-nq-collapse-settings">收起设置 ▴</button>
         </div>
       </div>
 
-      <div class="nq-actions">
-        <button class="button primary" type="button" id="btn-nq-save">💾 保存限额设置</button>
-        <button class="button danger" type="button" id="btn-nq-reset">🧹 清零本周期已用</button>
-        <button class="button" type="button" id="btn-nq-refresh">🔄 刷新状态</button>
-        <span class="nq-msg" id="nq-msg"></span>
-      </div>
+      <div class="nq-msg" id="nq-msg" role="status" aria-live="polite"></div>
     </div>
 
     <!-- 手动添加用户卡片 (结构化字段 + 随机生成辅助) -->
@@ -6681,6 +6697,19 @@ def node_traffic_quota_summary(raw_quota, raw_suspend, now_ts=None, live_counter
         boot_id = view_q.get('last_boot_id') or ''
 
     tripped = bool(view_q.get('tripped') or ('local_quota' in reasons))
+    tripped_at_val = _safe_int(view_q.get('tripped_at')) if tripped else 0
+    if tripped_at_val > 0:
+        try:
+            trip_dt = datetime.datetime.fromtimestamp(tripped_at_val, tz=reset_tz_obj)
+            trip_offset_str = _format_quota_utc_offset(trip_dt.utcoffset())
+            tripped_at_display = f"{trip_dt.strftime('%Y-%m-%d %H:%M:%S')} ({trip_offset_str})"
+            if trip_dt.utcoffset() != datetime.timedelta(hours=8):
+                trip_bj_dt = datetime.datetime.fromtimestamp(tripped_at_val, tz=_NODE_QUOTA_BEIJING_TZ)
+                tripped_at_display += f"，约北京时间 {trip_bj_dt.strftime('%Y-%m-%d %H:%M:%S')}"
+        except (OverflowError, OSError, ValueError):
+            tripped_at_display = ''
+    else:
+        tripped_at_display = ''
     suspended = bool(susp.get('suspended') is True)
     controller_suspended = bool('controller' in reasons)
     users_total_bytes = sum(_safe_int(v) for v in users_map.values()) if isinstance(users_map, dict) else _safe_int(view_q.get('users_accum'))
@@ -6711,7 +6740,8 @@ def node_traffic_quota_summary(raw_quota, raw_suspend, now_ts=None, live_counter
         'interfaces': interfaces,
         'boot_id': boot_id,
         'tripped': tripped,
-        'tripped_at': _safe_int(view_q.get('tripped_at')) if tripped else 0,
+        'tripped_at': tripped_at_val,
+        'tripped_at_display': tripped_at_display,
         'suspended': suspended,
         'suspend_reasons': reasons,
         'controller_suspended': controller_suspended,
@@ -19854,8 +19884,13 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                             or reset_tz != old_q['reset_tz']
                             or reset_mode != old_q['reset_mode']
                         )
-                        # 初次设置或修改重置日/时分/时区/模式时重新对齐当前周期，绝不在保存瞬间误清零本周期已用流量
-                        if not new_q['cycle_key'] or new_q['cycle_start_ts'] <= 0 or schedule_changed:
+                        # 初次设置、修改周期规则、填入手动校准值、或从关闭态重新启用时，
+                        # 立即将周期锚点对齐到当前时刻所属周期，防止保存 5 秒后被后台守护线程误判跨月归零
+                        if (not new_q['cycle_key']
+                                or new_q['cycle_start_ts'] <= 0
+                                or schedule_changed
+                                or (cal_bytes is not None)
+                                or (enabled and not old_q['enabled'])):
                             new_q['cycle_key'] = ck
                             new_q['cycle_start_ts'] = cstart
                     else:
@@ -19905,7 +19940,9 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                                 new_q['last_raw_rx'] = rx_raw
                                 new_q['iface_baseline_ready'] = True
                         else:
+                            # 仅出站口径手动校准时同步清零入站累计，避免后续切回双向总计时凭空叠加历史入站残留
                             new_q['iface_tx_accum'] = cal_bytes
+                            new_q['iface_rx_accum'] = 0
                             if has_iface_sample:
                                 new_q['last_boot_id'] = boot_id
                                 new_q['last_raw_tx'] = tx_raw
