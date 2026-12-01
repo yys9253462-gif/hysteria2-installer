@@ -455,6 +455,44 @@ class NodeQuotaPureEngineTests(unittest.TestCase):
         self.assertEqual(s_in['next_reset_display'], '2026-12-01 08:00 (UTC+05:30)')
         self.assertEqual(s_in['next_reset_beijing_display'], '2026-12-01 10:30')
 
+    def test_tripped_at_display_matches_selected_timezone_and_beijing_hint(self):
+        """缺陷 3 回归：熔断触发时间 tripped_at_display 按所选结算时区格式化，非东八区自动附折合北京时间。"""
+        trip_ts_winter = _utc_ts(2026, 12, 1, 13, 30, 12)  # 北京时间 2026-12-01 21:30:12
+        trip_ts_summer = _utc_ts(2026, 7, 1, 13, 30, 12)   # 北京时间 2026-07-01 21:30:12
+
+        # 1) 北京时间（UTC+08:00）：仅展示东八区时间，不重复附折合北京时间
+        q_bj = portal.default_node_traffic_quota()
+        q_bj.update(enabled=True, limit_bytes=10 * GIB, iface_tx_accum=12 * GIB,
+                    reset_tz='Asia/Shanghai', tripped=True, tripped_at=trip_ts_winter)
+        s_bj = portal.node_traffic_quota_summary(q_bj, {}, now_ts=trip_ts_winter + 5)
+        self.assertEqual(s_bj['tripped_at_display'], '2026-12-01 21:30:12 (UTC+08:00)')
+        self.assertNotIn('约北京时间', s_bj['tripped_at_display'])
+
+        # 2) 美国太平洋时间冬令时（UTC-08:00）：附折合北京时间
+        q_la_w = dict(q_bj, reset_tz='America/Los_Angeles', tripped_at=trip_ts_winter)
+        s_la_w = portal.node_traffic_quota_summary(q_la_w, {}, now_ts=trip_ts_winter + 5)
+        self.assertEqual(
+            s_la_w['tripped_at_display'],
+            '2026-12-01 05:30:12 (UTC-08:00)，约北京时间 2026-12-01 21:30:12',
+        )
+
+        # 3) 无 tzdata 环境下美国太平洋时间夏令时（UTC-07:00）：精准切换夏令时偏移并附折合北京时间
+        q_la_s = dict(q_bj, reset_tz='America/Los_Angeles', tripped_at=trip_ts_summer)
+        with mock.patch.object(portal, 'ZoneInfo', None):
+            s_la_s = portal.node_traffic_quota_summary(q_la_s, {}, now_ts=trip_ts_summer + 5)
+        self.assertEqual(
+            s_la_s['tripped_at_display'],
+            '2026-07-01 06:30:12 (UTC-07:00)，约北京时间 2026-07-01 21:30:12',
+        )
+
+        # 4) 未熔断或 tripped_at 为 0 / 损坏超大时间戳时安全返回空字符串
+        q_ok = dict(q_bj, tripped=False, tripped_at=trip_ts_winter)
+        self.assertEqual(portal.node_traffic_quota_summary(q_ok, {}, now_ts=trip_ts_winter)['tripped_at_display'], '')
+        q_zero = dict(q_bj, tripped=True, tripped_at=0)
+        self.assertEqual(portal.node_traffic_quota_summary(q_zero, {}, now_ts=trip_ts_winter)['tripped_at_display'], '')
+        q_huge = dict(q_bj, tripped=True, tripped_at=10**18)
+        self.assertEqual(portal.node_traffic_quota_summary(q_huge, {}, now_ts=trip_ts_winter)['tripped_at_display'], '')
+
 
 class HardTripAntiReviveAndReasonsCoexistenceTests(unittest.TestCase):
     """硬熔断关停全部 6 服务、绕过节流强落盘、5 秒防复活、与主控 reasons 和平共存。"""
@@ -921,6 +959,141 @@ class RouteHandlerAndCliMergeTests(unittest.TestCase):
         self.assertFalse(payload['quota']['tripped'])
         self.assertEqual(active, {'hysteria-server', 'xray'})
 
+    def test_reenable_after_cross_month_and_calibrate_never_reset_by_worker(self):
+        """缺陷 1 回归：停用跨月再开启或手动校准时立即重对齐当前周期，5 秒后守护线程绝不误归零。"""
+        # 上月周期起点：北京时间 2026-10-01 00:00（UTC 2026-09-30 16:00）
+        old_start = _utc_ts(2026, 9, 30, 16, 0, 0)
+        # 当前时刻已跨入下月：北京时间 2026-11-15 10:00（UTC 2026-11-15 02:00）
+        now_ts = _utc_ts(2026, 11, 15, 2, 0, 0)
+        expected_start = _utc_ts(2026, 10, 31, 16, 0, 0)
+        counters = {'tx_bytes': 120 * GIB, 'rx_bytes': 40 * GIB, 'interfaces': ['ens4'], 'boot_id': 'b1'}
+
+        # 场景 A：停用跨月后重新开启并手动校准 5 GB（不改重置日/时分/时区）
+        data_a = {
+            'users': {},
+            'node_traffic_quota': {
+                'enabled': False, 'mode': 'iface_tx', 'limit_bytes': 100 * GIB,
+                'reset_mode': 'monthly', 'reset_day': 1, 'reset_hour': 0, 'reset_minute': 0,
+                'reset_tz': 'Asia/Shanghai', 'cycle_key': '2026-10-01', 'cycle_start_ts': old_start,
+                'iface_tx_accum': 2 * GIB, 'iface_baseline_ready': True,
+                'last_boot_id': 'b1', 'last_raw_tx': 100 * GIB, 'last_raw_rx': 20 * GIB,
+            },
+        }
+        body_a = urllib.parse.urlencode({
+            'action': 'save', 'enabled': 'true', 'mode': 'iface_tx', 'limit_gb': '100',
+            'reset_mode': 'monthly', 'reset_day': '1', 'reset_hour': '0', 'reset_minute': '0',
+            'reset_tz': 'Asia/Shanghai', 'calibrate_used_gb': '5',
+        }).encode('utf-8')
+        with mock.patch.object(portal.time, 'time', return_value=now_ts):
+            code, payload, _, _ = self._call_post(data_a, body_a, counters=counters)
+        self.assertEqual(code, 200, payload)
+        self.assertEqual(data_a['node_traffic_quota']['cycle_key'], '2026-11-01')
+        self.assertEqual(data_a['node_traffic_quota']['cycle_start_ts'], expected_start)
+        self.assertEqual(payload['quota']['used_bytes'], 5 * GIB)
+
+        # 模拟守护线程 5 秒后按 allow_auto_reset=True 巡检，并再走一次完整 step_node_traffic_quota 闭环
+        q_adv, ev_adv = portal.advance_node_traffic_quota(
+            data_a['node_traffic_quota'], counters, {}, now_ts + 5, allow_auto_reset=True)
+        self.assertFalse(ev_adv['did_reset'], '停用跨月再开启并校准后 5 秒绝不可被误清零')
+        self.assertEqual(q_adv['used_bytes'], 5 * GIB)
+
+        step_ns = _extract_serve_closure(
+            ('set_traffic_suspension', '_set_traffic_suspension', 'step_node_traffic_quota'),
+            {
+                'data': data_a, 'data_lock': threading.RLock(), 'traffic_suspend_lock': threading.Lock(),
+                '_suspend_call_ctx': {'reason': 'controller'}, 'node_quota_lock': threading.Lock(),
+                '_node_quota_last_save': [time.monotonic()],
+                'TRAFFIC_SUSPEND_UNITS': ('hysteria-server',),
+                '_unit_active': lambda u: True,
+                'node_traffic_counters': lambda: dict(counters),
+                'save_data': lambda: None,
+                'subprocess': SimpleNamespace(
+                    run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, '', ''),
+                    TimeoutExpired=subprocess.TimeoutExpired,
+                    SubprocessError=subprocess.SubprocessError,
+                ),
+            },
+        )
+        step_ns['step_node_traffic_quota'](now_ts=now_ts + 5)
+        self.assertEqual(data_a['node_traffic_quota']['used_bytes'], 5 * GIB)
+        self.assertEqual(data_a['node_traffic_quota']['cycle_start_ts'], expected_start)
+
+        # 场景 B：停用跨月后仅重新开启（不填校准、不改计划），保留历史 3 GB 且同样对齐当前周期不误归零
+        data_b = copy.deepcopy(data_a)
+        data_b['node_traffic_quota'].update(
+            enabled=False, cycle_key='2026-10-01', cycle_start_ts=old_start, iface_tx_accum=3 * GIB)
+        body_b = urllib.parse.urlencode({
+            'action': 'save', 'enabled': 'true', 'mode': 'iface_tx', 'limit_gb': '100',
+            'reset_mode': 'monthly', 'reset_day': '1', 'reset_hour': '0', 'reset_minute': '0',
+            'reset_tz': 'Asia/Shanghai', 'calibrate_used_gb': '',
+        }).encode('utf-8')
+        with mock.patch.object(portal.time, 'time', return_value=now_ts):
+            code_b, payload_b, _, _ = self._call_post(data_b, body_b, counters=counters)
+        self.assertEqual(code_b, 200, payload_b)
+        self.assertEqual(data_b['node_traffic_quota']['cycle_start_ts'], expected_start)
+        q_b2, ev_b2 = portal.advance_node_traffic_quota(
+            data_b['node_traffic_quota'], counters, {}, now_ts + 5, allow_auto_reset=True)
+        self.assertFalse(ev_b2['did_reset'])
+        self.assertEqual(q_b2['used_bytes'], 3 * GIB)
+
+        # 场景 C：原本已启用态在刚跨月的 5 秒窗口内手动校准 5 GB（不改计划），5 秒后同样绝不误归零
+        data_c = copy.deepcopy(data_a)
+        data_c['node_traffic_quota'].update(
+            enabled=True, cycle_key='2026-10-01', cycle_start_ts=old_start, iface_tx_accum=90 * GIB)
+        cross_ts = expected_start + 2  # 刚跨过 11 月 1 日 00:00 两秒，守护线程尚未执行该轮
+        with mock.patch.object(portal.time, 'time', return_value=cross_ts):
+            code_c, payload_c, _, _ = self._call_post(data_c, body_a, counters=counters)
+        self.assertEqual(code_c, 200, payload_c)
+        self.assertEqual(data_c['node_traffic_quota']['cycle_start_ts'], expected_start)
+        q_c2, ev_c2 = portal.advance_node_traffic_quota(
+            data_c['node_traffic_quota'], counters, {}, cross_ts + 5, allow_auto_reset=True)
+        self.assertFalse(ev_c2['did_reset'], '启用态跨月瞬间手动校准后 5 秒绝不可被误清零')
+        self.assertEqual(q_c2['used_bytes'], 5 * GIB)
+
+    def test_iface_tx_calibration_clears_stale_rx_accum_before_switching_to_both(self):
+        """缺陷 2 回归：仅出站（iface_tx）手动校准同步清零历史入站累计（iface_rx_accum），切回双向总计无残留暴涨。"""
+        now_ts = _utc_ts(2026, 11, 15, 2, 0, 0)
+        counters = {'tx_bytes': 200 * GIB, 'rx_bytes': 300 * GIB, 'interfaces': ['ens4'], 'boot_id': 'b1'}
+        active = {'hysteria-server', 'xray'}
+        data = {
+            'users': {},
+            'node_traffic_quota': {
+                'enabled': True, 'mode': 'iface_tx', 'limit_bytes': 20 * GIB,
+                'reset_mode': 'monthly', 'reset_day': 1, 'reset_hour': 0, 'reset_minute': 0,
+                'reset_tz': 'Asia/Shanghai', 'cycle_key': '2026-11-01',
+                'cycle_start_ts': _utc_ts(2026, 10, 31, 16, 0, 0),
+                'iface_tx_accum': 8 * GIB, 'iface_rx_accum': 30 * GIB,
+                'iface_baseline_ready': True, 'last_boot_id': 'b1',
+                'last_raw_tx': 200 * GIB, 'last_raw_rx': 300 * GIB,
+            },
+        }
+        # 1) 在 iface_tx 下手动校准为 5 GB：必须同时清零 30 GB 历史 iface_rx_accum
+        body_cal = urllib.parse.urlencode({
+            'action': 'save', 'enabled': 'true', 'mode': 'iface_tx', 'limit_gb': '20',
+            'reset_mode': 'monthly', 'reset_day': '1', 'reset_hour': '0', 'reset_minute': '0',
+            'reset_tz': 'Asia/Shanghai', 'calibrate_used_gb': '5',
+        }).encode('utf-8')
+        with mock.patch.object(portal.time, 'time', return_value=now_ts):
+            code1, payload1, active, _ = self._call_post(data, body_cal, counters=counters, active_units=active)
+        self.assertEqual(code1, 200, payload1)
+        self.assertEqual(data['node_traffic_quota']['iface_tx_accum'], 5 * GIB)
+        self.assertEqual(data['node_traffic_quota']['iface_rx_accum'], 0, '仅出站校准必须同步归零历史入站累计')
+        self.assertEqual(payload1['quota']['used_bytes'], 5 * GIB)
+
+        # 2) 切换口径为 iface_both（留空校准）：已用必须精确为 5 GB（绝不能叠加 30 GB 变 35 GB 触发 20 GB 误熔断）
+        body_both = urllib.parse.urlencode({
+            'action': 'save', 'enabled': 'true', 'mode': 'iface_both', 'limit_gb': '20',
+            'reset_mode': 'monthly', 'reset_day': '1', 'reset_hour': '0', 'reset_minute': '0',
+            'reset_tz': 'Asia/Shanghai', 'calibrate_used_gb': '',
+        }).encode('utf-8')
+        with mock.patch.object(portal.time, 'time', return_value=now_ts + 5):
+            code2, payload2, active, _ = self._call_post(data, body_both, counters=counters, active_units=active)
+        self.assertEqual(code2, 200, payload2)
+        self.assertEqual(payload2['quota']['used_bytes'], 5 * GIB)
+        self.assertEqual(payload2['quota']['iface_rx_bytes'], 0)
+        self.assertFalse(payload2['quota']['tripped'], '切双向总计不应因历史入站残留误熔断')
+        self.assertEqual(active, {'hysteria-server', 'xray'})
+
     def test_cli_merge_refresh_and_adopt_preserve_node_traffic_quota(self):
         """merge_cli_owned_state / refresh / adopt 绝不可清除已配置的 node_traffic_quota 与 traffic_suspend。"""
         quota_cfg = {
@@ -1082,16 +1255,30 @@ class FrontendQuotaUiAndCspTests(unittest.TestCase):
         self.assertEqual(re.findall(r'\{[A-Za-z_][A-Za-z0-9_]*\}', html_part), [])
         # 无内联事件处理器（CSP 红线）
         self.assertIsNone(re.search(r'\son(?:click|change|submit|input)\s*=', html_part, re.I))
-        # 必需 DOM 节点齐全（含结算时区、重置日、重置小时、重置分钟下拉与可达标签）
+        # 必需 DOM 节点齐全（含折叠切换按钮、可折叠设置面板、剩余额度、结算时区与时分下拉）
         for eid in ('node-quota-alert-banner', 'btn-quota-banner-goto', 'node-quota-header-badge',
-                    'node-quota-card', 'nq-progress-bar', 'nq-enabled', 'nq-limit-gb',
-                    'nq-mode', 'nq-reset-mode', 'nq-reset-tz-wrap', 'nq-reset-tz',
-                    'nq-reset-day-wrap', 'nq-reset-day', 'nq-reset-time-wrap',
-                    'nq-reset-hour', 'nq-reset-minute', 'nq-calibrate-gb',
-                    'btn-nq-save', 'btn-nq-reset'):
+                    'node-quota-card', 'nq-status-pill', 'nq-usage-text', 'nq-usage-used', 'nq-usage-limit',
+                    'nq-remaining-text', 'nq-percent-text', 'nq-progress-bar',
+                    'nq-meta-mode', 'nq-meta-ifaces', 'nq-meta-reset', 'nq-trip-notice',
+                    'btn-nq-toggle-settings', 'nq-toggle-label', 'nq-settings-panel', 'btn-nq-collapse-settings',
+                    'nq-enabled', 'nq-limit-gb', 'nq-mode', 'nq-reset-mode',
+                    'nq-reset-tz-wrap', 'nq-reset-tz', 'nq-reset-day-wrap', 'nq-reset-day',
+                    'nq-reset-time-wrap', 'nq-reset-hour', 'nq-reset-minute', 'nq-calibrate-gb',
+                    'btn-nq-save', 'btn-nq-reset', 'btn-nq-refresh', 'nq-msg'):
             self.assertIn(f'id="{eid}"', html_part, f'首页缺少必要节点 id={eid}')
-        for ctl_id in ('nq-reset-tz', 'nq-reset-day', 'nq-reset-hour', 'nq-reset-minute'):
+        for ctl_id in ('nq-enabled', 'nq-limit-gb', 'nq-mode', 'nq-reset-mode',
+                       'nq-reset-tz', 'nq-reset-day', 'nq-reset-hour', 'nq-reset-minute', 'nq-calibrate-gb'):
             self.assertIn(f'for="{ctl_id}"', html_part, f'控件缺少无障碍 label for={ctl_id}')
+        # 标题去除英文缩写、版本升级 2.78、默认折叠且熔断提示位于折叠区之外、时分采用 sr-only 无障碍标签
+        self.assertEqual(portal.PORTAL_VERSION, '2.78')
+        self.assertNotIn('防 VPS 超量', html_part)
+        self.assertIn('节点总流量限额与自动熔断', html_part)
+        self.assertIn('id="btn-nq-toggle-settings" aria-expanded="false" aria-controls="nq-settings-panel"', html_part)
+        self.assertIn('id="nq-settings-panel" hidden', html_part)
+        self.assertLess(html_part.index('id="nq-trip-notice"'), html_part.index('id="nq-settings-panel"'),
+                        '熔断提示必须位于折叠设置区之外，确保默认折叠态仍醒目可见')
+        self.assertIn('class="sr-only" for="nq-reset-hour"', html_part)
+        self.assertIn('class="sr-only" for="nq-reset-minute"', html_part)
         self.assertIn('每月定时自动重置（到期自动清零并恢复）', html_part)
         self.assertIn('value="Asia/Shanghai" selected', html_part)
         self.assertIn('value="America/Los_Angeles"', html_part)
@@ -1279,6 +1466,147 @@ async ctx => {
         self.assertIn('后端读取超时', out['refresh500']['text'])
         self.assertIn('err', out['refresh401']['cls'])
         self.assertIn('登录已过期', out['refresh401']['text'])
+
+    @unittest.skipUnless(NODE, 'requires node')
+    def test_real_portal_script_collapsible_settings_remaining_and_tripped_tz_display(self):
+        """在 Node 中执行真实 portal.SCRIPT，验证折叠态切换、横幅自动展开、剩余额度三态与熔断本地时区提示。"""
+        after = r"""
+async ctx => {
+  const toggleBtn = ctx.els['btn-nq-toggle-settings'];
+  const attrs = {};
+  toggleBtn.setAttribute = (k, v) => { attrs[k] = String(v); };
+  toggleBtn.getAttribute = k => (k in attrs ? attrs[k] : null);
+
+  // 1) 验证初始默认折叠态
+  const initialState = {
+    panelHidden: ctx.els['nq-settings-panel'].hidden,
+    panelIsOpen: ctx.els['nq-settings-panel'].classList.contains('is-open'),
+    toggleLabel: ctx.els['nq-toggle-label'].textContent,
+  };
+
+  // 2) 点击「修改设置」展开，再点击收起；展开后再点底部「收起设置」收起
+  toggleBtn.click();
+  const afterExpand = {
+    panelHidden: ctx.els['nq-settings-panel'].hidden,
+    ariaExpanded: attrs['aria-expanded'],
+    toggleLabel: ctx.els['nq-toggle-label'].textContent,
+  };
+  toggleBtn.click();
+  const afterCollapse = {
+    panelHidden: ctx.els['nq-settings-panel'].hidden,
+    ariaExpanded: attrs['aria-expanded'],
+    toggleLabel: ctx.els['nq-toggle-label'].textContent,
+  };
+  toggleBtn.click();
+  ctx.els['btn-nq-collapse-settings'].click();
+  const afterBottomCollapse = {
+    panelHidden: ctx.els['nq-settings-panel'].hidden,
+    ariaExpanded: attrs['aria-expanded'],
+  };
+
+  // 3) 剩余额度四态（正常 / 预警 / 熔断 / 未启用）与熔断本地时区提示（含兼容老响应回退）
+  const baseQ = {
+    enabled: true, mode: 'iface_tx', mode_label: '物理出口网卡（仅出站）',
+    limit_bytes: 200 * 1073741824, limit_gb: 200, reset_mode: 'monthly',
+    reset_day: 1, reset_hour: 0, reset_minute: 0, reset_tz: 'Asia/Shanghai',
+    reset_tz_label: '北京时间', reset_tz_offset: 'UTC+08:00',
+    next_reset_display: '2027-01-01 00:00 (UTC+08:00)', next_reset_beijing_display: '',
+    interfaces: ['eth0'], suspended: false, suspend_reasons: [], controller_suspended: false,
+  };
+  ctx.sandbox.renderNodeQuotaSummary(Object.assign({}, baseQ, {
+    used_bytes: 15 * 1073741824, remaining_bytes: 185 * 1073741824, percent: 7.5, tripped: false,
+  }), false);
+  const viewOk = {
+    remText: ctx.els['nq-remaining-text'].textContent,
+    remCls: ctx.els['nq-remaining-text'].className,
+    pctText: ctx.els['nq-percent-text'].textContent,
+    usageText: ctx.els['nq-usage-text'].textContent,
+  };
+
+  ctx.sandbox.renderNodeQuotaSummary(Object.assign({}, baseQ, {
+    used_bytes: 170 * 1073741824, remaining_bytes: 30 * 1073741824, percent: 85.0, tripped: false,
+  }), false);
+  const viewWarn = {
+    remText: ctx.els['nq-remaining-text'].textContent,
+    remCls: ctx.els['nq-remaining-text'].className,
+    pctCls: ctx.els['nq-percent-text'].className,
+  };
+
+  ctx.sandbox.renderNodeQuotaSummary(Object.assign({}, baseQ, {
+    used_bytes: 200 * 1073741824, remaining_bytes: 0, percent: 100.0, tripped: true,
+    tripped_at: 1796131812,
+    tripped_at_display: '2026-12-01 05:30:12 (UTC-08:00)，约北京时间 2026-12-01 21:30:12',
+  }), false);
+  const viewTrippedTz = {
+    remText: ctx.els['nq-remaining-text'].textContent,
+    remCls: ctx.els['nq-remaining-text'].className,
+    tripDisplay: ctx.els['nq-trip-notice'].style.display,
+    tripText: ctx.els['nq-trip-notice'].textContent,
+  };
+
+  // 老版本响应缺失 tripped_at_display 时安全回退 UTC 格式化
+  ctx.sandbox.renderNodeQuotaSummary(Object.assign({}, baseQ, {
+    used_bytes: 200 * 1073741824, remaining_bytes: 0, percent: 100.0, tripped: true,
+    tripped_at: 1796131812,
+  }), false);
+  const viewTrippedLegacy = {
+    tripText: ctx.els['nq-trip-notice'].textContent,
+  };
+
+  // 折叠态下点击顶部红色横幅跳转按钮，应切到 users 页签并自动展开设置面板
+  ctx.els['btn-quota-banner-goto'].click();
+  await ctx.tick();
+  const afterBannerGoto = {
+    tab: ctx.state().tab,
+    panelHidden: ctx.els['nq-settings-panel'].hidden,
+    ariaExpanded: attrs['aria-expanded'],
+  };
+
+  ctx.sandbox.renderNodeQuotaSummary(Object.assign({}, baseQ, {
+    enabled: false, limit_bytes: 0, limit_gb: 0, used_bytes: 0, remaining_bytes: 0, percent: 0, tripped: false,
+  }), false);
+  const viewDisabled = {
+    remText: ctx.els['nq-remaining-text'].textContent,
+    pctText: ctx.els['nq-percent-text'].textContent,
+  };
+
+  return {
+    initialState, afterExpand, afterCollapse, afterBottomCollapse,
+    viewOk, viewWarn, viewTrippedTz, viewTrippedLegacy, afterBannerGoto, viewDisabled,
+  };
+}
+"""
+        report = run_portal_page(page_model(), '', after=after)
+        self.assertEqual(report['errors'], [], report['errors'])
+        out = report['after']
+        self.assertTrue(out['initialState']['panelHidden'])
+        self.assertFalse(out['initialState']['panelIsOpen'])
+        self.assertEqual(out['initialState']['toggleLabel'], '⚙️ 修改设置')
+        self.assertFalse(out['afterExpand']['panelHidden'])
+        self.assertEqual(out['afterExpand']['ariaExpanded'], 'true')
+        self.assertEqual(out['afterExpand']['toggleLabel'], '收起设置')
+        self.assertTrue(out['afterCollapse']['panelHidden'])
+        self.assertEqual(out['afterCollapse']['ariaExpanded'], 'false')
+        self.assertEqual(out['afterCollapse']['toggleLabel'], '⚙️ 修改设置')
+        self.assertTrue(out['afterBottomCollapse']['panelHidden'])
+        self.assertEqual(out['afterBottomCollapse']['ariaExpanded'], 'false')
+        self.assertEqual(out['viewOk']['remText'], '剩余 185.00 GB')
+        self.assertIn('ok', out['viewOk']['remCls'])
+        self.assertEqual(out['viewOk']['pctText'], '7.5%')
+        self.assertEqual(out['viewWarn']['remText'], '剩余 30.00 GB')
+        self.assertIn('warn', out['viewWarn']['remCls'])
+        self.assertIn('warn', out['viewWarn']['pctCls'])
+        self.assertEqual(out['viewTrippedTz']['remText'], '已用尽')
+        self.assertIn('tripped', out['viewTrippedTz']['remCls'])
+        self.assertEqual(out['viewTrippedTz']['tripDisplay'], 'block')
+        self.assertIn('2026-12-01 05:30:12 (UTC-08:00)，约北京时间 2026-12-01 21:30:12', out['viewTrippedTz']['tripText'])
+        self.assertNotIn('2026-12-01 13:30:12 UTC', out['viewTrippedTz']['tripText'])
+        self.assertIn('2026-12-01 13:30:12 UTC', out['viewTrippedLegacy']['tripText'])
+        self.assertEqual(out['afterBannerGoto']['tab'], ['pane-users'])
+        self.assertFalse(out['afterBannerGoto']['panelHidden'])
+        self.assertEqual(out['afterBannerGoto']['ariaExpanded'], 'true')
+        self.assertEqual(out['viewDisabled']['remText'], '暂未限额')
+        self.assertEqual(out['viewDisabled']['pctText'], '未设限')
 
 
 if __name__ == '__main__':
