@@ -238,6 +238,11 @@ class MeterAccountingTest(unittest.TestCase):
                                               'status': 'active', 'expires_at': 9999999999}
         self.counters['hysteria']['admin_master'] = {'tx': 150, 'rx': 0}
         self.meter.poll()
+        # 第 73 批 #73-7：即使 active_users=None，重建后的首次观测也必须重设基线而不追缴缺席期间流量。
+        self.assertEqual(self.data['users']['admin_master']['used_bytes'], 0)
+        self.assertEqual(self.data['usage_meter']['totals'].get('admin_master', {}).get('hysteria', 0), 0)
+        self.counters['hysteria']['admin_master'] = {'tx': 180, 'rx': 0}
+        self.meter.poll()
         self.assertEqual(self.data['users']['admin_master']['used_bytes'], 30)
         self.assertEqual(self.data['usage_meter']['totals']['admin_master']['hysteria'], 30)
 

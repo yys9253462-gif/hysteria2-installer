@@ -30,7 +30,7 @@ class TestInstallCoreLockCaddyRenewTimerAndSelfsignedSymlinkGuards(unittest.Test
         end = INSTALL_SH.index('hy2_acme_ensure() {', start)
         body = INSTALL_SH[start:end]
         self.assertIn('-L "$cf"', body, '必须拒绝符号链接形式的 /etc/caddy/Caddyfile')
-        self.assertIn('umask 077 && cp -a -- "$cf" "$bak"', body, '备份 Caddyfile 须在 umask 077 下执行并加 --')
+        self.assertIn('umask 077 && cat -- "$cf" > "$bak" && chmod 600 -- "$bak"', body, '备份 Caddyfile 须在 umask 077 下创建私有 0600 备份并加 --')
         self.assertIn('--max-filesize 65536', body, '触发签发探测 curl 必须加 --max-filesize 上限')
 
     def test_hy2_acme_ensure_renew_timer_guards_unit_symlinks_and_specifiers(self):

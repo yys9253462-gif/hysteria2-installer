@@ -321,7 +321,6 @@ class PortalMeter:
 
     def poll(self):
         if self.read == self._read and time.monotonic() >= self.live_next_at:
-            self.live_next_at=time.monotonic()+15
             try:
                 snapshot=readers.read_live_connections()
                 with self.lock:
@@ -331,6 +330,9 @@ class PortalMeter:
                 with self.lock:
                     self.live_snapshot=None
                     self.live_sampled_at=0
+            finally:
+                # 无论本次采集耗时多长或是否异常，均在完成后启动 15 秒冷却，防止慢采集引发连续轮询风暴。
+                self.live_next_at=time.monotonic()+15
         for source in self.configured_sources():
             cfg=self.config.get(source)
             now=datetime.now(timezone.utc).isoformat()

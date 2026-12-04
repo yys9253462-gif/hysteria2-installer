@@ -1,5 +1,6 @@
 """节点计数器只读适配器；不 reset，不输出 secret。"""
 import errno
+import inspect
 import json
 import os
 import pathlib
@@ -53,13 +54,14 @@ def _read_bounded_json(path, max_bytes=8 * 1024 * 1024):
     if st0.st_size > max_bytes:
         raise ValueError('config file too large')
     nofollow = getattr(os, 'O_NOFOLLOW', 0)
-    if nofollow:
+    nonblock = getattr(os, 'O_NONBLOCK', 0)
+    if nofollow or nonblock:
         fd = None
         try:
             try:
-                fd = os.open(str(p), os.O_RDONLY | nofollow)
+                fd = os.open(str(p), os.O_RDONLY | nofollow | nonblock)
             except OSError as exc:
-                if exc.errno == errno.ELOOP:
+                if exc.errno in (errno.ELOOP, errno.ENXIO):
                     raise ValueError('config path must be regular file') from None
                 raise
             st = os.fstat(fd)
@@ -195,9 +197,15 @@ def parse_xray(raw):
         if parts[3] not in ('uplink','downlink'): continue
         if not parts[1] or any(ord(c) < 32 or ord(c) == 127 for c in parts[1]):
             raise ValueError('invalid xray user')
-        value=row.get('value')
-        if isinstance(value,str) and value.isascii() and value.isdigit() and len(value)<=30: value=int(value)
-        if type(value) is not int or value<0: raise ValueError('invalid xray counter')
+        if 'value' not in row:
+            # 兼容 Xray json:"value,omitempty" 零值省略键，缺失 value 按 0 字节计；显式非法值仍严格拒收。
+            value = 0
+        else:
+            value = row['value']
+            if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 30:
+                value = int(value)
+            if type(value) is not int or value < 0:
+                raise ValueError('invalid xray counter')
         pair=out.setdefault(parts[1],{'tx':0,'rx':0})
         # 方向必须与 Hy2 的语义对齐（2026-10-29 修）：
         #   * Hysteria 的 LogTraffic 在上行时记 tx、下行时记 rx
@@ -404,8 +412,31 @@ def confirmed_ips(connections,uid,count):
     if sum(known.values())!=count:return None
     return sorted(known)
 
-def cmd(args):
-    return subprocess.run(args,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=8,check=True).stdout
+def cmd(args, timeout=8):
+    return subprocess.run(args,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=timeout,check=True).stdout
+
+
+_ORIG_CMD = cmd
+
+
+def _call_cmd(args, timeout=8):
+    """调用命令执行入口，向后兼容仅接受单参数的单测替换桩。"""
+    fn = cmd
+    if fn is _ORIG_CMD:
+        return fn(args, timeout=timeout)
+    target = getattr(fn, 'side_effect', None)
+    check_fn = target if callable(target) else fn
+    try:
+        sig = inspect.signature(check_fn)
+        accepts_timeout = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD or p.name == 'timeout'
+            for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_timeout = False
+    if accepts_timeout:
+        return fn(args, timeout=timeout)
+    return fn(args)
 
 def read_live_connections():
     cfg=_read_bounded_json('/etc/hysteria/usage-meter-config.json', max_bytes=4*1024*1024)
@@ -517,32 +548,51 @@ def read_live_connections():
             if not isinstance(names,list):raise ValueError('invalid_online_users')
             if any(not isinstance(name,str) for name in names):raise ValueError('invalid_online_user_name')
             names_set={name.split('>>>')[1] if name.startswith('user>>>') and name.endswith('>>>online') and len(name.split('>>>'))==3 else name for name in names}
+            # 逐户射线在线地址查询设置总时间预算，并将解析包入用户级异常处理：
+            # 单户瞬断或超预算仅影响出错/未查完用户自身，不连坐抹除其他正常用户的在线地址快照。
+            deadline = time.monotonic() + 10.0
             for uid,out in output['users'].items():
-                out['reality_ok']=True
-                if uid not in names_set:continue
-                if not isinstance(uid,str) or any(ord(c)<32 or ord(c)==127 for c in uid):
-                    raise ValueError('invalid_online_user_name')
-                raw_iplist=cmd([binary,'api','statsonlineiplist','--server='+address,'--email='+uid])
-                if len(raw_iplist)>8*1024*1024:raise ValueError('online_ips_response_too_large')
-                result=json.loads(raw_iplist)
-                if not isinstance(result,dict):raise ValueError('invalid_online_ips')
-                ips={} if result.get('ips') is None else result.get('ips')
-                if not isinstance(ips,dict):raise ValueError('invalid_online_ips')
-                # 双栈监听时 Xray 同样可能报 ::ffff:a.b.c.d，必须与 Hy2 一致还原成纯 IPv4 并去重，
-                # 否则同一设备同时测速 Hy2 与 Reality 时会被当成两个在线 IP，也对不上跨节点拦截名单。
-                merged={}
-                for ip,seen in ips.items():
-                    if isinstance(seen,str) and seen.isascii() and seen.isdigit() and len(seen)<=20:
-                        ts=int(seen)
-                    elif type(seen) is int and seen>=0:
-                        ts=seen
-                    else:
-                        raise ValueError('invalid_online_seen')
-                    norm=_norm_ip(ip)
-                    if norm not in merged or ts>merged[norm]:
-                        merged[norm]=ts
-                for norm,ts in merged.items():
-                    out['ips'].append({'ip':norm,'protocol':'Reality','last_seen':ts})
+                if uid not in names_set:
+                    out['reality_ok']=True
+                    continue
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    out['reality_ok']=False
+                    out['ips']=[ip for ip in out['ips'] if ip['protocol']!='Reality']
+                    out['reality_error']='Reality在线IP读取超时：超过总预算'
+                    continue
+                try:
+                    if not isinstance(uid,str) or any(ord(c)<32 or ord(c)==127 for c in uid):
+                        raise ValueError('invalid_online_user_name')
+                    raw_iplist=_call_cmd(
+                        [binary,'api','statsonlineiplist','--server='+address,'--email='+uid],
+                        timeout=min(8.0, rem),
+                    )
+                    if len(raw_iplist)>8*1024*1024:raise ValueError('online_ips_response_too_large')
+                    result=json.loads(raw_iplist)
+                    if not isinstance(result,dict):raise ValueError('invalid_online_ips')
+                    ips={} if result.get('ips') is None else result.get('ips')
+                    if not isinstance(ips,dict):raise ValueError('invalid_online_ips')
+                    # 双栈监听时 Xray 同样可能报 ::ffff:a.b.c.d，必须与 Hy2 一致还原成纯 IPv4 并去重，
+                    # 否则同一设备同时测速 Hy2 与 Reality 时会被当成两个在线 IP，也对不上跨节点拦截名单。
+                    merged={}
+                    for ip,seen in ips.items():
+                        if isinstance(seen,str) and seen.isascii() and seen.isdigit() and len(seen)<=20:
+                            ts=int(seen)
+                        elif type(seen) is int and seen>=0:
+                            ts=seen
+                        else:
+                            raise ValueError('invalid_online_seen')
+                        norm=_norm_ip(ip)
+                        if norm not in merged or ts>merged[norm]:
+                            merged[norm]=ts
+                    for norm,ts in merged.items():
+                        out['ips'].append({'ip':norm,'protocol':'Reality','last_seen':ts})
+                    out['reality_ok']=True
+                except Exception as user_exc:
+                    out['reality_ok']=False
+                    out['ips']=[ip for ip in out['ips'] if ip['protocol']!='Reality']
+                    out['reality_error']='Reality在线IP未启用或不可读取：'+str(user_exc) if isinstance(user_exc,ValueError) else 'Reality在线IP读取失败：'+type(user_exc).__name__
         except Exception as exc:
             for out in output['users'].values():
                 out['reality_ok']=False

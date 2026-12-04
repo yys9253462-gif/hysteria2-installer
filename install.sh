@@ -1813,7 +1813,8 @@ setup_cert_via_existing_caddy() {
     fi
     [[ -f "$cf" ]] || { log_err "找不到 /etc/caddy/Caddyfile。"; return 1; }
     bak="${cf}.bak-hy2-$(date +%Y%m%d-%H%M%S).$$"
-    if [[ -L "$bak" ]] || ! (umask 077 && cp -a -- "$cf" "$bak"); then
+    if [[ -L "$bak" ]] || ! (umask 077 && cat -- "$cf" > "$bak" && chmod 600 -- "$bak"); then
+        rm -f -- "$bak" 2>/dev/null || true
         log_err "备份 Caddyfile 失败。"
         return 1
     fi
@@ -1876,12 +1877,22 @@ CEOF
     if [[ "$appended" == 1 ]]; then
         if [[ ! -L "$cf" && ! -L "$bak" ]]; then
             rb_tmp="$(umask 077 && mktemp "${cf}.hy2-rb.XXXXXX")" 2>/dev/null || rb_tmp=""
-            if [[ -n "$rb_tmp" ]] && cp -p -- "$bak" "$rb_tmp" 2>/dev/null && mv -f -- "$rb_tmp" "$cf" 2>/dev/null; then
-                rb_tmp=""
+            if [[ -n "$rb_tmp" ]] && cp -p -- "$bak" "$rb_tmp" 2>/dev/null; then
+                # 备份文件本身锁定为 0600，回滚还原生产 Caddyfile 前必须恢复原文件权限与属主属组，
+                # 避免把原本可读配置错改为 0600 导致非特权 Caddy 服务重载失败。
+                chmod --reference="$cf" -- "$rb_tmp" 2>/dev/null || true
+                chown --reference="$cf" -- "$rb_tmp" 2>/dev/null || true
+                if mv -f -- "$rb_tmp" "$cf" 2>/dev/null; then
+                    rb_tmp=""
+                else
+                    rm -f -- "${rb_tmp:-}" 2>/dev/null || true
+                    rb_tmp=""
+                    cat -- "$bak" > "$cf" 2>/dev/null || true
+                fi
             else
                 rm -f -- "${rb_tmp:-}" 2>/dev/null || true
                 rb_tmp=""
-                cp -a -- "$bak" "$cf" 2>/dev/null || true
+                cat -- "$bak" > "$cf" 2>/dev/null || true
             fi
         fi
         systemctl reload caddy 2>/dev/null || true
@@ -3620,6 +3631,13 @@ if [[ "$TARGET" == "core" ]]; then
         echo "另一个核心升级正在运行，请稍后重试" >&2
         exit 1
     fi
+    # 与 flow_update_core() 对齐：定制核心（版本号含 +，如 …+teyir）默认禁止被官方核心静默覆盖。
+    _current_version="$("$HY2_BIN" version 2>/dev/null | awk -F': *' '/^Version:/{print $2; exit}')" || _current_version=""
+    if [[ "$_current_version" == *+* && "${HY2_ALLOW_CUSTOM_CORE_REPLACE:-0}" != "1" ]]; then
+        echo "当前核心是定制版本（${_current_version}），官方核心会覆盖它的补丁，已放弃更新。" >&2
+        echo "确需换成官方核心，请先 export HY2_ALLOW_CUSTOM_CORE_REPLACE=1 再执行。" >&2
+        exit 1
+    fi
     # 自动识别架构下载官方最新发布版
     ARCH=$(uname -m)
     case "$ARCH" in
@@ -3900,11 +3918,27 @@ for it in items if isinstance(items, list) else []:
             fi
             # 按 YAML 读 secret 原值，与 install.sh 的 traffic_stats_secret 同一规则
             # （2026-11-04 修）。旧写法 gsub(/[^0-9a-f]/,"") 会把手工改过的 secret 截短。
-            # 本脚本是独立文件，不能调用 install.sh 的函数，所以内联同一段。
+            # 本脚本是独立文件，不能调用 install.sh 的函数，所以保留内联读取并在补写后独立复读核验。
             _upd_secret="$(python3 -I - "$HY2_DIR/config.yaml" 2>/dev/null <<'PYSECRET'
-import re, sys
+import os, re, stat, sys
+p = sys.argv[1]
+if os.path.islink(p):
+    sys.exit(1)
+fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
+        sys.exit(1)
+    with os.fdopen(fd, 'rb') as fh:
+        fd = -1
+        raw = fh.read(4 * 1024 * 1024 + 1)
+finally:
+    if fd >= 0:
+        os.close(fd)
+if len(raw) > 4 * 1024 * 1024:
+    sys.exit(1)
 in_block = False
-for line in open(sys.argv[1], encoding='utf-8'):
+for line in raw.decode('utf-8', errors='replace').splitlines():
     if re.match(r'^trafficStats:\s*(#.*)?$', line):
         in_block = True
         continue
@@ -3932,7 +3966,7 @@ if os.path.islink(parent) or os.path.islink(path):
     sys.exit('配置目录或 config.yaml 不允许为符号链接')
 if not re.fullmatch(r'[A-Za-z0-9._~+/=-]{8,128}', secret):
     sys.exit('计量密钥格式非法')
-rflags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+rflags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
 rfd = os.open(path, rflags)
 try:
     st = os.fstat(rfd)
@@ -3950,12 +3984,43 @@ s = raw.decode('utf-8').replace('\r\n', '\n')
 block = ("\n# 真实计量：/traffic 只读端点，供 usage-meter 采集。必须回环监听，\n"
          "# 且 secret 与 usage-meter-config.json 的 hysteria.secret 逐字符一致。\n"
          "trafficStats:\n  listen: 127.0.0.1:19996\n  secret: %s\n" % secret)
-if not re.search(r'^trafficStats:', s, re.M):
+if not re.search(r'^trafficStats:\s*(?:#.*)?$', s, re.M):
     m = re.search(r'(?m)^masquerade:[ \t]*(?:#.*)?$', s)
     if m:
         s = s[:m.start()] + block.lstrip('\n') + '\n' + s[m.start():]
     else:
         s = s.rstrip('\n') + '\n' + block
+else:
+    # 同步 portal_write_meter_config()：已有顶层 trafficStats 段但缺失或损坏了 secret 时原段补写/修正，保留既有 listen。
+    lines = s.splitlines(True)
+    out_lines = []
+    in_ts = False
+    replaced_secret = False
+    inserted = False
+    for line in lines:
+        if not in_ts and re.match(r'^trafficStats:\s*(?:#.*)?$', line):
+            in_ts = True
+            out_lines.append(line)
+            continue
+        if in_ts:
+            if line.strip() and not line[:1].isspace() and not line.lstrip().startswith('#'):
+                if not replaced_secret:
+                    out_lines.append('  secret: %s\n' % secret)
+                    inserted = True
+                in_ts = False
+                out_lines.append(line)
+                continue
+            if re.match(r'^\s+secret\s*:', line):
+                if not replaced_secret:
+                    out_lines.append('  secret: %s\n' % secret)
+                    replaced_secret = True
+                continue
+        out_lines.append(line)
+    if in_ts and not replaced_secret and not inserted:
+        if out_lines and not out_lines[-1].endswith('\n'):
+            out_lines[-1] += '\n'
+        out_lines.append('  secret: %s\n' % secret)
+    s = ''.join(out_lines)
 fd, tmp_path = tempfile.mkstemp(prefix='.config.yaml.repair.', dir=parent)
 try:
     try:
@@ -3981,30 +4046,79 @@ except BaseException:
     raise
 PYEOF2
                 chmod 600 "$HY2_DIR/config.yaml"
+                _verified_secret="$(python3 -I - "$HY2_DIR/config.yaml" 2>/dev/null <<'PYSECRET_VERIFY'
+import os, re, stat, sys
+p = sys.argv[1]
+if os.path.islink(p):
+    sys.exit(1)
+fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
+        sys.exit(1)
+    with os.fdopen(fd, 'rb') as fh:
+        fd = -1
+        raw = fh.read(4 * 1024 * 1024 + 1)
+finally:
+    if fd >= 0:
+        os.close(fd)
+if len(raw) > 4 * 1024 * 1024:
+    sys.exit(1)
+in_block = False
+for line in raw.decode('utf-8', errors='replace').splitlines():
+    if re.match(r'^trafficStats:\s*(#.*)?$', line):
+        in_block = True
+        continue
+    if in_block and line.strip() and not line[:1].isspace():
+        break
+    m = re.match(r'^\s+secret:\s*(.*?)\s*$', line) if in_block else None
+    if m:
+        v = m.group(1)
+        if v[:1] in ('"', "'") and v[-1:] == v[:1] and len(v) >= 2:
+            v = v[1:-1]
+        else:
+            v = re.sub(r'\s+#.*$', '', v)
+        if re.fullmatch(r'[A-Za-z0-9._~+/=-]{8,128}', v):
+            print(v)
+        break
+PYSECRET_VERIFY
+)" || _verified_secret=""
+                if [[ -z "$_verified_secret" || "$_verified_secret" != "$_upd_secret" ]]; then
+                    echo "回读 config.yaml 的 trafficStats.secret 与预期不一致，拒绝写入失配的 usage-meter-config.json" >&2
+                    exit 1
+                fi
+                unset _verified_secret
                 # 停用节点只补配置；恢复节点时由正常启动流程加载。
-                # 读取失败也不主动拉起 Hy2（不能把坏 JSON 当成未停用）。
+                # 与 _core_portal_unsuspended() 严格对齐：仅当顶层对象且 traffic_suspend 缺省/为空或 suspended 缺省/严格为布尔 false 才允许重启。
                 if python3 -I - "$HY2_DIR/portal.json" 2>/dev/null <<'PYSUSPEND'
 import json, os, stat, sys
 p = sys.argv[1]
 if os.path.islink(p):
     sys.exit(1)
-fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
 try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
         sys.exit(1)
     with os.fdopen(fd, 'rb') as handle:
         fd = -1
-        data = json.loads(handle.read(16 * 1024 * 1024 + 1).decode('utf-8'))
+        raw = handle.read(16 * 1024 * 1024 + 1)
 finally:
     if fd >= 0:
         os.close(fd)
+if len(raw) > 16 * 1024 * 1024:
+    sys.exit(1)
+data = json.loads(raw.decode('utf-8'))
 if not isinstance(data, dict):
     sys.exit(1)
 ts = data.get('traffic_suspend')
-if ts is not None and not isinstance(ts, dict):
+if ts is None:
+    sys.exit(0)
+if not isinstance(ts, dict):
     sys.exit(1)
-sys.exit(1 if (ts or {}).get('suspended') else 0)
+if 'suspended' not in ts or ts['suspended'] is False:
+    sys.exit(0)
+sys.exit(1)
 PYSUSPEND
                 then
                     echo "已补写 trafficStats 段，重启 hysteria-server 使其生效"
@@ -4290,7 +4404,15 @@ def restart_and_verify():
     return False
 
 backup_root = dest / 'backups'
+if dest.is_symlink():
+    sys.exit('门户目标目录不允许为符号链接，保留全部旧文件')
+if backup_root.is_symlink():
+    sys.exit('门户备份目录不允许为符号链接，保留全部旧文件')
+if backup_root.exists() and not backup_root.is_dir():
+    sys.exit('门户备份路径不是目录，保留全部旧文件')
 backup_root.mkdir(mode=0o700, exist_ok=True)
+if backup_root.is_symlink():
+    sys.exit('门户备份目录不允许为符号链接，保留全部旧文件')
 backup = pathlib.Path(tempfile.mkdtemp(prefix='portal-bundle-', dir=backup_root))
 existing = {f: (dest / f).exists() for f in files}
 for f in files:
@@ -4962,10 +5084,14 @@ portal_ensure_py() {
     # 源目录无他人可写位（防 /tmp 等公共目录本地提权投毒）且属主均为 0 或当前有效用户。
     # 少任何一个或目录不可信 —— 宁可走网络校验拉取完整的，也绝不信任公共可写目录。
     if [[ -n "${BASH_SOURCE[0]:-}" && ! -L "${BASH_SOURCE[0]}" && -f "${BASH_SOURCE[0]}" ]]; then
-        dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || dir=""
+        dir="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)" || dir=""
         if [[ -n "$dir" && ! -L "$dir" && -d "$dir" ]]; then
             if python3 -I -c '
 import os, stat, sys
+try:
+    import grp, pwd
+except ImportError:
+    grp = pwd = None
 src_dir, self_path = sys.argv[1], sys.argv[2]
 portal_files = sys.argv[3].split()
 meter_files = sys.argv[4].split()
@@ -4973,9 +5099,42 @@ st_dir = os.lstat(src_dir)
 if not stat.S_ISDIR(st_dir.st_mode):
     sys.exit(1)
 euid = os.geteuid() if hasattr(os, "geteuid") else None
-if euid is not None:
-    if (st_dir.st_mode & 0o002) != 0 or st_dir.st_uid not in (0, euid):
+egid = os.getegid() if hasattr(os, "getegid") else None
+def _group_has_others(gid):
+    if grp is None or pwd is None or euid is None:
+        return True
+    try:
+        me = pwd.getpwuid(euid).pw_name
+    except KeyError:
+        return True
+    try:
+        g = grp.getgrgid(gid)
+    except KeyError:
+        return True
+    if any(m != me for m in g.gr_mem):
+        return True
+    try:
+        for ent in pwd.getpwall():
+            if ent.pw_gid == gid and ent.pw_uid != euid:
+                return True
+    except Exception:
+        return True
+    return False
+def _check_safe(st):
+    if euid is None:
+        return
+    if (st.st_mode & 0o002) != 0:
         sys.exit(1)
+    if euid == 0:
+        if st.st_uid != 0 or (st.st_mode & 0o020) != 0:
+            sys.exit(1)
+    else:
+        if st.st_uid not in (0, euid):
+            sys.exit(1)
+        if (st.st_mode & 0o020) != 0:
+            if egid is None or st.st_gid != egid or _group_has_others(st.st_gid):
+                sys.exit(1)
+_check_safe(st_dir)
 candidates = [self_path] + [os.path.join(src_dir, name) for name in portal_files + meter_files]
 meter_set = {os.path.join(src_dir, name) for name in meter_files}
 for p in candidates:
@@ -4984,8 +5143,7 @@ for p in candidates:
         sys.exit(1)
     if p in meter_set and st.st_size <= 0:
         sys.exit(1)
-    if euid is not None and st.st_uid not in (0, euid):
-        sys.exit(1)
+    _check_safe(st)
 ' "$dir" "${BASH_SOURCE[0]}" "$PORTAL_FILES" "$METER_FILES" 2>/dev/null; then
                 srcdir="$dir"
             fi
@@ -5049,18 +5207,31 @@ for p in candidates:
     # 与 do_upgrade 的整包事务相同：备齐旧文件后才替换，失败恢复内容和模式。
     # 备份使用唯一目录并保留，避免同秒重试覆盖上一次可恢复的包。
     if ! python3 -I - "$dest_dir" "$stage" $PORTAL_FILES $METER_FILES <<'PYINSTALLBUNDLE'
-import fcntl, os, pathlib, shutil, sys, tempfile
+import errno, fcntl, os, pathlib, shutil, stat, sys, tempfile
 
 dest, stage = map(pathlib.Path, sys.argv[1:3])
 files = sys.argv[3:]
-# 与终端/Web 更新共享锁，覆盖备份、发布与失败恢复。文件不能删除，并拒符号链接跟随。
-_lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0)
-_lock_fd = os.open(str(dest / '.portal-update.lock'), _lock_flags, 0o600)
+if dest.is_symlink():
+    sys.exit('门户目标目录不允许为符号链接')
+# 与终端/Web 更新共享锁，覆盖备份、发布与失败恢复。文件不能删除，并拒符号链接与非常规文件（管道/设备节点）。
+_lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+try:
+    _lock_fd = os.open(str(dest / '.portal-update.lock'), _lock_flags, 0o600)
+except OSError as _exc:
+    if _exc.errno in (errno.ELOOP, errno.ENXIO):
+        sys.exit('门户更新锁必须为常规文件且不得为符号链接')
+    raise
+if not stat.S_ISREG(os.fstat(_lock_fd).st_mode):
+    os.close(_lock_fd)
+    sys.exit('门户更新锁必须为常规文件')
 lock = os.fdopen(_lock_fd, 'a+b')
 try:
     fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit('另一个门户更新正在发布或验证，请稍后重试')
+for f in files:
+    if (dest / f).is_symlink():
+        sys.exit('门户目标文件不允许为符号链接: ' + f)
 backup_root = dest / 'backups'
 if backup_root.is_symlink():
     sys.exit('门户备份目录不允许为符号链接')
@@ -6204,8 +6375,8 @@ install_gost() {
     local had_gost=0 old_gost="" old_unit="" old_check="" old_owner="" had_unit=0 had_check=0 had_owner=0
     local old_config="" old_cert="" old_key="" had_config=0 had_cert=0 had_key=0
     local old_active=0 old_enabled=0 active_state
-    local TMP_DIR="" _gost_new="" _gost_key_tmp="" _gost_cert_tmp="" _gost_cfg_tmp="" _selfcheck_tmp="" _gost_unit_tmp=""
-    local _gost_cleanup_trap='trap - RETURN; rm -f -- "${old_gost:-}" "${old_unit:-}" "${old_check:-}" "${old_owner:-}" "${old_config:-}" "${old_cert:-}" "${old_key:-}" "${_gost_new:-}" "${_gost_key_tmp:-}" "${_gost_cert_tmp:-}" "${_gost_cfg_tmp:-}" "${_selfcheck_tmp:-}" "${_gost_unit_tmp:-}"; [[ -n "${TMP_DIR:-}" ]] && rm -rf -- "$TMP_DIR"'
+    local TMP_DIR="" _gost_bak_dir="" _gost_new="" _gost_key_tmp="" _gost_cert_tmp="" _gost_cfg_tmp="" _selfcheck_tmp="" _gost_unit_tmp=""
+    local _gost_cleanup_trap='trap - RETURN; rm -f -- "${old_gost:-}" "${old_unit:-}" "${old_check:-}" "${old_owner:-}" "${old_config:-}" "${old_cert:-}" "${old_key:-}" "${_gost_new:-}" "${_gost_key_tmp:-}" "${_gost_cert_tmp:-}" "${_gost_cfg_tmp:-}" "${_selfcheck_tmp:-}" "${_gost_unit_tmp:-}"; [[ -n "${_gost_bak_dir:-}" ]] && rm -rf -- "$_gost_bak_dir"; [[ -n "${TMP_DIR:-}" ]] && rm -rf -- "$TMP_DIR"'
     trap "$_gost_cleanup_trap" RETURN
     GOST_BIN="/usr/local/bin/gost"
     GOST_CONFIG="${HY2_DIR}/gost.yml"
@@ -6248,14 +6419,28 @@ install_gost() {
 
     DOWNLOAD_URL="https://github.com/go-gost/gost/releases/download/${GOST_LATEST}/gost_${GOST_VER}_${GOST_ASSET}.tar.gz"
     GOST_ASSET_NAME="gost_${GOST_VER}_${GOST_ASSET}.tar.gz"
+    # 全部旧资产（含 gost.yml 明文密码与私钥）必须落盘于独占 0700 私密临时目录，
+    # 彻底防止 cp -p 绕过 umask 077 而在全局 /tmp 暴露原文件宽松权限。
+    _gost_bak_dir="$(umask 077; mktemp -d)" || {
+        log_err "创建 gost 私密备份目录失败，已放弃安装。"
+        return 1
+    }
+    chmod 700 -- "$_gost_bak_dir" || {
+        rm -rf -- "$_gost_bak_dir"
+        _gost_bak_dir=""
+        log_err "设置 gost 私密备份目录权限失败，已放弃安装。"
+        return 1
+    }
     _backup_gost_asset() {
         local _src="$1" _out_var="$2" _tmp=""
-        _tmp="$(umask 077; mktemp)" || {
-            rm -f "$old_gost" "$old_unit" "$old_check" "$old_owner" "$old_config" "$old_cert" "$old_key"
+        _tmp="$(umask 077; mktemp "$_gost_bak_dir/asset.XXXXXX")" || {
+            rm -rf -- "$_gost_bak_dir"
+            _gost_bak_dir=""
             return 1
         }
-        if ! cp -p "$_src" "$_tmp"; then
-            rm -f "$_tmp" "$old_gost" "$old_unit" "$old_check" "$old_owner" "$old_config" "$old_cert" "$old_key"
+        if ! cp -p -- "$_src" "$_tmp"; then
+            rm -rf -- "$_gost_bak_dir"
+            _gost_bak_dir=""
             return 1
         fi
         printf -v "$_out_var" '%s' "$_tmp"
@@ -6274,7 +6459,9 @@ install_gost() {
     log_info "目标版本: ${GOST_LATEST} (${GOST_ASSET})"
     log_step "下载并解压 gost 二进制..."
     TMP_DIR=$(umask 077; mktemp -d) || {
-        rm -f "$old_gost" "$old_unit" "$old_check" "$old_owner" "$old_config" "$old_cert" "$old_key"
+        rm -f -- "$old_gost" "$old_unit" "$old_check" "$old_owner" "$old_config" "$old_cert" "$old_key"
+        [[ -n "${_gost_bak_dir:-}" ]] && rm -rf -- "$_gost_bak_dir"
+        _gost_bak_dir=""
         log_err "创建 gost 临时目录失败，已放弃安装。"
         return 1
     }
@@ -6285,8 +6472,8 @@ install_gost() {
             [[ ! -L "$_dst" ]] || return 1
             [[ ! -L "$(dirname -- "$_dst")" ]] || return 1
             _rb_tmp="$(umask 077; mktemp "${_dst}.rb.XXXXXX")" || return 1
-            if ! cp -p "$_bak" "$_rb_tmp" || ! mv -f "$_rb_tmp" "$_dst"; then
-                rm -f "$_rb_tmp"
+            if ! cp -p -- "$_bak" "$_rb_tmp" || ! mv -f -- "$_rb_tmp" "$_dst"; then
+                rm -f -- "$_rb_tmp"
                 return 1
             fi
         }
@@ -6314,10 +6501,14 @@ install_gost() {
         else
             systemctl stop gost >/dev/null 2>&1 || true
         fi
-        rm -f "$old_gost" "$old_unit" "$old_check" "$old_owner" "$old_config" "$old_cert" "$old_key"
+        rm -f -- "$old_gost" "$old_unit" "$old_check" "$old_owner" "$old_config" "$old_cert" "$old_key"
+        [[ -n "${_gost_bak_dir:-}" ]] && rm -rf -- "$_gost_bak_dir"
+        _gost_bak_dir=""
     }
     _finish_gost_install() {
-        rm -f "$old_gost" "$old_unit" "$old_check" "$old_owner" "$old_config" "$old_cert" "$old_key"
+        rm -f -- "$old_gost" "$old_unit" "$old_check" "$old_owner" "$old_config" "$old_cert" "$old_key"
+        [[ -n "${_gost_bak_dir:-}" ]] && rm -rf -- "$_gost_bak_dir"
+        _gost_bak_dir=""
     }
     # 先从该版本的官方 checksums.txt 取摘要，再下载校验；取不到就不装。
     local _sum_rc=0
@@ -6777,24 +6968,60 @@ awg_ensure_ctl() {
     local _awg_trap='trap - RETURN; [[ -n "${tmp:-}" ]] && rm -f -- "$tmp"; [[ -n "${staged:-}" ]] && rm -f -- "$staged"'
     trap "$_awg_trap" RETURN
     if [[ -n "${BASH_SOURCE[0]:-}" && ! -L "${BASH_SOURCE[0]}" && -f "${BASH_SOURCE[0]}" ]]; then
-        dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || dir=""
+        dir="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)" || dir=""
         if [[ -n "$dir" && ! -L "$dir" && -d "$dir" ]]; then
             if python3 -I -c '
 import os, stat, sys
+try:
+    import grp, pwd
+except ImportError:
+    grp = pwd = None
 src_dir, self_path, ctl_path = sys.argv[1], sys.argv[2], sys.argv[3]
 st_dir = os.lstat(src_dir)
 if not stat.S_ISDIR(st_dir.st_mode):
     sys.exit(1)
 euid = os.geteuid() if hasattr(os, "geteuid") else None
-if euid is not None:
-    if (st_dir.st_mode & 0o002) != 0 or st_dir.st_uid not in (0, euid):
+egid = os.getegid() if hasattr(os, "getegid") else None
+def _group_has_others(gid):
+    if grp is None or pwd is None or euid is None:
+        return True
+    try:
+        me = pwd.getpwuid(euid).pw_name
+    except KeyError:
+        return True
+    try:
+        g = grp.getgrgid(gid)
+    except KeyError:
+        return True
+    if any(m != me for m in g.gr_mem):
+        return True
+    try:
+        for ent in pwd.getpwall():
+            if ent.pw_gid == gid and ent.pw_uid != euid:
+                return True
+    except Exception:
+        return True
+    return False
+def _check_safe(st):
+    if euid is None:
+        return
+    if (st.st_mode & 0o002) != 0:
         sys.exit(1)
+    if euid == 0:
+        if st.st_uid != 0 or (st.st_mode & 0o020) != 0:
+            sys.exit(1)
+    else:
+        if st.st_uid not in (0, euid):
+            sys.exit(1)
+        if (st.st_mode & 0o020) != 0:
+            if egid is None or st.st_gid != egid or _group_has_others(st.st_gid):
+                sys.exit(1)
+_check_safe(st_dir)
 for p in (self_path, ctl_path):
     st = os.lstat(p)
     if not stat.S_ISREG(st.st_mode):
         sys.exit(1)
-    if euid is not None and st.st_uid not in (0, euid):
-        sys.exit(1)
+    _check_safe(st)
 ' "$dir" "${BASH_SOURCE[0]}" "${dir}/awgctl.sh" 2>/dev/null; then
                 src="${dir}/awgctl.sh"
             fi
@@ -7294,8 +7521,58 @@ require_installed() {
 }
 
 # Teyir 控制台的整机流量超额停用是否生效中（门户在 portal.json 里记录）。
+# 故障关闭：仅在首装完全不存在文件时判未停用；路径存在但为符号链接、非常规/不可读、
+# 格式损坏、类型非法或缺少解析工具时，一律返回 0（判定停用并拦截拉起）。
 traffic_suspended() {
-    [[ "$(jq -r '.traffic_suspend.suspended // false' "$HY2_DIR/portal.json" 2>/dev/null)" == "true" ]]
+    local _pj="$HY2_DIR/portal.json" _val="" _sz=""
+    if [[ ! -e "$_pj" && ! -L "$_pj" ]]; then
+        return 1
+    fi
+    [[ ! -L "$_pj" && -f "$_pj" && -r "$_pj" ]] || return 0
+    if command -v python3 >/dev/null 2>&1 && python3 -I -c 'import json' >/dev/null 2>&1; then
+        if python3 -I - "$_pj" 2>/dev/null <<'PYTRAFFICSUSP'
+import json, os, stat, sys
+p = sys.argv[1]
+if os.path.islink(p):
+    sys.exit(1)
+fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
+        sys.exit(1)
+    with os.fdopen(fd, 'rb') as fh:
+        fd = -1
+        raw = fh.read(16 * 1024 * 1024 + 1)
+finally:
+    if fd >= 0:
+        os.close(fd)
+if len(raw) > 16 * 1024 * 1024:
+    sys.exit(1)
+data = json.loads(raw.decode('utf-8'))
+if not isinstance(data, dict):
+    sys.exit(1)
+ts = data.get('traffic_suspend')
+if ts is None:
+    sys.exit(0)
+if not isinstance(ts, dict):
+    sys.exit(1)
+if 'suspended' not in ts or ts['suspended'] is False:
+    sys.exit(0)
+sys.exit(1)
+PYTRAFFICSUSP
+        then
+            return 1
+        fi
+        return 0
+    elif command -v jq >/dev/null 2>&1; then
+        _sz="$(wc -c < "$_pj" 2>/dev/null | tr -d '[:space:]')" || return 0
+        [[ "$_sz" =~ ^[0-9]+$ && "$_sz" -le 16777216 ]] || return 0
+        _val="$(jq -r 'if type=="object" then if (.traffic_suspend == null) then "false" elif (.traffic_suspend|type)=="object" then if ((.traffic_suspend | has("suspended") | not) or (.traffic_suspend.suspended == false)) then "false" elif (.traffic_suspend.suspended == true) then "true" else "invalid" end else "invalid" end else "invalid" end' "$_pj" 2>/dev/null)" || return 0
+        [[ "$_val" == "false" ]] && return 1
+        return 0
+    else
+        return 0
+    fi
 }
 
 refuse_if_suspended() {
@@ -7589,13 +7866,128 @@ uninstall_all() {
         # acme.sh 自己的证书与账户不动（--remove 只是不再续期）。
         local acme_cert acme_domain acme_home="$HOME/.acme.sh" acme_bin="$HOME/.acme.sh/acme.sh"
         if [[ ! -L "$acme_home" && -d "$acme_home" && ! -L "$acme_bin" && -f "$acme_bin" && -x "$acme_bin" ]]; then
+            local -a _acme_domains=()
             for acme_cert in "$HY2_CERT_DIR"/acme-*.crt; do
                 [[ -f "$acme_cert" && ! -L "$acme_cert" ]] || continue
                 acme_domain="${acme_cert##*/acme-}"
                 acme_domain="${acme_domain%.crt}"
                 is_valid_domain "$acme_domain" || continue
-                "$acme_bin" --remove -d "$acme_domain" --ecc >/dev/null 2>&1 || true
+                _acme_domains+=("$acme_domain")
             done
+            if [[ "${#_acme_domains[@]}" -gt 0 ]]; then
+                local _acme_safe=1
+                # 闸门一：离线属主与写位硬核验（拒绝非属主、全局可写 0o002 及超级用户同组可写 0o020）。
+                if command -v python3 >/dev/null 2>&1 && python3 -I -c 'import os, stat' >/dev/null 2>&1; then
+                    if ! python3 -I -c '
+import os, stat, sys
+try:
+    import grp, pwd
+except ImportError:
+    grp = pwd = None
+acme_home, acme_bin = sys.argv[1], sys.argv[2]
+euid = os.geteuid() if hasattr(os, "geteuid") else None
+egid = os.getegid() if hasattr(os, "getegid") else None
+def _group_has_others(gid):
+    if grp is None or pwd is None or euid is None:
+        return True
+    try:
+        me = pwd.getpwuid(euid).pw_name
+    except KeyError:
+        return True
+    try:
+        g = grp.getgrgid(gid)
+    except KeyError:
+        return True
+    if any(m != me for m in g.gr_mem):
+        return True
+    try:
+        for ent in pwd.getpwall():
+            if ent.pw_gid == gid and ent.pw_uid != euid:
+                return True
+    except Exception:
+        return True
+    return False
+st_h = os.lstat(acme_home)
+st_b = os.lstat(acme_bin)
+if not stat.S_ISDIR(st_h.st_mode) or not stat.S_ISREG(st_b.st_mode):
+    sys.exit(1)
+if euid is not None:
+    for st in (st_h, st_b):
+        if (st.st_mode & 0o002) != 0:
+            sys.exit(1)
+        if euid == 0:
+            if st.st_uid != 0 or (st.st_mode & 0o020) != 0:
+                sys.exit(1)
+        else:
+            if st.st_uid not in (0, euid):
+                sys.exit(1)
+            if (st.st_mode & 0o020) != 0:
+                if egid is None or st.st_gid != egid or _group_has_others(st.st_gid):
+                    sys.exit(1)
+' "$acme_home" "$acme_bin" 2>/dev/null; then
+                        _acme_safe=0
+                        if declare -F log_warn >/dev/null 2>&1; then
+                            log_warn "检测到 ${acme_bin} 或其目录属主/权限不安全，已跳过 acme.sh 续期注销以防提权执行。"
+                        else
+                            echo "警告: 检测到 ${acme_bin} 或其目录属主/权限不安全，已跳过 acme.sh 续期注销。" >&2
+                        fi
+                    fi
+                elif command -v id >/dev/null 2>&1 && command -v stat >/dev/null 2>&1; then
+                    local _my_uid="" _st_p _st_u="" _st_m="" _st_oct=0
+                    _my_uid="$(id -u 2>/dev/null || true)"
+                    for _st_p in "$acme_home" "$acme_bin"; do
+                        read -r _st_u _st_m < <(stat -c '%u %a' -- "$_st_p" 2>/dev/null || stat -f '%u %Lp' -- "$_st_p" 2>/dev/null || echo "")
+                        if [[ -z "$_my_uid" || -z "$_st_u" || ! "$_st_m" =~ ^[0-7]{3,4}$ ]]; then
+                            _acme_safe=0
+                            break
+                        fi
+                        _st_oct=$(( 8#$_st_m ))
+                        if (( (_st_oct & 8#002) != 0 )); then
+                            _acme_safe=0
+                            break
+                        fi
+                        if [[ "$_my_uid" == "0" ]]; then
+                            if [[ "$_st_u" != "0" ]] || (( (_st_oct & 8#020) != 0 )); then
+                                _acme_safe=0
+                                break
+                            fi
+                        elif [[ "$_st_u" != "0" && "$_st_u" != "$_my_uid" ]]; then
+                            _acme_safe=0
+                            break
+                        fi
+                    done
+                    if [[ "$_acme_safe" != 1 ]]; then
+                        if declare -F log_warn >/dev/null 2>&1; then
+                            log_warn "检测到 ${acme_bin} 或其目录属主/权限不安全，已跳过 acme.sh 续期注销以防提权执行。"
+                        else
+                            echo "警告: 检测到 ${acme_bin} 或其目录属主/权限不安全，已跳过 acme.sh 续期注销。" >&2
+                        fi
+                    fi
+                else
+                    _acme_safe=0
+                    if declare -F log_warn >/dev/null 2>&1; then
+                        log_warn "缺少权限核验工具，出于安全原因已跳过 acme.sh 续期注销。"
+                    else
+                        echo "警告: 缺少权限核验工具，出于安全原因已跳过 acme.sh 续期注销。" >&2
+                    fi
+                fi
+                # 闸门二：存在官方固定提交哈希校验函数时，在子壳中核验通过才执行 acme.sh（避免破坏外层 RETURN 锁释放陷阱）。
+                if [[ "$_acme_safe" == 1 ]] && declare -F hy2_acme_verify_existing >/dev/null 2>&1; then
+                    if ! ( hy2_acme_verify_existing "$acme_home" ); then
+                        _acme_safe=0
+                        if declare -F log_warn >/dev/null 2>&1; then
+                            log_warn "检测到现有 acme.sh 未通过官方固定哈希核验，已跳过续期注销（不阻断后续卸载清理）。"
+                        else
+                            echo "警告: 检测到现有 acme.sh 未通过官方固定哈希核验，已跳过续期注销。" >&2
+                        fi
+                    fi
+                fi
+                if [[ "$_acme_safe" == 1 ]]; then
+                    for acme_domain in "${_acme_domains[@]}"; do
+                        "$acme_bin" --remove -d "$acme_domain" --ecc >/dev/null 2>&1 || true
+                    done
+                fi
+            fi
         fi
         # 本工具装的 acme.sh 续期定时器（无 cron 的机器）：描述行是归属标记。
         if [[ ! -L /etc/systemd/system/hy2-acme-renew.timer ]] \
