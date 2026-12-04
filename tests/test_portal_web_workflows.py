@@ -1219,18 +1219,25 @@ class WebWorkflowTests(unittest.TestCase):
         self.assertFalse(self.data['warp_enabled'])
 
     def test_egress_schedule_save_failure_still_starts_apply_worker(self):
-        self.ns['save_data'] = Mock(side_effect=[OSError('disk full')])
+        self.ns['save_data'] = Mock(side_effect=[OSError('disk full'), None])
         self.ns['_egress_pending_count'] = lambda value: max(0, int(value or 0))
+        self.ns['warp_apply_lock'] = threading.Lock()
+        self.ns['apply_egress_config'] = Mock(return_value=(True, ''))
         thread = Mock()
         self.ns['threading'] = SimpleNamespace(Thread=Mock(return_value=thread))
         self.handler.reply_json = Mock(side_effect=self.reply_json)
         apply = extract_method('_reply_with_egress_apply', self.ns)
         apply(self.handler, {'message': 'queued'})
         self.handler.reply_json.assert_called_once()
-        self.assertNotIn('egress_applying', self.data)
-        self.assertNotIn('_egress_pending', self.data)
+        # 队列标记写盘失败时不得回滚内存引用计数，由工作线程退出时精确递减 1
+        self.assertTrue(self.data.get('egress_applying'))
+        self.assertEqual(self.data.get('_egress_pending'), 1)
         self.ns['threading'].Thread.assert_called_once()
         thread.start.assert_called_once()
+        worker = self.ns['threading'].Thread.call_args.kwargs['target']
+        worker()
+        self.assertNotIn('egress_applying', self.data)
+        self.assertNotIn('_egress_pending', self.data)
 
     def test_outbound_save_failure_restores_memory_and_skips_apply(self):
         original = {'custom_outbounds': [{'name': 'existing', 'type': 'socks5',

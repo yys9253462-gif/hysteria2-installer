@@ -43,7 +43,8 @@ class PortalAssetsConfirmFocusWarpPollProbeReentryAndTypesGuardsTests(unittest.T
         lb = ASSETS_SRC[start:end]
         self.assertIn('.filter(o => o && typeof o === \'object\')', lb)
         self.assertIn('.filter(r => r && typeof r === \'object\')', lb)
-        self.assertIn('.filter(b => b && typeof b === \'object\')', lb)
+        self.assertIn("typeof b === 'string'", lb)
+        self.assertIn('.filter(Boolean)', lb)
 
         w_start = ASSETS_SRC.index('async function waitForCoreUpgrade()')
         w_end = ASSETS_SRC.index('async function doUpgrade(target)', w_start)
