@@ -521,7 +521,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.89'
+PORTAL_VERSION = '2.90'
 
 # 记录模块初始标准库引用，用于区分真实系统运行态与单测替换桩
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -9115,38 +9115,73 @@ _PROTECTED_FIREWALL_CLOSE_PORTS = frozenset({22, 80, 443})
 
 
 def _nft_input_chains():
-    """找出 nftables 中全部 hook input 且 policy drop 的链，返回去重后的 [(family, table, chain), ...]。
+    """找出 nftables 中全部会拦截入站流量的 hook input 链，返回去重后的 [(family, table, chain), ...]。
 
-    双栈主机可能同时拥有独立的 ip 与 ip6 过滤表；仅处理首条链会遗漏 IPv6 放行或留下残留规则。
+    同时覆盖默认策略为 policy drop 的链，以及 policy accept 但链内含无条件 drop/reject 末端规则的链；
+    双栈主机可能同时拥有独立的 ip 与 ip6 过滤表，仅处理首条链会遗漏 IPv6 放行或留下残留规则。
     """
     try:
-        out = subprocess.run(['nft', 'list', 'ruleset'], capture_output=True, text=True,
-                             encoding='utf-8', errors='replace', timeout=5).stdout
+        res = subprocess.run(['nft', 'list', 'ruleset'], capture_output=True, text=True,
+                             encoding='utf-8', errors='replace', timeout=5)
+        if getattr(res, 'returncode', 0) != 0:
+            return []
+        out = res.stdout or ''
     except Exception:
         return []
     table = ''
     chain = ''
+    in_chain = False
+    hooked = False
+    pdrop = False
+    tdrop = False
     chains = []
     seen = set()
-    for line in out.splitlines():
-        if line.startswith('table '):
-            parts = line.split()
-            if len(parts) >= 3:
-                table = parts[1] + ' ' + parts[2]
-            chain = ''
-        elif line.lstrip().startswith('chain ') and table:
-            chain = line.split()[1].rstrip('{').rstrip(':')
-        elif 'hook input' in line and 'policy drop' in line and chain:
+    # 识别无条件末端拒绝规则（如 `drop`、`reject with ...`、`counter packets 0 bytes 0 drop`），
+    # 避免误将仅丢弃 `ct state invalid` 的默认放行链判定为封闭防火墙。
+    terminal_deny_re = re.compile(
+        r'^\s*(?:counter(?:\s+packets\s+\d+\s+bytes\s+\d+)?\s+)?(?:drop|reject)(?:\s|;|$)'
+    )
+
+    def _flush():
+        nonlocal chain, in_chain, hooked, pdrop, tdrop
+        if table and chain and hooked and (pdrop or tdrop):
             fam, _, name = table.partition(' ')
             item = (fam, name, chain)
-            if item not in seen:
+            if fam and name and item not in seen:
                 seen.add(item)
                 chains.append(item)
+        chain = ''
+        in_chain = False
+        hooked = False
+        pdrop = False
+        tdrop = False
+
+    for line in out.splitlines():
+        stripped = line.strip()
+        if line.startswith('table '):
+            _flush()
+            parts = line.split()
+            table = (parts[1] + ' ' + parts[2]) if len(parts) >= 3 else ''
+        elif stripped.startswith('chain ') and table:
+            _flush()
+            parts = stripped.split()
+            if len(parts) >= 2:
+                chain = parts[1].rstrip('{').rstrip(':')
+                in_chain = bool(chain)
+        elif in_chain and stripped == '}':
+            _flush()
+        elif in_chain and re.search(r'\bhook\s+input\b', line):
+            hooked = True
+            if re.search(r'\bpolicy\s+drop\b', line):
+                pdrop = True
+        elif in_chain and hooked and terminal_deny_re.match(line):
+            tdrop = True
+    _flush()
     return chains
 
 
 def _nft_input_chain():
-    """兼容旧调用点：返回首个 hook input 且 policy drop 的 (family, table, chain)，无则返回 None。"""
+    """兼容旧调用点：返回首个会拦截入站的 hook input 链 (family, table, chain)，无则返回 None。"""
     chains = _nft_input_chains()
     return chains[0] if chains else None
 
@@ -9282,7 +9317,8 @@ def firewall_port(port, proto='tcp', open_=True):
                                if _nft_port_rule(proto, port).search(ln)]
                     if open_:
                         if not matched:
-                            result = subprocess.run(['nft', 'add', 'rule', fam, tbl, chain,
+                            # 插入链首，确保放行规则位于既有末端 drop/reject 规则之前。
+                            result = subprocess.run(['nft', 'insert', 'rule', fam, tbl, chain,
                                                      proto, 'dport', str(port), 'accept'],
                                                     capture_output=True, timeout=10)
                             if result.returncode != 0:
@@ -11650,28 +11686,37 @@ def serve(path):
                         os.close(core_lock_fd)
                     except OSError:
                         pass
+            need_save_clear = False
             with data_lock:
-                # 收回期间新排进来的待撤销项要保留，只清掉本轮已确认的。
+                # 收回期间新排进来的待撤销项要保留，只清掉本轮已确认的；无待撤权变更时跳过冗余落盘。
+                had_pending_key = '_pending_revocations' in data
                 previous_pending = pending_revocations(data)
                 remaining = previous_pending - pending
                 if remaining:
-                    data['_pending_revocations'] = sorted(remaining)
-                else:
+                    if remaining != previous_pending:
+                        data['_pending_revocations'] = sorted(remaining)
+                        need_save_clear = True
+                elif had_pending_key:
                     data.pop('_pending_revocations', None)
-            try:
-                save_data()
-            except AtomicWriteDurabilityError:
-                # 文件已经替换；不恢复待撤权标记，否则重启后的内存与磁盘不一致。
-                raise
-            except OSError:
-                # 保留撤权重试记录并尽力重新落盘；合并锁外期间并发新增的待撤销用户，避免覆盖丢失。
-                with data_lock:
-                    data['_pending_revocations'] = sorted(pending_revocations(data) | previous_pending | pending)
+                    need_save_clear = True
+            if need_save_clear:
                 try:
                     save_data()
+                except AtomicWriteDurabilityError as save_exc:
+                    # 文件已原子替换且节点撤权已确认：不恢复待撤权标记，先更新已生效封禁集防后台高频重试，
+                    # 记录日志并返回 False 使接口统一落入可重试 503 而非穿透 500。
+                    last_enforced_blocked = blocked
+                    _log_ignored('apply_access.save_clear_durability', save_exc)
+                    return False
                 except OSError:
-                    pass
-                return False
+                    # 保留撤权重试记录并尽力重新落盘；合并锁外期间并发新增的待撤销用户，避免覆盖丢失。
+                    with data_lock:
+                        data['_pending_revocations'] = sorted(pending_revocations(data) | previous_pending | pending)
+                    try:
+                        save_data()
+                    except OSError:
+                        pass
+                    return False
             last_enforced_blocked=blocked
             if last_enforce_error[0]:
                 print('[expiry] access enforcement recovered', file=sys.stderr)
@@ -12378,25 +12423,37 @@ def serve(path):
                     # 拿不到就跳过本轮，且不消耗下面的 10 分钟退避。
                     if not core_operation_lock.acquire(blocking=False):
                         time.sleep(30); continue
+                    _skip_suspended = False
+                    outcome = None
                     try:
                         try:
                             _core_fd = acquire_core_operation_lock()
                         except RuntimeError:
                             time.sleep(30); continue
                         try:
-                            enable_retry_at = time.monotonic() + 600
-                            spec = importlib.util.spec_from_file_location('portal_iplimit_cfg', stats_path)
-                            if spec is None or spec.loader is None:
-                                raise RuntimeError('missing_iplimit_module')
-                            mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
                             # 与到期收回（access_apply_lock）、Reality 重生成（reality_apply_lock）串行，
                             # 否则两边同时改 xray.json，会有一方以「并发修改」失败一轮（jp 上线时踩过）。
                             with access_apply_lock, reality_apply_lock:
-                                outcome = mod.enable_iplimit_routing(str(xray_path), binary, address)
+                                # 锁内二次复核整机停服状态，阻断先查后用竞态重启已停服 xray；
+                                # 退避计时延至复核通过之后，防止跳过本轮时误锁 10 分钟。
+                                _chk_susp = globals().get('_unit_suspended')
+                                _chk_state = globals().get('_systemd_state')
+                                if ((callable(_chk_susp) and _chk_susp('xray'))
+                                        or (callable(_chk_state) and _chk_state('xray') != 'active')):
+                                    _skip_suspended = True
+                                else:
+                                    enable_retry_at = time.monotonic() + 600
+                                    spec = importlib.util.spec_from_file_location('portal_iplimit_cfg', stats_path)
+                                    if spec is None or spec.loader is None:
+                                        raise RuntimeError('missing_iplimit_module')
+                                    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+                                    outcome = mod.enable_iplimit_routing(str(xray_path), binary, address)
                         finally:
                             os.close(_core_fd)
                     finally:
                         core_operation_lock.release()
+                    if _skip_suspended:
+                        time.sleep(10); continue
                     if isinstance(outcome, dict) and outcome.get('changed'):
                         print('[iplimit] 已为 Reality 开启设备上限路由接口，备份: %s' % outcome.get('backup'),
                               file=sys.stderr)
@@ -12525,7 +12582,11 @@ def serve(path):
             for idx, svc in enumerate(proxy_services(data)):
                 if not isinstance(svc, dict):
                     continue
-                ptype = svc.get('type') if isinstance(svc.get('type'), str) else 'socks5'
+                raw_type = svc.get('type')
+                ptype = raw_type if isinstance(raw_type, str) else ''
+                if ptype not in ('socks5', 'http', 'https'):
+                    print('[portal] 入站代理 #%d 协议类型非法（%r），已跳过' % (idx, raw_type), file=sys.stderr)
+                    continue
                 raw_port = svc.get('port')
                 port = 0
                 if not isinstance(raw_port, bool):
@@ -12542,11 +12603,14 @@ def serve(path):
                             port = cand_p if 1 <= cand_p <= 65535 else 0
                 if not port or port in seen_ports:
                     continue
-                seen_ports.add(port)
                 raw_user = svc.get('username', '')
                 raw_pass = svc.get('password', '')
-                safe_user = ''.join(ch for ch in raw_user if ord(ch) >= 32 and ord(ch) != 127) if isinstance(raw_user, str) else ''
-                safe_pass = ''.join(ch for ch in raw_pass if ord(ch) >= 32 and ord(ch) != 127) if isinstance(raw_pass, str) else ''
+                safe_user = (''.join(ch for ch in raw_user if ord(ch) >= 32 and ord(ch) != 127)).strip() if isinstance(raw_user, str) else ''
+                safe_pass = (''.join(ch for ch in raw_pass if ord(ch) >= 32 and ord(ch) != 127)).strip() if isinstance(raw_pass, str) else ''
+                # 失败闭合：清洗后凭据任一缺失或为空（HTTP/HTTPS 用户名含冒号）绝不写入配置，杜绝退化为公网免密开放代理。
+                if not safe_user or not safe_pass or (ptype in ('http', 'https') and ':' in safe_user):
+                    print('[portal] 入站代理 :%d 凭据缺失或非法，已跳过（拒绝生成无认证开放代理）' % port, file=sys.stderr)
+                    continue
                 handler_type = 'socks5' if ptype == 'socks5' else 'http'
                 entry = {
                     'name': f'proxy-{idx}',
@@ -12571,6 +12635,7 @@ def serve(path):
                         continue
                     entry['listener'] = {'type': 'tls', 'tls': {
                         'certFile': cert_file, 'keyFile': key_file}}
+                seen_ports.add(port)
                 services.append(entry)
             # 记下真正写进配置的端口（持数据锁更新，避免与就绪探针并发读写竞争）。
             gost_written_ports[:] = [int(s['addr'].lstrip(':')) for s in services]
@@ -15375,6 +15440,9 @@ if __name__ == '__main__':
                         return self.reply_json(503, {'ok': False,
                             'error': 'User deletion was not saved; no access changes were applied'})
                     deleted = previous_had_user
+                    # 销户已落盘（含目录同步不确定分支）：先立即踢断主协议在线会话，再刷新页面与同步备用协议。
+                    if hasattr(self, '_kick_old_password_sessions'):
+                        self._kick_old_password_sessions(user_id)
                     if not durability_uncertain:
                         regenerate_page()
                     if not apply_access([user_id]):
@@ -18320,8 +18388,39 @@ if __name__ == '__main__':
         def _core_users(self, name):
             """返回仍在使用该核心的协议名列表；非空时拒绝卸载。"""
             if name == 'sing-box':
-                return [label for label, cfg in (('AnyTLS', _active_anytls_config()),
-                                                 ('TUIC', _active_tuic_config())) if cfg]
+                in_use = []
+                with data_lock:
+                    _raw_anytls = data.get('anytls_config')
+                    _raw_tuic = data.get('tuic_config')
+                    anytls_enabled = isinstance(_raw_anytls, dict) and _raw_anytls.get('enabled') is True
+                    tuic_enabled = isinstance(_raw_tuic, dict) and _raw_tuic.get('enabled') is True
+                _cfg_root = portal_path.parent
+                _st_mod = globals().get('stat')
+                for label, active_fn, enabled_flag, svc_name, cfg_name in (
+                    ('AnyTLS', _active_anytls_config, anytls_enabled, ANYTLS_SERVICE, ANYTLS_CONFIG_NAME),
+                    ('TUIC', _active_tuic_config, tuic_enabled, TUIC_SERVICE, TUIC_CONFIG_NAME),
+                ):
+                    if active_fn() or enabled_flag or _systemd_state(svc_name) == 'active':
+                        in_use.append(label)
+                        continue
+                    # 故障关闭：对应配置文件若存在于磁盘但为软链、非常规文件、超限或损坏，拒绝卸载核心。
+                    cfg_path = _cfg_root / cfg_name
+                    try:
+                        cst = cfg_path.lstat()
+                        raw_mode = getattr(cst, 'st_mode', 0)
+                        if (cfg_path.is_symlink()
+                                or (raw_mode and _st_mod is not None and _st_mod.S_IFMT(raw_mode) and not _st_mod.S_ISREG(raw_mode))
+                                or not cfg_path.is_file()
+                                or cst.st_size > 4 * 1024 * 1024):
+                            raise ValueError('%s 非法或过大' % cfg_name)
+                        parsed = json.loads(cfg_path.read_bytes().decode('utf-8', errors='replace'))
+                        if not isinstance(parsed, dict):
+                            raise ValueError('%s 顶层非对象' % cfg_name)
+                    except FileNotFoundError:
+                        pass
+                    except (OSError, ValueError):
+                        in_use.append('%s（%s 无法解析，请先修复）' % (label, cfg_name))
+                return in_use
             try:
                 xp = Path('/etc/hysteria/xray.json')
                 xst = xp.lstat()
@@ -19782,6 +19881,9 @@ if __name__ == '__main__':
                             else:
                                 global_ip_deny[user_id] = previous_deny
                     raise
+                if action == 'delete' and hasattr(self, '_kick_old_password_sessions'):
+                    # 网页端销户已落盘（含目录同步不确定分支）：先立即踢断主协议在线会话，再同步备用协议与刷新页面。
+                    self._kick_old_password_sessions(user_id)
                 if not self._sync_reality_clients():
                     with data_lock:
                         if action == 'delete' or durability_uncertain:

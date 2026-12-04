@@ -44,7 +44,7 @@ class InstallPortCleanupLeadingZeroAndUninstallCoreUpdateGuardsTests(unittest.Te
     def test_uninstall_validates_nginx_domain_and_skips_symlinks(self):
         """uninstall_all 须内联校验 nginx_domain 合法性，且删除 sysctl/bbr 配置前须拒绝符号链接。"""
         body = _extract_fn('uninstall_all')
-        self.assertIn('[[ "$nginx_domain" =~ ^([a-z0-9]', body)
+        self.assertIn('[[ "$nginx_domain" =~ ^([A-Za-z0-9]', body)
         self.assertIn('! -L /etc/sysctl.d/99-hysteria2.conf', body)
         self.assertIn('! -L "$bbr_file"', body)
 

@@ -88,11 +88,13 @@ class GostConfigCorruptStateTests(unittest.TestCase):
         written = {}
         env = load_writer()
         env.update({'data': {'proxy_services': [
-            {'type': 'socks5', 'port': 25001}, {'type': 'http', 'port': 25002}]},
+            {'type': 'socks5', 'port': 25001, 'username': 'u1', 'password': 'p1'},
+            {'type': 'http', 'port': 25002, 'username': 'u2', 'password': 'p2'}]},
             'data_lock': threading.RLock(), 'portal_path': Path(tempfile.mkdtemp()) / 'portal.json',
             'json': json, 'atomic_write_private': lambda p, b: written.update(payload=b)})
         env['write_gost_config']()
         cfg = json.loads(written['payload'])
+        self.assertEqual(len(cfg['services']), 2)
         bypasses = {b['name']: b['matchers'] for b in cfg.get('bypasses', [])}
         for svc in cfg['services']:
             with self.subTest(addr=svc['addr']):
@@ -120,7 +122,7 @@ class GostConfigCorruptStateTests(unittest.TestCase):
         旧实现 gost_ports_ready 自己解析：True 当成 1、70000 照收，gost 永远不会
         监听这些端口，每次增删代理都被判失败并回滚。
         """
-        env, _ = self.setup_env([{'type': 'socks5', 'port': 25001}, {'port': True}, {'port': 70000}])
+        env, _ = self.setup_env([{'type': 'socks5', 'port': 25001, 'username': 'u1', 'password': 'p1'}, {'port': True}, {'port': 70000}])
         env['write_gost_config']()
         env['_listening_ports_detail'] = lambda: ({25001}, True)
         self.assertTrue(env['gost_ports_ready']())
@@ -131,8 +133,8 @@ class GostConfigCorruptStateTests(unittest.TestCase):
         """一条 HTTPS 代理拿不到证书时只跳过它（2026-11-03 修）。"""
         def no_cert(root):
             raise RuntimeError('no usable certificate')
-        env, written = self.setup_env([{'type': 'https', 'port': 25003},
-                                       {'type': 'socks5', 'port': 25001}], tls=no_cert)
+        env, written = self.setup_env([{'type': 'https', 'port': 25003, 'username': 'u3', 'password': 'p3'},
+                                       {'type': 'socks5', 'port': 25001, 'username': 'u1', 'password': 'p1'}], tls=no_cert)
         env['write_gost_config']()
         cfg = json.loads(written['payload'])
         self.assertEqual([s['addr'] for s in cfg['services']], [':25001'])

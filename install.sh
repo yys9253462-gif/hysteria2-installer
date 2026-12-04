@@ -1798,6 +1798,7 @@ setup_cert_via_existing_caddy() {
         log_err "域名格式不合法，已拒绝写入 Caddyfile: ${domain}"
         return 1
     fi
+    domain="$domain_lc"
 
     log_step "检测到本机 Caddy，正尝试让它为 ${domain} 签发证书..."
     # 先看它手里有没有现成的（含自动续期签过的）
@@ -1820,9 +1821,9 @@ setup_cert_via_existing_caddy() {
     fi
     log_info "已备份 Caddyfile -> ${bak}"
 
-    # 幂等：已存在该域名块就不重复追加
+    # 幂等：已存在该域名块就不重复追加（忽略大小写匹配历史大写站点块）
     local appended=0
-    if ! grep -qE "^[[:space:]]*${domain//./\\.}([[:space:]]|\{)" "$cf"; then
+    if ! grep -qiE "^[[:space:]]*${domain//./\\.}([[:space:]]|\{)" "$cf"; then
         cand="$(umask 077 && mktemp "${cf}.hy2-tmp.XXXXXX")" || { log_err "创建 Caddyfile 候选临时文件失败。"; return 1; }
         if ! cp -p -- "$cf" "$cand" || ! cat >> "$cand" <<CEOF
 
@@ -1942,7 +1943,8 @@ hy2_acme_ensure_renew_timer() {
     if [[ -z "$home" || "$home" == -* || "$home" =~ [[:space:][:cntrl:]\"\'\`\;%\$] ]]; then
         return 1
     fi
-    if command -v crontab >/dev/null 2>&1 && crontab -l 2>/dev/null | grep -qF 'acme.sh --cron'; then
+    if command -v crontab >/dev/null 2>&1 \
+            && crontab -l 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' | grep -qF 'acme.sh --cron'; then
         return 0
     fi
     command -v systemctl >/dev/null 2>&1 || return 1
@@ -1982,14 +1984,14 @@ nginx_has_server_name() {
     # nginx -T 输出全部生效配置。先按 ; { } 切成单条指令再找 server_name ——
     # 不能只认行首：`server { listen 80; server_name a.com; }` 这种写在一行里的
     # 站点会被漏掉，随后新建的同名 server 块会把原网站顶成 404（SE 实测踩到）。
-    # 先去注释、并成一行：server_name 的多个域名可以跨行书写。
+    # 先去注释、并成一行：server_name 的多个域名可以跨行书写；域名匹配不区分大小写。
     nginx -T 2>/dev/null | sed 's/#.*//' | tr '\n' ' ' | tr ';{}' '\n\n\n' \
-        | sed -nE 's/^[[:space:]]*server_name[[:space:]]+//p' | tr -s ' \t' '\n\n' | grep -qxF "$1"
+        | sed -nE 's/^[[:space:]]*server_name[[:space:]]+//p' | tr -s ' \t' '\n\n' | grep -qixF "$1"
 }
 
 nginx_name_conflict() {
     # 同名 server 块并存时 nginx 只给警告、仍能加载，但先加载的那个会接管该域名。
-    nginx -t 2>&1 | grep -qF "conflicting server name \"$1\""
+    nginx -t 2>&1 | grep -qiF "conflicting server name \"$1\""
 }
 
 nginx_reload_checked() {
@@ -2003,9 +2005,11 @@ setup_cert_via_nginx() {
     # 调用方用 $(...) 取 "cert|key"：日志与 acme.sh 输出全部改走 stderr，
     # 只有最后那一行结果写到 fd 3（原 stdout）。
     exec 3>&1 1>&2
+    # 统一将域名转小写规范化，防止 Nginx 配置文件、证书路径与卸载正则大小写分裂。
+    domain="$(printf '%s' "$domain" | tr 'A-Z' 'a-z')"
     if [[ -z "$domain" || ${#domain} -gt 253 ]] \
             || ( export LC_ALL=C; [[ "${domain##*.}" =~ ^[0-9]+$ ]] ) \
-            || ! ( export LC_ALL=C; [[ "$domain" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] ); then
+            || ! ( export LC_ALL=C; [[ "$domain" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] ); then
         log_err "借 Nginx 签发拒绝非法域名: ${domain}"
         return 1
     fi
@@ -2024,12 +2028,15 @@ setup_cert_via_nginx() {
     trap 'trap - RETURN; rm -f "${_nginx_tmp:-}"' RETURN
     local acct="${HOME}/.acme.sh/acme.sh" conf="" rc=0
     local created_owned_conf=0
+    local -a _ng_acme_args=(--server letsencrypt --keylength ec-256)
+    if [[ -n "$email" ]]; then
+        _ng_acme_args+=(--accountemail "$email")
+    fi
     export SKIP_ACME_SH_UPGRADE=1
 
     if nginx_has_server_name "$domain"; then
         log_step "Nginx 已有 ${domain} 的站点，用 acme.sh --nginx 模式临时插入验证路径..."
-        "$acct" --issue --nginx -d "$domain" --server letsencrypt \
-            --accountemail "$email" --keylength ec-256 || rc=$?
+        "$acct" --issue --nginx -d "$domain" "${_ng_acme_args[@]}" || rc=$?
     else
         conf="/etc/nginx/conf.d/hy2-acme-${domain}.conf"
         if [[ -e "$conf" || -L "$conf" ]]; then
@@ -2108,8 +2115,7 @@ EOF
             log_warn "Nginx 里已有 ${domain} 的站点，新增配置会与它冲突，已撤销。"
             return 1
         fi
-        "$acct" --issue -w "$HY2_ACME_WEBROOT" -d "$domain" --server letsencrypt \
-            --accountemail "$email" --keylength ec-256 || rc=$?
+        "$acct" --issue -w "$HY2_ACME_WEBROOT" -d "$domain" "${_ng_acme_args[@]}" || rc=$?
     fi
 
     local certdir="$HOME/.acme.sh/${domain}_ecc"
@@ -7785,19 +7791,23 @@ uninstall_all() {
         # 以该门户专属 ExecStart 识别所有权，即使 xray.json 已损坏/丢失也需清理单元。
         local managed_xray=0 managed_anytls=0 managed_tuic=0
         if [[ -f /etc/systemd/system/xray.service ]] \
+                && [[ ! -L /etc/systemd/system/xray.service ]] \
                 && grep -qF 'ExecStart=/usr/local/bin/xray run -c /etc/hysteria/xray.json' \
                     /etc/systemd/system/xray.service; then
             managed_xray=1
             systemctl disable --now xray 2>/dev/null || true
-            rm -f /etc/systemd/system/xray.service /usr/local/bin/xray
+            rm -f /etc/systemd/system/xray.service
+            if [[ ! -L /usr/local/bin/xray ]]; then
+                rm -f /usr/local/bin/xray
+            fi
         fi
         # AnyTLS / TUIC 的 sing-box 同样由门户安装，配置在 /etc/hysteria/{anytls,tuic}.json。
-        # 仅当本项目的 systemd 单元存在时才认领并删除共享二进制；无关联单元时
-        # sing-box 可能由管理员供其它服务使用，卸载 Hysteria 不能动它。
+        # 仅当本项目的 systemd 单元存在且非符号链接时才清理单元；删除共享二进制前额外排查宿主机
+        # 第三方 sing-box.service 或其他引用 /usr/local/bin/sing-box 的单元，存在即保留二进制。
         local sb_unit sb_config managed_singbox=0
         for sb_unit in hy2-anytls hy2-tuic; do
             sb_config="/etc/hysteria/${sb_unit#hy2-}.json"
-            if [[ -f "/etc/systemd/system/${sb_unit}.service" ]] \
+            if [[ ! -L "/etc/systemd/system/${sb_unit}.service" && -f "/etc/systemd/system/${sb_unit}.service" ]] \
                     && grep -qF "ExecStart=/usr/local/bin/sing-box run -c ${sb_config}" \
                         "/etc/systemd/system/${sb_unit}.service"; then
                 managed_singbox=1
@@ -7808,7 +7818,34 @@ uninstall_all() {
             fi
         done
         if [[ "$managed_singbox" == 1 ]]; then
-            rm -f /usr/local/bin/sing-box
+            local _sb_in_use_by_third_party=0 _sb_dir="" _sb_svc="" _sb_base=""
+            for _sb_dir in /etc/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
+                [[ -d "$_sb_dir" ]] || continue
+                for _sb_svc in "$_sb_dir"/*.service; do
+                    [[ -e "$_sb_svc" || -L "$_sb_svc" ]] || continue
+                    _sb_base="${_sb_svc##*/}"
+                    if [[ "$_sb_base" == "hy2-anytls.service" || "$_sb_base" == "hy2-tuic.service" ]]; then
+                        continue
+                    fi
+                    if [[ "$_sb_base" == "sing-box.service" ]]; then
+                        _sb_in_use_by_third_party=1
+                        break 2
+                    fi
+                    if [[ -f "$_sb_svc" ]] && grep -qF '/usr/local/bin/sing-box' "$_sb_svc" 2>/dev/null; then
+                        _sb_in_use_by_third_party=1
+                        break 2
+                    fi
+                done
+            done
+            if [[ "$_sb_in_use_by_third_party" == 1 ]]; then
+                if declare -F log_warn >/dev/null 2>&1; then
+                    log_warn "检测到宿主机存在其他 sing-box 服务单元或引用 /usr/local/bin/sing-box，已保留共享二进制。"
+                else
+                    echo "警告: 检测到宿主机存在其他 sing-box 服务单元或引用 /usr/local/bin/sing-box，已保留共享二进制。" >&2
+                fi
+            elif [[ ! -L /usr/local/bin/sing-box ]]; then
+                rm -f /usr/local/bin/sing-box
+            fi
         fi
         # 只有 systemd unit 确认为本安装器生成，才停用/删除 WARP 资产。
         # wireproxy 是共享二进制路径；不能把管理员原有服务误当成 Hy2 资产。
@@ -7882,7 +7919,7 @@ uninstall_all() {
             [[ -f "$nginx_conf" && ! -L "$nginx_conf" ]] || continue
             nginx_domain="${nginx_conf##*/hy2-acme-}"
             nginx_domain="${nginx_domain%.conf}"
-            ( export LC_ALL=C; [[ "$nginx_domain" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] ) || continue
+            ( export LC_ALL=C; [[ "$nginx_domain" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] ) || continue
             if grep -qF "由 hysteria2-installer 生成：只用于 Let's Encrypt 签发与续期 ${nginx_domain}" "$nginx_conf" \
                     && grep -qF "server_name ${nginx_domain};" "$nginx_conf" \
                     && grep -qF 'root /var/lib/hy2-acme-webroot;' "$nginx_conf" \
@@ -8030,11 +8067,19 @@ if euid is not None:
                 fi
             fi
         fi
-        # 本工具装的 acme.sh 续期定时器（无 cron 的机器）：描述行是归属标记。
+        # 本工具装的 acme.sh 续期定时器（无 cron 的机器）：对 .timer 与 .service 分别独立核验
+        # 非符号链接、常规文件及 (hysteria2-installer) 归属标记，杜绝 .service 独立残留或软链误删。
         if [[ ! -L /etc/systemd/system/hy2-acme-renew.timer ]] \
+                && [[ -f /etc/systemd/system/hy2-acme-renew.timer ]] \
                 && grep -qF '(hysteria2-installer)' /etc/systemd/system/hy2-acme-renew.timer 2>/dev/null; then
             systemctl disable --now hy2-acme-renew.timer >/dev/null 2>&1 || true
-            rm -f /etc/systemd/system/hy2-acme-renew.timer /etc/systemd/system/hy2-acme-renew.service
+            rm -f -- /etc/systemd/system/hy2-acme-renew.timer
+        fi
+        if [[ ! -L /etc/systemd/system/hy2-acme-renew.service ]] \
+                && [[ -f /etc/systemd/system/hy2-acme-renew.service ]] \
+                && grep -qF '(hysteria2-installer)' /etc/systemd/system/hy2-acme-renew.service 2>/dev/null; then
+            systemctl disable --now hy2-acme-renew.service >/dev/null 2>&1 || true
+            rm -f -- /etc/systemd/system/hy2-acme-renew.service
         fi
         # 仅删除首次安装时存在 marker 的安装器资产；旧版没有 marker 时保留，避免误删用户文件。
         if [[ -f "$HY2_DIR/.hy2-installer-owned" \
