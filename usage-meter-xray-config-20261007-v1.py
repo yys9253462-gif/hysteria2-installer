@@ -296,13 +296,22 @@ def iplimit_routing_ready(cfg):
     routing=cfg.get('routing')
     rules=routing.get('rules') if isinstance(routing, dict) else None
     api=cfg.get('api')
-    services=api.get('services') if isinstance(api, dict) else None
-    outbounds=cfg.get('outbounds')
-    if not isinstance(rules, list) or not isinstance(services, list) or not isinstance(outbounds, list):
+    # 与 add_iplimit_routing 不变量保持严格一致：校验接口标识、全出站字典结构、首位非托管黑洞及唯一黑洞出站。
+    if not isinstance(api, dict) or api.get('tag')!='usage-meter-api':
         return False
+    services=api.get('services')
+    outbounds=cfg.get('outbounds')
+    if (not isinstance(rules, list) or not isinstance(services, list)
+            or not isinstance(outbounds, list) or len(outbounds) < 2):
+        return False
+    if not all(isinstance(o, dict) for o in outbounds):
+        return False
+    if outbounds[0].get('tag')==IPLIMIT_OUTBOUND_TAG:
+        return False
+    block_outbounds=[o for o in outbounds[1:] if o.get('tag')==IPLIMIT_OUTBOUND_TAG]
     return ('RoutingService' in services and
-            any(isinstance(o, dict) and o.get('tag')==IPLIMIT_OUTBOUND_TAG and o.get('protocol')=='blackhole'
-                for o in outbounds[1:]) and
+            len(block_outbounds)==1 and
+            block_outbounds[0].get('protocol')=='blackhole' and
             bool(rules) and rules[0]==API_RULE)
 
 
@@ -433,7 +442,7 @@ def enable_reality_online(config_path, binary, address):
                     lvl=_client_level_key(client.get('level',0))
                     if lvl is not None:
                         used.add(lvl)
-    changed=any(not (isinstance(levels.get(level), dict) and levels[level].get('statsUserOnline',False)) for level in used)
+    changed=any(not (isinstance(levels.get(level), dict) and levels[level].get('statsUserOnline') is True) for level in used)
     for level in used:
         lv=levels.get(level)
         if lv is None:

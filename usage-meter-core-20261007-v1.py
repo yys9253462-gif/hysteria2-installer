@@ -94,7 +94,10 @@ def apply_sample(state, source, epoch, counters, sampled_at, active_users=None):
         new['retired_users'] = []
     elif 'retired_users' in new:
         new['retired_users'] = sorted(retired)
+    recreated = set()
     if active_users is not None:
+        # 先捕获同轮由退役名单同名重建的活跃用户，确保后续一并清除旧累计与旧偏移并重设基线。
+        recreated = retired & active_users
         retired.difference_update(active_users)
         new['retired_users'] = sorted(retired)
     inactive = set()
@@ -102,23 +105,24 @@ def apply_sample(state, source, epoch, counters, sampled_at, active_users=None):
         inactive = {uid for uid in clean if uid not in active_users}
     ignored = retired | inactive
     ignored_counters = {uid: clean.pop(uid) for uid in ignored if uid in clean}
-    for uid in retired:
+    purged_users = retired | recreated
+    for uid in purged_users:
         totals.pop(uid, None)
     # 加上增量前校验活跃用户的原值，负数/布尔值不能被一次采样洗成正常整数；
-    # 已退役用户的残余脏 totals 已在上方清掉，不再拖死正常用户的计量。
+    # 已退役及同轮同名重建用户的残余脏 totals 已在上方清掉，不再拖死正常用户的计量。
     for uid in clean:
         total_bytes(new, uid)
     adjustments = new.get('adjustments')
     if adjustments is not None and not isinstance(adjustments, dict):
         raise ValueError('invalid adjustments')
     if isinstance(adjustments, dict):
-        # 账户删除并清空 totals 时，必须一并清掉平级 adjustments[uid]；
+        # 账户删除或同轮同名重建清空 totals 时，必须一并清掉平级 adjustments[uid]；
         # 否则残留的负偏移会在同名重建后让 adjusted_bytes 算出负值，导致整机计量循环持续失败。
-        for uid in retired:
+        for uid in purged_users:
             adjustments.pop(uid, None)
         for adjustment in adjustments.values():
             if isinstance(adjustment, dict) and isinstance(adjustment.get('users'), dict):
-                for uid in ignored:
+                for uid in ignored | recreated:
                     adjustment['users'].pop(uid, None)
     reset_users = []
     corrupt_users = []
@@ -128,8 +132,7 @@ def apply_sample(state, source, epoch, counters, sampled_at, active_users=None):
     if new_epoch:
         cursors = {}
     for uid in ignored:
-        # Track a removed or inactive user's latest counter without charging it so
-        # same-ID recreation starts at this lifecycle boundary.
+        # 保留已删除或停用用户的最新计数器游标但不计费，确保后续同名重建或复启用以此为边界。
         if uid in ignored_counters:
             cursors[uid] = ignored_counters[uid]
     deltas = {}
@@ -145,15 +148,45 @@ def apply_sample(state, source, epoch, counters, sampled_at, active_users=None):
                     uid for uid in recorded
                     if isinstance(uid, str) and uid and not any(ord(c) < 32 or ord(c) == 127 for c in uid)
                 }
+    # 将“仅用于计算瞬时速率的相邻出现集”与“因停用/删除需重设基线的集合”彻底解耦。
+    rebaseline_users = set()
+    if previous is not None and isinstance(previous.get('rebaseline_users'), list):
+        rebaseline_users = {
+            uid for uid in previous['rebaseline_users']
+            if isinstance(uid, str) and uid and not any(ord(c) < 32 or ord(c) == 127 for c in uid)
+        }
+    if new_epoch:
+        # 服务换纪元后旧计数器归零，已激活用户无需沿用旧纪元的待重设基线标记。
+        if active_users is not None:
+            rebaseline_users.difference_update(active_users)
+        else:
+            rebaseline_users.clear()
+    rebaseline_users.update(recreated)
+    rebaseline_users.update(ignored)
+    if active_users is not None:
+        rebaseline_users.update(uid for uid in cursors if uid not in active_users)
+    if recreated:
+        # 多协议来源并行时同步给其余已有来源写入待重设基线标记，防止先消费退役名单后次来源漏重设。
+        for other_src, other_entry in sources.items():
+            if other_src == source or not isinstance(other_entry, dict):
+                continue
+            prev_rb = other_entry.get('rebaseline_users')
+            merged_rb = {
+                uid for uid in prev_rb
+                if isinstance(uid, str) and uid and not any(ord(c) < 32 or ord(c) == 127 for c in uid)
+            } if isinstance(prev_rb, list) else set()
+            merged_rb.update(recreated)
+            other_entry['rebaseline_users'] = sorted(merged_rb)
     baseline_sampled = set()
     for uid, pair in clean.items():
         old = cursors.get(uid)
-        if active_users is not None and uid in active_users and uid not in sampled_users:
-            # First observation after disable/delete is a fresh baseline; traffic
-            # accumulated while the account was absent is not charged retroactively.
+        if active_users is not None and uid in active_users and uid in rebaseline_users:
+            # 停用后复启用或退役后同名重建后的首次观测重新建立基线，不追缴缺席期间流量。
             cursors[uid] = pair
             baseline_sampled.add(uid)
+            rebaseline_users.discard(uid)
             continue
+        rebaseline_users.discard(uid)
         if first_sample:
             delta = 0  # 不声称此前进程内的历史计数属于新计量窗口。
         elif new_epoch or uid not in cursors:
@@ -189,9 +222,12 @@ def apply_sample(state, source, epoch, counters, sampled_at, active_users=None):
     if not new_epoch and not first_sample:
         for uid in sampled_users - set(clean) - ignored:
             deltas.setdefault(uid, (0, 0))
+    # 仅保留仍持有游标或本轮刚同名重建且尚未观测到的待重设基线用户，防止列表随删号无界增长。
+    rebaseline_users = {uid for uid in rebaseline_users if uid in cursors or uid in recreated}
     # 消失的用户保持旧游标：临时空响应不能让再次出现的累计值重复计数。
     sources[source] = {'epoch': epoch, 'counters': cursors, 'sampled_at': sampled_at,
-                       'sampled_users': sorted(set(clean) | baseline_sampled)}
+                       'sampled_users': sorted(set(clean) | baseline_sampled),
+                       'rebaseline_users': sorted(rebaseline_users)}
     # 已删用户只在还有数据源留着它的游标时才需要记住（2026-11-03 修）：旧实现
     # retired_users 只增不减，按订单开号、到期删号的店铺里 portal.json 无界增长，
     # 每轮采样都在 data_lock 内遍历。所有来源都没有它的游标（例如服务重启换了

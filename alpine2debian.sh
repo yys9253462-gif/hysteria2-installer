@@ -588,34 +588,38 @@ else
     #   试完不管成不成都要 fall through 到 mknod。
     mk_partnode() {
         _node="$1"; _disk="$2"; _pnum="$3"
-        [ -b "$_node" ] && return 0
+        _sys_block_dir="${SYS_CLASS_BLOCK:-/sys/class/block}"
 
-        _base="$(basename "$_disk")"
-        # 分区节点的 sysfs 路径（两种命名都可能）
-        _sysdev="/sys/class/block/${_base}${_pnum}/dev"
-        [ -f "$_sysdev" ] || _sysdev="/sys/class/block/${_base}p${_pnum}/dev"
-
-        # ---- 先试"正规"手段，让内核对（走通就省事，走不通也没关系）----
+        # 写新分区表时禁用了内核重读，即使旧块设备节点已存在也必须先刷新内核分区表，
+        # 避免继续沿用旧分区起止扇区或容量错位格式化导致重装失败或无法引导。
         command -v partprobe >/dev/null 2>&1 && \
             { partprobe "$_disk" >/dev/null 2>&1 || true; }
-        command -v partx >/dev/null 2>&1 && \
-            { partx -a -n "${_pnum}:${_pnum}" "$_disk" >/dev/null 2>&1 || true; }
-        # busybox 的 mdev -s 会按 sysfs 内容补全 /dev 下的设备节点
+        command -v blockdev >/dev/null 2>&1 && \
+            { blockdev --rereadpt "$_disk" >/dev/null 2>&1 || true; }
+        command -v partx >/dev/null 2>&1 && {
+            partx -u "$_disk" >/dev/null 2>&1 || true
+            partx -a -n "${_pnum}:${_pnum}" "$_disk" >/dev/null 2>&1 || true
+        }
+        # 通知设备管理器按内核虚拟文件系统内容补全设备节点
         command -v mdev >/dev/null 2>&1 && { mdev -s >/dev/null 2>&1 || true; }
         sleep 1
         [ -b "$_node" ] && return 0
 
-        # ---- ★ 真正管用的一招：按 sysfs 的设备号手工 mknod ----
+        # ---- ★ 按重载后的内核设备号手工创建块设备节点 ----
+        _base="$(basename -- "$_disk")"
+        # 延后至分区表重载并等待后再探测设备号路径，防止过早落到不存在的命名路径
+        _sysdev="${_sys_block_dir}/${_base}${_pnum}/dev"
+        [ -f "$_sysdev" ] || _sysdev="${_sys_block_dir}/${_base}p${_pnum}/dev"
         _maj=""; _min=""
         if [ -f "$_sysdev" ]; then
-            _majmin="$(cat "$_sysdev" 2>/dev/null)"
+            _majmin="$(cat "$_sysdev" 2>/dev/null || true)"
             _maj="${_majmin%%:*}"; _min="${_majmin##*:}"
         fi
-        # sysfs 里没有就直接问内核要（/proc/partitions 第 1、2 列）
+        # 内核虚拟文件系统里没有就直接读取内核分区表（/proc/partitions 第 1、2 列）
         if [ -z "$_maj" ] || [ -z "$_min" ]; then
             # shellcheck disable=SC2046  # 有意按空白拆成主/次设备号两个参数
             set -- $(awk -v n="${_base}p${_pnum}" -v m="${_base}${_pnum}" \
-                '$4==n || $4==m {print $1, $2; exit}' /proc/partitions 2>/dev/null)
+                '$4==n || $4==m {print $1, $2; exit}' /proc/partitions 2>/dev/null || true)
             _maj="${1:-}"; _min="${2:-}"
         fi
 
@@ -630,7 +634,7 @@ else
                 sleep 1
                 [ -b "$_node" ] && return 0
             fi
-            # mknod 失败（容器里 /dev 只读等）→ 换 busybox 风格再试一次
+            # 创建失败（如容器设备目录受限）时换用精简工具集再试一次
             busybox mknod "$_node" b "$_maj" "$_min" 2>/dev/null || true
             sleep 1
             [ -b "$_node" ] && return 0
