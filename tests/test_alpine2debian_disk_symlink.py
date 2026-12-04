@@ -19,7 +19,7 @@ SH = shutil.which('sh') or shutil.which('bash')
 class Alpine2DebianDiskSymlinkTests(unittest.TestCase):
     def test_root_partition_is_derived_from_the_real_device(self):
         check = SRC[SRC.index('is_whole_disk "$DISK" || die'):SRC.index('DISK_SIZE_MB=')]
-        part_start = SRC.index('case "$DISK" in\n    *nvme*|*mmcblk*|*loop*) ROOT_PART=')
+        part_start = SRC.index('case "$DISK" in\n    *[0-9]) ROOT_PART=')
         naming = SRC[part_start:SRC.index('esac\n', part_start) + 5]
         with tempfile.TemporaryDirectory() as tmp:
             device = Path(tmp) / 'vdb'

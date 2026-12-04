@@ -521,7 +521,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.86'
+PORTAL_VERSION = '2.87'
 
 # 记录模块初始标准库引用，用于区分真实系统运行态与单测替换桩
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -5819,50 +5819,81 @@ def sync_cert_runtime(root, cert_file, state_path=None):
         digest = hashlib.sha256(raw_cert).hexdigest()
     except (OSError, TypeError, ValueError):
         return False
-    state = {}
-    if state_path.exists():
-        try:
-            loaded = json.loads(
-                _read_regular_file_bytes(state_path, max_bytes=1024 * 1024).decode('utf-8', errors='replace')
-            )
-            if isinstance(loaded, dict):
-                state = loaded
-        except (OSError, ValueError):
-            state = {}
-    previous = state.get('loaded_cert_sha256')
-    # If this is the first observation, an already-running listener may have loaded
-    # the previous certificate before the fingerprint state file existed. Reload it
-    # once so the process is known to match the current certificate bytes.
-    if isinstance(previous, str) and previous == digest:
-        return False
-    services = ('hysteria-server', 'xray', ANYTLS_SERVICE, TUIC_SERVICE, 'gost')
-    failed = []
-    for service in services:
-        if _systemd_state(service) != 'active':
-            continue
-        try:
-            result = subprocess.run(['systemctl', 'try-restart', service],
-                                    capture_output=True, timeout=20)
-            if result.returncode != 0:
-                failed.append(service)
-        except Exception:
-            failed.append(service)
-    if failed:
-        print('[portal] 证书运行态同步失败（下次自愈会重试）: %s'
-              % ', '.join(failed), file=sys.stderr)
-        return False
-    # Record the bytes confirmed by the successful reload attempt. If no service
-    # was active, this establishes the baseline for the next certificate update.
-    clean_state = _scrub_nonfinite_json(state)
-    clean_state['loaded_cert_sha256'] = digest
     try:
-        atomic_write_private(
-            state_path,
-            json.dumps(clean_state, ensure_ascii=False, allow_nan=False).encode('utf-8'),
-        )
-    except (OSError, ValueError, TypeError) as exc:
-        print('[portal] 证书运行态指纹写入失败: %s' % str(exc)[:120], file=sys.stderr)
-    return True
+        with portal_state_file_lock(root):
+            state = {}
+            if state_path.exists():
+                try:
+                    loaded = json.loads(
+                        _read_regular_file_bytes(state_path, max_bytes=1024 * 1024).decode('utf-8', errors='replace')
+                    )
+                    if isinstance(loaded, dict):
+                        state = loaded
+                except (OSError, ValueError):
+                    state = {}
+            previous = state.get('loaded_cert_sha256')
+            if isinstance(previous, str) and previous == digest:
+                return False
+    except OSError:
+        return False
+    # 严守全局锁序（先核心操作文件锁、后门户状态文件锁）：
+    # 非阻塞申领核心锁，若升级/卸载/协议变更正忙则跳过本轮，避免撞车强行重启或覆写指纹。
+    try:
+        with core_operation_file_lock(root):
+            with portal_state_file_lock(root):
+                state = {}
+                if state_path.exists():
+                    try:
+                        loaded = json.loads(
+                            _read_regular_file_bytes(state_path, max_bytes=1024 * 1024).decode('utf-8', errors='replace')
+                        )
+                        if isinstance(loaded, dict):
+                            state = loaded
+                    except (OSError, ValueError):
+                        state = {}
+                previous = state.get('loaded_cert_sha256')
+                if isinstance(previous, str) and previous == digest:
+                    return False
+            services = ('hysteria-server', 'xray', ANYTLS_SERVICE, TUIC_SERVICE, 'gost')
+            failed = []
+            for service in services:
+                if _systemd_state(service) != 'active':
+                    continue
+                try:
+                    result = subprocess.run(['systemctl', 'try-restart', service],
+                                            capture_output=True, timeout=20)
+                    if result.returncode != 0:
+                        failed.append(service)
+                except Exception:
+                    failed.append(service)
+            if failed:
+                print('[portal] 证书运行态同步失败（下次自愈会重试）: %s'
+                      % ', '.join(failed), file=sys.stderr)
+                return False
+            # 在状态文件锁内重读最新痕迹文件并仅更新运行态指纹，避免与自愈留痕并发互相覆写。
+            with portal_state_file_lock(root):
+                latest_state = {}
+                if state_path.exists():
+                    try:
+                        loaded = json.loads(
+                            _read_regular_file_bytes(state_path, max_bytes=1024 * 1024).decode('utf-8', errors='replace')
+                        )
+                        if isinstance(loaded, dict):
+                            latest_state = loaded
+                    except (OSError, ValueError):
+                        latest_state = {}
+                clean_state = _scrub_nonfinite_json(latest_state)
+                clean_state['loaded_cert_sha256'] = digest
+                try:
+                    atomic_write_private(
+                        state_path,
+                        json.dumps(clean_state, ensure_ascii=False, allow_nan=False).encode('utf-8'),
+                    )
+                except (OSError, ValueError, TypeError) as exc:
+                    print('[portal] 证书运行态指纹写入失败: %s' % str(exc)[:120], file=sys.stderr)
+            return True
+    except (RuntimeError, OSError):
+        return False
 
 
 def record_cert_heal(root, state, before, after):
@@ -5875,48 +5906,47 @@ def record_cert_heal(root, state, before, after):
     控制台于是整排显示「计量有缺口或采集异常」。这里只更新痕迹字段，其余原样保留。
     """
     try:
-        state_path = Path(root) / 'cert-selfheal.json'
-        prev_count = 0
-        previous = {}
-        if state_path.exists():
-            try:
-                loaded = json.loads(
-                    _read_regular_file_bytes(state_path, max_bytes=1024 * 1024).decode('utf-8', errors='replace')
-                )
-                if isinstance(loaded, dict):
-                    previous = _scrub_nonfinite_json(loaded)
-                raw_count = previous.get('heal_count')
-                if isinstance(raw_count, bool):
-                    prev_count = 0
-                elif isinstance(raw_count, int) and raw_count >= 0:
-                    prev_count = raw_count
-                elif isinstance(raw_count, float) and raw_count.is_integer() and raw_count >= 0:
-                    prev_count = int(raw_count)
-                elif (isinstance(raw_count, str) and raw_count.strip().isascii()
-                      and raw_count.strip().isdigit() and len(raw_count.strip()) <= 16):
-                    prev_count = int(raw_count.strip())
-                else:
-                    prev_count = 0
-            except Exception:
-                prev_count = 0
-        # before/after 是 meta 快照；被改成数字/列表时 `.get` 抛 AttributeError，
-        # 而 record_cert_heal 在自愈主流程里 —— 一次坏 meta 就让自愈痕迹写不下来
-        # （或直接打断自愈）。
+        root_dir = Path(root)
+        state_path = root_dir / 'cert-selfheal.json'
         before = before if isinstance(before, dict) else {}
         after = after if isinstance(after, dict) else {}
         last_pin = after.get('pin_sha256')
-        payload = dict(previous)
-        payload.update({
-            'healed_at': int(time.time()),
-            'heal_count': prev_count + 1,
-            'last_pin': last_pin if isinstance(last_pin, str) else '',
-            'fields': [k for k in ('cert_type', 'server_name', 'is_insecure', 'pin_sha256')
-                       if before.get(k) != after.get(k)],
-        })
-        atomic_write_private(
-            state_path,
-            json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8'),
-        )
+        with portal_state_file_lock(root_dir):
+            prev_count = 0
+            previous = {}
+            if state_path.exists():
+                try:
+                    loaded = json.loads(
+                        _read_regular_file_bytes(state_path, max_bytes=1024 * 1024).decode('utf-8', errors='replace')
+                    )
+                    if isinstance(loaded, dict):
+                        previous = _scrub_nonfinite_json(loaded)
+                    raw_count = previous.get('heal_count')
+                    if isinstance(raw_count, bool):
+                        prev_count = 0
+                    elif isinstance(raw_count, int) and raw_count >= 0:
+                        prev_count = raw_count
+                    elif isinstance(raw_count, float) and raw_count.is_integer() and raw_count >= 0:
+                        prev_count = int(raw_count)
+                    elif (isinstance(raw_count, str) and raw_count.strip().isascii()
+                          and raw_count.strip().isdigit() and len(raw_count.strip()) <= 16):
+                        prev_count = int(raw_count.strip())
+                    else:
+                        prev_count = 0
+                except Exception:
+                    prev_count = 0
+            payload = dict(previous)
+            payload.update({
+                'healed_at': int(time.time()),
+                'heal_count': prev_count + 1,
+                'last_pin': last_pin if isinstance(last_pin, str) else '',
+                'fields': [k for k in ('cert_type', 'server_name', 'is_insecure', 'pin_sha256')
+                           if before.get(k) != after.get(k)],
+            })
+            atomic_write_private(
+                state_path,
+                json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8'),
+            )
     except Exception as e:
         print('[portal] 写入证书自愈痕迹失败: %s' % str(e)[:120], file=sys.stderr)
 
@@ -9909,6 +9939,7 @@ def reality_client_params(rcfg):
 
 
 _HOST_FORBIDDEN_CHARS = frozenset('@/?#&=%\\\'"<>')
+_WS_PATH_FORBIDDEN_CHARS = frozenset('?#\\\'"')
 
 
 def _clean_host_scalar(value):
@@ -9921,6 +9952,17 @@ def _clean_host_scalar(value):
     if not text or any(ch.isspace() or ch in _HOST_FORBIDDEN_CHARS for ch in text):
         return ''
     return text
+
+
+def _clean_ws_path(value):
+    """清洗网络套接字路径标量：仅放行以 / 开头、不含空白、控制字符、?、#、反斜杠与引号且长度在 1 至 128 内的纯路径。"""
+    if not isinstance(value, str):
+        return ''
+    if not value or len(value) > 128 or not value.startswith('/'):
+        return ''
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f or ch in _WS_PATH_FORBIDDEN_CHARS for ch in value):
+        return ''
+    return value
 
 
 def reality_uri_for_user(rcfg, user_id, public_ip, label=None):
@@ -10983,35 +11025,41 @@ def selfheal(meta_path, config_path='/etc/hysteria/config.yaml'):
     """
     root = Path(meta_path).parent
     meta_file = Path(meta_path)
+    if not meta_file.exists():
+        return False
     try:
-        m = json.loads(_read_regular_file_bytes(meta_file, max_bytes=4 * 1024 * 1024).decode('utf-8', errors='replace'))
-    except (OSError, ValueError):
-        return False
-    # 合法 JSON 但不是对象（[] / "x" / null）时同样当作「读不到」（2026-11-03 修）：
-    # 旧写法 dict(m) 抛 TypeError、m.get 抛 AttributeError，selfheal 由 timer 每 30 分钟
-    # 和证书目录变更触发，于是每次都以 traceback 失败，自愈永远不跑。
-    if not isinstance(m, dict):
-        print('[portal] selfheal 跳过：client_meta.json 不是 JSON 对象', file=sys.stderr)
-        return False
+        with portal_state_file_lock(root):
+            try:
+                m = json.loads(_read_regular_file_bytes(meta_file, max_bytes=4 * 1024 * 1024).decode('utf-8', errors='replace'))
+            except (OSError, ValueError):
+                return False
+            # 合法 JSON 但不是对象（[] / "x" / null）时同样当作「读不到」（2026-11-03 修）：
+            # 旧写法 dict(m) 抛 TypeError、m.get 抛 AttributeError，selfheal 由 timer 每 30 分钟
+            # 和证书目录变更触发，于是每次都以 traceback 失败，自愈永远不跑。
+            if not isinstance(m, dict):
+                print('[portal] selfheal 跳过：client_meta.json 不是 JSON 对象', file=sys.stderr)
+                return False
 
-    before = dict(m)
-    configured = _config_tls_cert_path(config_path)
-    configured_missing = False
-    if configured:
-        configured_path = Path(configured)
-        if not configured_path.is_absolute():
-            configured_path = Path(config_path).parent / configured_path
-        configured_missing = not configured_path.is_file()
-    live_cert, _, _, _ = _resolve_live_cert(root, config_path)
-    changed = sync_cert_trust(m, root, meta_path, config_path=config_path)
-    # sync_cert_trust 只在漂移时写盘；pin 的修正也一并在此处理（保持与 refresh 一致）。
-    pin_before = m.get('pin_sha256')
-    sync_pin(m, root, meta_path)
-    if m.get('pin_sha256') != pin_before:
-        changed = True
-    # 每轮都交给 sync_cert_runtime 比对（2026-11-04 修）：它拿磁盘证书与上次重载时记下的
-    # 指纹比，相同就直接返回，不会每 30 分钟重启一次。若 config.yaml 显式指向的证书缺失，
-    # 不得回退拿旧自签证书触发无意义重载或污染运行态指纹。
+            before = dict(m)
+            configured = _config_tls_cert_path(config_path)
+            configured_missing = False
+            if configured:
+                configured_path = Path(configured)
+                if not configured_path.is_absolute():
+                    configured_path = Path(config_path).parent / configured_path
+                configured_missing = not configured_path.is_file()
+            live_cert, _, _, _ = _resolve_live_cert(root, config_path)
+            changed = sync_cert_trust(m, root, meta_path, config_path=config_path)
+            # sync_cert_trust 只在漂移时写盘；pin 的修正也一并在此处理（保持与 refresh 一致）。
+            pin_before = m.get('pin_sha256')
+            sync_pin(m, root, meta_path)
+            if m.get('pin_sha256') != pin_before:
+                changed = True
+    except OSError:
+        return False
+    # 退出状态文件锁后再执行运行态同步与页面刷新：
+    # 1) sync_cert_runtime 会先非阻塞申领核心锁再按需获取状态锁，严守全局锁序绝不死锁；
+    # 2) refresh 内部自行加状态锁完成门户配置更新。
     runtime_reloaded = False if configured_missing else sync_cert_runtime(root, live_cert)
 
     if changed or runtime_reloaded:
@@ -13648,6 +13696,9 @@ if __name__ == '__main__':
                 else:
                     previous_xray_bytes = None
                     previous_xray = None
+                _, _prev_in = (managed_inbound_index(previous_xray, REALITY_INBOUND_TAG)
+                               if previous_xray is not None else (-1, None))
+                prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
                 previous_service_state = _systemd_service_snapshot('xray')
                 if previous_xray is not None:
                     # 只按 tag 替换 Reality 自己那一条；VMess 入站、统计 api 入站、
@@ -13697,17 +13748,24 @@ if __name__ == '__main__':
                     if previous_xray is None:
                         xray_path.unlink(missing_ok=True)
                     else:
-                        apply_xray_config_transaction(
-                            previous_xray, config_path=str(xray_path),
-                            binary='/usr/local/bin/xray', restart=False, enable=False)
+                        # 仅增量恢复本协议入站并叠加最新准入名单，绝不整文件覆盖并发新增入站或复活已撤销用户。
+                        with data_lock:
+                            _latest_clients = reality_clients(data)
+                        rollback_cfg = _build_xray_inbound_rollback_config(
+                            xray_path, REALITY_INBOUND_TAG, prev_inbound,
+                            previous_xray, latest_clients=_latest_clients)
+                        if rollback_cfg is not None:
+                            apply_xray_config_transaction(
+                                rollback_cfg, config_path=str(xray_path),
+                                binary='/usr/local/bin/xray', restart=False, enable=False)
                     if not _restore_systemd_service_state('xray', previous_service_state):
                         raise RuntimeError('Reality 保存失败，且 Xray 原服务状态未能完整恢复')
                     raise
-            if old_port and old_port != new_rcfg.get('port'):
-                close_protocol_port(old_port, 'tcp', 'reality_config')
-            # Reality 走 TCP；开着 ufw / firewalld 时不放行，外网就连不上。
+            # 先放行新端口再回收旧端口：避免放行新端口失败时旧端口已被提前关闭导致节点失联。
             if not firewall_port(new_rcfg.get('port'), 'tcp', open_=True):
                 raise RuntimeError('Reality 已配置，但防火墙放行端口失败')
+            if old_port and old_port != new_rcfg.get('port'):
+                close_protocol_port(old_port, 'tcp', 'reality_config')
             return clients
 
         server_version = 'Gateway'
@@ -14502,6 +14560,7 @@ if __name__ == '__main__':
                     conflict = None
                     durability_uncertain = False
                     password_changed = False
+                    existing_revoked = False
                     save_err_msg = ''
                     _missing_meter = object()
                     previous_record = None
@@ -14611,6 +14670,26 @@ if __name__ == '__main__':
                                 pwd, expires = record['password'], record['expires_at']
                                 ip_limit, limit_bytes = record['ip_limit'], record['limit_bytes']
                                 status_after = record.get('status', 'active')
+                                _uaa = globals().get('user_access_allowed')
+                                if callable(_uaa):
+                                    _access_ok = _uaa(record, now=now_ts)
+                                else:
+                                    _exp_val = record.get('expires_at')
+                                    _lim_val = record.get('limit_bytes')
+                                    _used_val = record.get('used_bytes')
+                                    _exp_over = (
+                                        isinstance(_exp_val, (int, float)) and not isinstance(_exp_val, bool)
+                                        and _exp_val > 0 and _exp_val <= now_ts
+                                    )
+                                    _quota_over = (
+                                        isinstance(_lim_val, (int, float)) and not isinstance(_lim_val, bool)
+                                        and isinstance(_used_val, (int, float)) and not isinstance(_used_val, bool)
+                                        and _lim_val > 0 and _used_val >= _lim_val
+                                    )
+                                    _access_ok = (status_after == 'active') and not _exp_over and not _quota_over
+                                existing_revoked = (existing is not None) and (
+                                    status_after != 'active' or not _access_ok
+                                )
                                 # 同步 Reality 账号表（2026-10-03）：一个 Hy2 用户
                                 # 对应一个 VLESS UUID，开户即生效。
                                 reality_registry(data)
@@ -14646,9 +14725,9 @@ if __name__ == '__main__':
                         return self.reply_json(503, {'ok': False, 'error': save_err_msg})
                     if not durability_uncertain:
                         regenerate_page()
-                    # 新密码已落盘：在备用协议同步之前即刻踢断旧密码 Hy2 会话，
-                    # 防止备用协议返回 503 且重试后因密码差分归零导致永久漏踢。
-                    if password_changed and hasattr(self, '_kick_old_password_sessions'):
+                    # 新密码或既有账号对账停权已落盘：在备用协议同步之前即刻踢断旧主协议会话，
+                    # 防止备用协议返回 503 且重试后因密码或状态差分归零导致永久漏踢。
+                    if (password_changed or existing_revoked) and hasattr(self, '_kick_old_password_sessions'):
                         if self._kick_old_password_sessions(user_id) is False:
                             try:
                                 _need_pending_kick = False
@@ -15996,17 +16075,68 @@ if __name__ == '__main__':
                     return 500, {'ok': False, 'applied': False,
                         'error': 'GOST 配置未成功应用或端口未监听，代理记录已恢复；请检查服务日志'}
                 if action == 'delete':
-                    _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
-                                       'anytls_config', 'tuic_config', 'warp_config', 'port')
-                    with data_lock:
-                        data_snapshot = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
-                    for item in working:
-                        # data_snapshot 已剔除被删除的代理；不传 exclude_key 以免跳过其余仍在运行的同端口代理。
-                        if item.get('id') == proxy_id and not protocol_port_in_use(
-                                item.get('port'), 'tcp', data_snapshot):
-                            if not firewall_port(item.get('port'), 'tcp', open_=False):
-                                return 500, {'ok': False, 'applied': True,
-                                    'error': '代理已删除，但端口防火墙规则未能回收'}
+                    _close_proto_port = None
+                    try:
+                        _close_proto_port = close_protocol_port
+                    except NameError:
+                        _close_proto_port = None
+                    if callable(_close_proto_port):
+                        for item in working:
+                            if item.get('id') == proxy_id:
+                                # 不排除 proxy_services，让关闭端口逻辑同时核查其余同端口代理与核心/射线端口。
+                                if not _close_proto_port(item.get('port'), 'tcp', None):
+                                    return 500, {'ok': False, 'applied': True,
+                                        'error': '代理已删除，但端口防火墙规则未能回收'}
+                    else:
+                        _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
+                                           'anytls_config', 'tuic_config', 'warp_config', 'port')
+                        with data_lock:
+                            data_snapshot = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
+                        _protected_ports = set(_PROTECTED_FIREWALL_CLOSE_PORTS)
+                        _portal_p = _strict_port(data_snapshot.get('port'))
+                        if _portal_p:
+                            _protected_ports.add(_portal_p)
+                        try:
+                            _meta_del = read_meta_file(meta_path)
+                        except NameError:
+                            _meta_del = {}
+                        if isinstance(_meta_del, dict):
+                            for _mk in ('listen_port', 'subscription_port'):
+                                _mp = _strict_port(_meta_del.get(_mk))
+                                if _mp:
+                                    _protected_ports.add(_mp)
+                        try:
+                            _awg_meta_del = AWG_META_PATH
+                        except NameError:
+                            _awg_meta_del = Path('/etc/amnezia/amneziawg/awg_meta.json')
+                        try:
+                            if (_awg_meta_del.exists() and not _awg_meta_del.is_symlink()
+                                    and _awg_meta_del.is_file() and _awg_meta_del.lstat().st_size <= 1024 * 1024):
+                                _awg_del_obj = json.loads(_awg_meta_del.read_bytes().decode('utf-8', errors='replace'))
+                                if isinstance(_awg_del_obj, dict):
+                                    _awg_del_p = _strict_port(_awg_del_obj.get('port') or _awg_del_obj.get('listen_port'))
+                                    if _awg_del_p:
+                                        _protected_ports.add(_awg_del_p)
+                        except (OSError, ValueError):
+                            pass
+                        try:
+                            _xray_del_path = portal_path.parent / 'xray.json'
+                        except NameError:
+                            _xray_del_path = Path('/etc/hysteria/xray.json')
+                        _rx_del = globals().get('_read_xray_json')
+                        _xray_del_cfg = _rx_del(_xray_del_path) if callable(_rx_del) else None
+                        for item in working:
+                            if item.get('id') != proxy_id:
+                                continue
+                            _del_port = _strict_port(item.get('port'))
+                            if not _del_port or _del_port in _protected_ports:
+                                continue
+                            # data_snapshot 已剔除被删除的代理；不传 exclude_key 以免跳过其余仍在运行的同端口代理，
+                            # 同时透传射线配置以防误关活跃射线端口。
+                            if not protocol_port_in_use(_del_port, 'tcp', data_snapshot, xray_config=_xray_del_cfg):
+                                if not firewall_port(item.get('port'), 'tcp', open_=False):
+                                    return 500, {'ok': False, 'applied': True,
+                                        'error': '代理已删除，但端口防火墙规则未能回收'}
                     return 200, {'ok': True, 'applied': True, 'message': '代理服务已删除'}
                 # 开着防火墙的机器，端口放行失败时不能报成服务完全可用。
                 if not firewall_port(port, 'tcp', open_=True):
@@ -17158,6 +17288,8 @@ if __name__ == '__main__':
                             actual = ''
                         if actual != 'active':
                             return self.reply_json(500, {'ok': False, 'error': 'Reality 尚未运行，不能报告已开启'})
+                        # 启用成功后重建管理页摘要与订阅缓存，立即体现新开启的 Reality 节点。
+                        regenerate_page()
                         new_active = True
                     return self.reply_json(200, {'ok': True, 'active': new_active})
 
@@ -17173,6 +17305,8 @@ if __name__ == '__main__':
                     # 用户的 UUID 是 uuid5 派生的，不受密钥轮换影响。
                     with core_operation_lock, core_operation_file_lock():
                         self._generate_and_apply_reality(True, force=True)
+                    # 密钥重置成功后重建管理页摘要与订阅缓存，避免页面内嵌公钥滞后。
+                    regenerate_page()
                     # 整机超额停用时 _generate_and_apply_reality 只写配置不重启（2026-11-03 修）：
                     # 旧回复一律写「已重启生效」，而节点仍在用旧密钥、订阅里已经是新 pbk。
                     if unit_suspended('xray'):
@@ -20072,7 +20206,18 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     anytls_port = _valid_port(d_snap['anytls'].get('port'))
                     tuic_port = _valid_port(d_snap['tuic'].get('port'))
                     vmess_domain = _clean_host_scalar(d_snap['vmess'].get('domain'))
-                    vmess_ws_path = _clean_host_scalar(d_snap['vmess'].get('ws_path'))
+                    try:
+                        vmess_ws_path = _clean_ws_path(d_snap['vmess'].get('ws_path'))
+                    except NameError:
+                        _raw_ws_path = d_snap['vmess'].get('ws_path')
+                        vmess_ws_path = (
+                            _raw_ws_path
+                            if (isinstance(_raw_ws_path, str) and 1 <= len(_raw_ws_path) <= 128
+                                and _raw_ws_path.startswith('/')
+                                and not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f
+                                            or ch in '?#\\\'"' for ch in _raw_ws_path))
+                            else ''
+                        )
                     vmess_sni = _clean_host_scalar(d_snap['vmess'].get('sni'))
                     vlessenc_domain = _clean_host_scalar(d_snap['vlessenc'].get('domain'))
                     vlessenc_sni = _clean_host_scalar(d_snap['vlessenc'].get('sni'))
