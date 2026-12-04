@@ -164,7 +164,7 @@ hy2_dgst_sha256() {
 
 # 下载校验清单到 $2（仅取文本，不做任何执行）。
 hy2_fetch_manifest() {
-    curl -fsSL --connect-timeout 15 --max-time 30 --max-filesize 2097152 --retry 2 --retry-delay 2 \
+    curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 30 --max-filesize 2097152 --retry 2 --retry-delay 2 \
         -o "${2:-}" "${1:-}" 2>/dev/null
 }
 
@@ -321,7 +321,7 @@ hy2_acme_path_safe() {
 hy2_acme_pin_commit() {
     local json sha
     command -v jq >/dev/null 2>&1 || return 1
-    json="$(curl -fsSL --connect-timeout 15 --max-time 30 --max-filesize 4194304 --retry 2 \
+    json="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 30 --max-filesize 4194304 --retry 2 \
         -H 'Accept: application/vnd.github+json' \
         "https://api.github.com/repos/${HY2_ACME_REPO}/commits/master" 2>/dev/null)" || return 1
     sha="$(printf '%s' "$json" | jq -r '.sha // empty' 2>/dev/null)" || return 1
@@ -334,7 +334,7 @@ hy2_acme_tree_json() {
     local commit="${1:-}" json
     [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || return 1
     command -v jq >/dev/null 2>&1 || return 1
-    json="$(curl -fsSL --connect-timeout 15 --max-time 60 --max-filesize 4194304 --retry 2 \
+    json="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 60 --max-filesize 4194304 --retry 2 \
         -H 'Accept: application/vnd.github+json' \
         "https://api.github.com/repos/${HY2_ACME_REPO}/git/trees/${commit}?recursive=1" 2>/dev/null)" || return 1
     [[ "$(printf '%s' "$json" | jq -r '.truncated // false' 2>/dev/null)" == "false" ]] || return 1
@@ -369,7 +369,7 @@ hy2_acme_fetch_verified() {
     hy2_acme_path_safe "$path" || return 1
     [[ -n "$dest" ]] || return 1
     mkdir -p "$(dirname "$dest")" || return 1
-    curl -fsSL --connect-timeout 15 --max-time 60 --max-filesize 4194304 --retry 2 \
+    curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 60 --max-filesize 4194304 --retry 2 \
         -o "$dest" "https://raw.githubusercontent.com/${repo}/${commit}/${path}" 2>/dev/null || {
         rm -f "$dest"; return 1; }
     got="$(hy2_git_blob_sha "$dest")" || { rm -f "$dest"; return 1; }
@@ -812,7 +812,7 @@ get_public_ip() {
     local _ip_src _ip_answer _octet _decimal _normalized _first_octet _bad_reason="" _last_rejected=""
     PUBLIC_IP=""
     for _ip_src in https://api.ipify.org https://icanhazip.com https://ipinfo.io/ip; do
-        _ip_answer="$(curl -4 -s --max-time 5 "$_ip_src" 2>/dev/null || true)"
+        _ip_answer="$(curl -4 -s --proto '=https' --max-time 5 --max-filesize 1024 "$_ip_src" 2>/dev/null || true)"
         _ip_answer="$(printf '%s' "$_ip_answer" | tr -d '[:space:]')"
         [[ "$_ip_answer" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || continue
         # 每一段必须在 0-255 内：正则只验形状，999.999.999.999 也能通过。
@@ -886,7 +886,7 @@ resolve_domain_ips() {
     fi
     # 4) 最后兜底: 用 python3 走系统解析器(总有一个能用)
     if [[ -z "$ips" ]] && command -v python3 >/dev/null 2>&1; then
-        ips=$(python3 -c "import socket,sys;
+        ips=$(python3 -I -c "import socket,sys;
 try:
     addrs=sorted(set(a[4][0] for a in socket.getaddrinfo(sys.argv[1], None, socket.AF_INET)))
     print(' '.join(addrs))
@@ -1021,7 +1021,7 @@ install_binary() {
     # 而「api.github.com 被墙/限流」恰恰是本工具用户最常见的处境，
     # 为此专门写的官方下载站与发布页回退不能失效；同时必须带 `-fsSL --max-redirs 5`
     # 跟随仓库迁移 301 重定向（上游已由 apernet/hysteria 迁至 HyNetworks/hysteria）。
-    LATEST_TAG=$(curl -fsSL --max-time 10 --max-redirs 5 --max-filesize 2097152 https://api.github.com/repos/HyNetworks/hysteria/releases/latest 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null) || LATEST_TAG=""
+    LATEST_TAG=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-time 10 --max-redirs 5 --max-filesize 2097152 https://api.github.com/repos/HyNetworks/hysteria/releases/latest 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null) || LATEST_TAG=""
 
     local asset_arch asset tmpdir="" staged="" expected got
     trap 'trap - RETURN; rm -rf -- "${tmpdir:-}" "${staged:-}"' RETURN
@@ -1052,7 +1052,7 @@ install_binary() {
             # 第三级免接口配额兜底：探测官方发布页重定向头（目标为网页而非大体积二进制），
             # 随后仍走下方严格版本号白名单与 hashes.txt 闭环校验，绝不做无校验下载。
             local web_resolved web_tag
-            web_resolved="$(curl -fsSIL --max-time 15 --max-redirs 5 --max-filesize 2097152 "https://github.com/HyNetworks/hysteria/releases/latest" 2>/dev/null |
+            web_resolved="$(curl -fsSIL --proto '=https' --proto-redir '=https' --max-time 15 --max-redirs 5 --max-filesize 2097152 "https://github.com/HyNetworks/hysteria/releases/latest" 2>/dev/null |
                 awk 'tolower($1)=="location:"{print $2}' | tr -d '\r' | tail -n1)" || web_resolved=""
             web_resolved="${web_resolved//%2F//}"
             web_resolved="${web_resolved//%2f//}"
@@ -1085,7 +1085,7 @@ install_binary() {
         return 1
     fi
 
-    if ! curl -fL --progress-bar --max-time 300 --max-filesize 209715200 \
+    if ! curl -fL --proto '=https' --proto-redir '=https' --max-redirs 5 --progress-bar --max-time 300 --max-filesize 209715200 \
             "https://github.com/HyNetworks/hysteria/releases/download/${LATEST_TAG}/${asset}" \
             -o "${tmpdir}/${asset}"; then
         rm -rf "$tmpdir"
@@ -1527,7 +1527,7 @@ port_owner() {
     fi
     # 再用 python3 bind 兜底：ss 解析不出来时以实际能否绑定为准
     if [[ -z "$line" ]] && command -v python3 >/dev/null 2>&1; then
-        if python3 -c '
+        if python3 -I -c '
 import socket,sys
 p=sys.argv[1];t=sys.argv[2]
 s=socket.socket(socket.AF_INET, socket.SOCK_STREAM if t=="tcp" else socket.SOCK_DGRAM)
@@ -2999,7 +2999,7 @@ select_subscription_port() {
             return 0
         fi
     fi
-    HY2_SUB_PORT=$(python3 - "$HY2_DIR/portal.json" <<'PYPORT'
+    HY2_SUB_PORT=$(python3 -I - "$HY2_DIR/portal.json" <<'PYPORT'
 import json, os, socket, secrets, stat, sys
 RESERVED = {8443, 19898, 19996, 19997, 22, 80, 443, 40000, 56195}
 # 门户托管协议记下的端口也要避开（2026-11-04 修）：协议此刻停着时 bind 能成功，
@@ -3130,7 +3130,7 @@ _clear_hop_chain() {
     if [[ "$legacy_start" =~ ^[0-9]+$ && "$legacy_end" =~ ^[0-9]+$ && "$legacy_target" =~ ^[0-9]+$ ]]; then
         rules+=$'\n'"$("$bin" -t nat -S "$chain" 2>/dev/null \
             | grep -F -- "--dport ${legacy_start}:${legacy_end}" \
-            | grep -E -- '-p udp .*--dport [0-9]+:[0-9]+ .* -j REDIRECT --to-ports [0-9]+$' \
+            | grep -E -- '-p udp .*--dport [0-9]+:[0-9]+ (.* )?-j REDIRECT --to-ports [0-9]+$' \
             | grep -F -- "--dport ${legacy_start}:${legacy_end}" \
             | grep -F -- "--to-ports ${legacy_target}" || true)"
     fi
@@ -3154,9 +3154,29 @@ persist_hopping_rules() {
 
 _hy2_iptables_unit_owned() {
     local unit=/etc/systemd/system/hy2-iptables.service
-    [[ ! -L "$unit" && -f "$unit" ]] \
-        && grep -qF 'Description=Hysteria 2 Port Hopping iptables persistence' "$unit" \
-        && grep -qF -- '--comment hy2-installer' "$unit"
+    [[ ! -L "$unit" && -f "$unit" ]] || return 1
+    grep -qF 'Description=Hysteria 2 Port Hopping iptables persistence' "$unit" || return 1
+    if grep -qF -- '--comment hy2-installer' "$unit"; then
+        return 0
+    fi
+    # 存量旧版无注释端口跳跃服务单元四重强特征核验：
+    # 非链接常规文件 + 精确描述与依赖行 + 非链接常规元数据合法区间与监听端口 + 精确匹配转发规则，
+    # 放行历史节点安全迁移升级，同时继续严格拒绝第三方同名单元或伪造单元。
+    grep -qF 'Before=hysteria-server.service' "$unit" || return 1
+    declare -p HY2_META_FILE >/dev/null 2>&1 \
+        && [[ -n "$HY2_META_FILE" && ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]] || return 1
+    local _saved_range _legacy_target _legacy_start _legacy_end
+    _saved_range="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+    _legacy_target="$(jq -r '.listen_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+    [[ "$_saved_range" =~ ^([1-9][0-9]{0,4})-([1-9][0-9]{0,4})$ ]] || return 1
+    _legacy_start="${BASH_REMATCH[1]}"
+    _legacy_end="${BASH_REMATCH[2]}"
+    [[ "$_legacy_target" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
+    (( 10#$_legacy_start >= 1 && 10#$_legacy_start <= 65535 \
+       && 10#$_legacy_end >= 1 && 10#$_legacy_end <= 65535 \
+       && 10#$_legacy_start <= 10#$_legacy_end \
+       && 10#$_legacy_target >= 1 && 10#$_legacy_target <= 65535 )) || return 1
+    grep -Fq -- "--dport ${_legacy_start}:${_legacy_end} -j REDIRECT --to-ports ${_legacy_target}" "$unit"
 }
 
 clear_all_hopping_rules() {
@@ -3331,7 +3351,7 @@ generate_server_config() {
     # 二维码，旧写法会让每次生成配置都跑一遍 apt-get update（2026-10-29 修）。
     command -v python3 >/dev/null 2>&1 || install_dependencies
     command -v qrencode >/dev/null 2>&1 || log_warn "未安装 qrencode，二维码将不可用（其余功能正常）。"
-    python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else "需要 Python 3.9+")'
+    python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else "需要 Python 3.9+")'
     require_systemd_247 || return 1
     select_subscription_port || { log_err "订阅端口分配失败，安装中止。"; return 1; }
     local _vp
@@ -3612,7 +3632,7 @@ if [[ "$TARGET" == "core" ]]; then
 
     # 先定版本，再取该版本的官方 hashes.txt —— 绝不拿浮动 latest 的字节当依据。
     # 主渠道开启重定向跟随（上限 5 跳），应对上游仓库迁移 301。
-    TAG=$(curl -fsSL --max-time 10 --max-redirs 5 --max-filesize 2097152 https://api.github.com/repos/HyNetworks/hysteria/releases/latest 2>/dev/null \
+    TAG=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-time 10 --max-redirs 5 --max-filesize 2097152 https://api.github.com/repos/HyNetworks/hysteria/releases/latest 2>/dev/null \
           | jq -r '.tag_name // empty' 2>/dev/null) || TAG=""
     if [[ -z "$TAG" || "$TAG" == "null" ]]; then
         # 官方下载站仅做单跳 HEAD 探测（不带 -L），避免跟到 25 MB 最终二进制触发 --max-filesize 退出码 63。
@@ -3625,7 +3645,7 @@ if [[ "$TARGET" == "core" ]]; then
     fi
     if [[ -z "$TAG" || "$TAG" == "null" ]]; then
         # 第三级免接口配额兜底：经官方发布页重定向头提取固定版本标签，随后仍走严格校验。
-        _web_loc=$(curl -fsSIL --max-time 15 --max-redirs 5 --max-filesize 2097152 "https://github.com/HyNetworks/hysteria/releases/latest" 2>/dev/null \
+        _web_loc=$(curl -fsSIL --proto '=https' --proto-redir '=https' --max-time 15 --max-redirs 5 --max-filesize 2097152 "https://github.com/HyNetworks/hysteria/releases/latest" 2>/dev/null \
                    | awk 'tolower($1)=="location:"{print $2}' | tr -d '\r' | tail -n1) || _web_loc=""
         _web_loc="${_web_loc//%2F//}"
         _web_loc="${_web_loc//%2f//}"
@@ -3643,7 +3663,7 @@ if [[ "$TARGET" == "core" ]]; then
     [[ -n "$SUMDIR" && -d "$SUMDIR" ]] || { echo "临时校验目录无效，已放弃更新" >&2; exit 1; }
     TMP_FILE=""
     trap 'rm -rf "${SUMDIR:-}"; rm -f "${TMP_FILE:-}"' EXIT
-    if ! curl -fsSL --max-time 30 --max-filesize 2097152 --retry 2 \
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --max-filesize 2097152 --retry 2 \
             "https://github.com/HyNetworks/hysteria/releases/download/${TAG}/hashes.txt" \
             -o "${SUMDIR}/hashes.txt" 2>/dev/null; then
         echo "取不到 ${TAG} 的官方 hashes.txt，已放弃更新，现有核心未改动" >&2
@@ -3665,7 +3685,7 @@ if [[ "$TARGET" == "core" ]]; then
     # mktemp 而不是固定的 /tmp/hy2_update_*：root 写可预测路径会被符号链接劫持。
     TMP_FILE="$(mktemp "${HY2_BIN}.update.XXXXXX")" || { echo "创建核心更新临时文件失败，已放弃更新" >&2; exit 1; }
     [[ -n "$TMP_FILE" ]] || { echo "核心更新临时文件路径为空，已放弃更新" >&2; exit 1; }
-    curl -fsSL --max-time 300 --max-filesize 104857600 "https://github.com/HyNetworks/hysteria/releases/download/${TAG}/${ASSET}" -o "$TMP_FILE" || {
+    curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 300 --max-filesize 104857600 "https://github.com/HyNetworks/hysteria/releases/download/${TAG}/${ASSET}" -o "$TMP_FILE" || {
         echo "下载失败，现有核心未改动" >&2; exit 1; }
     GOT="$(sha256sum "$TMP_FILE" | awk '{print $1}')"
     if [[ "$GOT" != "$WANT" ]]; then
@@ -3788,8 +3808,8 @@ elif [[ "$TARGET" == "portal" ]]; then
     # 取文件并原子替换），这里保留是为了手工调用 do_upgrade.sh portal 的场景。
     REPO="yys9253462-gif/hysteria2-installer"
     # 固定一次提交后，所有回退源都读取相同快照。
-    _bundle_ref="$(curl -fsSL --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${REPO}/commits/main" |
-        python3 -c 'import json,re,sys; s=json.load(sys.stdin).get("sha", ""); assert re.fullmatch("[0-9a-f]{40}", s); print(s)')" || exit 1
+    _bundle_ref="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${REPO}/commits/main" |
+        python3 -I -c 'import json,re,sys; s=json.load(sys.stdin).get("sha", ""); assert re.fullmatch("[0-9a-f]{40}", s); print(s)')" || exit 1
     [[ "$_bundle_ref" =~ ^[0-9a-f]{40}$ ]] || { echo "无法固定门户版本，保留全部旧文件" >&2; exit 1; }
     _bundle_dir="$(mktemp -d)" || { echo "创建门户暂存目录失败，保留全部旧文件" >&2; exit 1; }
     [[ -n "$_bundle_dir" && -d "$_bundle_dir" ]] || { echo "门户暂存目录无效，保留全部旧文件" >&2; exit 1; }
@@ -3810,7 +3830,7 @@ elif [[ "$TARGET" == "portal" ]]; then
     # commit 不符的内容。
     _bundle_map="$(mktemp)" || { rm -rf "$_bundle_dir"; echo "创建文件身份临时文件失败，保留全部旧文件" >&2; exit 1; }
     [[ -n "$_bundle_map" ]] || { rm -rf "$_bundle_dir"; echo "文件身份临时文件路径为空，保留全部旧文件" >&2; exit 1; }
-    if ! curl -fsSL --max-time 20 --max-filesize 2097152 -H "Accept: application/vnd.github+json" \
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 20 --max-filesize 2097152 -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${REPO}/contents/?ref=${_bundle_ref}" -o "$_bundle_map" 2>/dev/null; then
         rm -rf "$_bundle_dir" "$_bundle_map"
         echo "无法取得 ${_bundle_ref:0:7} 的文件身份，保留全部旧文件" >&2
@@ -3824,7 +3844,7 @@ elif [[ "$TARGET" == "portal" ]]; then
             usage-meter-core-*|usage-meter-runtime-*) _marker='ACCOUNTING_REVISION = "2026-10-12-real-usage-v2"' ;;
             *) _marker='def ' ;;
         esac
-        _want_sha="$(python3 -c '
+        _want_sha="$(python3 -I -c '
 import json, re, sys
 try:
     items = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -3847,9 +3867,9 @@ for it in items if isinstance(items, list) else []:
         for _url in "https://api.github.com/repos/${REPO}/contents/${_m}?ref=${_bundle_ref}" \
                     "https://cdn.jsdelivr.net/gh/${REPO}@${_bundle_ref}/${_m}" \
                     "https://raw.githubusercontent.com/${REPO}/${_bundle_ref}/${_m}"; do
-            if curl -fsSL --max-time 30 --max-filesize 10485760 -H "Accept: application/vnd.github.raw" "$_url" -o "$_tmp_m" 2>/dev/null &&
+            if curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --max-filesize 10485760 -H "Accept: application/vnd.github.raw" "$_url" -o "$_tmp_m" 2>/dev/null &&
                grep -Fq "$_marker" "$_tmp_m" &&
-               python3 -c 'import ast,sys; ast.parse(open(sys.argv[1],encoding="utf-8").read())' "$_tmp_m" 2>/dev/null &&
+               python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1],encoding="utf-8").read())' "$_tmp_m" 2>/dev/null &&
                [[ "$(_blob_sha "$_tmp_m")" == "$_want_sha" ]]; then
                 _file_ok=1; break
             fi
@@ -4719,13 +4739,13 @@ portal_fetch_files() {
     # 计量文件与门户文件同源同生命周期，一起拉、一起失败
     for f in $PORTAL_FILES $METER_FILES; do
         if [[ "$mode" == "api" ]]; then
-            if ! curl -fsSL --max-time 30 --max-filesize 16777216 -H "Accept: application/vnd.github.raw" \
+            if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --max-filesize 16777216 -H "Accept: application/vnd.github.raw" \
                  "${base}/${f}?ref=${PORTAL_FETCH_REF}" -o "${dir}/${f}" 2>/dev/null; then
                 PORTAL_FETCH_FILES_ERR="下载 ${f} 失败"
                 return 1
             fi
         else
-            if ! curl -fsSL --max-time 30 --max-filesize 16777216 "${base}/${f}" -o "${dir}/${f}" 2>/dev/null; then
+            if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --max-filesize 16777216 "${base}/${f}" -o "${dir}/${f}" 2>/dev/null; then
                 PORTAL_FETCH_FILES_ERR="下载 ${f} 失败"
                 return 1
             fi
@@ -4743,7 +4763,7 @@ portal_remote_blob_shas() {
     trap 'trap - RETURN; rm -f "${json:-}" "${tarball:-}"' RETURN
     [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || return 1
     json="$(umask 077; mktemp)" || return 1
-    if curl -fsSL --max-time 20 --max-filesize 4194304 -H "Accept: application/vnd.github+json" \
+    if curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 20 --max-filesize 4194304 -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${AWG_REPO}/contents/?ref=${ref}" -o "$json" 2>/dev/null; then
         out="$(python3 -I -c '
 import json, re, sys
@@ -4776,7 +4796,7 @@ print("\n".join(rows))
     # 匿名接口触发限流（每出口地址每小时 60 次）时的官方同源回退：
     # 拉取固定提交源码归档包并在内存中计算对象哈希，不落盘解压、不信任第三方镜像。
     tarball="$(umask 077; mktemp)" || return 1
-    if ! curl -fsSL --max-time 30 --max-filesize 16777216 \
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --max-filesize 16777216 \
             "https://github.com/${AWG_REPO}/archive/${ref}.tar.gz" -o "$tarball" 2>/dev/null; then
         rm -f "$tarball"
         return 1
@@ -4858,7 +4878,7 @@ portal_fetch_py() {
     # 先问 GitHub API；它被限流（匿名每 IP 60 次/小时，共享 IP 极常见）时
     # 退回 jsDelivr 的 resolved 接口 —— 同样给出 main 对应的**具体 commit**，
     # 于是「锁定一次提交、三源取同一份」的保证不变，又不会因为限流装不上。
-    PORTAL_FETCH_REF="$(curl -fsSL --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${repo}/commits/main" 2>/dev/null |
+    PORTAL_FETCH_REF="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${repo}/commits/main" 2>/dev/null |
         python3 -I -c 'import json,re,sys
 try:
     obj=json.load(sys.stdin)
@@ -4869,7 +4889,7 @@ assert isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s); print(s)' 2>/dev/
         # 次选：仓库的 commits Atom feed。它由 github.com 直接提供、不计 API 额度，
         # 且条目里带完整 40 位 commit —— 一样能锁定到具体提交。
         # （jsDelivr 的 resolved 接口对分支名返回 null，不能用作回退。）
-        PORTAL_FETCH_REF="$(curl -fsSL --max-time 15 --max-filesize 2097152 "https://github.com/${repo}/commits/main.atom" 2>/dev/null |
+        PORTAL_FETCH_REF="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 "https://github.com/${repo}/commits/main.atom" 2>/dev/null |
             python3 -I -c 'import re,sys
 m=re.search(r"/commit/([0-9a-f]{40})", sys.stdin.read())
 assert m; print(m.group(1))' 2>/dev/null)" || PORTAL_FETCH_REF=""
@@ -5517,7 +5537,7 @@ After=network.target
 Type=simple
 User=root
 WorkingDirectory=${HY2_DIR}
-ExecStart=/usr/bin/python3 ${HY2_DIR}/portal.py serve ${HY2_DIR}/portal.json
+ExecStart=/usr/bin/python3 -E -s ${HY2_DIR}/portal.py serve ${HY2_DIR}/portal.json
 Restart=always
 RestartSec=3
 UMask=0077
@@ -5788,7 +5808,7 @@ install_warp_local_proxy() {
     if [[ ! -x "$WGCF_BIN" ]]; then
         log_step "下载 wgcf 二进制..."
         # 动态探测最新 release + asset 名 (避免硬编码版本号失效)
-        RAW=$(curl -fsSL --max-time 20 --max-filesize 2097152 https://api.github.com/repos/ViRb3/wgcf/releases/latest 2>/dev/null || true)
+        RAW=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 20 --max-filesize 2097152 https://api.github.com/repos/ViRb3/wgcf/releases/latest 2>/dev/null || true)
         if command -v jq >/dev/null 2>&1; then
             WGCF_TAG=$(printf '%s' "$RAW" | jq -r '.tag_name // empty' 2>/dev/null || true)
         else
@@ -5809,7 +5829,7 @@ install_warp_local_proxy() {
             log_err "取不到 wgcf v${WGCF_VER} 的官方 checksums.txt（或其中没有 ${WGCF_DL}），已放弃安装。"
             return 1
         fi
-        if ! curl -fsSL --max-time 120 --max-filesize 167772160 -o "${TMP_DIR}/${WGCF_DL}" "$WGCF_URL"; then
+        if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 120 --max-filesize 167772160 -o "${TMP_DIR}/${WGCF_DL}" "$WGCF_URL"; then
             rm -rf "$TMP_DIR"
             log_err "wgcf 下载失败 ($WGCF_URL), 请检查网络或版本号"
             return 1
@@ -5849,7 +5869,7 @@ install_warp_local_proxy() {
             return 1
         fi
         log_step "下载 wireproxy 二进制..."
-        RAW=$(curl -fsSL --max-time 20 --max-filesize 2097152 https://api.github.com/repos/whyvl/wireproxy/releases/latest 2>/dev/null || true)
+        RAW=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 20 --max-filesize 2097152 https://api.github.com/repos/whyvl/wireproxy/releases/latest 2>/dev/null || true)
         if command -v jq >/dev/null 2>&1; then
             WP_TAG=$(printf '%s' "$RAW" | jq -r '.tag_name // empty' 2>/dev/null || true)
         else
@@ -5874,7 +5894,7 @@ install_warp_local_proxy() {
             log_err "取不到 wireproxy ${WP_TAG} 的官方 checksums.txt（或其中没有 ${WP_ASSET}），已放弃安装。"
             return 1
         fi
-        if ! curl -fsSL --max-time 120 --max-filesize 167772160 -o "${TMP_DIR}/${WP_ASSET}" "$WP_URL"; then
+        if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 120 --max-filesize 167772160 -o "${TMP_DIR}/${WP_ASSET}" "$WP_URL"; then
             rm -rf "$TMP_DIR"
             log_err "wireproxy 下载失败 ($WP_URL)"
             return 1
@@ -6212,7 +6232,7 @@ install_gost() {
     # ⚠️ 同样要 `|| GOST_LATEST=""`：api.github.com 不可达时 curl 失败会让
     # set -e 直接终止，下面的兜底版本号永远用不上（与 install_binary 同一个坑）。
     # 带 `-fsSL --max-redirs 5` 防止上游仓库迁移 301 时静默回落旧版。
-    GOST_LATEST=$(curl -fsSL --max-time 15 --max-redirs 5 --max-filesize 2097152 https://api.github.com/repos/go-gost/gost/releases/latest 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null) || GOST_LATEST=""
+    GOST_LATEST=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-time 15 --max-redirs 5 --max-filesize 2097152 https://api.github.com/repos/go-gost/gost/releases/latest 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null) || GOST_LATEST=""
     if [[ -z "$GOST_LATEST" || "$GOST_LATEST" == "null" || "$GOST_LATEST" == *..* || ! "$GOST_LATEST" =~ ^v?[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]]; then
         GOST_LATEST="v3.3.0"
     fi
@@ -6311,7 +6331,7 @@ install_gost() {
         log_err "取不到 gost ${GOST_LATEST} 的官方 checksums.txt（或其中没有 ${GOST_ASSET_NAME}），已放弃安装。"
         return 1
     fi
-    if ! curl -fL --progress-bar --max-time 300 --max-filesize 167772160 -o "$TMP_DIR/$GOST_ASSET_NAME" "$DOWNLOAD_URL"; then
+    if ! curl -fL --proto '=https' --proto-redir '=https' --max-redirs 5 --progress-bar --max-time 300 --max-filesize 167772160 -o "$TMP_DIR/$GOST_ASSET_NAME" "$DOWNLOAD_URL"; then
         rm -rf "$TMP_DIR"
         _finish_gost_install
         log_err "gost 下载失败，请检查网络连接。"
@@ -6674,7 +6694,7 @@ awg_fetch_ctl() {
     trap 'trap - RETURN; [[ -n "${tmp:-}" ]] && rm -f -- "$tmp"; [[ -n "${staged:-}" ]] && rm -f -- "$staged"' RETURN
 
     # 只解析一次，三个源都读同一快照；解析失败就放弃，绝不回退到浮动 main。
-    ref="$(curl -fsSL --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${AWG_REPO}/commits/main" 2>/dev/null |
+    ref="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${AWG_REPO}/commits/main" 2>/dev/null |
         python3 -I -c 'import json,re,sys
 obj=json.load(sys.stdin)
 s=obj.get("sha","") if isinstance(obj, dict) else ""
@@ -6685,7 +6705,7 @@ assert isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s); print(s)' 2>/dev/
     fi
 
     # 预期 blob 身份：走 contents API 的 JSON（只回一个 sha，不用下载内容）。
-    expected="$(curl -fsSL --max-time 15 --max-filesize 2097152 -H "Accept: application/vnd.github+json" \
+    expected="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 -H "Accept: application/vnd.github+json" \
         "https://api.github.com/repos/${AWG_REPO}/contents/awgctl.sh?ref=${ref}" 2>/dev/null |
         python3 -I -c 'import json,re,sys
 obj=json.load(sys.stdin)
@@ -6705,7 +6725,7 @@ assert isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s); print(s)' 2>/dev/
     local url got
     for url in "${sources[@]}"; do
         : > "$tmp"
-        if ! curl -fsSL --max-time 30 --max-filesize 4194304 -H "Accept: application/vnd.github.raw" "$url" -o "$tmp" 2>/dev/null; then
+        if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --max-filesize 4194304 -H "Accept: application/vnd.github.raw" "$url" -o "$tmp" 2>/dev/null; then
             continue
         fi
         [[ -s "$tmp" ]] && grep -q 'hy2-awgctl' "$tmp" 2>/dev/null || continue

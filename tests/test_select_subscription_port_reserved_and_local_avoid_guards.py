@@ -24,7 +24,7 @@ class SelectSubscriptionPortReservedAndLocalAvoidGuardsTests(unittest.TestCase):
     def test_subscription_port_reserves_meter_ports_and_uses_context_manager(self):
         """订阅端口挑选必须保留 19996/19997 计量端口并用 with open() 读 portal.json。"""
         body = re.search(
-            r"HY2_SUB_PORT=\$\(python3 - \"\$HY2_DIR/portal\.json\" <<'PYPORT'\n(.*?)\nPYPORT",
+            r"HY2_SUB_PORT=\$\(python3 -I - \"\$HY2_DIR/portal\.json\" <<'PYPORT'\n(.*?)\nPYPORT",
             INSTALL_SH, re.S,
         )
         self.assertIsNotNone(body)

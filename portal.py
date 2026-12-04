@@ -508,7 +508,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.82'
+PORTAL_VERSION = '2.83'
 
 # ---------------------------------------------------------------------------
 # 流媒体 / AI 解锁检测（2.8，GET /api/v1/unlock-check）
@@ -1059,9 +1059,16 @@ def strip_managed_outbounds(cfg_text):
     return '\n'.join(out)
 
 
-# 安全：代理用户不得访问节点本机/内网/云元数据（如 127.0.0.1 上的面板、
-# Docker 网段、169.254.169.254）。所有生成的 ACL 都以这些 reject 开头。
-PRIVATE_REJECT_RULES = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10', '0.0.0.0/8', '::1/128', 'fc00::/7', 'fe80::/10']
+# 安全：代理用户不得访问节点本机/内网/云元数据（如回环面板、容器私网、云元数据、
+# 未指定地址、映射私网与转换前缀）。所有生成的访问控制列表与出站拦截均以此为准。
+PRIVATE_REJECT_RULES = [
+    '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
+    '169.254.0.0/16', '100.64.0.0/10', '0.0.0.0/8', '198.18.0.0/15',
+    '::1/128', '::/128', 'fc00::/7', 'fe80::/10', '64:ff9b::/96',
+    '::ffff:127.0.0.0/104', '::ffff:10.0.0.0/104', '::ffff:172.16.0.0/108',
+    '::ffff:192.168.0.0/112', '::ffff:169.254.0.0/112',
+    '::ffff:100.64.0.0/106', '::ffff:0.0.0.0/104',
+]
 
 
 
@@ -7288,7 +7295,7 @@ def vmess_uri_for_user(vcfg, user_id, public_ip, label=None):
     payload = {
         'v': '2', 'ps': tag, 'add': str(host), 'port': str(port),
         'id': vmess_uuid_for_user(user_id), 'aid': '0', 'scy': 'auto',
-        'net': 'ws', 'type': 'none', 'host': str(host), 'path': path,
+        'net': 'ws', 'type': 'none', 'host': _sni, 'path': path,
         'tls': 'tls', 'sni': _sni, 'alpn': '',
         'fp': 'chrome',
     }
@@ -9792,14 +9799,17 @@ def reality_client_params(rcfg):
     return port, sni.strip(), pbk, sid
 
 
+_HOST_FORBIDDEN_CHARS = frozenset('@/?#&=%\\\'"<>')
+
+
 def _clean_host_scalar(value):
-    """清洗主机名/IP 标量：拒绝非字符串及含控制字符或内部空白的脏值。"""
+    """清洗主机名或地址标量：拒绝非字符串、含控制字符、内部空白或链接保留定界符的脏值。"""
     if not isinstance(value, str):
         return ''
     if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value):
         return ''
     text = value.strip()
-    if not text or any(ch.isspace() for ch in text):
+    if not text or any(ch.isspace() or ch in _HOST_FORBIDDEN_CHARS for ch in text):
         return ''
     return text
 
@@ -9823,10 +9833,18 @@ def reality_uri_for_user(rcfg, user_id, public_ip, label=None):
     clean_label = (''.join(c for c in label if ord(c) >= 32 and ord(c) != 127)
                    if isinstance(label, str) else '')
     tag = clean_label if clean_label else ('VLESS-Reality-' + user_id)
-    return (f"vless://{uid_uuid}@{_host_for_url(clean_ip)}:{port}"
-            f"?security=reality&encryption=none&pbk={pub_key}"
-            f"&headerType=none&fp=chrome&type=tcp&flow=xtls-rprx-vision"
-            f"&sni={dest_sni}&sid={short_id}#{quote(tag)}")
+    qs = urlencode([
+        ('security', 'reality'),
+        ('encryption', 'none'),
+        ('pbk', pub_key),
+        ('headerType', 'none'),
+        ('fp', 'chrome'),
+        ('type', 'tcp'),
+        ('flow', 'xtls-rprx-vision'),
+        ('sni', dest_sni),
+        ('sid', short_id),
+    ])
+    return f"vless://{uid_uuid}@{_host_for_url(clean_ip)}:{port}?{qs}#{quote(tag)}"
 
 
 
@@ -10241,7 +10259,9 @@ def prepare(meta_path, port, node_api_key=None):
         atomic_write_private(Path(meta_path), json.dumps(m, ensure_ascii=False, indent=2, allow_nan=False).encode('utf-8'))
         print(f'[portal] 订阅端口已自愈为 {sub_port}（来源: {sub_port_src}）', file=sys.stderr)
     base = f"https://{_host_for_url(host)}:{sub_port}/{token}/"
-    subscription = f"https://{user}:{password}@{_host_for_url(host)}:{sub_port}/{token}/clash.yaml"
+    _sub_user = quote(str(user), safe='')
+    _sub_pass = quote(str(password), safe='')
+    subscription = f"https://{_sub_user}:{_sub_pass}@{_host_for_url(host)}:{sub_port}/{token}/clash.yaml"
     session_secret = secrets.token_hex(32)
     api_key = node_api_key or secrets.token_hex(24)
 
@@ -10352,7 +10372,9 @@ def _refresh_portal_state(meta_path, config_path='/etc/hysteria/config.yaml', pr
     access, _rebuilt = ensure_portal_access(root, m, data)
     uri, clash, sing = artifacts(m)
     host = meta_display_host(m)
-    subscription = (f"https://{access['username']}:{access['password']}@"
+    _sub_user = quote(str(access.get('username', '')), safe='')
+    _sub_pass = quote(str(access.get('password', '')), safe='')
+    subscription = (f"https://{_sub_user}:{_sub_pass}@"
                     f"{_host_for_url(host)}:{resolve_subscription_port(m)[0]}/{data['token']}/clash.yaml")
     
     # 空串 / 纯空白 / 含控制字符 / null 也要重新生成：session_secret 是分享链接 k 的 HMAC 密钥，
@@ -10515,15 +10537,54 @@ def refresh(meta_path, config_path='/etc/hysteria/config.yaml'):
                     _log_ignored('refresh_qr_late', exc)
 
 
-CLI_OWNED_PORTAL_KEYS = ('port', 'api_key', 'auth_hash', 'session_secret', 'session_epoch',
+CLI_OWNED_PORTAL_KEYS = ('port', 'token', 'api_key', 'auth_hash', 'session_secret', 'session_epoch',
                          'clash', 'sing', 'qr', 'page_digest')
 
 
-def merge_cli_owned_state(data, disk):
-    """把 adopt / refresh 写到磁盘的键并进运行中门户的内存 data（原地修改）。
+def _is_trusted_proxy_peer(handler):
+    """仅当对端地址为本机回环（或测试桩未提供对端地址）时采信反向代理转发头。"""
+    addr = getattr(handler, 'client_address', None)
+    if not isinstance(addr, (tuple, list)) or not addr:
+        return True
+    peer = addr[0]
+    if not isinstance(peer, str) or not peer.strip():
+        return True
+    try:
+        ip = ipaddress.ip_address(peer.strip())
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped.is_loopback
+        return ip.is_loopback
+    except ValueError:
+        return False
 
-    只取 CLI 负责的键与机主的密码 / 到期时间；用户、用量、代理服务仍以内存为准。
-    关键键做类型守卫，避免磁盘上被改坏的空值/非字符串覆写运行中正常状态。
+
+def _last_forwarded_header_item(headers, name):
+    """合并全部同名转发头，按逗号切分后取最后一个非空项，防多头与前置伪造绕过。"""
+    if headers is None:
+        return ''
+    raw_values = None
+    get_all = getattr(headers, 'get_all', None)
+    if callable(get_all):
+        raw_values = get_all(name)
+    if raw_values is None:
+        single = headers.get(name)
+        raw_values = [single] if single is not None else []
+    last_item = ''
+    for val in raw_values:
+        if not isinstance(val, str):
+            continue
+        for part in val.split(','):
+            item = part.strip()
+            if item:
+                last_item = item
+    return last_item
+
+
+def merge_cli_owned_state(data, disk):
+    """把命令行收养或刷新写入磁盘的键并入运行中门户的内存状态（原地修改）。
+
+    仅接纳命令行负责的键与机主密码/到期时间；用户、用量与代理服务仍以内存为准。
+    关键键实施严格类型校验与单调守卫，防止损坏值覆盖或已登出会话纪元回退复活。
     """
     if not isinstance(data, dict) or not isinstance(disk, dict):
         return
@@ -10536,6 +10597,11 @@ def merge_cli_owned_state(data, disk):
             if not valid_p:
                 continue
             data[key] = valid_p
+        elif key == 'token':
+            if (not isinstance(val, str) or not val.strip() or '/' in val or '\\' in val
+                    or not val.isascii() or any(ord(ch) <= 32 or ord(ch) == 127 for ch in val)):
+                continue
+            data[key] = val
         elif key in ('auth_hash', 'session_secret', 'api_key'):
             if (not isinstance(val, str) or not val.strip()
                     or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in val)):
@@ -10544,7 +10610,10 @@ def merge_cli_owned_state(data, disk):
         elif key == 'session_epoch':
             if isinstance(val, bool) or not isinstance(val, int) or val < 0:
                 continue
-            data[key] = val
+            cur_epoch = data.get(key, 0)
+            cur_valid = (cur_epoch if isinstance(cur_epoch, int)
+                         and not isinstance(cur_epoch, bool) and cur_epoch >= 0 else 0)
+            data[key] = max(cur_valid, val)
         elif key in ('clash', 'sing', 'qr', 'page_digest'):
             if not isinstance(val, str) or not val:
                 continue
@@ -10559,8 +10628,10 @@ def merge_cli_owned_state(data, disk):
         if not isinstance(master, dict):
             users[MASTER_USER_ID] = dict(disk_master)
         else:
-            if isinstance(disk_master.get('password'), str):
-                master['password'] = disk_master['password']
+            disk_pw = disk_master.get('password')
+            if (isinstance(disk_pw, str) and disk_pw.strip()
+                    and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in disk_pw)):
+                master['password'] = disk_pw
             if 'expires_at' in disk_master:
                 exp = disk_master['expires_at']
                 if isinstance(exp, str) or (
@@ -11018,13 +11089,12 @@ def serve(path):
     if not isinstance(data.get('auth_hash'), str) or not data['auth_hash']:
         raise SystemExit('[portal] portal.json 的 auth_hash 已损坏。'
                          '请从备份恢复 portal.json 或重新执行安装。')
-    session_secret = data.get('session_secret')
-    if not isinstance(session_secret, str) or not session_secret:
-        # 回落到 auth_hash 是旧行为；但**必须写回 data**，否则后续
-        # regenerate_page() 仍从 data 读空值，用户分享链接的 k 变成空串，
-        # 所有已发出去的链接都会失效。
-        session_secret = data['auth_hash']
-        data['session_secret'] = session_secret
+    _init_session_secret = data.get('session_secret')
+    if (not isinstance(_init_session_secret, str) or not _init_session_secret.strip()
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in _init_session_secret)):
+        # 缺失或损坏时回落到鉴权哈希并写回内存状态；后续一律经 current_session_secret() 动态读取，
+        # 不再以静态闭包冻结，确保带外刷新替换会话密钥后运行态立即生效。
+        data['session_secret'] = data['auth_hash']
     # api_key 与 session_secret 同理：空串会让 Bearer 校验退化成常量比较。
     # 重新生成后要**落盘**（portal.json 与 portal-access.json 两处），
     # 否则每次重启都换一个新 key，控制台永远对不上。
@@ -12911,12 +12981,25 @@ if __name__ == '__main__':
         _sub_pass = quote(str(access.get('password', '')), safe='')
         subscription = f"https://{_sub_user}:{_sub_pass}@{_host_for_url(host)}:{resolve_subscription_port(m)[0]}/{_token}/clash.yaml"
 
+        try:
+            _active_secret = current_session_secret()
+        except NameError:
+            with data_lock:
+                _raw_sec = data.get('session_secret')
+                if (isinstance(_raw_sec, str) and _raw_sec.strip()
+                        and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in _raw_sec)):
+                    _active_secret = _raw_sec
+                else:
+                    _fb_sec = data.get('auth_hash')
+                    _active_secret = (_fb_sec if isinstance(_fb_sec, str) and _fb_sec
+                                      else str(globals().get('session_secret') or ''))
+
         # 渲染与二维码都在锁外做（2026-10-29 修，注释此前与实现不符）：
         # page_html 在上千用户时约 27 ms，qrencode 最坏 20 秒，而 /auth
         # 每个新连接都要拿同一把 data_lock。
         page = page_html(m, uri, subscription, clash, sing, users=display_users,
                          api_key=_api_key, token=_token,
-                         session_secret=session_secret,
+                         session_secret=_active_secret,
                          username=access.get('username', ''), password=access.get('password', ''))
         qr_svg = qr_svg_for(uri)
 
@@ -12955,6 +13038,19 @@ if __name__ == '__main__':
     # 每次登录得到同一个值、永不过期（Max-Age 只约束浏览器），泄露即永久可用。
     SESSION_MAX_AGE = 30 * 86400
 
+    def current_session_secret():
+        """在数据锁下动态读取最新有效的会话签名密钥，缺失或损坏时回落至鉴权哈希。"""
+        with data_lock:
+            sec = data.get('session_secret')
+            if (isinstance(sec, str) and sec.strip()
+                    and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in sec)):
+                return sec
+            fallback = data.get('auth_hash')
+            if isinstance(fallback, str) and fallback:
+                return fallback
+        legacy = globals().get('session_secret')
+        return legacy if isinstance(legacy, str) else ''
+
     # 退出登录要让服务端也作废会话（2026-11-03 修）：此前只清浏览器 Cookie，
     # 被复制走的 Cookie 在 30 天内照样能用。session_secret 同时是分享链接 k 的
     # 密钥，不能为登出轮换它；改为把纪元号签进会话，登出时纪元 +1。
@@ -12964,7 +13060,7 @@ if __name__ == '__main__':
 
     def _session_sig(token, issued_at, epoch):
         msg = f'sess:{token}:{issued_at}' if epoch == 0 else f'sess:{token}:{issued_at}:{epoch}'
-        return hmac.new(session_secret.encode(), msg.encode(), hashlib.sha256).hexdigest()
+        return hmac.new(current_session_secret().encode(), msg.encode(), hashlib.sha256).hexdigest()
 
     def sign_session(token, issued_at=None):
         issued_at = int(time.time()) if issued_at is None else int(issued_at)
@@ -13347,21 +13443,39 @@ if __name__ == '__main__':
             return hmac.compare_digest(auth_header, expected)
 
         def is_authenticated(self):
+            self._auth_rate_limited = False
+            self._auth_failed_counted = False
             auth = self.headers.get('Authorization') or ''
             if not isinstance(auth, str):
                 return False
-            # 头部没有体积上限，而这里要对它做 sha256。超长 Basic 头
-            # （几 MB 的 base64）会让每个请求都白算一次哈希，属于廉价放大。
-            # 正常凭据远小于 1 KiB，直接拒绝更长的（2026-10-25）。
-            if len(auth) > 1024:
-                return False
+            # 携带基础认证头时须先检登录防爆破锁，阻断经管理接口绕过 10 次/10 分钟登录锁；
+            # 验密失败或超长基础认证头同时记入登录失败与网页失败桶。
             if auth.startswith('Basic '):
+                if hasattr(self, 'login_rate_limited') and self.login_rate_limited():
+                    self._auth_rate_limited = True
+                    return False
+                if len(auth) > 1024:
+                    if hasattr(self, 'record_login_failure'):
+                        self.record_login_failure()
+                    if hasattr(self, 'record_failure'):
+                        self.record_failure()
+                    self._auth_failed_counted = True
+                    return False
                 with data_lock:
                     stored_hash = data.get('auth_hash')
                 if isinstance(stored_hash, str) and stored_hash and stored_hash.isascii():
                     digest = hashlib.sha256(auth.removeprefix('Basic ').encode()).hexdigest()
                     if hmac.compare_digest(digest, stored_hash):
                         return True
+                if hasattr(self, 'record_login_failure'):
+                    self.record_login_failure()
+                if hasattr(self, 'record_failure'):
+                    self.record_failure()
+                self._auth_failed_counted = True
+                return False
+            # 头部长度上限防护：超长非基础认证头直接拒绝，避免无意义解析开销。
+            if len(auth) > 1024:
+                return False
             return verify_session(self.headers.get('Cookie', ''))
 
         def reply_json(self, code, payload):
@@ -13403,18 +13517,18 @@ if __name__ == '__main__':
                 pass
 
         def _is_https_request(self):
-            """本请求是否经 TLS 到达（决定 Cookie 要不要加 Secure）。
+            """判断本请求是否经加密传输到达（决定会话凭证是否附加仅加密传输标记）。
 
             判据顺序：
-              1. X-Forwarded-Proto —— Hysteria 的 masquerade 代理会带上
-                 （config.yaml 里 xForwarded: true），这是公网入口的唯一线索；
-              2. 直连时看本端 socket 是不是 TLS（门户自身永远是明文，
-                 所以直连基本总是 False，除非运维真的挂了反代）。
-            ⚠️ 绝不读配置来判断：配置写错会把所有人的登录锁死。
+              1. 仅对端为本机回环反代（或测试桩无对端地址）时采信转发协议头，合并全部同名头
+                 后取逗号分隔最后一项，防止客户端多头或前置伪造降级或造成死循环；
+              2. 直连或无转发协议头时检查底层连接套接字是否已建立加密传输。
             """
-            proto = (self.headers.get('X-Forwarded-Proto') or '').strip().lower()
-            if proto:
-                return proto.split(',')[0].strip() == 'https'
+            headers = getattr(self, 'headers', None)
+            if _is_trusted_proxy_peer(self):
+                proto = _last_forwarded_header_item(headers, 'X-Forwarded-Proto').lower()
+                if proto:
+                    return proto == 'https'
             try:
                 return isinstance(getattr(self.connection, 'cipher', lambda: None)(), tuple)
             except Exception:
@@ -13537,33 +13651,45 @@ if __name__ == '__main__':
                     table.popitem(last=False)
 
         def clear_login_failures(self):
-            """登录成功后清空失败桶。
+            """登录成功后仅清除当前来源的失败记录，并按数量剔除全局对应条目。
 
-            🔴 2026-10-31：旧实现**从不清零**。这个桶是全局的（所有请求
-            都来自 127.0.0.1 经 masquerade 进来，无法按来源 IP 区分），
-            于是两个真实后果：
-              1) 管理员自己分几次输错（累计到 10 次，10 分钟窗口内）就被
-                 锁在门外，唯一的解法是重启门户 —— 面板上没有任何提示；
-              2) 知道门户 token 的人（token 在 URL 路径里，会进浏览器历史、
-                 会被截图分享）故意刷 10 次错误密码，就能把管理员锁出去。
-            成功登录说明凭据正确，把计数清掉是标准做法；同时清掉锁定日志
-            标记，下次再锁还会重新记一条。
+            严禁清空其他被锁攻击者来源桶与全局防分布式爆破累计计数，防止管理员每次成功登录
+            顺手替全网已锁定攻击者解封。
             """
+            now = time.monotonic()
             with data_lock:
-                self.server.login_failures.clear()
-                self.server.login_source_failures.clear()
-                self.server.__dict__.pop('_login_lock_logged_at', None)
+                source = self._web_source_key()
+                removed = self.server.login_source_failures.pop(source, None) or []
+                removed_active = [t for t in removed if 0 <= now - t < 600]
+                self.server.login_failures[:] = [
+                    t for t in self.server.login_failures if 0 <= now - t < 600]
+                drop_count = len(removed_active)
+                if drop_count > 0 and self.server.login_failures:
+                    to_drop = list(removed_active)
+                    kept = []
+                    for ts in self.server.login_failures:
+                        if to_drop and ts in to_drop:
+                            to_drop.remove(ts)
+                            drop_count -= 1
+                        else:
+                            kept.append(ts)
+                    if drop_count > 0:
+                        kept = kept[drop_count:]
+                    self.server.login_failures[:] = kept
+                logged = self.server.__dict__.get('_login_lock_logged_at')
+                if isinstance(logged, dict):
+                    logged.pop(source, None)
+                    if len(self.server.login_failures) < 200:
+                        logged.pop('全局', None)
 
         def _web_source_key(self):
-            """Web 失败计数的来源键：masquerade 代理进来的取 X-Forwarded-For 最后一跳。
+            """提取网页与接口失败计数的来源键：仅本机回环反代才采信转发来源头最后非空项。
 
-            门户只监听 127.0.0.1，公网请求都经 Hysteria masquerade 转入。SE 上用
-            hysteria v2.13.0 实测：xForwarded 会用真实来源**整体替换**客户端带的
-            X-Forwarded-For；取最后一项，在追加式代理下同样不吃伪造的前置项。
+            合并全部同名转发来源头后按逗号取最后一个非空项，杜绝多同名头与前置伪造绕过；
+            非回环直连对端一律忽略转发头，直接使用真实套接字对端地址。
             """
             headers = getattr(self, 'headers', None)
-            forwarded = (headers.get('X-Forwarded-For') if headers is not None else '') or ''
-            hop = forwarded.split(',')[-1].strip() if isinstance(forwarded, str) and forwarded else ''
+            hop = _last_forwarded_header_item(headers, 'X-Forwarded-For') if _is_trusted_proxy_peer(self) else ''
             addr = getattr(self, 'client_address', None)
             peer = addr[0] if isinstance(addr, (tuple, list)) and addr else ''
             return auth_rate_key(hop or peer)
@@ -13572,6 +13698,43 @@ if __name__ == '__main__':
             now = time.monotonic()
             with data_lock:
                 self.server.web_failure_limiter.record_failure(self._web_source_key(), now)
+
+        def api_auth_rate_limited(self, has_auth=True):
+            """检查集群接口当前来源是否已因鉴权失败过多进入冷却（每来源 60 秒 30 次）。"""
+            now = time.monotonic()
+            with data_lock:
+                source = self._web_source_key()
+                limiter = getattr(self.server, 'api_failure_limiter', None)
+                if limiter is None:
+                    limiter = self.server.api_failure_limiter = AuthLimiter(
+                        per_ip_rate=10**6, per_ip_failures=30, failure_window=60, global_rate=10**6)
+                if limiter.limited(source, now):
+                    return True
+                if not has_auth:
+                    anon_limiter = getattr(self.server, 'api_anon_failure_limiter', None)
+                    if anon_limiter is None:
+                        anon_limiter = self.server.api_anon_failure_limiter = AuthLimiter(
+                            per_ip_rate=10**6, per_ip_failures=30, failure_window=60, global_rate=10**6)
+                    return anon_limiter.limited(source, now)
+                return False
+
+        def record_api_auth_failure(self, has_auth=True):
+            """记录一次集群接口按来源鉴权失败，阻断持续密钥枚举而不影响其他合法来源。"""
+            now = time.monotonic()
+            with data_lock:
+                source = self._web_source_key()
+                if has_auth:
+                    limiter = getattr(self.server, 'api_failure_limiter', None)
+                    if limiter is None:
+                        limiter = self.server.api_failure_limiter = AuthLimiter(
+                            per_ip_rate=10**6, per_ip_failures=30, failure_window=60, global_rate=10**6)
+                    limiter.record_failure(source, now)
+                else:
+                    anon_limiter = getattr(self.server, 'api_anon_failure_limiter', None)
+                    if anon_limiter is None:
+                        anon_limiter = self.server.api_anon_failure_limiter = AuthLimiter(
+                            per_ip_rate=10**6, per_ip_failures=30, failure_window=60, global_rate=10**6)
+                    anon_limiter.record_failure(source, now)
 
         def auth_rate_limited(self):
             """/auth 专用限流 + 失败累计。
@@ -13805,15 +13968,20 @@ if __name__ == '__main__':
                     return self.reply_json(200, {'ok': False, 'msg': deny})
                 return self.reply_json(200, {'ok': True, 'id': matched_uid})
 
-            # 2. REST API 接口通道 (独立 API 速率桶)
+            # 2. REST API 接口通道 (独立 API 速率桶 + 按来源鉴权失败滑窗限流)
             if self.path.startswith('/api/v1/'):
-                # 先验 key 再分桶（2026-11-03 修）：旧实现先扣共享的 api 桶，任何人
-                # 不带 key 每秒打 50 次，控制台的停用 / 删除就全部 429，撤销卡住。
+                # 先检按来源鉴权失败冷却，再验密钥分桶，阻断持续密钥枚举且不影响其他合法来源。
+                _api_auth_raw = self.headers.get('Authorization') if getattr(self, 'headers', None) is not None else ''
+                _has_api_auth = isinstance(_api_auth_raw, str) and bool(_api_auth_raw.strip())
+                if hasattr(self, 'api_auth_rate_limited') and self.api_auth_rate_limited(_has_api_auth):
+                    return self.reply(429, b'Too many requests')
                 api_authed = self.verify_api_key()
                 if not self.check_rate_limit(bucket='api' if api_authed else 'api_anon'):
                     return self.reply(429, b'Too many requests')
 
                 if not api_authed:
+                    if hasattr(self, 'record_api_auth_failure'):
+                        self.record_api_auth_failure(_has_api_auth)
                     return self.reply_json(401, {'ok': False, 'error': 'Unauthorized API key'})
 
                 try:
@@ -14846,6 +15014,10 @@ if __name__ == '__main__':
 
         def _h_post_do_upgrade(self, prefix):
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             if not portal_upgrade_lock.acquire(blocking=False):
                 return self.reply_json(409, {'ok': False, 'error': '已有门户更新在执行，请等待核验'})
@@ -14857,6 +15029,10 @@ if __name__ == '__main__':
         def _h_post_do_upgrade_impl(self, prefix):
             """POST /do-upgrade 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             update_lock_fd = None
             try:
@@ -15459,6 +15635,10 @@ if __name__ == '__main__':
 
         def _h_post_manage_proxy(self, prefix):
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
@@ -15490,6 +15670,10 @@ if __name__ == '__main__':
         def _h_post_install_gost(self, prefix):
             """POST /install-gost 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             gost_lock_held = False
             try:
@@ -15895,6 +16079,10 @@ if __name__ == '__main__':
         def _h_post_install_amneziawg(self, prefix):
             """POST /install-amneziawg 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
@@ -15991,6 +16179,10 @@ if __name__ == '__main__':
         def _h_post_manage_amneziawg(self, prefix):
             """POST /manage-amneziawg 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
@@ -16197,6 +16389,10 @@ if __name__ == '__main__':
         def _h_post_manage_warp(self, prefix):
             """POST /manage-warp 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
@@ -16313,6 +16509,10 @@ if __name__ == '__main__':
         def _h_post_install_xray(self, prefix):
             """POST /install-xray 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             binary_replaced = False
             try:
@@ -16382,6 +16582,10 @@ if __name__ == '__main__':
         def _h_post_manage_reality(self, prefix):
             """POST /manage-reality 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
@@ -16907,6 +17111,10 @@ if __name__ == '__main__':
             这样 Reality 的用户只会短暂重连，不会被整体停掉。
             """
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
@@ -17019,6 +17227,10 @@ if __name__ == '__main__':
         def _h_get_vmess_status(self, subpath):
             """GET /vmess-status —— 状态以**实际入站**为准，不看 data 里的残留配置。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             self._extend_deadline(30)
             installed = Path('/usr/local/bin/xray').exists()
@@ -17069,6 +17281,10 @@ if __name__ == '__main__':
         def _h_get_cores_status(self, subpath):
             """GET /cores-status —— 核心管理页：各核心装没装、版本、服务状态、被谁依赖。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             self._extend_deadline(45)
 
@@ -17138,6 +17354,10 @@ if __name__ == '__main__':
             GOST / WARP / AmneziaWG 的安装本身带配置，仍在各自页面完成。
             """
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
@@ -17228,6 +17448,10 @@ if __name__ == '__main__':
             协议的配置（密钥、端口、secret）保留，重装核心后再开启即可沿用。
             """
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
@@ -17494,6 +17718,10 @@ if __name__ == '__main__':
         def _h_post_manage_anytls(self, prefix):
             """POST /manage-anytls —— 独立启停 AnyTLS（sing-box），不影响 Xray 上的协议。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
@@ -17610,6 +17838,10 @@ if __name__ == '__main__':
         def _h_get_anytls_status(self, subpath):
             """GET /anytls-status —— 以 sing-box 服务实际状态为准。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             self._extend_deadline(30)
             _clean_text = lambda v: (
@@ -17800,6 +18032,10 @@ if __name__ == '__main__':
         def _h_post_manage_tuic(self, prefix):
             """POST /manage-tuic —— 独立启停 TUIC（sing-box），不影响 AnyTLS 与 Xray。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
@@ -17915,6 +18151,10 @@ if __name__ == '__main__':
         def _h_get_tuic_status(self, subpath):
             """GET /tuic-status —— 以 hy2-tuic 服务实际状态为准。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             self._extend_deadline(30)
             _clean_text = lambda v: (
@@ -17973,6 +18213,10 @@ if __name__ == '__main__':
             （restart 而非 stop），Reality / VMess 的用户只会短暂重连。
             """
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
@@ -18083,6 +18327,10 @@ if __name__ == '__main__':
         def _h_get_vlessenc_status(self, subpath):
             """GET /vlessenc-status —— 与 VMess 一致，以实际入站为准。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             self._extend_deadline(30)
             installed = Path('/usr/local/bin/xray').exists()
@@ -18131,6 +18379,10 @@ if __name__ == '__main__':
         def _h_post_set_bbr(self, prefix):
             """Apply only an available kernel algorithm, verify it, and restore on failure."""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             # 串行化（2026-11-06 修）：两个请求同时改时，后一个把前一个写的文件当成「原状」快照，
             # 失败回滚就停在前一个的状态，文件与 bbr_target_version 对不上。
@@ -18301,6 +18553,10 @@ if __name__ == '__main__':
         def _h_post_reboot_server(self, prefix):
             """POST /reboot-server 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 # 🔴 2026-10-31：两处修正。
@@ -18338,6 +18594,10 @@ if __name__ == '__main__':
             旧实现一半是「Invalid user_id format」「User not found」这类英文。
             """
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply(429, '尝试次数过多，请 10 分钟后再试'.encode('utf-8'))
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply(401, '登录已失效，请刷新页面重新登录'.encode('utf-8'))
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
@@ -18724,6 +18984,10 @@ if __name__ == '__main__':
         def _h_post_install_warp(self, prefix):
             """POST /install-warp 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             if not _warp_install_lock.acquire(blocking=False):
                 return self.reply_json(409, {'ok': False, 'error': 'WARP 正在安装中，请等待当前任务完成'})
@@ -19198,10 +19462,16 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             if self.path.split('?', 1)[0] == '/api/health':
                 return self.reply_json(200, {'ok': True})
             if self.path.startswith('/api/v1/'):
+                _api_auth_raw = self.headers.get('Authorization') if getattr(self, 'headers', None) is not None else ''
+                _has_api_auth = isinstance(_api_auth_raw, str) and bool(_api_auth_raw.strip())
+                if hasattr(self, 'api_auth_rate_limited') and self.api_auth_rate_limited(_has_api_auth):
+                    return self.reply(429, b'Too many requests')
                 api_authed = self.verify_api_key()
                 if not self.check_rate_limit(bucket='api' if api_authed else 'api_anon'):
                     return self.reply(429, b'Too many requests')
                 if not api_authed:
+                    if hasattr(self, 'record_api_auth_failure'):
+                        self.record_api_auth_failure(_has_api_auth)
                     return self.reply_json(401, {'ok': False, 'error': 'Unauthorized API key'})
                 sub = self.path[len('/api/v1/'):].split('?', 1)[0]
                 # 下方比较前 sub 已在上游剥掉 query（见 8160 行 split('?', 1)[0]），
@@ -19558,14 +19828,29 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     return self.reply(400, b'Invalid user_id format')
 
                 authed = self.is_authenticated()
+                if not authed and getattr(self, '_auth_rate_limited', False):
+                    return self.reply(429, '尝试次数过多，请 10 分钟后再试'.encode('utf-8'))
                 with data_lock:
                     u = user_table(data).get(target_uid)
                     # 条目被改成数字 / 字符串时按「不存在」处理（2026-11-06 修），旧实现 dict(7) 抛异常 → 500
                     u_copy = dict(u) if isinstance(u, dict) else None
 
+                try:
+                    _share_secret = current_session_secret()
+                except NameError:
+                    with data_lock:
+                        _raw_sec = data.get('session_secret')
+                        if (isinstance(_raw_sec, str) and _raw_sec.strip()
+                                and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in _raw_sec)):
+                            _share_secret = _raw_sec
+                        else:
+                            _fb_sec = data.get('auth_hash')
+                            _share_secret = (_fb_sec if isinstance(_fb_sec, str) and _fb_sec
+                                             else str(globals().get('session_secret') or ''))
+
                 query = parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
                 k_val = query.get('k', [''])[0]
-                expected_k = (user_view_key(session_secret, target_uid, u_copy.get('view_nonce', ''))
+                expected_k = (user_view_key(_share_secret, target_uid, u_copy.get('view_nonce', ''))
                               if u_copy else '')
 
                 if not authed:
@@ -19578,7 +19863,8 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                               and expected_k.isascii() and u_copy is not None
                               and hmac.compare_digest(k_val, expected_k))
                     if not ok_key:
-                        self.record_failure()
+                        if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                            self.record_failure()
                         return self.reply(403, b'Access denied: invalid key')
                 elif u_copy is None:
                     return self.reply(404, b'User not found')
@@ -19701,6 +19987,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
 
             if subpath == 'upgrade-status':
                 if not self.is_authenticated():
+                    if getattr(self, '_auth_rate_limited', False):
+                        return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                    if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                        self.record_failure()
                     return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
                 with data_lock:
                     _job_now = data.get('core_upgrade')
@@ -19721,6 +20011,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
 
             if subpath == 'user-config' or subpath.startswith('user-config?'):
                 if not self.is_authenticated():
+                    if getattr(self, '_auth_rate_limited', False):
+                        return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                    if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                        self.record_failure()
                     return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
                 query = parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
                 target_uid = query.get('user_id', [''])[0].strip()
@@ -19816,6 +20110,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             awg_route = subpath.split('?', 1)[0]
             if awg_route in ('awg-conf', 'awg-qr.svg'):
                 if not self.is_authenticated():
+                    if getattr(self, '_auth_rate_limited', False):
+                        return self.reply(429, '尝试次数过多，请 10 分钟后再试'.encode('utf-8'))
+                    if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                        self.record_failure()
                     return self.reply(401, b'Authentication required', www_auth=True)
                 # awg_run 先排 awg_operation_lock：AWG 更新 / 换协议线持锁可达数分钟，
                 # 默认 30 秒死线一到连接就被掐断（2026-11-06 修，与 peer_del 同理）。
@@ -19907,8 +20205,11 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 return self.reply(200, qr_bytes, 'image/svg+xml')
 
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply(429, '尝试次数过多，请 10 分钟后再试'.encode('utf-8'))
                 if is_client_api:
-                    self.record_failure()
+                    if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                        self.record_failure()
                     return self.reply(401, b'Authentication required', www_auth=True)
                 with data_lock:
                     portal_token = str(data.get('token') or '')
@@ -20032,9 +20333,21 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     "https://%s:%s@%s:%d/%s/clash.yaml"
                     % (_sub_user, _sub_pass,
                        _host_for_url(host), resolve_subscription_port(m)[0], _token))
+                try:
+                    _index_secret = current_session_secret()
+                except NameError:
+                    with data_lock:
+                        _raw_sec = data.get('session_secret')
+                        if (isinstance(_raw_sec, str) and _raw_sec.strip()
+                                and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in _raw_sec)):
+                            _index_secret = _raw_sec
+                        else:
+                            _fb_sec = data.get('auth_hash')
+                            _index_secret = (_fb_sec if isinstance(_fb_sec, str) and _fb_sec
+                                             else str(globals().get('session_secret') or ''))
                 return page_html(m, uri, subscription, clash, sing, users=users,
                                  api_key=_api_key, token=_token,
-                                 session_secret=session_secret,
+                                 session_secret=_index_secret,
                                  username=access.get('username', ''),
                                  password=access.get('password', ''))
             except Exception as exc:
@@ -20050,6 +20363,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_traffic_speed(self, subpath):
             """GET /traffic-speed 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             cur_mono = time.monotonic()
             total_rx_speed = 0.0
@@ -20147,6 +20464,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_node_traffic_quota(self, subpath):
             """GET <prefix>node-traffic-quota：返回节点总流量限额实时配置、用量与熔断状态（仅网页会话可访问）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 counters = node_traffic_counters()
@@ -20164,6 +20485,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_post_node_traffic_quota(self, prefix):
             """POST <prefix>node-traffic-quota：保存节点总流量限额配置或手动清零本周期已用（仅网页会话可访问）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             # 严格 Content-Length 守卫：拒绝重复头、非纯 ASCII 数字、负号/正号与超大位数防 DoS
             try:
@@ -20501,6 +20826,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_proxy_services(self, subpath):
             """GET /proxy-services 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             with data_lock:
                 services = [dict(s) for s in proxy_services(data) if isinstance(s, dict)]
@@ -20519,6 +20848,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_check_version(self, subpath):
             """GET /check-version 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             if hasattr(self, '_extend_deadline'):
                 self._extend_deadline(45)
@@ -20636,6 +20969,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_reality_status(self, subpath):
             """GET /reality-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             # 🔴 2026-10-31：本端点在**认证之后**跑 `qrencode` 子进程（超时 3 秒）。
             # 默认连接死线只有 30 秒，本不该被误杀；但 qrencode 在多租户/低配机上
@@ -20861,6 +21198,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_bbr_status(self, subpath):
             """GET /bbr-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 kernel_ver = platform.release()
@@ -20946,6 +21287,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _ob_list(self):
             """GET <prefix>outbounds/list —— 出站列表 + 模式 + 内建出站。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             with data_lock:
                 # 走 routing_state 的清洗（2026-11-04 修）：custom_outbounds / warp_rules 被写成
@@ -20987,6 +21332,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             这是用户判断"到底生效没有"的唯一依据。
             """
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
@@ -21042,6 +21391,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _ob_manage(self):
             """POST <prefix>manage-outbounds —— 出站增删改 / 模式切换 / 规则增删。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
@@ -21228,6 +21581,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_warp_status(self, subpath):
             """GET /warp-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             if hasattr(self, '_extend_deadline'):
                 self._extend_deadline(30)
@@ -21301,6 +21658,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             把剩余天数摆到界面上，是让这类故障在到期前而不是掉线后被看见的唯一办法。
             """
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             if hasattr(self, '_extend_deadline'):
                 self._extend_deadline(30)
@@ -21344,6 +21705,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_awg_state(self, subpath):
             """GET /awg-state 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             if hasattr(self, '_extend_deadline'):
                 self._extend_deadline(30)
@@ -21521,6 +21886,11 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
     server = ThreadingHTTPServer(('127.0.0.1', _bind_port), Handler)
     server.requests, server.failures, server.api_requests = [], [], []
     server.api_anon_requests = []
+    # 集群接口按来源鉴权失败滑窗限流（每来源 60 秒 30 次失败锁定返回 429，不影响其他合法来源）
+    server.api_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
+                                             failure_window=60, global_rate=10**6)
+    server.api_anon_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
+                                                  failure_window=60, global_rate=10**6)
     # 每来源 60 秒 60 次失败；全局速率由 requests 桶管，这里不再设兜底。
     server.web_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=60,
                                              failure_window=60, global_rate=10**6)
