@@ -1247,7 +1247,7 @@ class Batch67SecurityAndReliabilityGuardsTests(unittest.TestCase):
         """版本与日志核验：PORTAL_VERSION 必须不低于 2.80 且 CHANGELOG.md 已记录第六十七批十项修复。"""
         self.assertGreaterEqual(tuple(int(x) for x in portal.PORTAL_VERSION.split('.')), (2, 80))
         changelog = self._read_repo('CHANGELOG.md')
-        m = re.search(r'(?m)^## .*第六十七批十项高危修复，门户 2\.80\b.*?(?=\n## |\Z)', changelog, re.S)
+        m = re.search(r'(?m)^## [^\n]*第六十七批十项高危修复，门户 2\.80\b.*?(?=\n## |\Z)', changelog, re.S)
         self.assertIsNotNone(m, 'CHANGELOG.md 缺少第六十七批（门户 2.80）章节')
         bullets = [line for line in m.group(0).splitlines() if line.startswith('- ')]
         self.assertEqual(len(bullets), 10, f'第六十七批变更日志应精确记录 10 条，实际 {len(bullets)} 条')

@@ -81,6 +81,33 @@ _recent_gaps_cache = {'key': None, 'value': []}
 _recent_gaps_lock = threading.Lock()
 
 
+def _typed_cache_fingerprint(value, _depth=0):
+    """生成严格区分类型的不可变指纹，杜绝 1 == True 与 0 == False 碰撞污染缺口缓存。"""
+    t = type(value)
+    if _depth > 16:
+        return (t.__qualname__, repr(value))
+    if t is bool:
+        return ('bool', value)
+    if t is int:
+        return ('int', value)
+    if t is float:
+        return ('float', 'nan' if math.isnan(value) else value)
+    if t is str or value is None:
+        return (t.__name__, value)
+    if t is dict:
+        items = [
+            (_typed_cache_fingerprint(k, _depth + 1), _typed_cache_fingerprint(v, _depth + 1))
+            for k, v in value.items()
+        ]
+        items.sort(key=lambda pair: repr(pair[0]))
+        return ('dict', tuple(items))
+    if t is list:
+        return ('list', tuple(_typed_cache_fingerprint(x, _depth + 1) for x in value))
+    if t is tuple:
+        return ('tuple', tuple(_typed_cache_fingerprint(x, _depth + 1) for x in value))
+    return (t.__qualname__, repr(value))
+
+
 def _recent_gaps(m, window_seconds=86400):
     """最近 window_seconds 内是否发生过计量缺口。
 
@@ -105,7 +132,11 @@ def _recent_gaps(m, window_seconds=86400):
     # 单次 0.12 秒全花在重复计算上（2026-10-29 修）。
     # 缺口列表可能整体替换，也可能在时间戳相同时发生改变；不能只看长度
     # 和最后一条时间，否则会把旧列表的健康结果复用到新的状态。
-    cache_key = (gaps, int(time.time() // 30), window_seconds)
+    cache_key = (
+        _typed_cache_fingerprint(gaps),
+        int(time.time() // 30),
+        (type(window_seconds).__name__, window_seconds),
+    )
     with _recent_gaps_lock:
         if _recent_gaps_cache.get('key') == cache_key:
             return copy.deepcopy(_recent_gaps_cache['value'])
@@ -126,7 +157,7 @@ def _recent_gaps(m, window_seconds=86400):
     # 内容快照保留原地修改检测；命中与返回均提供深拷贝副本，防止调用方修改内部字典污染缓存。
     snapshot_val = copy.deepcopy(recent)
     with _recent_gaps_lock:
-        _recent_gaps_cache.update(key=copy.deepcopy(cache_key), value=snapshot_val)
+        _recent_gaps_cache.update(key=cache_key, value=snapshot_val)
     return copy.deepcopy(snapshot_val)
 
 
@@ -142,7 +173,11 @@ def _has_recent_gaps(m, window_seconds=86400):
     if (isinstance(window_seconds, bool) or not isinstance(window_seconds, (int, float))
             or not math.isfinite(window_seconds) or window_seconds <= 0):
         window_seconds = 86400
-    cache_key = (gaps, int(time.time() // 30), window_seconds)
+    cache_key = (
+        _typed_cache_fingerprint(gaps),
+        int(time.time() // 30),
+        (type(window_seconds).__name__, window_seconds),
+    )
     with _recent_gaps_lock:
         if _recent_gaps_cache.get('key') == cache_key:
             return bool(_recent_gaps_cache['value'])
@@ -553,11 +588,12 @@ def from_file(data,lock,save,path,on_speed=None):
     cfg_path = pathlib.Path(path)
     max_bytes = 2 * 1024 * 1024
     nofollow = getattr(os, 'O_NOFOLLOW', 0)
+    nonblock = getattr(os, 'O_NONBLOCK', 0)
     if nofollow:
         fd = None
         try:
             try:
-                fd = os.open(str(cfg_path), os.O_RDONLY | nofollow)
+                fd = os.open(str(cfg_path), os.O_RDONLY | nofollow | nonblock)
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     raise ValueError('usage meter config must be a regular file') from None

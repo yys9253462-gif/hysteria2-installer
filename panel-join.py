@@ -85,7 +85,7 @@ _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
 
 def _safe_host(value):
-    if not isinstance(value, str):
+    if not isinstance(value, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         return ""
     host = value.strip()
     if not host or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() or ch in "/\\@?#" for ch in host):
@@ -96,7 +96,7 @@ def _safe_host(value):
             ip = ipaddress.ip_address(inner)
         except ValueError:
             return ""
-        return str(ip) if ip.version == 6 else ""
+        return str(ip) if (ip.version == 6 and getattr(ip, "scope_id", None) is None) else ""
     if len(host) > 253 or ".." in host or not _HOST_RE.match(host):
         return ""
     return host
@@ -341,17 +341,24 @@ def main():
     # 旧实现拼出 https://a.com:0.0.0.0:8443 还返回 0；且只读取 masquerade 段内，绝不跨段误抓。
     https_port = (masq.get("listenHTTPS") or "").rpartition(":")[2].strip()
     if not (https_port.isascii() and https_port.isdigit()):
-        # 回退解析同样限定在顶层 masquerade: 块内，且只匹配冒号后纯数字。
+        # 回退解析同样限定在顶层 masquerade: 块内，仅匹配首个子行缩进对应的一级子键，防止深层嵌套同名键泄漏。
         in_masq = False
+        masq_sub_indent = None
         https_port = ""
         for raw_line in cfg_text.splitlines():
             s_line = raw_line.strip()
             if not s_line or s_line.startswith("#"):
                 continue
-            if len(raw_line) - len(raw_line.lstrip()) == 0:
+            indent = len(raw_line) - len(raw_line.lstrip())
+            if indent == 0:
                 in_masq = bool(re.match(r"^masquerade:\s*(?:#.*)?$", s_line))
+                masq_sub_indent = None
                 continue
             if in_masq:
+                if masq_sub_indent is None:
+                    masq_sub_indent = indent
+                if indent != masq_sub_indent:
+                    continue
                 m2 = re.match(r"^listenHTTPS:\s*[\"']?(?:[^\s#\"']*:)?([0-9]+)[\"']?\s*(?:#.*)?$", s_line)
                 if m2:
                     https_port = m2.group(1)
@@ -407,11 +414,16 @@ def main():
         if not args.panel:
             print("--format curl / --register 需要 --panel", file=sys.stderr)
             return 2
-        raw_panel = args.panel.strip()
-        if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw_panel):
-            print("--panel 不能包含空白或控制字符", file=sys.stderr)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in args.panel):
+            print("--panel 不能包含控制字符", file=sys.stderr)
             return 2
-        # 只接受 https 且不含查询串或锚点：避免把 /api/nodes 拼进 query/fragment。
+        raw_panel = args.panel.strip()
+        if (not raw_panel or not raw_panel.isascii()
+                or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw_panel)
+                or any(ch in "?#;\\" for ch in raw_panel)):
+            print("--panel 不能包含空白、非 ASCII、控制字符或 ? # ; \\", file=sys.stderr)
+            return 2
+        # 只接受 https 且不含查询串、锚点、参数或空端口：避免把 /api/nodes 拼进错误位置。
         try:
             _p = urllib.parse.urlsplit(raw_panel)
             _panel_port = _p.port
@@ -422,11 +434,34 @@ def main():
         if _panel_port is not None and not (1 <= _panel_port <= 65535):
             print("--panel 端口不合法（必须在 1-65535 之间）", file=sys.stderr)
             return 2
-        if _p.scheme != "https" or not _panel_host or not _safe_host(_panel_host) or _p.username is not None or _p.password is not None or _p.query or _p.fragment:
-            print("--panel 必须是 https:// 开头的面板地址（不能包含凭据、? 或 #）", file=sys.stderr)
+        if (_p.scheme != "https" or not _panel_host or not _safe_host(_panel_host)
+                or _p.netloc.endswith(":")
+                or _p.username is not None or _p.password is not None or _p.query or _p.fragment):
+            print("--panel 必须是 https:// 开头的面板地址（不能包含凭据、空端口、? 或 #）", file=sys.stderr)
             return 2
-        if any(seg == ".." for seg in (_p.path or "").split("/")):
-            print("--panel 路径不能包含上级目录穿越段（..）", file=sys.stderr)
+        _path_stage = _p.path or ""
+        _path_bad = False
+        for _round in range(4):
+            _lower_stage = _path_stage.lower()
+            if ("%2f" in _lower_stage or "%5c" in _lower_stage or "%00" in _lower_stage
+                    or "\\" in _path_stage
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in _path_stage)
+                    or any(seg == ".." for seg in re.split(r"[/\\]", _path_stage))):
+                _path_bad = True
+                break
+            _decoded_stage = urllib.parse.unquote(_path_stage)
+            if _decoded_stage == _path_stage:
+                break
+            _path_stage = _decoded_stage
+        else:
+            _lower_stage = _path_stage.lower()
+            if ("%2f" in _lower_stage or "%5c" in _lower_stage or "%00" in _lower_stage
+                    or "\\" in _path_stage
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in _path_stage)
+                    or any(seg == ".." for seg in re.split(r"[/\\]", _path_stage))):
+                _path_bad = True
+        if _path_bad:
+            print("--panel 路径不能包含上级目录穿越段（..）或编码分隔符", file=sys.stderr)
             return 2
         panel = raw_panel.rstrip("/")
 

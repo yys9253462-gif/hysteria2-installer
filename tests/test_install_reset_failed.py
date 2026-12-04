@@ -29,9 +29,10 @@ class InstallResetFailedTests(unittest.TestCase):
         )
 
     def test_setup_service_clears_start_limit_before_restart(self):
-        start = SRC.index('    systemctl daemon-reload\n    systemctl enable hysteria-server')
-        end = SRC.index('\n}\n', start)
-        snippet = SRC[start:end]
+        setup_fn = extract_function(SRC, 'setup_systemd')
+        start = setup_fn.index('    systemctl daemon-reload\n')
+        end = setup_fn.rindex('\n}\n')
+        snippet = setup_fn[start:end]
         script = f"""
 log_info() {{ :; }}
 log_err() {{ echo "ERR:$*" >&2; }}
