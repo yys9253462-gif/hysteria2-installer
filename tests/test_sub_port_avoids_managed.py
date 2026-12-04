@@ -37,7 +37,7 @@ def _pick_two_free_ports():
 
 class SubPortAvoidsManagedTests(unittest.TestCase):
     def test_saved_protocol_port_is_skipped(self):
-        body = re.search(r"HY2_SUB_PORT=\$\(python3 - \"\$HY2_DIR/portal.json\" <<'PYPORT'\n(.*?)\nPYPORT", SRC, re.S).group(1)
+        body = re.search(r"HY2_SUB_PORT=\$\(python3 -I - \"\$HY2_DIR/portal.json\" <<'PYPORT'\n(.*?)\nPYPORT", SRC, re.S).group(1)
         managed_port, free_port = _pick_two_free_ports()
         with tempfile.TemporaryDirectory() as td:
             pj = Path(td) / 'portal.json'

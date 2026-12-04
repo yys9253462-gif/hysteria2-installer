@@ -492,13 +492,9 @@ if [ "$DRY_RUN" = "1" ]; then
     printf '    %s[dry-run]%s 释放 %s 上所有挂载 / swap / LVM\n' "$c_ylw" "$c_rst" "$DISK"
     printf '    %s[dry-run]%s wipefs -a %s   （清掉 iso9660 等残留签名）\n' "$c_ylw" "$c_rst" "$DISK"
 else
-    # ★★ 关键：清干净要**反复来几轮**，不能只做一次。
-    #   实测（2026-10-11 用户真机）：磁盘带 iso9660 签名时，系统会自动
-    #   把它挂载成一个"光盘"。此时：
-    #     · 只 umount   → 系统可能立刻又挂回去（因为是自动挂载）
-    #     · 只 wipefs   → 设备正忙，wipefs 自己也可能被拒
-    #   正确顺序是「卸 → 擦 → 复查 → 若又挂回来了就再来一轮」，
-    #   直到确认磁盘既没挂载、也没签名为止。最多试 3 轮。
+    # 严格对齐先卸净挂载再擦签规范：最多 3 轮常规释放并复查挂载表，
+    # 仅在确认磁盘挂载完全清空后才擦除整盘及子分区签名；
+    # 若 3 轮常规卸载仍存在活跃挂载，立即中止换装，绝不懒卸载后继续清盘写分区表。
     _round=0
     _clean_ok=0
     while [ "$_round" -lt 3 ]; do
@@ -506,9 +502,8 @@ else
         info "清理磁盘占用（第 $_round 轮）"
 
         release_disk "$DISK"
-        wipe_disk "$DISK" || true
 
-        # 复查：还有挂载吗？
+        # 复查：挂载是否已经完全清空
         _mnt_left="$(disk_mounts "$DISK")"
 
         if [ -z "$_mnt_left" ]; then
@@ -516,17 +511,21 @@ else
             break
         fi
 
-        warn "磁盘仍被挂载：$(printf '%s' "$_mnt_left" | tr '\n' ' ') —— 强制卸载后重试"
-        printf '%s\n' "$_mnt_left" | sort -r | while IFS= read -r _mp; do
-            umount -l "$_mp" >/dev/null 2>&1 || true   # -l 懒卸载，绕开"设备忙"
-        done
+        warn "磁盘仍被挂载：$(printf '%s' "$_mnt_left" | tr '\n' ' ') —— 等待后重试常规卸载"
         sleep 2
     done
 
     if [ "$_clean_ok" = "1" ]; then
+        info "确认磁盘挂载已清空，开始擦除整盘与子分区残留签名"
+        wipe_disk "$DISK" || true
+        disk_devices "$DISK" | while IFS= read -r _p; do
+            if [ "$_p" != "$DISK" ] && [ -b "$_p" ]; then
+                wipe_disk "$_p" || true
+            fi
+        done || true
         ok "磁盘已释放干净（无挂载、无残留签名）"
     else
-        warn "仍有挂载残留，但继续尝试分区（下一步格式化时还有一次兜底）"
+        die "磁盘 $DISK 仍存在活跃挂载残留，卸载失败已中止换装（未擦除签名，也未写入分区表，避免破坏运行中系统）"
     fi
 fi
 
@@ -726,8 +725,51 @@ fi
 # ── 第 6 步：debootstrap ─────────────────────────────────────────────────
 info "第 6/9 步：释放 Debian 根文件系统"
 
+# 统一目标挂载清理与退出信号守护：异常退出、中断或收尾均逆序清临时密码并卸载虚拟目录与根挂载
+_TARGET_MOUNTED=0
+_MOUNTED_BINDS=""
+
+cleanup_target_mounts() {
+    _ctm_rc=0
+    [ -n "${MOUNT_DIR:-}" ] && [ ! -L "$MOUNT_DIR" ] || return 0
+    rm -f "$MOUNT_DIR/tmp/_setup.sh" "$MOUNT_DIR/tmp/_rootpw"
+    _ctm_rem=""
+    for _ctm_fs in ${_MOUNTED_BINDS:-}; do
+        if umount "$MOUNT_DIR/$_ctm_fs" 2>/dev/null; then
+            :
+        else
+            _ctm_rc=1
+            _ctm_rem="${_ctm_rem:+${_ctm_rem} }${_ctm_fs}"
+        fi
+    done
+    _MOUNTED_BINDS="$_ctm_rem"
+    if [ "${_TARGET_MOUNTED:-0}" = "1" ]; then
+        sync 2>/dev/null || true
+        if umount "$MOUNT_DIR" 2>/dev/null; then
+            _TARGET_MOUNTED=0
+        else
+            _ctm_rc=1
+        fi
+    fi
+    return "$_ctm_rc"
+}
+
+_on_exit_cleanup() {
+    cleanup_target_mounts || true
+}
+
+[ ! -L "$MOUNT_DIR" ] || die "挂载目录 $MOUNT_DIR 为符号链接，已拒绝挂载"
 run mkdir -p "$MOUNT_DIR"
+[ ! -L "$MOUNT_DIR" ] || die "挂载目录 $MOUNT_DIR 为符号链接，已拒绝挂载"
+if [ "$DRY_RUN" != "1" ]; then
+    trap '_on_exit_cleanup' EXIT
+    trap '_on_exit_cleanup; exit 130' INT
+    trap '_on_exit_cleanup; exit 143' TERM
+fi
 run mount "$ROOT_PART" "$MOUNT_DIR"
+if [ "$DRY_RUN" != "1" ]; then
+    _TARGET_MOUNTED=1
+fi
 
 info "debootstrap $DEBIAN_SUITE（从 $MIRROR，这一步最慢，请耐心等）"
 run debootstrap --arch amd64 --variant=minbase \
@@ -751,9 +793,12 @@ fi
 # ── 第 7 步：chroot 配置 ─────────────────────────────────────────────────
 info "第 7/9 步：chroot 进新系统做配置"
 
-# 把必要的虚拟文件系统挂进去，chroot 才能正常工作
+# 把必要的虚拟文件系统挂进去，容器内命令才能正常工作；记录挂入逆序以便退出陷阱按序卸除
 for fs in dev proc sys; do
     run mount --bind "/$fs" "$MOUNT_DIR/$fs"
+    if [ "$DRY_RUN" != "1" ]; then
+        _MOUNTED_BINDS="${fs}${_MOUNTED_BINDS:+ ${_MOUNTED_BINDS}}"
+    fi
 done
 
 # 写 DNS，让 chroot 里也能联网下载（用上面算好的值）
@@ -780,18 +825,45 @@ APT_EOF
 
 apt-get update -qq
 
-# 装最小化所需：cloud 内核 + 引导 + ssh + 基础工具
-apt-get install -y --no-install-recommends \\
+# 按发行代号显式安装动态地址客户端：禁装推荐依赖会跳过传统网卡管理器自带的动态地址包，
+# 导致云主机重启后无法通过动态地址联网而失联（兼容自动回退）。
+case "${DEBIAN_SUITE}" in
+    trixie)
+        _dhcp_pkg="dhcpcd-base"
+        _dhcp_fallback="isc-dhcp-client"
+        ;;
+    *)
+        _dhcp_pkg="isc-dhcp-client"
+        _dhcp_fallback="dhcpcd-base"
+        ;;
+esac
+
+# 装最小化所需：云内核 + 引导 + 远程登录 + 基础网络与动态地址客户端
+if ! apt-get install -y --no-install-recommends \\
     linux-image-cloud-amd64 \\
     grub-pc \\
     openssh-server \\
     systemd-sysv \\
     ifupdown \\
+    "\${_dhcp_pkg}" \\
     iproute2 \\
     ca-certificates \\
     curl \\
     wget \\
-    tzdata
+    tzdata; then
+    apt-get install -y --no-install-recommends \\
+        linux-image-cloud-amd64 \\
+        grub-pc \\
+        openssh-server \\
+        systemd-sysv \\
+        ifupdown \\
+        "\${_dhcp_fallback}" \\
+        iproute2 \\
+        ca-certificates \\
+        curl \\
+        wget \\
+        tzdata
+fi
 
 # 时区（先确认 zoneinfo 存在，避免创建悬空 /etc/localtime 符号链接）
 if [ -f "/usr/share/zoneinfo/${TIMEZONE}" ]; then
@@ -834,14 +906,15 @@ if [ "$DRY_RUN" = "1" ]; then
     printf '    %s[dry-run]%s chroot 配置脚本内容：\n' "$c_ylw" "$c_rst"
     printf '%s\n' "$BODY" | sed 's/^/        /'
 else
-    trap 'rm -f "$MOUNT_DIR/tmp/_setup.sh" "$MOUNT_DIR/tmp/_rootpw"' EXIT INT TERM
+    trap '_on_exit_cleanup' EXIT
+    trap '_on_exit_cleanup; exit 130' INT
+    trap '_on_exit_cleanup; exit 143' TERM
     rm -f "$MOUNT_DIR/tmp/_setup.sh" "$MOUNT_DIR/tmp/_rootpw"
     ( umask 077; printf '%s\n' "$BODY" > "$MOUNT_DIR/tmp/_setup.sh" )
     ( umask 077; printf 'root:%s\n' "$ROOT_PWD" > "$MOUNT_DIR/tmp/_rootpw" )
     _chroot_rc=0
     chroot "$MOUNT_DIR" /bin/sh /tmp/_setup.sh || _chroot_rc=$?
     rm -f "$MOUNT_DIR/tmp/_setup.sh" "$MOUNT_DIR/tmp/_rootpw"
-    trap - EXIT INT TERM
     [ "$_chroot_rc" -eq 0 ] || die "chroot 配置失败（退出码 ${_chroot_rc}），已清理临时密码文件"
     ok "chroot 配置完成"
 fi
@@ -899,10 +972,116 @@ else
     info "SWAP_MB=0，不创建 swap（对齐最小化系统）"
 fi
 
+# 固定经典网卡命名：在刷新引导菜单前幂等写入内核参数，防止重启后网卡改名为 ens*/enp* 失联
+ensure_grub_classic_ifnames() {
+    _grub_cfg="$1"
+    [ -n "$_grub_cfg" ] && [ ! -L "$_grub_cfg" ] && [ -f "$_grub_cfg" ] \
+        || die "引导配置文件 ${_grub_cfg} 不存在或为符号链接，已拒绝修改"
+    _grub_dir="$(dirname -- "$_grub_cfg")"
+    [ ! -L "$_grub_dir" ] && [ -d "$_grub_dir" ] \
+        || die "引导配置目录 ${_grub_dir} 不存在或为符号链接，已拒绝修改"
+    _grub_tmp="$(umask 077 && mktemp "${_grub_cfg}.XXXXXX")" \
+        || die "无法创建引导配置临时文件"
+    if ! awk '
+        function has_tok(s, tok) {
+            return ((" " s " ") ~ (" " tok " "))
+        }
+        BEGIN {
+            found = 0
+            sq = sprintf("%c", 39)
+        }
+        /^[[:space:]]*GRUB_CMDLINE_LINUX=/ {
+            if (!found) {
+                found = 1
+                raw = $0
+                sub(/^[[:space:]]*GRUB_CMDLINE_LINUX=/, "", raw)
+                sub(/^[[:space:]]+/, "", raw)
+                q = ""
+                val = ""
+                tail = ""
+                if (substr(raw, 1, 1) == "\"") {
+                    q = "\""
+                    close_pos = 0
+                    esc = 0
+                    for (i = 2; i <= length(raw); i++) {
+                        ch = substr(raw, i, 1)
+                        if (esc) {
+                            esc = 0
+                        } else if (ch == "\\") {
+                            esc = 1
+                        } else if (ch == "\"") {
+                            close_pos = i
+                            break
+                        }
+                    }
+                    if (close_pos > 0) {
+                        val = substr(raw, 2, close_pos - 2)
+                        tail = substr(raw, close_pos + 1)
+                    } else {
+                        val = substr(raw, 2)
+                    }
+                } else if (substr(raw, 1, 1) == sq) {
+                    q = sq
+                    idx = index(substr(raw, 2), sq)
+                    if (idx > 0) {
+                        val = substr(raw, 2, idx - 1)
+                        tail = substr(raw, idx + 2)
+                    } else {
+                        val = substr(raw, 2)
+                    }
+                } else {
+                    if (match(raw, /(^|[[:space:]]+)#.*$/)) {
+                        tail = substr(raw, RSTART)
+                        val = substr(raw, 1, RSTART - 1)
+                    } else {
+                        val = raw
+                    }
+                }
+                sub(/^[[:space:]]+/, "", val)
+                sub(/[[:space:]]+$/, "", val)
+                if (tail !~ /^[[:space:]]*#/) {
+                    tail = ""
+                }
+                if (!has_tok(val, "net\\.ifnames=0")) {
+                    val = (val == "" ? "net.ifnames=0" : val " net.ifnames=0")
+                }
+                if (!has_tok(val, "biosdevname=0")) {
+                    val = (val == "" ? "biosdevname=0" : val " biosdevname=0")
+                }
+                if (q != "") {
+                    print "GRUB_CMDLINE_LINUX=" q val q tail
+                } else {
+                    print "GRUB_CMDLINE_LINUX=\"" val "\"" tail
+                }
+                next
+            }
+        }
+        { print }
+        END {
+            if (!found) {
+                print "GRUB_CMDLINE_LINUX=\"net.ifnames=0 biosdevname=0\""
+            }
+        }
+    ' "$_grub_cfg" > "$_grub_tmp"; then
+        rm -f -- "$_grub_tmp"
+        die "写入引导内核参数失败（${_grub_cfg}）"
+    fi
+    chmod 644 "$_grub_tmp" 2>/dev/null || true
+    if [ -L "$_grub_cfg" ]; then
+        rm -f -- "$_grub_tmp"
+        die "引导配置文件 ${_grub_cfg} 变为符号链接，已中止替换"
+    fi
+    mv -f -- "$_grub_tmp" "$_grub_cfg" || {
+        rm -f -- "$_grub_tmp"
+        die "替换引导配置文件 ${_grub_cfg} 失败"
+    }
+}
+
 # ── 第 9 步：装 GRUB ─────────────────────────────────────────────────────
 info "第 9/9 步：安装 GRUB 引导（BIOS 模式）"
 
 if [ "$DRY_RUN" = "1" ]; then
+    printf '    %s[dry-run]%s 写入 %s/etc/default/grub：GRUB_CMDLINE_LINUX 追加 net.ifnames=0 biosdevname=0\n' "$c_ylw" "$c_rst" "$MOUNT_DIR"
     printf '    %s[dry-run]%s grub-install --target=i386-pc %s\n' "$c_ylw" "$c_rst" "$DISK"
 else
     # BIOS 模式装 GRUB 到磁盘 MBR
@@ -910,6 +1089,7 @@ else
         err "GRUB 安装失败，请检查 $DISK 是否为有效的 BIOS 引导目标"
         die "中止，磁盘已改动但未装引导 —— 请勿重启，先排查"
     }
+    ensure_grub_classic_ifnames "$MOUNT_DIR/etc/default/grub"
     chroot "$MOUNT_DIR" update-grub >/dev/null 2>&1 || chroot "$MOUNT_DIR" grub-mkconfig -o /boot/grub/grub.cfg
     [ -s "$MOUNT_DIR/boot/grub/grub.cfg" ] || die "GRUB 配置文件生成失败（/boot/grub/grub.cfg 为空），请勿重启"
     ok "GRUB 已安装到 $DISK"
@@ -918,11 +1098,10 @@ fi
 # ── 收尾：卸载 ───────────────────────────────────────────────────────────
 info "卸载新系统文件系统"
 if [ "$DRY_RUN" != "1" ]; then
-    for fs in dev proc sys; do
-        umount "$MOUNT_DIR/$fs" 2>/dev/null || true
-    done
-    sync
-    umount "$MOUNT_DIR" 2>/dev/null || true
+    if ! cleanup_target_mounts; then
+        die "卸载新系统挂载点 $MOUNT_DIR 或虚拟文件系统失败，已拒绝自动重启，请先排查残留挂载"
+    fi
+    trap - EXIT INT TERM
 fi
 
 printf '\n'

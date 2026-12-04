@@ -59,7 +59,7 @@ class PortalTest(unittest.TestCase):
         它按 Linux 路径解析，看不到 `C:/...` 的临时脚本，测试会莫名其妙地 127 退出。
         """
         script = (Path(portal.__file__).parent/'install.sh').read_text(encoding="utf-8")
-        found = re.search(r"HY2_SUB_PORT=\$\(python3 - [^\n]*<<'PYPORT'\n(.*?)\nPYPORT",
+        found = re.search(r"HY2_SUB_PORT=\$\(python3 -I - [^\n]*<<'PYPORT'\n(.*?)\nPYPORT",
                           script, re.S)
         self.assertIsNotNone(found, 'install.sh 里找不到 HY2_SUB_PORT 的端口探测代码')
         code = found.group(1)
