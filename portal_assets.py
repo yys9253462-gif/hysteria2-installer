@@ -1287,9 +1287,22 @@ async function checkWarpStatus() {
         btnToggleWarp.className = 'toggle-btn on';
       }
     } else {
-      warpBadge.textContent = '○ 已停用 (直连模式)';
-      warpBadge.style.background = '#f1efe8';
-      warpBadge.style.color = '#5f5e5a';
+      if (json.applying) {
+        warpBadge.textContent = '● 正在应用直连配置...';
+        warpBadge.title = '';
+        warpBadge.style.background = '#e6f4ff';
+        warpBadge.style.color = '#0958d9';
+      } else if (json.applied === false) {
+        warpBadge.textContent = '● 停用未生效（配置已回滚，请检查）';
+        warpBadge.title = json.apply_error || '';
+        warpBadge.style.background = '#fff1f0';
+        warpBadge.style.color = '#cf3c3c';
+      } else {
+        warpBadge.textContent = '○ 已停用 (直连模式)';
+        warpBadge.title = '';
+        warpBadge.style.background = '#f1efe8';
+        warpBadge.style.color = '#5f5e5a';
+      }
       if (btnToggleWarp) {
         btnToggleWarp.textContent = '已关闭 (点击开启)';
         btnToggleWarp.className = 'toggle-btn off';
@@ -1320,7 +1333,15 @@ if (btnToggleWarp) {
         return;
       }
       const json = await res.json().catch(() => null);
-      if (!res.ok || !json || !json.ok) alert((json && json.error) || ('切换失败 (HTTP ' + res.status + ')'));
+      if (!res.ok || !json || !json.ok) {
+        alert((json && json.error) || ('切换失败 (HTTP ' + res.status + ')'));
+      } else if (json.applying && typeof waitForEgressApply === 'function') {
+        try {
+          await waitForEgressApply();
+        } catch (waitErr) {
+          alert('配置应用未成功：' + ((waitErr && waitErr.message) || waitErr));
+        }
+      }
     } catch (e) {
       alert('操作失败: ' + e.message);
     } finally {
@@ -2200,6 +2221,17 @@ if (obEls.list) {
       if (obEls.probeAddr) {
         obEls.probeAddr.value = safeDisplay;
         obEls.probeAddr.hidden = (kind !== 'socks5' && kind !== 'http');
+        // 记录已保存出站绑定，避免再次点工具栏「探测」按钮时把脱敏占位符当作真实密码外发
+        const ds = obEls.probeAddr.dataset || (obEls.probeAddr.dataset = {});
+        if (name) {
+          ds.boundOutboundName = name;
+          ds.boundKind = kind;
+          ds.boundInsecure = insecure ? 'true' : 'false';
+        } else {
+          delete ds.boundOutboundName;
+          delete ds.boundKind;
+          delete ds.boundInsecure;
+        }
       }
       test.disabled = true;
       try {
@@ -2259,13 +2291,43 @@ if (obEls.btnGlobal) obEls.btnGlobal.addEventListener('click', () => setOutbound
 
 if (obEls.btnProbe) {
   obEls.btnProbe.addEventListener('click', () => {
-    probeOutbound(obEls.probeKind ? obEls.probeKind.value : 'direct',
-      obEls.probeAddr ? obEls.probeAddr.value.trim() : '', false);
+    const kind = obEls.probeKind ? obEls.probeKind.value : 'direct';
+    const addr = obEls.probeAddr ? obEls.probeAddr.value.trim() : '';
+    const ds = (obEls.probeAddr && obEls.probeAddr.dataset) ? obEls.probeAddr.dataset : null;
+    const boundName = (ds && typeof ds.boundOutboundName === 'string') ? ds.boundOutboundName.trim() : '';
+    const boundKind = (ds && typeof ds.boundKind === 'string') ? ds.boundKind.trim() : '';
+    const boundInsecure = !!(ds && ds.boundInsecure === 'true');
+    if (boundName && boundKind === kind) {
+      probeOutbound(kind, '', boundInsecure, boundName);
+      return;
+    }
+    // 拦截手工编辑残留的脱敏密码占位符，防止将字面量 ****** 当作真实密码发送
+    if ((kind === 'socks5' || kind === 'http') && /(?:^|\/|:)\*{6}@/.test(addr)) {
+      if (obEls.ip) obEls.ip.textContent = '未探测';
+      if (obEls.ipNote) obEls.ipNote.textContent = '代理地址包含脱敏密码占位符（******），请填写完整真实密码，或从下方出站列表点击「测出口」按出站名探测';
+      if (obEls.probeAddr && typeof obEls.probeAddr.focus === 'function') obEls.probeAddr.focus();
+      return;
+    }
+    probeOutbound(kind, addr, false);
+  });
+}
+if (obEls.probeAddr && typeof obEls.probeAddr.addEventListener === 'function') {
+  obEls.probeAddr.addEventListener('input', () => {
+    if (obEls.probeAddr.dataset) {
+      delete obEls.probeAddr.dataset.boundOutboundName;
+      delete obEls.probeAddr.dataset.boundKind;
+      delete obEls.probeAddr.dataset.boundInsecure;
+    }
   });
 }
 if (obEls.probeKind) {
   obEls.probeKind.addEventListener('change', () => {
     if (!obEls.probeAddr) return;
+    if (obEls.probeAddr.dataset) {
+      delete obEls.probeAddr.dataset.boundOutboundName;
+      delete obEls.probeAddr.dataset.boundKind;
+      delete obEls.probeAddr.dataset.boundInsecure;
+    }
     const k = obEls.probeKind.value;
     obEls.probeAddr.hidden = (k !== 'socks5' && k !== 'http');
     obEls.probeAddr.placeholder = (k === 'http') ? 'http://1.2.3.4:8080' : '1.2.3.4:1080';
