@@ -165,8 +165,10 @@ def apply_sample(state, source, epoch, counters, sampled_at, active_users=None):
     rebaseline_users.update(ignored)
     if active_users is not None:
         rebaseline_users.update(uid for uid in cursors if uid not in active_users)
-    if recreated:
-        # 多协议来源并行时同步给其余已有来源写入待重设基线标记，防止先消费退役名单后次来源漏重设。
+    propagate_rb = purged_users
+    if propagate_rb:
+        # 多协议来源并行时同步将退役与同名重建用户写入其余已有来源的待重设基线集合，
+        # 防止退役名单裁剪或先消费后次来源漏重设基线而把旧户历史流量错扣给新户。
         for other_src, other_entry in sources.items():
             if other_src == source or not isinstance(other_entry, dict):
                 continue
@@ -175,12 +177,12 @@ def apply_sample(state, source, epoch, counters, sampled_at, active_users=None):
                 uid for uid in prev_rb
                 if isinstance(uid, str) and uid and not any(ord(c) < 32 or ord(c) == 127 for c in uid)
             } if isinstance(prev_rb, list) else set()
-            merged_rb.update(recreated)
+            merged_rb.update(propagate_rb)
             other_entry['rebaseline_users'] = sorted(merged_rb)
     baseline_sampled = set()
     for uid, pair in clean.items():
         old = cursors.get(uid)
-        if active_users is not None and uid in active_users and uid in rebaseline_users:
+        if uid in rebaseline_users and (active_users is None or uid in active_users):
             # 停用后复启用或退役后同名重建后的首次观测重新建立基线，不追缴缺席期间流量。
             cursors[uid] = pair
             baseline_sampled.add(uid)

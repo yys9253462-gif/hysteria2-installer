@@ -51,7 +51,15 @@ class LiveTests(unittest.TestCase):
    raise OSError('query failed')
   with patch.object(m.pathlib.Path,'read_text',read),patch.object(m.pathlib.Path,'is_file',return_value=True),patch.object(m,'service_running',return_value=True),patch.object(m.urllib.request,'urlopen',side_effect=HTTPError('http://127.0.0.1:19996/online/ips',404,'missing',{},None)),patch.object(m,'read_hysteria_online',return_value={}),patch.object(m,'cmd',side_effect=command):
    users=m.read_live_connections()['users']
-  for result in users.values():
+  # 第 73 批 #73-10：单户查询失败仅隔离故障用户 b，不得连坐抹除正常用户 a 的在线地址快照。
+  self.assertTrue(users['a']['reality_ok'])
+  self.assertEqual([item['ip'] for item in users['a']['ips']],['203.0.113.1'])
+  self.assertFalse(users['b']['reality_ok'])
+  self.assertEqual(users['b']['ips'],[])
+  # 全局在线列表接口失败时仍应令全员 reality_ok=False 并清空射线在线地址。
+  with patch.object(m.pathlib.Path,'read_text',read),patch.object(m.pathlib.Path,'is_file',return_value=True),patch.object(m,'service_running',return_value=True),patch.object(m.urllib.request,'urlopen',side_effect=HTTPError('http://127.0.0.1:19996/online/ips',404,'missing',{},None)),patch.object(m,'read_hysteria_online',return_value={}),patch.object(m,'cmd',side_effect=OSError('allusers failed')):
+   users_global=m.read_live_connections()['users']
+  for result in users_global.values():
    self.assertFalse(result['reality_ok']);self.assertEqual(result['ips'],[])
  def test_reality_counter_names_resolve_to_user_ids(self):
   cfg={'hysteria':{'url':'http://127.0.0.1:19996','secret':'test-secret'},'reality':{'binary':'/usr/local/bin/xray','address':'127.0.0.1:19997'}}

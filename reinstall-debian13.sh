@@ -749,8 +749,24 @@ download_installnet() {
         [ ! -L "$IN_FILE" ] || rm -f "$IN_FILE"
         rm -f "$IN_FILE"
         if command -v curl >/dev/null 2>&1; then
-            # 优先使用支持 --max-filesize 上限与仅限加密协议重定向的 curl，避免异常超长流或明文降级。
-            ( umask 077; curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 2097152 -o "$IN_FILE" "$_u" ) && installnet_looks_valid && return 0
+            # 优先使用支持 --max-filesize 上限、跳数上限与仅限加密协议重定向的 curl，避免异常超长流或明文降级。
+            _curl_rc=0
+            ( umask 077; curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 120 --max-filesize 2097152 -o "$IN_FILE" "$_u" ) || _curl_rc=$?
+            if [ "$_curl_rc" -eq 0 ]; then
+                if installnet_looks_valid; then
+                    return 0
+                fi
+                # 已拉回响应体但未通过脚本有效性核验，严禁对同源跌落至 wget 复试。
+                rm -f "$IN_FILE"
+                continue
+            fi
+            rm -f "$IN_FILE"
+            case "$_curl_rc" in
+                1|35|47|51|58|60|63|77|83)
+                    # 协议降级、证书校验、重定向超限或体积超限等安全拒放，严禁对同源跌落至 wget 绕过防线。
+                    continue
+                    ;;
+            esac
         fi
         rm -f "$IN_FILE"
         if command -v wget >/dev/null 2>&1; then
@@ -759,21 +775,49 @@ download_installnet() {
             _wget_cmd="$(command -v wget 2>/dev/null || true)"
             case "$_wget_cmd" in
                 /*)
-                    # 外部真实 wget 二进制：优先加 --max-redirect=5 并用 2097153 字节管道截断上限防打满内存盘；
-                    # POSIX sh 无 pipefail，必须经临时状态文件捕获 wget 真实退出码，杜绝中途断流半截脚本过关。
+                    # 外部真实 wget 二进制：优先加 --max-redirect=5、记录响应头拦截明文降级跳转，
+                    # 并用 2097153 字节管道截断上限防打满内存盘；POSIX sh 无 pipefail，
+                    # 必须经临时状态文件捕获 wget 真实退出码，杜绝中途断流半截脚本过关。
                     _wg_rc="${IN_FILE}.wgrc"
+                    _wg_hdr="${IN_FILE}.wghdr"
                     [ ! -L "$_wg_rc" ] || rm -f "$_wg_rc"
-                    rm -f "$_wg_rc"
-                    if "$_wget_cmd" --help 2>&1 | grep -q -- '--max-redirect'; then
+                    [ ! -L "$_wg_hdr" ] || rm -f "$_wg_hdr"
+                    rm -f "$_wg_rc" "$_wg_hdr"
+                    _wg_help="$("$_wget_cmd" --help 2>&1 || true)"
+                    _wg_has_mr=0
+                    _wg_has_sr=0
+                    _wg_has_nv=0
+                    if printf '%s\n' "$_wg_help" | grep -q -- '--max-redirect'; then _wg_has_mr=1; fi
+                    if printf '%s\n' "$_wg_help" | grep -q -- '--server-response'; then _wg_has_sr=1; fi
+                    if printf '%s\n' "$_wg_help" | grep -q -- '--no-verbose'; then _wg_has_nv=1; fi
+                    if [ "$_wg_has_mr" = "1" ] && [ "$_wg_has_sr" = "1" ]; then
+                        if [ "$_wg_has_nv" = "1" ]; then
+                            ( umask 077; { wget --max-redirect=5 --server-response --no-verbose -O - -T 120 "$_u" 2>"$_wg_hdr"; printf '%s\n' "$?" > "$_wg_rc"; } | head -c 2097153 > "$IN_FILE" )
+                        else
+                            ( umask 077; { wget --max-redirect=5 --server-response -qO - -T 120 "$_u" 2>"$_wg_hdr"; printf '%s\n' "$?" > "$_wg_rc"; } | head -c 2097153 > "$IN_FILE" )
+                        fi
+                    elif [ "$_wg_has_mr" = "1" ]; then
                         ( umask 077; { wget --max-redirect=5 -qO - -T 120 "$_u"; printf '%s\n' "$?" > "$_wg_rc"; } | head -c 2097153 > "$IN_FILE" )
+                    elif [ "$_wg_has_sr" = "1" ]; then
+                        if [ "$_wg_has_nv" = "1" ]; then
+                            ( umask 077; { wget --server-response --no-verbose -O - -T 120 "$_u" 2>"$_wg_hdr"; printf '%s\n' "$?" > "$_wg_rc"; } | head -c 2097153 > "$IN_FILE" )
+                        else
+                            ( umask 077; { wget --server-response -qO - -T 120 "$_u" 2>"$_wg_hdr"; printf '%s\n' "$?" > "$_wg_rc"; } | head -c 2097153 > "$IN_FILE" )
+                        fi
                     else
                         ( umask 077; { wget -qO - -T 120 "$_u"; printf '%s\n' "$?" > "$_wg_rc"; } | head -c 2097153 > "$IN_FILE" )
                     fi
                     _rc_val="$(cat "$_wg_rc" 2>/dev/null || true)"
                     rm -f "$_wg_rc"
-                    if [ "$_rc_val" = "0" ] && installnet_looks_valid; then
+                    _wg_downgrade=0
+                    if [ -f "$_wg_hdr" ] && tr '\t\r' '  ' < "$_wg_hdr" 2>/dev/null | grep -Eiq '^ *location: *http://'; then
+                        _wg_downgrade=1
+                    fi
+                    rm -f "$_wg_hdr"
+                    if [ "$_rc_val" = "0" ] && [ "$_wg_downgrade" = "0" ] && installnet_looks_valid; then
                         return 0
                     fi
+                    rm -f "$IN_FILE"
                     ;;
                 *)
                     # 兼容单元测试注入的外壳函数替身契约（-qO 目标路径）。
@@ -782,7 +826,7 @@ download_installnet() {
             esac
         fi
     done
-    rm -f "$IN_FILE" "${IN_FILE}.wgrc"
+    rm -f "$IN_FILE" "${IN_FILE}.wgrc" "${IN_FILE}.wghdr"
     return 1
 }
 
