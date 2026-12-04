@@ -34,8 +34,7 @@ on:
     tags:
       - 'awg-v*'
 
-permissions:
-  contents: write
+permissions: {}
 
 env:
   RELEASE_TAG: awg-binaries
@@ -67,7 +66,8 @@ jobs:
             3) TAG="$AWG_GO_TAG_3" ;;
             *) echo "未知协议版本线: ${{ matrix.line }}"; exit 1 ;;
           esac
-          if [[ ! "$TAG" =~ ^v[0-9A-Za-z][0-9A-Za-z._+-]*$ ]]; then
+          export LC_ALL=C
+          if [[ ! "$TAG" =~ ^v[0-9A-Za-z][0-9A-Za-z._+-]*$ ]] || [[ "$TAG" == *".."* ]]; then
             echo "无效的 amneziawg-go tag: $TAG" >&2
             exit 1
           fi
@@ -89,6 +89,7 @@ jobs:
           ref: ${{ steps.meta.outputs.tag }}
           path: src
           fetch-depth: 1
+          persist-credentials: false
 
       - name: 安装 Go（版本取自 go.mod）
         uses: actions/setup-go@v5
@@ -98,12 +99,14 @@ jobs:
 
       - name: 写入版本号
         working-directory: src
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
           # 上游 Makefile 用 git describe 生成 version.go，这里显式写入以避免 CI 中
           # fetch-depth=1 导致 describe 取不到 tag 而把版本号写成占位值。
           printf 'package main\n\nconst Version = "%s"\n' \
-            "${{ steps.meta.outputs.tag }}" > version.go
+            "$TAG" > version.go
           cat version.go
 
       - name: 编译（静态链接，CGO 关闭）
@@ -142,13 +145,27 @@ jobs:
       matrix:
         arch: [amd64, arm64, armv7]
     steps:
+      - name: 校验目标 tools tag
+        id: meta
+        env:
+          AWG_TOOLS_TAG: ${{ github.event.inputs.tools_tag || 'v3.1.20260812' }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          if [[ ! "$AWG_TOOLS_TAG" =~ ^v[0-9A-Za-z][0-9A-Za-z._+-]*$ ]] || [[ "$AWG_TOOLS_TAG" == *".."* ]]; then
+            echo "无效的 amneziawg-tools tag: $AWG_TOOLS_TAG" >&2
+            exit 1
+          fi
+          echo "tag=$AWG_TOOLS_TAG" >> "$GITHUB_OUTPUT"
+
       - name: 检出 amneziawg-tools
         uses: actions/checkout@v5
         with:
           repository: amnezia-vpn/amneziawg-tools
-          ref: ${{ env.AWG_TOOLS_TAG }}
+          ref: ${{ steps.meta.outputs.tag }}
           path: src
           fetch-depth: 1
+          persist-credentials: false
 
       - name: 安装交叉编译工具链
         run: |
@@ -208,11 +225,15 @@ jobs:
     name: 打包并发布
     needs: [go, tools]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     # push 触发必定发布；手动触发时遵循 publish 开关（默认 true）
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
     steps:
       - name: 检出本仓库（取 CHANGELOG 说明用）
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - name: 下载全部产物
         uses: actions/download-artifact@v4
@@ -226,8 +247,9 @@ jobs:
           AWG_TOOLS_TAG: ${{ github.event.inputs.tools_tag || 'v3.1.20260812' }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
           for tag in "$AWG_GO_TAG_2" "$AWG_GO_TAG_3" "$AWG_TOOLS_TAG"; do
-            if [[ ! "$tag" =~ ^v[0-9A-Za-z][0-9A-Za-z._+-]*$ ]]; then
+            if [[ ! "$tag" =~ ^v[0-9A-Za-z][0-9A-Za-z._+-]*$ ]] || [[ "$tag" == *".."* ]]; then
               echo "无效的上游版本 tag: $tag" >&2
               exit 1
             fi

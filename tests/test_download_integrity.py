@@ -939,7 +939,7 @@ fi
             'acme.sh': main,
             'dnsapi/dns_cf.sh': b'# dns_cf\n',
             'dnsapi/dns_ali.sh': b'# dns_ali\n',
-            'dnsapi/dns_dp.sh': b'# dns_dp\n',
+            'dnsapi/dns_duckdns.sh': b'# dns_duckdns\n',
         }
 
     def ok_tree(self, files):
@@ -1000,13 +1000,13 @@ fi
     def test_missing_member_or_fetch_failure_aborts(self):
         with tempfile.TemporaryDirectory() as td:
             files = self.ok_files()
-            # 官方 tree 里缺 dnsapi/dns_dp.sh
+            # 官方 tree 里缺 dnsapi/dns_duckdns.sh
             tree = self.make_tree([(p, '100755' if p == 'acme.sh' else '100644', 'blob',
                                     self.blob(d)) for p, d in files.items()
-                                   if p != 'dnsapi/dns_dp.sh'])
+                                   if p != 'dnsapi/dns_duckdns.sh'])
             out, home, mark, _ = self.run_install(td, files, tree)
             self.assertIn('ERR:', out, out)
-            self.assertIn('dnsapi/dns_dp.sh', out)
+            self.assertIn('dnsapi/dns_duckdns.sh', out)
             self.assertFalse(mark.exists())
             self.assertFalse((home / 'acme.sh').exists())
 
@@ -1070,7 +1070,7 @@ done
                 '#!/usr/bin/env sh', '#!/bin/bash', 1).encode(),
                 'dnsapi/dns_cf.sh': files['dnsapi/dns_cf.sh'],
                 'dnsapi/dns_ali.sh': files['dnsapi/dns_ali.sh'],
-                'dnsapi/dns_dp.sh': files['dnsapi/dns_dp.sh']}
+                'dnsapi/dns_duckdns.sh': files['dnsapi/dns_duckdns.sh']}
             home = Path(td) / 'home'
             home.mkdir()
             (home / 'account.conf').write_text('#AUTO_UPGRADE="1"\nCF_Token="x"\n', encoding='utf-8')
@@ -1108,7 +1108,7 @@ done
             '#!/usr/bin/env sh', '#!/bin/bash', 1).encode(),
             'dnsapi/dns_cf.sh': files['dnsapi/dns_cf.sh'],
             'dnsapi/dns_ali.sh': files['dnsapi/dns_ali.sh'],
-            'dnsapi/dns_dp.sh': files['dnsapi/dns_dp.sh']}
+            'dnsapi/dns_duckdns.sh': files['dnsapi/dns_duckdns.sh']}
         if mutate_main is not None:
             installed['acme.sh'] = mutate_main
         if mutate_plugin is not None:

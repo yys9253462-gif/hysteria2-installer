@@ -852,7 +852,7 @@ class TestRepoInvariants(unittest.TestCase):
         self.assertIn("    setup_cert_selfheal || log_warn", text)
         self.assertIn("setup_cert_selfheal >/dev/null 2>&1 || log_warn", text)
         self.assertIn('if ! portal_ensure_py; then', text)
-        self.assertIn('if ! python3 "$HY2_DIR/portal.py" refresh "$HY2_META_FILE"; then', text)
+        self.assertIn('if ! python3 -E -s "$HY2_DIR/portal.py" refresh "$HY2_META_FILE"; then', text)
         self.assertIn('if ! sync_cert_meta; then', text)
         # timer (30 min safety net) + path unit (instant on cert change)
         self.assertIn("hy2-cert-selfheal.timer", text)
