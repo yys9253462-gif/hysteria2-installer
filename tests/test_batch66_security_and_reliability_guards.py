@@ -561,8 +561,9 @@ POST_UP="$(sed -n 's/^PostUp = //p' "$AWG_CONFIG")"
 POST_DOWN="$(sed -n 's/^PostDown = //p' "$AWG_CONFIG")"
 [[ -n "$POST_UP" && -n "$POST_DOWN" ]]
 
-# 用内存数组完整模拟 iptables FORWARD 与 nat POSTROUTING 规则链
+# 用内存数组完整模拟 iptables FORWARD、INPUT 与 nat POSTROUTING 规则链
 declare -a FWD_RULES=()
+declare -a IN_RULES=()
 declare -a NAT_RULES=()
 sysctl() {{ :; }}
 iptables() {{
@@ -591,6 +592,27 @@ iptables() {{
                 done
                 return 1 ;;
         esac
+    elif [[ "$tbl" == "filter" && "$chain" == "INPUT" ]]; then
+        case "$op" in
+            -C)
+                for r in "${{IN_RULES[@]}}"; do [[ "$r" == "$rule" ]] && return 0; done
+                return 1 ;;
+            -I)
+                IN_RULES=("$rule" "${{IN_RULES[@]}}")
+                return 0 ;;
+            -A)
+                IN_RULES+=("$rule")
+                return 0 ;;
+            -D)
+                for i in "${{!IN_RULES[@]}}"; do
+                    if [[ "${{IN_RULES[$i]}}" == "$rule" ]]; then
+                        unset 'IN_RULES[i]'
+                        IN_RULES=("${{IN_RULES[@]}}")
+                        return 0
+                    fi
+                done
+                return 1 ;;
+        esac
     elif [[ "$tbl" == "nat" && "$chain" == "POSTROUTING" ]]; then
         case "$op" in
             -C)
@@ -613,18 +635,19 @@ iptables() {{
     return 1
 }}
 
-# 1. 连续两次执行 PostUp：零重复，且 5 条 DROP 索引均严格小于 -i awg0 -j ACCEPT
+# 1. 连续两次执行 PostUp：零重复，且 8 条 DROP（含原 5 条）索引均严格小于 -i awg0 -j ACCEPT
 eval "$POST_UP"
 eval "$POST_UP"
-[[ "${{#FWD_RULES[@]}}" -eq 7 ]] || {{ echo "FWD_COUNT=${{#FWD_RULES[@]}}"; exit 11; }}
+[[ "${{#FWD_RULES[@]}}" -eq 10 ]] || {{ echo "FWD_COUNT=${{#FWD_RULES[@]}}"; exit 11; }}
+[[ "${{#IN_RULES[@]}}" -eq 1 ]] || {{ echo "IN_COUNT=${{#IN_RULES[@]}}"; exit 19; }}
 [[ "${{#NAT_RULES[@]}}" -eq 1 ]] || {{ echo "NAT_COUNT=${{#NAT_RULES[@]}}"; exit 12; }}
 
 accept_idx=-1
 for i in "${{!FWD_RULES[@]}}"; do
     [[ "${{FWD_RULES[$i]}}" == "-i awg0 -j ACCEPT" ]] && accept_idx=$i
 done
-[[ "$accept_idx" -ge 5 ]] || {{ echo "ACCEPT_IDX_TOO_HIGH=$accept_idx"; exit 13; }}
-for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10; do
+[[ "$accept_idx" -ge 8 ]] || {{ echo "ACCEPT_IDX_TOO_HIGH=$accept_idx"; exit 13; }}
+for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 127.0.0.0/8 0.0.0.0/8 198.18.0.0/15; do
     found_idx=-1
     for i in "${{!FWD_RULES[@]}}"; do
         [[ "${{FWD_RULES[$i]}}" == "-i awg0 ! -o awg0 -d ${{cidr}} -j DROP" ]] && found_idx=$i
@@ -632,15 +655,15 @@ for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10
     [[ "$found_idx" -ge 0 && "$found_idx" -lt "$accept_idx" ]] || {{ echo "DROP_ORDER_FAIL=$cidr:$found_idx:$accept_idx"; exit 14; }}
 done
 
-# 2. 模拟 ACCEPT 丢失但 5 条 DROP 仍在时再跑 PostUp：DROP 仍须顶置在 ACCEPT 之上且不重复
+# 2. 模拟 ACCEPT 丢失但 DROP 仍在时再跑 PostUp：DROP 仍须顶置在 ACCEPT 之上且不重复
 iptables -D FORWARD -i awg0 -j ACCEPT
 eval "$POST_UP"
-[[ "${{#FWD_RULES[@]}}" -eq 7 ]] || {{ echo "FWD_RECOVER_COUNT=${{#FWD_RULES[@]}}"; exit 15; }}
+[[ "${{#FWD_RULES[@]}}" -eq 10 ]] || {{ echo "FWD_RECOVER_COUNT=${{#FWD_RULES[@]}}"; exit 15; }}
 accept_idx=-1
 for i in "${{!FWD_RULES[@]}}"; do
     [[ "${{FWD_RULES[$i]}}" == "-i awg0 -j ACCEPT" ]] && accept_idx=$i
 done
-for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10; do
+for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 127.0.0.0/8 0.0.0.0/8 198.18.0.0/15; do
     found_idx=-1
     for i in "${{!FWD_RULES[@]}}"; do
         [[ "${{FWD_RULES[$i]}}" == "-i awg0 ! -o awg0 -d ${{cidr}} -j DROP" ]] && found_idx=$i
@@ -653,6 +676,7 @@ iptables -D FORWARD -i awg0 -j ACCEPT
 NAT_RULES+=("${{NAT_RULES[0]}}")
 eval "$POST_DOWN"
 [[ "${{#FWD_RULES[@]}}" -eq 0 ]] || {{ echo "FWD_LEAK=${{#FWD_RULES[@]}}"; exit 17; }}
+[[ "${{#IN_RULES[@]}}" -eq 0 ]] || {{ echo "IN_LEAK=${{#IN_RULES[@]}}"; exit 20; }}
 [[ "${{#NAT_RULES[@]}}" -eq 0 ]] || {{ echo "NAT_LEAK=${{#NAT_RULES[@]}}"; exit 18; }}
 echo "POST_HOOKS_OK"
 '''

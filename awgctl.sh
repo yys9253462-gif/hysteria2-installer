@@ -38,6 +38,8 @@ AWG_META_FILE="${AWG_DIR}/awg_meta.json"
 AWG_PEERS_FILE="${AWG_DIR}/awg_peers.json"
 AWG_VERSION_FILE="${AWG_DIR}/binaries.VERSION"
 AWG_CTL_INSTALLED="/usr/local/bin/hy2-awgctl"
+HY2_CLIENT_META_FILE="/etc/hysteria/client_meta.json"
+HY2_PORTAL_FILE="/etc/hysteria/portal.json"
 AWG_TRANSACTION_DIR=""
 AWG_TEMP_PATHS=()
 
@@ -519,6 +521,17 @@ download_binaries() {
         log_err "不支持的目标架构: ${arch}"
         return 1
     fi
+    if ! ( export LC_ALL=C; [[ "${AWG_REPO:-}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] ) \
+            || [[ "${AWG_REPO%%/*}" == "." || "${AWG_REPO%%/*}" == ".." \
+                  || "${AWG_REPO#*/}" == "." || "${AWG_REPO#*/}" == ".." ]]; then
+        log_err "AWG_REPO 格式非法（防路径穿越），已拒绝下载: ${AWG_REPO:-}"
+        return 1
+    fi
+    if ! ( export LC_ALL=C; [[ "${AWG_RELEASE_TAG:-}" =~ ^[A-Za-z0-9._-]+$ ]] ) \
+            || [[ "${AWG_RELEASE_TAG}" == "." || "${AWG_RELEASE_TAG}" == ".." ]]; then
+        log_err "AWG_RELEASE_TAG 格式非法（防路径穿越），已拒绝下载: ${AWG_RELEASE_TAG:-}"
+        return 1
+    fi
 
     url="https://github.com/${AWG_REPO}/releases/download/${AWG_RELEASE_TAG}/amneziawg-linux-${arch}-awg${line}.tar.gz"
     log_step "下载 AmneziaWG 二进制 (协议线 AWG ${line}.x / 架构 ${arch})"
@@ -531,7 +544,7 @@ download_binaries() {
     # --max-time 与 `9>&-`（2026-11-03 修）：门户 420 秒超时只杀 bash，不杀 curl；
     # curl 又继承了持锁的 fd 9。下载卡住时孤儿 curl 一直占着锁，之后每个改 AWG
     # 的命令都等 300 秒再失败，EXIT 回滚也不会执行。两次下载 + 校验必须在 420 秒内完。
-    if ! curl -fL --connect-timeout 20 --max-time 240 --max-filesize 167772160 --retry 2 --retry-delay 2 \
+    if ! curl -fL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 20 --max-time 240 --max-filesize 167772160 --retry 2 --retry-delay 2 \
             -o "${tmpd}/awg.tar.gz" "$url" 2>/dev/null 9>&-; then
         rm -rf "$tmpd"
         log_err "下载失败。可能原因："
@@ -548,7 +561,7 @@ download_binaries() {
     #    缺摘要就拒绝安装，不存在绕过路径。
     local sums_url want got
     sums_url="https://github.com/${AWG_REPO}/releases/download/${AWG_RELEASE_TAG}/SHA256SUMS"
-    if ! curl -fsSL --connect-timeout 20 --max-time 60 --max-filesize 1048576 --retry 2 -o "${tmpd}/SHA256SUMS" "$sums_url" 2>/dev/null 9>&-; then
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 20 --max-time 60 --max-filesize 1048576 --retry 2 -o "${tmpd}/SHA256SUMS" "$sums_url" 2>/dev/null 9>&-; then
         # curl -o 会先建文件：失败时可能留下空/半截的 SHA256SUMS，
         # 一并清掉，避免被当成"清单存在但没有该资产"。
         rm -rf "$tmpd"
@@ -604,7 +617,15 @@ download_binaries() {
         esac
     done <<< "$verbose_listing"
 
-    if ! tar -xzf "${tmpd}/awg.tar.gz" -C "$tmpd" 2>/dev/null; then
+    local _tar_help="" _tar_opts=()
+    _tar_help="$(tar --help 2>&1 || true)"
+    if [[ "$_tar_help" == *"--no-same-owner"* ]]; then
+        _tar_opts+=(--no-same-owner)
+    fi
+    if [[ "$_tar_help" == *"--no-same-permissions"* ]]; then
+        _tar_opts+=(--no-same-permissions)
+    fi
+    if ! tar ${_tar_opts[@]+"${_tar_opts[@]}"} -xzf "${tmpd}/awg.tar.gz" -C "$tmpd" 2>/dev/null; then
         rm -rf "$tmpd"; log_err "解压失败（包可能已损坏）"; return 1
     fi
 
@@ -686,24 +707,35 @@ download_binaries() {
         return 1
     fi
     if [[ -f "${tmpd}/VERSION" && ! -L "${tmpd}/VERSION" ]]; then
-        if ! awg_atomic_copy_file "${tmpd}/VERSION" "$AWG_VERSION_FILE"; then
+        local _ver_tmp="" _ver_rc=0
+        if [[ -L "$AWG_VERSION_FILE" ]]; then
+            _ver_rc=1
+        else
+            _ver_tmp="$(umask 077 && mktemp "$(dirname -- "$AWG_VERSION_FILE")/.version.XXXXXX")" || _ver_rc=1
+            if [[ "$_ver_rc" -eq 0 ]]; then
+                if declare -F awg_register_temp >/dev/null 2>&1; then awg_register_temp "$_ver_tmp"; fi
+                if ! install -m 0600 -- "${tmpd}/VERSION" "$_ver_tmp" \
+                        || ! chmod 600 -- "$_ver_tmp" \
+                        || ! mv -f -- "$_ver_tmp" "$AWG_VERSION_FILE"; then
+                    _ver_rc=1
+                fi
+                if [[ "$_ver_rc" -ne 0 ]]; then
+                    rm -f -- "$_ver_tmp" 2>/dev/null || true
+                fi
+                if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "$_ver_tmp"; fi
+            fi
+        fi
+        if [[ "$_ver_rc" -ne 0 ]]; then
+            _restore_bins
             trap "$_dl_trap" RETURN
-            rm -rf -- "$bakd" "$tmpd"
+            unset -f _restore_bins
+            rm -rf -- "$tmpd"
             if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "$bakd" "$tmpd"; fi
             bakd=""; tmpd=""
-            unset -f _restore_bins
-            log_err "写入版本记录文件失败"
+            log_err "写入版本记录文件失败，已恢复原有二进制"
             return 1
         fi
         trap "$_dl_trap" RETURN
-        if ! chmod 600 -- "$AWG_VERSION_FILE"; then
-            rm -rf -- "$bakd" "$tmpd"
-            if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "$bakd" "$tmpd"; fi
-            bakd=""; tmpd=""
-            unset -f _restore_bins
-            log_err "设置版本记录文件权限失败"
-            return 1
-        fi
     fi
     rm -rf -- "$bakd" "$tmpd"
     if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "$bakd" "$tmpd"; fi
@@ -802,6 +834,10 @@ gen_obfs_params() {
 render_server_config() {
     require_jq
 
+    if [[ -L "$AWG_DIR" || -L "$AWG_CONFIG" || -L "$AWG_PEERS_FILE" ]]; then
+        die "配置目录、服务端配置或客户端列表不允许为符号链接"
+    fi
+
     local line port priv wan mtu hp s4v
     line="$(version_line)"
     port="$(meta_get port)"
@@ -887,18 +923,18 @@ render_server_config() {
         # NAT 按隧道网段匹配、不写死出口网卡名（2026-11-04 修）：旧规则 -o <安装时的网卡>，
         # 网卡改名或默认路由换到另一张网卡后，重启时 MASQUERADE 落在旧网卡上，客户端
         # 握手成功却上不了网，直到有人手动 resync。SE 上在独立网络命名空间里验证过规则。
-        # 客户端不能经隧道访问内网与云元数据（2026-11-03 修）：DROP 在 ACCEPT 之后
-        # 用 -I 插入，所以排在它前面先命中；`! -o` 放过客户端之间的互访。
-        # PostUp 幂等写入且严格保证 5 条私网/元数据 DROP 顶置在 ACCEPT 之上；
-        # PostDown 每条规则采用容错循环清理，避免在 set -e 下遇缺失规则中止清理导致防火墙规则泄漏。
+        # 客户端不能经隧道访问内网、回环、未指定网段、基准测试网段与云元数据，也不得主动直连宿主机本地端口：
+        # PostUp 先容错清净 FORWARD 中既有 ACCEPT 与全部 8 条隔离 DROP（以及 INPUT 隔离规则），
+        # 再按严格确定顺序先插 FORWARD ACCEPT、后用 -I 顶置全部 8 条 FORWARD DROP 与 INPUT NEW DROP，
+        # 彻底杜绝已有规则位序倒挂导致隔离绕过；PostDown 同步容错循环清理全部 8 条 FORWARD DROP 与 INPUT DROP。
         local guard_up="" guard_down="" guard_reset="" cidr
-        for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10; do
-            guard_reset+=" while iptables -D FORWARD -i ${AWG_LINK} ! -o ${AWG_LINK} -d ${cidr} -j DROP 2>/dev/null; do :; done;"
-            guard_up+="; iptables -C FORWARD -i ${AWG_LINK} ! -o ${AWG_LINK} -d ${cidr} -j DROP 2>/dev/null || iptables -I FORWARD -i ${AWG_LINK} ! -o ${AWG_LINK} -d ${cidr} -j DROP"
+        for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 127.0.0.0/8 0.0.0.0/8 198.18.0.0/15; do
+            guard_reset+="; while iptables -D FORWARD -i ${AWG_LINK} ! -o ${AWG_LINK} -d ${cidr} -j DROP 2>/dev/null; do :; done"
+            guard_up+="; iptables -I FORWARD -i ${AWG_LINK} ! -o ${AWG_LINK} -d ${cidr} -j DROP"
             guard_down+="; while iptables -D FORWARD -i ${AWG_LINK} ! -o ${AWG_LINK} -d ${cidr} -j DROP 2>/dev/null; do :; done"
         done
-        echo "PostUp = sysctl -qw net.ipv4.ip_forward=1; iptables -C FORWARD -i ${AWG_LINK} -j ACCEPT 2>/dev/null || {${guard_reset} iptables -I FORWARD -i ${AWG_LINK} -j ACCEPT; }${guard_up}; iptables -C FORWARD -o ${AWG_LINK} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD -o ${AWG_LINK} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -C POSTROUTING -s ${AWG_SUBNET}.0/24 ! -o ${AWG_LINK} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${AWG_SUBNET}.0/24 ! -o ${AWG_LINK} -j MASQUERADE"
-        echo "PostDown = while iptables -D FORWARD -i ${AWG_LINK} -j ACCEPT 2>/dev/null; do :; done${guard_down}; while iptables -D FORWARD -o ${AWG_LINK} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done; while iptables -t nat -D POSTROUTING -s ${AWG_SUBNET}.0/24 ! -o ${AWG_LINK} -j MASQUERADE 2>/dev/null; do :; done"
+        echo "PostUp = sysctl -qw net.ipv4.ip_forward=1; while iptables -D FORWARD -i ${AWG_LINK} -j ACCEPT 2>/dev/null; do :; done${guard_reset}; while iptables -D INPUT -i ${AWG_LINK} -m conntrack --ctstate NEW -j DROP 2>/dev/null; do :; done; iptables -I FORWARD -i ${AWG_LINK} -j ACCEPT${guard_up}; iptables -I INPUT -i ${AWG_LINK} -m conntrack --ctstate NEW -j DROP; iptables -C FORWARD -o ${AWG_LINK} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD -o ${AWG_LINK} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -C POSTROUTING -s ${AWG_SUBNET}.0/24 ! -o ${AWG_LINK} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${AWG_SUBNET}.0/24 ! -o ${AWG_LINK} -j MASQUERADE"
+        echo "PostDown = while iptables -D FORWARD -i ${AWG_LINK} -j ACCEPT 2>/dev/null; do :; done${guard_down}; while iptables -D INPUT -i ${AWG_LINK} -m conntrack --ctstate NEW -j DROP 2>/dev/null; do :; done; while iptables -D FORWARD -o ${AWG_LINK} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done; while iptables -t nat -D POSTROUTING -s ${AWG_SUBNET}.0/24 ! -o ${AWG_LINK} -j MASQUERADE 2>/dev/null; do :; done"
 
         if [[ -s "$AWG_PEERS_FILE" ]]; then
             jq -r '
@@ -1110,6 +1146,44 @@ allow_firewall() {
 revoke_firewall() {
     local port="$1" revoked=0
     [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || return 0
+    local _pnum=$((10#$port))
+    case "$_pnum" in
+        22|80|443)
+            if declare -F log_warn >/dev/null 2>&1; then
+                log_warn "跳过收回核心保护端口 ${port}/udp（22/80/443 不允许回收）"
+            else
+                echo "[WARN] 跳过收回核心保护端口 ${port}/udp（22/80/443 不允许回收）" >&2
+            fi
+            return 0
+            ;;
+    esac
+    local _hy2_meta="$HY2_CLIENT_META_FILE"
+    local _hy2_portal="$HY2_PORTAL_FILE"
+    local _hy2_p="" _tuic_p=""
+    if command -v jq >/dev/null 2>&1; then
+        if [[ ! -L "$_hy2_meta" && -f "$_hy2_meta" ]]; then
+            _hy2_p="$(jq -r '.listen_port // empty' "$_hy2_meta" 2>/dev/null || true)"
+            if [[ "$_hy2_p" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$_hy2_p == _pnum )); then
+                if declare -F log_warn >/dev/null 2>&1; then
+                    log_warn "跳过收回防火墙端口 ${port}/udp（正被 Hysteria2 主监听端口占用）"
+                else
+                    echo "[WARN] 跳过收回防火墙端口 ${port}/udp（正被 Hysteria2 主监听端口占用）" >&2
+                fi
+                return 0
+            fi
+        fi
+        if [[ ! -L "$_hy2_portal" && -f "$_hy2_portal" ]]; then
+            _tuic_p="$(jq -r 'if (.tuic_config | type) == "object" and (.tuic_config.enabled != false) then (.tuic_config.port // empty) else empty end' "$_hy2_portal" 2>/dev/null || true)"
+            if [[ "$_tuic_p" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$_tuic_p == _pnum )); then
+                if declare -F log_warn >/dev/null 2>&1; then
+                    log_warn "跳过收回防火墙端口 ${port}/udp（正被 TUIC 协议占用）"
+                else
+                    echo "[WARN] 跳过收回防火墙端口 ${port}/udp（正被 TUIC 协议占用）" >&2
+                fi
+                return 0
+            fi
+        fi
+    fi
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
         if ufw delete allow "${port}/udp" >/dev/null 2>&1; then
             revoked=1
@@ -1202,7 +1276,8 @@ peer_apply_live_add() {
         # 热添加失败时按刚渲染好的配置重启接口（2026-11-04 修，与 peer-del 一致）：旧实现
         # 只打一句「请 resync」并照报创建成功，用户拿到的配置永远握不上手。
         if ! awg_restart_service; then
-            die "客户端已写入配置，但未能加入运行中的 AWG 接口（重启 ${AWG_SERVICE_NAME} 失败）"
+            log_err "客户端已写入配置，但未能加入运行中的 AWG 接口（重启 ${AWG_SERVICE_NAME} 失败）"
+            return 1
         fi
         log_warn "无法热添加该客户端，已按新配置重启 AmneziaWG（其他客户端会短暂重连）。"
         return 0
@@ -1221,7 +1296,8 @@ peer_apply_live_del() {
         return 0
     fi
     if ! awg_restart_service; then
-        die "客户端已从配置删除，但无法移除运行中的连接（重启 ${AWG_SERVICE_NAME} 失败）"
+        log_err "客户端已从配置删除，但无法移除运行中的连接（重启 ${AWG_SERVICE_NAME} 失败）"
+        return 1
     fi
     log_warn "无法热移除该客户端，已按新配置重启 AmneziaWG（其他客户端会短暂重连）。"
 }
@@ -1322,10 +1398,23 @@ cmd_peer_add() {
         if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
         die "服务端配置渲染失败，客户端创建已回滚"
     fi
+    if ! peer_apply_live_add "$pub" "$psk" "$addr"; then
+        trap 'rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; trap - RETURN' RETURN
+        if ! restore_peer_files "$peers_backup" "$config_backup" "$had_config"; then
+            rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+            if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
+            peers_backup=""; config_backup=""
+            die "客户端未能加入运行中的 AWG 接口，且无法恢复原客户端与服务端配置，请立即检查 ${AWG_DIR}"
+        fi
+        rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+        if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
+        peers_backup=""; config_backup=""
+        die "客户端未能加入运行中的 AWG 接口（重启 ${AWG_SERVICE_NAME} 失败），客户端创建已回滚，可重试"
+    fi
+    trap 'rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; trap - RETURN' RETURN
     rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
     if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
     peers_backup=""; config_backup=""
-    peer_apply_live_add "$pub" "$psk" "$addr"
 
     log_info "客户端已创建: ${name}  (隧道地址 ${addr})"
     if [[ -n "$endpoint" ]]; then
@@ -1396,10 +1485,23 @@ cmd_peer_del() {
         if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
         die "服务端配置渲染失败，客户端删除已回滚"
     fi
+    if ! peer_apply_live_del "$pub"; then
+        trap 'rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; trap - RETURN' RETURN
+        if ! restore_peer_files "$peers_backup" "$config_backup" "$had_config"; then
+            rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+            if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
+            peers_backup=""; config_backup=""
+            die "客户端未能从运行中的 AWG 接口移除，且无法恢复原客户端与服务端配置，请立即检查 ${AWG_DIR}"
+        fi
+        rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+        if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
+        peers_backup=""; config_backup=""
+        die "客户端未能从运行中的 AWG 接口移除（重启 ${AWG_SERVICE_NAME} 失败），客户端删除已回滚，可重试"
+    fi
+    trap 'rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; trap - RETURN' RETURN
     rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
     if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
     peers_backup=""; config_backup=""
-    peer_apply_live_del "$pub"
     log_info "客户端已删除: ${name}"
 }
 
@@ -1549,8 +1651,12 @@ cmd_install() {
 
     # 端口
     local hy2_port=""
-    if [[ ! -L /etc/hysteria/client_meta.json && -f /etc/hysteria/client_meta.json ]]; then
-        hy2_port="$(jq -r '.listen_port // empty' /etc/hysteria/client_meta.json 2>/dev/null || true)"
+    if [[ "$HY2_CLIENT_META_FILE" == "/etc/hysteria/client_meta.json" ]]; then
+        if [[ ! -L /etc/hysteria/client_meta.json && -f /etc/hysteria/client_meta.json ]]; then
+            hy2_port="$(jq -r '.listen_port // empty' /etc/hysteria/client_meta.json 2>/dev/null || true)"
+        fi
+    elif [[ ! -L "$HY2_CLIENT_META_FILE" && -f "$HY2_CLIENT_META_FILE" ]]; then
+        hy2_port="$(jq -r '.listen_port // empty' "$HY2_CLIENT_META_FILE" 2>/dev/null || true)"
     fi
     if [[ -z "$port" ]]; then
         if [[ "$existing" == "1" ]]; then
@@ -1562,6 +1668,9 @@ cmd_install() {
         fi
     fi
     validate_port "$port" || exit 1
+    if [[ "$hy2_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port == 10#$hy2_port )); then
+        die "端口 ${port} 已被 Hysteria2 主监听端口占用，请更换其它 UDP 端口"
+    fi
 
     log_step "安装 AmneziaWG（协议线 AWG ${line}.x，架构 ${arch}，UDP ${port}）"
 
@@ -1754,12 +1863,24 @@ cmd_uninstall() {
         fi
     fi
 
-    # awg-quick down 会执行 PostDown，顺带清掉 FORWARD 与 MASQUERADE 规则
+    # awg-quick down 会执行 PostDown，顺带清掉 FORWARD / INPUT 与 MASQUERADE 规则；
+    # 若 awg-quick 缺失或 down 失败，必须幂等执行 iptables 兜底循环清理，防止卸载后残留隔离/放行/NAT 规则。
+    local _down_ok=0
     if command -v ip >/dev/null 2>&1 && ip link show dev "$AWG_LINK" >/dev/null 2>&1; then
-        if [[ -x "$AWG_QUICK_BIN" ]]; then
-            "$AWG_QUICK_BIN" down "$AWG_LINK" >/dev/null 2>&1 || true
+        if [[ -x "$AWG_QUICK_BIN" ]] && "$AWG_QUICK_BIN" down "$AWG_LINK" >/dev/null 2>&1; then
+            _down_ok=1
         fi
         ip link delete dev "$AWG_LINK" 2>/dev/null || true
+    fi
+    if [[ "$_down_ok" != "1" ]] && command -v iptables >/dev/null 2>&1; then
+        local _cidr _subnet="${AWG_SUBNET:-10.66.66}"
+        while iptables -D FORWARD -i "$AWG_LINK" -j ACCEPT 2>/dev/null; do :; done
+        for _cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 127.0.0.0/8 0.0.0.0/8 198.18.0.0/15; do
+            while iptables -D FORWARD -i "$AWG_LINK" ! -o "$AWG_LINK" -d "$_cidr" -j DROP 2>/dev/null; do :; done
+        done
+        while iptables -D INPUT -i "$AWG_LINK" -m conntrack --ctstate NEW -j DROP 2>/dev/null; do :; done
+        while iptables -D FORWARD -o "$AWG_LINK" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
+        while iptables -t nat -D POSTROUTING -s "${_subnet}.0/24" ! -o "$AWG_LINK" -j MASQUERADE 2>/dev/null; do :; done
     fi
     rm -f -- "$AWG_SERVICE"
     systemctl daemon-reload 2>/dev/null || true
