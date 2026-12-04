@@ -155,14 +155,15 @@ cert_sni () {   # $1=cert
 }
 
 [[ ! -L "$CONFIG" && -f "$CONFIG" ]] || { err "找不到有效的常规配置文件（不允许符号链接）：$CONFIG"; exit 1; }
-# 校验常规配置文件后立即绝对化，避免以相对路径调用 --config 时写出带工作目录前缀的错位证书路径。
-_cfg_dir="$(cd -- "$(dirname -- "$CONFIG")" && pwd)" || { err "无法解析配置文件所在目录：$CONFIG"; exit 1; }
+# 校验常规配置文件后立即按物理父目录绝对化，避免以相对路径或符号链接父目录调用 --config 时产生逻辑与物理路径分叉。
+_cfg_dir="$(cd -P -- "$(dirname -- "$CONFIG")" && pwd -P)" || { err "无法解析配置文件所在目录：$CONFIG"; exit 1; }
 _cfg_base="$(basename -- "$CONFIG")"
 if [[ "$_cfg_dir" == "/" ]]; then
     CONFIG="/${_cfg_base}"
 else
     CONFIG="${_cfg_dir}/${_cfg_base}"
 fi
+[[ ! -L "$CONFIG" && -f "$CONFIG" ]] || { err "规范化后的配置文件无效或为符号链接：$CONFIG"; exit 1; }
 if [[ "$DRY_RUN" != "1" && "${EUID:-$(id -u)}" -ne 0 ]]; then
     err "需要 root 运行（要改 $CONFIG 并重启服务）；只检查请加 --dry-run。"; exit 1
 fi
@@ -217,15 +218,20 @@ else
         err "或改用 hysteria 内置 ACME（把 config.yaml 的 tls: 段换成 acme: 段）。"
         exit 1
     fi
-    # 仅规范化完整链父目录的绝对路径并保留原文件名，消除上级目录段且不解开自动续签软链接。
+    # 仅按物理路径规范化完整链父目录并保留原文件名，消除符号链接父目录逻辑/物理路径分叉且绝不解开叶文件自动续签软链接。
     if [[ ! "$FULL" =~ ^[A-Za-z]:[/\\] || "$FULL" == *"/.."* || "$FULL" == *"\\.."* ]]; then
-        _full_dir="$(cd -- "$(dirname -- "$FULL")" && pwd)" || { err "无法解析完整链证书目录：$FULL"; exit 1; }
+        _full_dir="$(cd -P -- "$(dirname -- "$FULL")" && pwd -P)" || { err "无法解析完整链证书目录：$FULL"; exit 1; }
         _full_base="$(basename -- "$FULL")"
         if [[ "$_full_dir" == "/" ]]; then
             FULL="/${_full_base}"
         else
             FULL="${_full_dir}/${_full_base}"
         fi
+    fi
+    # 对最终规范化路径复核存在性、证书链数量与叶公钥指纹，彻底封死校验对象与写入对象分离。
+    if [[ ! -f "$FULL" || "$(n_certs "$FULL")" -lt 2 || -z "$_want" || "$(leaf_pub "$FULL" || true)" != "$_want" ]]; then
+        err "规范化后的完整链文件校验未通过（可能存在路径解析分叉或文件变更）：$FULL"
+        exit 1
     fi
     ok "找到完整链文件：$FULL"
 

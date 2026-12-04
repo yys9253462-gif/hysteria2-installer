@@ -8,13 +8,21 @@ import math
 ACCOUNTING_REVISION = "2026-10-12-real-usage-v2"
 
 
+def _is_valid_epoch(val):
+    """合法服务纪元判据：非空字符串且不含空白或控制字符（用于输入与持久化状态双向核验）。"""
+    return (
+        isinstance(val, str)
+        and bool(val.strip())
+        and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in val)
+    )
+
+
 def apply_sample(state, source, epoch, counters, sampled_at, active_users=None):
     if not isinstance(state, dict):
         raise ValueError('invalid usage meter state')
     if source not in ('hysteria', 'reality'):
         raise ValueError('unknown source')
-    if (not isinstance(epoch, str) or not epoch.strip()
-            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in epoch)):
+    if not _is_valid_epoch(epoch):
         raise ValueError('missing service epoch')
     if not isinstance(counters, dict):
         raise ValueError('counters must be a dict')
@@ -70,8 +78,7 @@ def apply_sample(state, source, epoch, counters, sampled_at, active_users=None):
     # 结构不合法时把它当作首次采样，并显式记一条缺口。
     if previous is not None:
         if (not isinstance(previous, dict)
-                or not isinstance(previous.get('epoch'), str)
-                or not previous.get('epoch')
+                or not _is_valid_epoch(previous.get('epoch'))
                 or not isinstance(previous.get('counters'), dict)):
             previous = None
             sources.pop(source, None)

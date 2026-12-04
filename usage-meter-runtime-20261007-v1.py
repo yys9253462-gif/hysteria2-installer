@@ -211,8 +211,8 @@ def _measurement_total(meter, enabled, uid):
         return None
     for source in enabled:
         saved=sources.get(source)
-        if (not isinstance(saved,dict) or not isinstance(saved.get('epoch'),str)
-                or not saved['epoch'] or not isinstance(saved.get('counters'),dict)):
+        if (not isinstance(saved,dict) or not core._is_valid_epoch(saved.get('epoch'))
+                or not isinstance(saved.get('counters'),dict)):
             return None
     try:
         return core.total_bytes(meter,uid)
@@ -351,8 +351,7 @@ class PortalMeter:
                     if idle:
                         continue
                 before=self.epoch(service)
-                if (not isinstance(before, str) or not before
-                        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in before)):
+                if not core._is_valid_epoch(before):
                     raise ValueError('invalid_service_epoch')
                 counters=self.read(source,cfg)
                 if self.epoch(service)!=before: raise RuntimeError('service_changed_during_read')

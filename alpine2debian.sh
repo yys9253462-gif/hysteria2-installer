@@ -606,19 +606,38 @@ else
 
         # ---- ★ 按重载后的内核设备号手工创建块设备节点 ----
         _base="$(basename -- "$_disk")"
-        # 延后至分区表重载并等待后再探测设备号路径，防止过早落到不存在的命名路径
-        _sysdev="${_sys_block_dir}/${_base}${_pnum}/dev"
-        [ -f "$_sysdev" ] || _sysdev="${_sys_block_dir}/${_base}p${_pnum}/dev"
+        # 按标准设备命名规则推导唯一分区名：数字结尾整盘（nvme/mmcblk/loop/nbd/md/rbd）加 p，其余直接拼分区号。
+        case "$_base" in
+            *[0-9]) _part="${_base}p${_pnum}" ;;
+            *)      _part="${_base}${_pnum}" ;;
+        esac
+        # 延后至分区表重载并等待后再探测设备号路径，优先确认归属目标父盘的唯一分区，避免前缀重叠命中其它整盘。
+        if [ -n "${SYS_BLOCK:-}" ]; then
+            _sys_parent="${SYS_BLOCK}/${_base}"
+        elif [ -n "${SYS_CLASS_BLOCK:-}" ]; then
+            _sys_parent="${SYS_CLASS_BLOCK}/${_base}"
+        else
+            _sys_parent="/sys/block/${_base}"
+        fi
+        _sysdev=""
+        if [ -f "${_sys_parent}/${_part}/dev" ] && [ -f "${_sys_parent}/${_part}/partition" ]; then
+            _sysdev="${_sys_parent}/${_part}/dev"
+        elif [ -f "${_sys_parent}/${_part}/dev" ]; then
+            _sysdev="${_sys_parent}/${_part}/dev"
+        elif [ -f "${_sys_block_dir}/${_part}/dev" ] && [ -f "${_sys_block_dir}/${_part}/partition" ]; then
+            _sysdev="${_sys_block_dir}/${_part}/dev"
+        elif [ -f "${_sys_block_dir}/${_part}/dev" ] && [ ! -d "${_sys_parent}" ]; then
+            _sysdev="${_sys_block_dir}/${_part}/dev"
+        fi
         _maj=""; _min=""
-        if [ -f "$_sysdev" ]; then
+        if [ -n "$_sysdev" ] && [ -f "$_sysdev" ]; then
             _majmin="$(cat "$_sysdev" 2>/dev/null || true)"
             _maj="${_majmin%%:*}"; _min="${_majmin##*:}"
         fi
-        # 内核虚拟文件系统里没有就直接读取内核分区表（/proc/partitions 第 1、2 列）
+        # 内核虚拟文件系统里没有就直接读取内核分区表（/proc/partitions 第 1、2 列，仅精确匹配唯一分区名）
         if [ -z "$_maj" ] || [ -z "$_min" ]; then
             # shellcheck disable=SC2046  # 有意按空白拆成主/次设备号两个参数
-            set -- $(awk -v n="${_base}p${_pnum}" -v m="${_base}${_pnum}" \
-                '$4==n || $4==m {print $1, $2; exit}' /proc/partitions 2>/dev/null || true)
+            set -- $(awk -v part="$_part" '$4 == part {print $1, $2; exit}' /proc/partitions 2>/dev/null || true)
             _maj="${1:-}"; _min="${2:-}"
         fi
 
@@ -642,11 +661,11 @@ else
         return 1
     }
 
-    # 分区号固定为 1（本脚本就是单分区）
+    # 分区号固定为 1（本脚本就是单分区）：凡以数字结尾的整盘（nvme/mmcblk/loop/nbd/md/rbd）加 p1
     _nodeprefix="$DISK"
     case "$DISK" in
-        *nvme*|*mmcblk*|*loop*) _node="${DISK}p1" ;;
-        *)                      _node="${DISK}1"  ;;
+        *[0-9]) _node="${DISK}p1" ;;
+        *)      _node="${DISK}1"  ;;
     esac
 
     info "通知内核加载分区表..."
@@ -667,14 +686,11 @@ else
 fi
 
 # 确定分区设备名：
-#   vdX / sdX / xvdX / hdX  →  X1     （例如 /dev/vda → /dev/vda1）
-#   nvmeXnY / mmcblkX / loopX → Xp1   （例如 /dev/nvme0n1 → /dev/nvme0n1p1）
-#
-# ★ 实测教训：最初漏了 loop —— 在 loop 设备上演练时推导成了 `/dev/loop01`
-#   （不存在），导致 mkfs 失败。这类命名规则必须一次列全，不能靠记忆。
+#   vdX / sdX / xvdX / hdX                  →  X1   （例如 /dev/vda → /dev/vda1）
+#   nvmeXnY / mmcblkX / loopX / nbdX / mdX / rbdX 等数字结尾整盘 →  Xp1（例如 /dev/nbd0 → /dev/nbd0p1）
 case "$DISK" in
-    *nvme*|*mmcblk*|*loop*) ROOT_PART="${DISK}p1" ;;
-    *)                      ROOT_PART="${DISK}1"  ;;
+    *[0-9]) ROOT_PART="${DISK}p1" ;;
+    *)      ROOT_PART="${DISK}1"  ;;
 esac
 ok "根分区：$ROOT_PART"
 
@@ -733,6 +749,9 @@ cleanup_target_mounts() {
     _ctm_rc=0
     [ -n "${MOUNT_DIR:-}" ] && [ ! -L "$MOUNT_DIR" ] || return 0
     rm -f "$MOUNT_DIR/tmp/_setup.sh" "$MOUNT_DIR/tmp/_rootpw"
+    if [ ! -L "$MOUNT_DIR/usr" ] && [ ! -L "$MOUNT_DIR/usr/sbin" ] && [ ! -L "$MOUNT_DIR/usr/sbin/policy-rc.d" ]; then
+        rm -f "$MOUNT_DIR/usr/sbin/policy-rc.d"
+    fi
     _ctm_rem=""
     for _ctm_fs in ${_MOUNTED_BINDS:-}; do
         if umount "$MOUNT_DIR/$_ctm_fs" 2>/dev/null; then
@@ -755,6 +774,11 @@ cleanup_target_mounts() {
 }
 
 _on_exit_cleanup() {
+    if [ -n "${MOUNT_DIR:-}" ] && [ ! -L "$MOUNT_DIR" ] \
+            && [ ! -L "$MOUNT_DIR/usr" ] && [ ! -L "$MOUNT_DIR/usr/sbin" ] \
+            && [ ! -L "$MOUNT_DIR/usr/sbin/policy-rc.d" ]; then
+        rm -f "$MOUNT_DIR/usr/sbin/policy-rc.d" 2>/dev/null || true
+    fi
     cleanup_target_mounts || true
 }
 
@@ -902,10 +926,31 @@ rm -rf /var/lib/apt/lists/*
 CHROOT_EOF
 )
 
+# 在封闭根环境装包前屏蔽服务守护进程自动启动，防止远程登录服务等包抢占端口报错中断或占句柄致卸载失败
+install_chroot_policy_rcd() {
+    _prc_root="$1"
+    [ -n "$_prc_root" ] && [ ! -L "$_prc_root" ] && [ -d "$_prc_root" ] \
+        || die "挂载目录 ${_prc_root} 不存在或为符号链接，已拒绝写入 policy-rc.d"
+    [ ! -L "$_prc_root/usr" ] \
+        || die "目录 ${_prc_root}/usr 为符号链接，已拒绝写入 policy-rc.d"
+    [ ! -L "$_prc_root/usr/sbin" ] \
+        || die "目录 ${_prc_root}/usr/sbin 为符号链接，已拒绝写入 policy-rc.d"
+    mkdir -p "$_prc_root/usr/sbin"
+    [ ! -L "$_prc_root/usr/sbin" ] && [ -d "$_prc_root/usr/sbin" ] \
+        || die "目录 ${_prc_root}/usr/sbin 无效或为符号链接，已拒绝写入 policy-rc.d"
+    _prc_file="${_prc_root}/usr/sbin/policy-rc.d"
+    [ ! -L "$_prc_file" ] \
+        || die "文件 ${_prc_file} 为符号链接，已拒绝写入"
+    ( umask 022; printf '#!/bin/sh\nexit 101\n' > "$_prc_file" ) \
+        || die "写入 ${_prc_file} 失败"
+    chmod 0755 "$_prc_file" || { rm -f "$_prc_file"; die "设置 ${_prc_file} 权限失败"; }
+}
+
 if [ "$DRY_RUN" = "1" ]; then
     printf '    %s[dry-run]%s chroot 配置脚本内容：\n' "$c_ylw" "$c_rst"
     printf '%s\n' "$BODY" | sed 's/^/        /'
 else
+    install_chroot_policy_rcd "$MOUNT_DIR"
     trap '_on_exit_cleanup' EXIT
     trap '_on_exit_cleanup; exit 130' INT
     trap '_on_exit_cleanup; exit 143' TERM
@@ -914,6 +959,9 @@ else
     ( umask 077; printf 'root:%s\n' "$ROOT_PWD" > "$MOUNT_DIR/tmp/_rootpw" )
     _chroot_rc=0
     chroot "$MOUNT_DIR" /bin/sh /tmp/_setup.sh || _chroot_rc=$?
+    if [ ! -L "$MOUNT_DIR/usr" ] && [ ! -L "$MOUNT_DIR/usr/sbin" ] && [ ! -L "$MOUNT_DIR/usr/sbin/policy-rc.d" ]; then
+        rm -f "$MOUNT_DIR/usr/sbin/policy-rc.d"
+    fi
     rm -f "$MOUNT_DIR/tmp/_setup.sh" "$MOUNT_DIR/tmp/_rootpw"
     [ "$_chroot_rc" -eq 0 ] || die "chroot 配置失败（退出码 ${_chroot_rc}），已清理临时密码文件"
     ok "chroot 配置完成"
@@ -991,70 +1039,68 @@ ensure_grub_classic_ifnames() {
             sq = sprintf("%c", 39)
         }
         /^[[:space:]]*GRUB_CMDLINE_LINUX=/ {
-            if (!found) {
-                found = 1
-                raw = $0
-                sub(/^[[:space:]]*GRUB_CMDLINE_LINUX=/, "", raw)
-                sub(/^[[:space:]]+/, "", raw)
-                q = ""
-                val = ""
-                tail = ""
-                if (substr(raw, 1, 1) == "\"") {
-                    q = "\""
-                    close_pos = 0
-                    esc = 0
-                    for (i = 2; i <= length(raw); i++) {
-                        ch = substr(raw, i, 1)
-                        if (esc) {
-                            esc = 0
-                        } else if (ch == "\\") {
-                            esc = 1
-                        } else if (ch == "\"") {
-                            close_pos = i
-                            break
-                        }
+            found = 1
+            raw = $0
+            sub(/^[[:space:]]*GRUB_CMDLINE_LINUX=/, "", raw)
+            sub(/^[[:space:]]+/, "", raw)
+            q = ""
+            val = ""
+            tail = ""
+            if (substr(raw, 1, 1) == "\"") {
+                q = "\""
+                close_pos = 0
+                esc = 0
+                for (i = 2; i <= length(raw); i++) {
+                    ch = substr(raw, i, 1)
+                    if (esc) {
+                        esc = 0
+                    } else if (ch == "\\") {
+                        esc = 1
+                    } else if (ch == "\"") {
+                        close_pos = i
+                        break
                     }
-                    if (close_pos > 0) {
-                        val = substr(raw, 2, close_pos - 2)
-                        tail = substr(raw, close_pos + 1)
-                    } else {
-                        val = substr(raw, 2)
-                    }
-                } else if (substr(raw, 1, 1) == sq) {
-                    q = sq
-                    idx = index(substr(raw, 2), sq)
-                    if (idx > 0) {
-                        val = substr(raw, 2, idx - 1)
-                        tail = substr(raw, idx + 2)
-                    } else {
-                        val = substr(raw, 2)
-                    }
+                }
+                if (close_pos > 0) {
+                    val = substr(raw, 2, close_pos - 2)
+                    tail = substr(raw, close_pos + 1)
                 } else {
-                    if (match(raw, /(^|[[:space:]]+)#.*$/)) {
-                        tail = substr(raw, RSTART)
-                        val = substr(raw, 1, RSTART - 1)
-                    } else {
-                        val = raw
-                    }
+                    val = substr(raw, 2)
                 }
-                sub(/^[[:space:]]+/, "", val)
-                sub(/[[:space:]]+$/, "", val)
-                if (tail !~ /^[[:space:]]*#/) {
-                    tail = ""
-                }
-                if (!has_tok(val, "net\\.ifnames=0")) {
-                    val = (val == "" ? "net.ifnames=0" : val " net.ifnames=0")
-                }
-                if (!has_tok(val, "biosdevname=0")) {
-                    val = (val == "" ? "biosdevname=0" : val " biosdevname=0")
-                }
-                if (q != "") {
-                    print "GRUB_CMDLINE_LINUX=" q val q tail
+            } else if (substr(raw, 1, 1) == sq) {
+                q = sq
+                idx = index(substr(raw, 2), sq)
+                if (idx > 0) {
+                    val = substr(raw, 2, idx - 1)
+                    tail = substr(raw, idx + 2)
                 } else {
-                    print "GRUB_CMDLINE_LINUX=\"" val "\"" tail
+                    val = substr(raw, 2)
                 }
-                next
+            } else {
+                if (match(raw, /(^|[[:space:]]+)#.*$/)) {
+                    tail = substr(raw, RSTART)
+                    val = substr(raw, 1, RSTART - 1)
+                } else {
+                    val = raw
+                }
             }
+            sub(/^[[:space:]]+/, "", val)
+            sub(/[[:space:]]+$/, "", val)
+            if (tail !~ /^[[:space:]]*#/) {
+                tail = ""
+            }
+            if (!has_tok(val, "net\\.ifnames=0")) {
+                val = (val == "" ? "net.ifnames=0" : val " net.ifnames=0")
+            }
+            if (!has_tok(val, "biosdevname=0")) {
+                val = (val == "" ? "biosdevname=0" : val " biosdevname=0")
+            }
+            if (q != "") {
+                print "GRUB_CMDLINE_LINUX=" q val q tail
+            } else {
+                print "GRUB_CMDLINE_LINUX=\"" val "\"" tail
+            }
+            next
         }
         { print }
         END {
@@ -1081,7 +1127,12 @@ ensure_grub_classic_ifnames() {
 info "第 9/9 步：安装 GRUB 引导（BIOS 模式）"
 
 if [ "$DRY_RUN" = "1" ]; then
-    printf '    %s[dry-run]%s 写入 %s/etc/default/grub：GRUB_CMDLINE_LINUX 追加 net.ifnames=0 biosdevname=0\n' "$c_ylw" "$c_rst" "$MOUNT_DIR"
+    case "${MAIN_IFACE:-}" in
+        eth[0-9]*[!0-9]*) ;;
+        eth[0-9]*)
+            printf '    %s[dry-run]%s 写入 %s/etc/default/grub：GRUB_CMDLINE_LINUX 追加 net.ifnames=0 biosdevname=0\n' "$c_ylw" "$c_rst" "$MOUNT_DIR"
+            ;;
+    esac
     printf '    %s[dry-run]%s grub-install --target=i386-pc %s\n' "$c_ylw" "$c_rst" "$DISK"
 else
     # BIOS 模式装 GRUB 到磁盘 MBR
@@ -1089,7 +1140,13 @@ else
         err "GRUB 安装失败，请检查 $DISK 是否为有效的 BIOS 引导目标"
         die "中止，磁盘已改动但未装引导 —— 请勿重启，先排查"
     }
-    ensure_grub_classic_ifnames "$MOUNT_DIR/etc/default/grub"
+    # 仅当前主网卡为经典 eth* 命名时才写入经典命名参数，防止对 ens*/enp* 网卡强切导致重启失联
+    case "${MAIN_IFACE:-}" in
+        eth[0-9]*[!0-9]*) ;;
+        eth[0-9]*)
+            ensure_grub_classic_ifnames "$MOUNT_DIR/etc/default/grub"
+            ;;
+    esac
     chroot "$MOUNT_DIR" update-grub >/dev/null 2>&1 || chroot "$MOUNT_DIR" grub-mkconfig -o /boot/grub/grub.cfg
     [ -s "$MOUNT_DIR/boot/grub/grub.cfg" ] || die "GRUB 配置文件生成失败（/boot/grub/grub.cfg 为空），请勿重启"
     ok "GRUB 已安装到 $DISK"
