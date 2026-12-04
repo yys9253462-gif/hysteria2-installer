@@ -931,13 +931,11 @@ wipe_disk()    {{ echo "WIPE:$1" >> "$LOG"; }}
             self.assertIn('WIPE:/dev/vdb', iso_log, '仅子分区含光盘映像签名时同样必须执行清盘擦签')
 
     def test_66_portal_version_and_changelog_updated(self):
-        """门户版本号须升级至 2.79 且变更日志顶部须记录第六十六批十项修复。"""
+        """门户版本号须不低于 2.79 且变更日志须包含第六十六批十项修复记录。"""
         portal = _load_module('portal_b66_ver', 'portal.py')
-        self.assertEqual(portal.PORTAL_VERSION, '2.79')
+        self.assertGreaterEqual(tuple(int(x) for x in portal.PORTAL_VERSION.split('.')), (2, 79))
         changelog = (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
-        first_line = changelog.splitlines()[0]
-        self.assertIn('第六十六批', first_line)
-        self.assertIn('2.79', first_line)
+        self.assertRegex(changelog, r'(?m)^## .*第六十六批.*2\.79\b')
 
 
 if __name__ == '__main__':

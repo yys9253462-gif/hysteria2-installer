@@ -258,7 +258,7 @@ hy2_core_asset_arch() {
 #   1) GitHub API 解析 acmesh-official/acme.sh 的 master 为 **40 位 commit**；
 #   2) 取该 commit 的 **官方 git tree**（recursive），逐路径得到预期 blob 身份；
 #   3) 只下载**本次真正会执行/安装**的文件到私有临时目录：
-#        acme.sh、dnsapi/dns_cf.sh、dnsapi/dns_ali.sh、dnsapi/dns_dp.sh
+#        acme.sh、dnsapi/dns_cf.sh、dnsapi/dns_ali.sh、dnsapi/dns_duckdns.sh
 #      每个文件都必须满足 sha1("blob <len>\0"+content) == 官方 tree 里的 blob；
 #   4) 全部通过后，才在临时目录里执行 `./acme.sh --install` 安装。
 #
@@ -272,8 +272,8 @@ hy2_core_asset_arch() {
 # ==============================================================================
 
 HY2_ACME_REPO="acmesh-official/acme.sh"
-# 只包含本项目会执行的入口与三个 DNS 插件（dns_cf / dns_ali / dns_dp）。
-HY2_ACME_FILES="acme.sh dnsapi/dns_cf.sh dnsapi/dns_ali.sh dnsapi/dns_dp.sh"
+# 只包含本项目会执行的入口与三个 DNS 插件（dns_cf / dns_ali / dns_duckdns）。
+HY2_ACME_FILES="acme.sh dnsapi/dns_cf.sh dnsapi/dns_ali.sh dnsapi/dns_duckdns.sh"
 # 已有安装核验通过后记录实际比对的 commit（仅用于日志/后续提示，不参与校验）。
 HY2_ACME_VERIFIED_COMMIT=""
 # 本机记录"这份 acme.sh 是按哪个 commit 校验安装的"，位于 acme.sh home 内。
@@ -2018,7 +2018,7 @@ EOF
 #   HY2_DP_TOKEN                  （DuckDNS，交给 acme.sh 的 DuckDNS_Token）
 # 拿不到凭据就明确告诉用户怎么办，而不是静默退回自签。
 setup_cert_via_dns_api() {
-    local domain="$1"
+    local domain="$1" email="${2:-}"
     # 调用方用 $(...) 取 "cert|key"：日志与 acme.sh 输出全部改走 stderr，
     # 只有最后那一行结果写到 fd 3（原 stdout）。此前日志混进结果，CERT_FILE
     # 会变成「一大段日志 + 路径」，Hysteria 读不到证书（2026-10-29 修）。
@@ -2027,6 +2027,10 @@ setup_cert_via_dns_api() {
             || ( export LC_ALL=C; [[ "${domain##*.}" =~ ^[0-9]+$ ]] ) \
             || ! ( export LC_ALL=C; [[ "$domain" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] ); then
         log_err "DNS API 签发拒绝非法域名: ${domain}"
+        return 1
+    fi
+    if [[ -n "$email" ]] && { [[ "$email" == -* ]] || [[ "$email" =~ [[:space:][:cntrl:]] ]]; }; then
+        log_err "DNS API 签发拒绝非法通知邮箱（不得以短横线开头或含空白控制字符）。"
         return 1
     fi
 
@@ -2086,6 +2090,10 @@ setup_cert_via_dns_api() {
     # 真正生效的是 account.conf 里的 AUTO_UPGRADE='0'（安装/检查时已写入）。
     # 这里保留导出只是为了兼容旧脚本行为，不要指望它阻止升级。
     export SKIP_ACME_SH_UPGRADE=1
+    local -a _acme_issue_args=(--server letsencrypt --keylength ec-256)
+    if [[ -n "$email" ]]; then
+        _acme_issue_args+=(--accountemail "$email")
+    fi
     local rc=0
     case "$provider" in
         # acme.sh 的 DNS 插件从环境变量读凭据（2026-11-04 修）：旧实现传 --dns_cf_token
@@ -2094,19 +2102,19 @@ setup_cert_via_dns_api() {
         Cloudflare)
             if [[ -n "${HY2_CF_TOKEN:-}" ]]; then
                 CF_Token="$HY2_CF_TOKEN" CF_Email="${HY2_CF_EMAIL:-}" \
-                    "$acct" --issue --dns dns_cf -d "$domain" || rc=$?
+                    "$acct" --issue --dns dns_cf -d "$domain" "${_acme_issue_args[@]}" || rc=$?
             else
                 CF_Key="$HY2_CF_KEY" CF_Email="$HY2_CF_EMAIL" \
-                    "$acct" --issue --dns dns_cf -d "$domain" || rc=$?
+                    "$acct" --issue --dns dns_cf -d "$domain" "${_acme_issue_args[@]}" || rc=$?
             fi
             ;;
         阿里云)
             Ali_Key="$HY2_ALICLOUD_KEY" Ali_Secret="$HY2_ALICLOUD_SECRET" \
-                "$acct" --issue --dns dns_ali -d "$domain" || rc=$?
+                "$acct" --issue --dns dns_ali -d "$domain" "${_acme_issue_args[@]}" || rc=$?
             ;;
         DuckDNS)
             DuckDNS_Token="$HY2_DP_TOKEN" \
-                "$acct" --issue --dns dns_duckdns -d "$domain" || rc=$?
+                "$acct" --issue --dns dns_duckdns -d "$domain" "${_acme_issue_args[@]}" || rc=$?
             ;;
     esac
 
@@ -2261,7 +2269,7 @@ setup_acme_certificate() {
         # DNS-01 走 DNS 查询、不碰任何端口，是端口冲突下唯一还走得通的路。
         log_step "借反代签发未成功，改用 DNS API 签发（不占用任何端口）..."
         _dnsres=0
-        _dnspair="$(setup_cert_via_dns_api "$SERVER_NAME")" || _dnsres=$?
+        _dnspair="$(setup_cert_via_dns_api "$SERVER_NAME" "$ACME_EMAIL")" || _dnsres=$?
         if [[ $_dnsres -eq 0 && "$_dnspair" == *"|"* ]]; then
             local _dns_c="${_dnspair%%|*}" _dns_k="${_dnspair#*|}"
             if [[ -n "$_dns_c" && -n "$_dns_k" && -s "$_dns_c" && -s "$_dns_k" ]]; then
@@ -3396,11 +3404,18 @@ trap - EXIT
 # acl 段无实际变化时不重启，避免无谓掐断所有在线用户
 if [[ "${BEFORE_ACL:-}" != "$(extract_acl "$CONFIG")" ]]; then
     # 流量超额停用期间只改配置不拉起服务（2026-11-04 修），否则手动跑一次本脚本就绕过限额；
+    # 采用故障拒绝策略：portal.json 为符号链接、不可读或非合法结构时一律不主动重启核心。
     # 重启前清失败计数，连续切换几次不会撞上 StartLimitBurst 把服务锁死。
-    if [[ ! -L /etc/hysteria/portal.json ]] && [[ "$(jq -r 'if type=="object" and (.traffic_suspend|type)=="object" then (.traffic_suspend.suspended // false) else false end' /etc/hysteria/portal.json 2>/dev/null || true)" != "true" ]]; then
+    _tw_susp="invalid"
+    if [[ ! -L /etc/hysteria/portal.json ]] && [[ -f /etc/hysteria/portal.json && -r /etc/hysteria/portal.json ]]; then
+        _tw_susp="$(jq -r 'if type=="object" then if (.traffic_suspend == null) then "false" elif (.traffic_suspend|type)=="object" then if ((.traffic_suspend | has("suspended") | not) or (.traffic_suspend.suspended == false)) then "false" elif (.traffic_suspend.suspended == true) then "true" else "invalid" end else "invalid" end else "invalid" end' /etc/hysteria/portal.json 2>/dev/null)" || _tw_susp="invalid"
+    fi
+    if [[ "$_tw_susp" == "false" ]]; then
         systemctl stop hysteria-server 2>/dev/null || true
         systemctl reset-failed hysteria-server 2>/dev/null || true
         systemctl start hysteria-server 2>/dev/null || true
+    elif [[ "$_tw_susp" != "true" ]]; then
+        echo "portal.json 不存在、为符号链接或结构异常，出于安全原因暂不重启 hysteria-server" >&2
     fi
 fi
 EOTW
@@ -3419,6 +3434,10 @@ HY2_DIR="/etc/hysteria"
 HY2_BIN="/usr/local/bin/hysteria"
 
 if [[ "$TARGET" == "core" ]]; then
+    if [[ -L "$HY2_BIN" ]]; then
+        echo "核心二进制路径不允许为符号链接，已放弃更新" >&2
+        exit 1
+    fi
     # 菜单升级与门户终端升级共用锁，避免失败回滚覆盖另一入口成功的新核心；拒绝符号链接防截断劫持。
     if [[ ! -L "${HY2_DIR}/.core-operation.lock" ]]; then
         exec 9>>"${HY2_DIR}/.core-operation.lock"
@@ -3469,7 +3488,8 @@ if [[ "$TARGET" == "core" ]]; then
         exit 1
     fi
 
-    SUMDIR="$(mktemp -d)"
+    SUMDIR="$(mktemp -d)" || { echo "创建临时校验目录失败，已放弃更新" >&2; exit 1; }
+    [[ -n "$SUMDIR" && -d "$SUMDIR" ]] || { echo "临时校验目录无效，已放弃更新" >&2; exit 1; }
     TMP_FILE=""
     trap 'rm -rf "${SUMDIR:-}"; rm -f "${TMP_FILE:-}"' EXIT
     if ! curl -fsSL --max-time 30 --max-filesize 2097152 --retry 2 \
@@ -3492,7 +3512,8 @@ if [[ "$TARGET" == "core" ]]; then
     fi
 
     # mktemp 而不是固定的 /tmp/hy2_update_*：root 写可预测路径会被符号链接劫持。
-    TMP_FILE="$(mktemp "${HY2_BIN}.update.XXXXXX")"
+    TMP_FILE="$(mktemp "${HY2_BIN}.update.XXXXXX")" || { echo "创建核心更新临时文件失败，已放弃更新" >&2; exit 1; }
+    [[ -n "$TMP_FILE" ]] || { echo "核心更新临时文件路径为空，已放弃更新" >&2; exit 1; }
     curl -fsSL --max-time 300 --max-filesize 104857600 "https://github.com/HyNetworks/hysteria/releases/download/${TAG}/${ASSET}" -o "$TMP_FILE" || {
         echo "下载失败，现有核心未改动" >&2; exit 1; }
     GOT="$(sha256sum "$TMP_FILE" | awk '{print $1}')"
@@ -3534,9 +3555,52 @@ if [[ "$TARGET" == "core" ]]; then
             fi
         fi
     fi
-    if [[ "$(jq -r '.traffic_suspend.suspended // false' "$HY2_DIR/portal.json" 2>/dev/null)" == "true" ]]; then
+    # 故障拒绝判定：仅当 portal.json 为非符号链接常规可读文件、顶层为对象、traffic_suspend 为空或对象
+    # 且 suspended 缺省或严格等于布尔 false 时才允许重启核心（拦截 null、字符串 "false"、坏 JSON 等）。
+    _core_portal_unsuspended() {
+        local _pj="$HY2_DIR/portal.json" _val=""
+        [[ ! -L "$_pj" && -f "$_pj" && -r "$_pj" ]] || return 1
+        if command -v python3 >/dev/null 2>&1; then
+            python3 -I - "$_pj" 2>/dev/null <<'PYCORESUSP' || return 1
+import json, os, stat, sys
+p = sys.argv[1]
+if os.path.islink(p):
+    sys.exit(1)
+fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
+        sys.exit(1)
+    with os.fdopen(fd, 'rb') as fh:
+        fd = -1
+        raw = fh.read(16 * 1024 * 1024 + 1)
+finally:
+    if fd >= 0:
+        os.close(fd)
+if len(raw) > 16 * 1024 * 1024:
+    sys.exit(1)
+data = json.loads(raw.decode('utf-8'))
+if not isinstance(data, dict):
+    sys.exit(1)
+ts = data.get('traffic_suspend')
+if ts is None:
+    sys.exit(0)
+if not isinstance(ts, dict):
+    sys.exit(1)
+if 'suspended' not in ts or ts['suspended'] is False:
+    sys.exit(0)
+sys.exit(1)
+PYCORESUSP
+            _val="$(jq -r '.traffic_suspend.suspended // false' "$_pj" 2>/dev/null)" || return 1
+            [[ "$_val" == "false" ]]
+        else
+            _val="$(jq -r 'if type=="object" then if (.traffic_suspend == null) then "false" elif (.traffic_suspend|type)=="object" then if ((.traffic_suspend | has("suspended") | not) or (.traffic_suspend.suspended == false)) then "false" elif (.traffic_suspend.suspended == true) then "true" else "invalid" end else "invalid" end else "invalid" end' "$_pj" 2>/dev/null)" || return 1
+            [[ "$_val" == "false" ]]
+        fi
+    }
+    if ! _core_portal_unsuspended; then
         rm -f "$ROLLBACK_FILE"
-        echo "核心已更新；节点因流量超额被停用，暂不重启"
+        echo "核心已更新；节点处于停用状态或 portal.json 不可读/异常，暂不重启"
         exit 0
     fi
     # Type=simple：restart 返回 0 只说明进程起来了，要等几秒确认没有立刻退出（2026-11-03 修）。
@@ -3549,12 +3613,12 @@ if [[ "$TARGET" == "core" ]]; then
         systemctl is-active --quiet hysteria-server
     }
     if ! hy2_restarted_ok; then
-        if ! mv -f "$ROLLBACK_FILE" "$HY2_BIN"; then
+        if [[ -L "$HY2_BIN" ]] || ! mv -f "$ROLLBACK_FILE" "$HY2_BIN"; then
             echo "新版本启动失败，回滚失败；本次旧核心保留在 ${ROLLBACK_FILE}" >&2
             exit 1
         fi
-        if [[ "$(jq -r '.traffic_suspend.suspended // false' "$HY2_DIR/portal.json" 2>/dev/null)" == "true" ]]; then
-            echo "新版本启动失败，已恢复本次旧核心；节点已停用，暂不重启" >&2
+        if ! _core_portal_unsuspended; then
+            echo "新版本启动失败，已恢复本次旧核心；节点已停用或状态不可读，暂不重启" >&2
             exit 1
         fi
         if ! hy2_restarted_ok; then
@@ -3576,7 +3640,8 @@ elif [[ "$TARGET" == "portal" ]]; then
     _bundle_ref="$(curl -fsSL --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${REPO}/commits/main" |
         python3 -c 'import json,re,sys; s=json.load(sys.stdin).get("sha", ""); assert re.fullmatch("[0-9a-f]{40}", s); print(s)')" || exit 1
     [[ "$_bundle_ref" =~ ^[0-9a-f]{40}$ ]] || { echo "无法固定门户版本，保留全部旧文件" >&2; exit 1; }
-    _bundle_dir="$(mktemp -d)"
+    _bundle_dir="$(mktemp -d)" || { echo "创建门户暂存目录失败，保留全部旧文件" >&2; exit 1; }
+    [[ -n "$_bundle_dir" && -d "$_bundle_dir" ]] || { echo "门户暂存目录无效，保留全部旧文件" >&2; exit 1; }
     _bundle_map=""
     trap '_rc=$?; rm -f "${_bundle_map:-}"; [[ $_rc -ne 0 ]] && rm -rf "${_bundle_dir:-}"' EXIT
     _bundle_files="portal.py portal_assets.py usage-meter-core-20261007-v1.py usage-meter-readers-20261007-v1.py usage-meter-runtime-20261007-v1.py usage-meter-xray-config-20261007-v1.py"
@@ -3592,7 +3657,8 @@ elif [[ "$TARGET" == "portal" ]]; then
     # 该 commit 下每个文件的 git blob 身份（contents API 一次取回全部 sha）。
     # 只有内容与该身份一致才算通过 —— 只校验 marker 挡不住 CDN 返回与所 pin
     # commit 不符的内容。
-    _bundle_map="$(mktemp)"
+    _bundle_map="$(mktemp)" || { rm -rf "$_bundle_dir"; echo "创建文件身份临时文件失败，保留全部旧文件" >&2; exit 1; }
+    [[ -n "$_bundle_map" ]] || { rm -rf "$_bundle_dir"; echo "文件身份临时文件路径为空，保留全部旧文件" >&2; exit 1; }
     if ! curl -fsSL --max-time 20 --max-filesize 2097152 -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${REPO}/contents/?ref=${_bundle_ref}" -o "$_bundle_map" 2>/dev/null; then
         rm -rf "$_bundle_dir" "$_bundle_map"
@@ -3647,6 +3713,7 @@ for it in items if isinstance(items, list) else []:
     if [[ "$_file_ok" == "1" ]]; then
         # 配置自愈在持有跨进程锁的事务内执行，与发布/验证/回滚串行。
         cat > "$_bundle_dir/repair-config.sh" <<'PORTALREPAIR'
+        set -euo pipefail
         # 本脚本是独立执行文件，不能依赖 install.sh 里的函数定义，需内联同一套 tls.cert 解析规则。
         config_tls_cert() {
             awk '/^tls:/{f=1;next} f&&/^[ \t]+cert:/{sub(/^[ \t]*cert:[ \t]*/,"");sub(/[ \t]+#.*$/,"");gsub(/["\x27]/,"");print;exit} f&&/^[^ \t#]/{f=0}' "$1" 2>/dev/null || true
@@ -3656,6 +3723,10 @@ for it in items if isinstance(items, list) else []:
         # `真实计量未初始化: FileNotFoundError` —— 换模块也治不好。
         # 这里幂等补写 trafficStats 并重建 usage-meter-config.json。
         if [[ -f "$HY2_DIR/config.yaml" ]] && [[ ! -f "$HY2_DIR/usage-meter-config.json" ]]; then
+            if [[ -L "$HY2_DIR" || -L "$HY2_DIR/config.yaml" || -L "$HY2_DIR/usage-meter-config.json" ]]; then
+                echo "配置目录或目标文件不允许为符号链接，拒绝计量配置自愈" >&2
+                exit 1
+            fi
             # 按 YAML 读 secret 原值，与 install.sh 的 traffic_stats_secret 同一规则
             # （2026-11-04 修）。旧写法 gsub(/[^0-9a-f]/,"") 会把手工改过的 secret 截短。
             # 本脚本是独立文件，不能调用 install.sh 的函数，所以内联同一段。
@@ -3682,29 +3753,87 @@ PYSECRET
 )" || _upd_secret=""
             if [[ -z "$_upd_secret" ]]; then
                 _upd_secret="$(openssl rand -hex 16)"
-                python3 - "$HY2_DIR/config.yaml" "$_upd_secret" <<'PYEOF2'
-import io, re, sys
+                python3 -I - "$HY2_DIR/config.yaml" "$_upd_secret" <<'PYEOF2'
+import os, re, stat, sys, tempfile
 path, secret = sys.argv[1], sys.argv[2]
-s = io.open(path, encoding='utf-8').read()
+parent = os.path.dirname(os.path.abspath(path))
+if os.path.islink(parent) or os.path.islink(path):
+    sys.exit('配置目录或 config.yaml 不允许为符号链接')
+if not re.fullmatch(r'[A-Za-z0-9._~+/=-]{8,128}', secret):
+    sys.exit('计量密钥格式非法')
+rflags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+rfd = os.open(path, rflags)
+try:
+    st = os.fstat(rfd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
+        sys.exit('config.yaml 非常规文件或超过 4 MiB 上限')
+    with os.fdopen(rfd, 'rb') as rf:
+        rfd = -1
+        raw = rf.read(4 * 1024 * 1024 + 1)
+finally:
+    if rfd >= 0:
+        os.close(rfd)
+if len(raw) > 4 * 1024 * 1024:
+    sys.exit('config.yaml 超过 4 MiB 上限')
+s = raw.decode('utf-8').replace('\r\n', '\n')
 block = ("\n# 真实计量：/traffic 只读端点，供 usage-meter 采集。必须回环监听，\n"
          "# 且 secret 与 usage-meter-config.json 的 hysteria.secret 逐字符一致。\n"
          "trafficStats:\n  listen: 127.0.0.1:19996\n  secret: %s\n" % secret)
 if not re.search(r'^trafficStats:', s, re.M):
-    anchor = 'masquerade:'
-    if anchor in s:
-        s = s.replace(anchor, block.lstrip('\n') + '\n' + anchor, 1)
+    m = re.search(r'(?m)^masquerade:[ \t]*(?:#.*)?$', s)
+    if m:
+        s = s[:m.start()] + block.lstrip('\n') + '\n' + s[m.start():]
     else:
         s = s.rstrip('\n') + '\n' + block
-io.open(path, 'w', encoding='utf-8', newline='\n').write(s)
+fd, tmp_path = tempfile.mkstemp(prefix='.config.yaml.repair.', dir=parent)
+try:
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
+    with os.fdopen(fd, 'wb') as wf:
+        fd = -1
+        wf.write(s.encode('utf-8'))
+        wf.flush()
+        os.fsync(wf.fileno())
+    os.replace(tmp_path, path)
+except BaseException:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
 PYEOF2
                 chmod 600 "$HY2_DIR/config.yaml"
                 # 停用节点只补配置；恢复节点时由正常启动流程加载。
                 # 读取失败也不主动拉起 Hy2（不能把坏 JSON 当成未停用）。
-                if python3 -I - "$HY2_DIR/portal.json" <<'PYSUSPEND'
-import json, sys
-with open(sys.argv[1], encoding='utf-8') as handle:
-    data = json.load(handle)
-sys.exit(1 if (data.get('traffic_suspend') or {}).get('suspended') else 0)
+                if python3 -I - "$HY2_DIR/portal.json" 2>/dev/null <<'PYSUSPEND'
+import json, os, stat, sys
+p = sys.argv[1]
+if os.path.islink(p):
+    sys.exit(1)
+fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
+        sys.exit(1)
+    with os.fdopen(fd, 'rb') as handle:
+        fd = -1
+        data = json.loads(handle.read(16 * 1024 * 1024 + 1).decode('utf-8'))
+finally:
+    if fd >= 0:
+        os.close(fd)
+if not isinstance(data, dict):
+    sys.exit(1)
+ts = data.get('traffic_suspend')
+if ts is not None and not isinstance(ts, dict):
+    sys.exit(1)
+sys.exit(1 if (ts or {}).get('suspended') else 0)
 PYSUSPEND
                 then
                     echo "已补写 trafficStats 段，重启 hysteria-server 使其生效"
@@ -3714,46 +3843,66 @@ PYSUSPEND
                     echo "已补写 trafficStats 段；节点停用或状态不可读，暂不重启 hysteria-server"
                 fi
             fi
-            cat > "$HY2_DIR/usage-meter-config.json" <<METEREOF2
+            _meter_tmp="$(umask 077 && mktemp "$HY2_DIR/.usage-meter-config.json.XXXXXX")" || exit 1
+            if cat > "$_meter_tmp" <<METEREOF2
 {"hysteria": {"url": "http://127.0.0.1:19996", "secret": "${_upd_secret}"}, "reality": {"binary": "/usr/local/bin/xray", "address": "127.0.0.1:19997"}}
 METEREOF2
-            chmod 600 "$HY2_DIR/usage-meter-config.json"
-            unset _upd_secret
+            then
+                chmod 600 "$_meter_tmp" && mv -f "$_meter_tmp" "$HY2_DIR/usage-meter-config.json" || { rm -f "$_meter_tmp"; exit 1; }
+            else
+                rm -f "$_meter_tmp"
+                exit 1
+            fi
+            unset _upd_secret _meter_tmp
             echo "计量配置已生成（真实计量启用）"
         fi
         # 证书信任模型自愈（2026-10-08）：证书文件被带外替换后，client_meta.json 的
         # cert_type/server_name/is_insecure/pin_sha256 会与真实证书漂移，面板就会把
         # 错误的 sni 发给客户端（CRYPTO_ERROR 0x150）。以证书为唯一事实来源修正。
+        if [[ -L "$HY2_DIR" || -L "$HY2_DIR/client_meta.json" || -L "$HY2_DIR/config.yaml" ]]; then
+            echo "配置目录或元数据/主配置不允许为符号链接，拒绝证书信任模型自愈" >&2
+            exit 1
+        fi
         if [[ -f "$HY2_DIR/client_meta.json" && -f "$HY2_DIR/config.yaml" ]] && command -v jq >/dev/null 2>&1; then
-            _cert="$(config_tls_cert "$HY2_DIR/config.yaml")"
-            # config.yaml 里的 cert 是相对 /etc/hysteria 的路径，必须显式拼回 HY2_DIR。
-            if [[ -n "$_cert" && "$_cert" != /* && ! -f "$_cert" ]]; then
-                [[ -f "$HY2_DIR/$_cert" ]] && _cert="$HY2_DIR/$_cert"
+            if declare -F config_tls_cert >/dev/null 2>&1; then
+                _raw_cert="$(config_tls_cert "$HY2_DIR/config.yaml")"
+            else
+                _raw_cert="$(awk '/^tls:/{f=1;next} f&&/^[ \t]+cert:/{sub(/^[ \t]*cert:[ \t]*/,"");sub(/[ \t]+#.*$/,"");gsub(/["\x27]/,"");print;exit} f&&/^[^ \t#]/{f=0}' "$HY2_DIR/config.yaml" 2>/dev/null || true)"
             fi
-            # 内置 ACME 不退回旧自签证书（同 sync_cert_meta，2026-11-06 修）
-            if [[ -z "$_cert" || ! -f "$_cert" ]]; then
-                grep -q '^acme:' "$HY2_DIR/config.yaml" && _cert="" || _cert="$HY2_DIR/cert/server.crt"
+            _cert="$_raw_cert"
+            # config.yaml 里的 cert 是相对 /etc/hysteria 的路径，无条件按 HY2_DIR 解析并拒 .. 穿越。
+            if [[ -n "$_cert" && "$_cert" != /* && ! "$_cert" =~ ^[A-Za-z]:[/\\] ]]; then
+                case "/${_cert}/" in
+                    */../*|*\\*) _cert="" ;;
+                    *) _cert="$HY2_DIR/$_cert" ;;
+                esac
             fi
-            if [[ -n "$_cert" && -f "$_cert" ]]; then
-                _subj="$(openssl x509 -in "$_cert" -noout -subject 2>/dev/null | sed 's/^subject=//' | sed 's/ *$//')"
-                _iss="$(openssl x509 -in "$_cert" -noout -issuer 2>/dev/null | sed 's/^issuer=//' | sed 's/ *$//')"
-                _cn="$(openssl x509 -in "$_cert" -noout -subject 2>/dev/null | sed -n 's/.*CN *= *//p' | head -1 | sed 's/ *$//')"
-                # 与 sync_cert_meta / portal.sync_cert_trust 同一取法（2026-11-03 修）：收集全部 SAN，
-                # 当前 server_name 仍在证书里就保留，否则取第一个非通配 SAN，最后才退回 CN。
-                # 旧写法只看第一个 SAN：多域名证书会把 SNI 悄悄换成另一个域名（订阅全部失效），
-                # 第一个 SAN 是通配符时又直接跳过自愈。
-                _sans="$(openssl x509 -in "$_cert" -noout -ext subjectAltName 2>/dev/null | tr ',' '\n' | sed -n 's/^ *DNS://p' | tr '\n' ' ')"
+            # 显式声明 tls.cert 但文件暂缺时绝不回退旧自签；内置 ACME 同样不退回旧自签。
+            if [[ -n "$_raw_cert" ]]; then
+                [[ -n "$_cert" && -f "$_cert" ]] || _cert=""
+            elif [[ -z "$_cert" || ! -f "$_cert" ]]; then
+                grep -q '^acme:' "$HY2_DIR/config.yaml" 2>/dev/null && _cert="" || _cert="$HY2_DIR/cert/server.crt"
+            fi
+            if [[ -n "$_cert" && -f "$_cert" ]] && openssl x509 -in "$_cert" -noout >/dev/null 2>&1; then
+                _subj="$(openssl x509 -in "$_cert" -noout -subject 2>/dev/null | sed 's/^subject=//' | sed 's/ *$//' || true)"
+                _iss="$(openssl x509 -in "$_cert" -noout -issuer 2>/dev/null | sed 's/^issuer=//' | sed 's/ *$//' || true)"
+                _cn="$(openssl x509 -in "$_cert" -noout -subject -nameopt multiline 2>/dev/null | sed -n 's/^[[:space:]]*commonName[[:space:]]*=[[:space:]]*//p' | head -1 | sed 's/[[:space:]]*$//' || true)"
                 _self="false"; [[ -n "$_subj" && "$_subj" == "$_iss" ]] && _self="true"
                 _acme="false"; grep -q '^acme:' "$HY2_DIR/config.yaml" 2>/dev/null && _acme="true"
                 _cs="$(jq -r '.server_name // empty' "$HY2_DIR/client_meta.json" 2>/dev/null || true)"
                 _nsn=""
-                for _san in $_sans; do
-                    [[ -z "$_san" || "$_san" == \** ]] && continue
+                _has_san=0
+                while IFS= read -r _san; do
+                    _san="${_san#"${_san%%[![:space:]]*}"}"
+                    _san="${_san%"${_san##*[![:space:]]}"}"
+                    [[ -z "$_san" ]] && continue
+                    _has_san=1
+                    [[ "$_san" == \** ]] && continue
                     if [[ -n "$_cs" && "$_san" == "$_cs" ]]; then _nsn="$_san"; break; fi
                     [[ -z "$_nsn" ]] && _nsn="$_san"
-                done
+                done < <(openssl x509 -in "$_cert" -noout -ext subjectAltName 2>/dev/null | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | tr -d '\r')
                 if [[ -z "$_nsn" && -n "$_cn" && "$_cn" != \** ]]; then _nsn="$_cn"; fi
-                if [[ -n "$_nsn" ]]; then
+                if [[ -n "$_nsn" && ( -n "$_cn" || "$_has_san" == "1" || -n "$_subj" ) ]]; then
                     if [[ "$_self" == "true" ]]; then
                         _nt="self_signed"; _ni="true"
                         _np="$(openssl x509 -in "$_cert" -outform DER 2>/dev/null | openssl dgst -sha256 2>/dev/null | awk '{print $NF}' | tr 'A-F' 'a-f' || true)"
@@ -3767,12 +3916,11 @@ METEREOF2
                     _cs="$(jq -r '.server_name // empty' "$HY2_DIR/client_meta.json" 2>/dev/null || true)"
                     _cp="$(jq -r '.pin_sha256 // empty' "$HY2_DIR/client_meta.json" 2>/dev/null || true)"
                     if [[ "$_ct" != "$_nt" || "$_ci" != "$_ni" || "$_cs" != "$_nsn" || "$_cp" != "$_np" ]]; then
-                        _tmp_meta="$(umask 077 && mktemp "$HY2_DIR/.client_meta.json.XXXXXX")"
+                        _tmp_meta="$(umask 077 && mktemp "$HY2_DIR/.client_meta.json.XXXXXX")" || exit 1
                         if jq --arg t "$_nt" --argjson i "$_ni" --arg s "$_nsn" --arg p "$_np" \
                               '.cert_type=$t | .is_insecure=$i | .server_name=$s | .pin_sha256=$p' \
-                              "$HY2_DIR/client_meta.json" > "$_tmp_meta" 2>/dev/null && [[ -s "$_tmp_meta" ]]; then
-                            chmod 600 "$_tmp_meta"
-                            mv -f "$_tmp_meta" "$HY2_DIR/client_meta.json"
+                              "$HY2_DIR/client_meta.json" > "$_tmp_meta" 2>/dev/null && [[ -s "$_tmp_meta" ]] \
+                              && chmod 600 "$_tmp_meta" && mv -f "$_tmp_meta" "$HY2_DIR/client_meta.json"; then
                             echo "证书信任模型已自愈: cert_type=${_ct:-<空>} -> ${_nt}, server_name=${_cs:-<空>} -> ${_nsn}"
                         else
                             rm -f "$_tmp_meta"
@@ -3785,7 +3933,18 @@ METEREOF2
         # 证书自愈单元自愈安装（2026-10-08）：老装机在线升级后也补齐
         # timer + path 单元，让 Caddy 等外部续期换证后无需人工点刷新即可自动对齐。
         if [[ -f "$HY2_DIR/client_meta.json" ]]; then
-            cat > /usr/local/bin/hy2-cert-selfheal.sh <<'EOCS2'
+            for _sh_p in /usr/local/bin /etc/systemd/system \
+                         /usr/local/bin/hy2-cert-selfheal.sh \
+                         /etc/systemd/system/hy2-cert-selfheal.service \
+                         /etc/systemd/system/hy2-cert-selfheal.timer \
+                         /etc/systemd/system/hy2-cert-selfheal.path; do
+                if [[ -L "$_sh_p" ]]; then
+                    echo "证书自愈父目录或目标文件不允许为符号链接: ${_sh_p}" >&2
+                    exit 1
+                fi
+            done
+            _sh_bin_tmp="$(umask 077 && mktemp /usr/local/bin/.hy2-cert-selfheal.sh.XXXXXX)" || exit 1
+            if cat > "$_sh_bin_tmp" <<'EOCS2'
 #!/usr/bin/env bash
 set -u
 HY2_DIR="/etc/hysteria"
@@ -3797,23 +3956,33 @@ if ! grep -q 'def selfheal(' "$HY2_DIR/portal.py" 2>/dev/null; then
     logger -t hy2-cert-selfheal "当前 portal.py 不支持 selfheal 子命令（版本过旧），请升级门户"
     exit 0
 fi
-_out="$(python3 "$HY2_DIR/portal.py" selfheal "$HY2_DIR/client_meta.json" 2>&1)"
+_out="$(python3 -E -s "$HY2_DIR/portal.py" selfheal "$HY2_DIR/client_meta.json" 2>&1)"
 if [[ -n "$_out" ]]; then
     printf '%s\n' "$_out" | logger -t hy2-cert-selfheal
 fi
 unset _out
 exit 0
 EOCS2
-            chmod 755 /usr/local/bin/hy2-cert-selfheal.sh
-            printf '%s\n' \
+            then
+                chmod 755 "$_sh_bin_tmp" && mv -f "$_sh_bin_tmp" /usr/local/bin/hy2-cert-selfheal.sh || { rm -f "$_sh_bin_tmp"; exit 1; }
+            else
+                rm -f "$_sh_bin_tmp"; exit 1
+            fi
+            _sh_svc_tmp="$(umask 077 && mktemp /etc/systemd/system/.hy2-cert-selfheal.service.XXXXXX)" || exit 1
+            if printf '%s\n' \
               '[Unit]' \
               'Description=Hysteria 2 certificate trust-model self-heal' \
               '' \
               '[Service]' \
               'Type=oneshot' \
               'ExecStart=/usr/local/bin/hy2-cert-selfheal.sh' \
-              > /etc/systemd/system/hy2-cert-selfheal.service
-            printf '%s\n' \
+              > "$_sh_svc_tmp"; then
+                chmod 644 "$_sh_svc_tmp" && mv -f "$_sh_svc_tmp" /etc/systemd/system/hy2-cert-selfheal.service || { rm -f "$_sh_svc_tmp"; exit 1; }
+            else
+                rm -f "$_sh_svc_tmp"; exit 1
+            fi
+            _sh_tmr_tmp="$(umask 077 && mktemp /etc/systemd/system/.hy2-cert-selfheal.timer.XXXXXX)" || exit 1
+            if printf '%s\n' \
               '[Unit]' \
               'Description=Run certificate self-heal every 30 minutes' \
               '' \
@@ -3824,19 +3993,24 @@ EOCS2
               '' \
               '[Install]' \
               'WantedBy=timers.target' \
-              > /etc/systemd/system/hy2-cert-selfheal.timer
+              > "$_sh_tmr_tmp"; then
+                chmod 644 "$_sh_tmr_tmp" && mv -f "$_sh_tmr_tmp" /etc/systemd/system/hy2-cert-selfheal.timer || { rm -f "$_sh_tmr_tmp"; exit 1; }
+            else
+                rm -f "$_sh_tmr_tmp"; exit 1
+            fi
             _cwd="$HY2_DIR/cert"
-            _cc="$(config_tls_cert "$HY2_DIR/config.yaml")"
+            _cc="$(config_tls_cert "$HY2_DIR/config.yaml" || true)"
             if [[ -n "$_cc" ]]; then
                 case "$_cc" in
                     /*) _cwd="$(dirname "$_cc")" ;;
                     *)  _cwd="$(dirname "$HY2_DIR/$_cc")" ;;
                 esac
             fi
-            if [[ "$_cwd" == *$'\n'* || "$_cwd" == *$'\r'* || ! -d "$_cwd" ]]; then
+            if [[ "$_cwd" == *$'\n'* || "$_cwd" == *$'\r'* || "$_cwd" =~ [[:cntrl:]%\$] || -L "$_cwd" || ! -d "$_cwd" ]]; then
                 _cwd="$HY2_DIR/cert"
             fi
-            printf '%s\n' \
+            _sh_pth_tmp="$(umask 077 && mktemp /etc/systemd/system/.hy2-cert-selfheal.path.XXXXXX)" || exit 1
+            if printf '%s\n' \
               '[Unit]' \
               'Description=Watch certificate dir and self-heal trust model on change' \
               '' \
@@ -3846,7 +4020,11 @@ EOCS2
               '' \
               '[Install]' \
               'WantedBy=paths.target' \
-              > /etc/systemd/system/hy2-cert-selfheal.path
+              > "$_sh_pth_tmp"; then
+                chmod 644 "$_sh_pth_tmp" && mv -f "$_sh_pth_tmp" /etc/systemd/system/hy2-cert-selfheal.path || { rm -f "$_sh_pth_tmp"; exit 1; }
+            else
+                rm -f "$_sh_pth_tmp"; exit 1
+            fi
             systemctl daemon-reload 2>/dev/null || true
             systemctl enable --now hy2-cert-selfheal.timer >/dev/null 2>&1 || true
             systemctl enable --now hy2-cert-selfheal.path  >/dev/null 2>&1 || true
@@ -3855,36 +4033,85 @@ EOCS2
 PORTALREPAIR
         export HY2_DIR
         python3 -I - "$HY2_DIR" "$_bundle_dir" $_bundle_files <<'PYBUNDLE'
-import json, os, pathlib, shutil, subprocess, sys, tempfile, time, urllib.request
-import fcntl
+import fcntl, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.error, urllib.request
+
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, '禁止环回健康探针重定向', headers, fp)
+
+
+_LOOPBACK_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 
 dest, download = map(pathlib.Path, sys.argv[1:3])
 files = sys.argv[3:]
-# 所有更新入口共用且保留同一 inode；锁持有到新版本验证或旧版本恢复验证结束。
-lock = open(dest / '.portal-update.lock', 'a+b')
+if dest.is_symlink():
+    sys.exit('目标目录不允许为符号链接，保留全部旧文件')
+# 所有更新入口共用且保留同一 inode；锁持有到新版本验证或旧版本恢复验证结束，严禁跟随符号链接。
+lock_path = dest / '.portal-update.lock'
+if lock_path.is_symlink():
+    sys.exit('更新锁不允许为符号链接，保留全部旧文件')
+lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+try:
+    if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+        sys.exit('更新锁非常规文件，保留全部旧文件')
+    lock = os.fdopen(lock_fd, 'a+b')
+    lock_fd = -1
+finally:
+    if lock_fd >= 0:
+        os.close(lock_fd)
 try:
     fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit('另一个门户更新正在发布或验证，请稍后重试')
 
-# 校验端口失败必须发生在写入之前；portal.json 与客户数据从不参与回滚。
-with (dest / 'portal.json').open(encoding='utf-8') as handle:
-    port = json.load(handle)['port']
+# 校验端口失败必须发生在写入之前；portal.json 与客户数据从不参与回滚，读盘禁跟随符号链接并限体积上限。
+portal_path = dest / 'portal.json'
+if portal_path.is_symlink():
+    sys.exit('portal.json 不允许为符号链接，保留全部旧文件')
+pfd = os.open(str(portal_path), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+try:
+    pst = os.fstat(pfd)
+    if not stat.S_ISREG(pst.st_mode) or pst.st_size > 16 * 1024 * 1024:
+        sys.exit('portal.json 非常规文件或超过 16 MiB 上限，保留全部旧文件')
+    with os.fdopen(pfd, 'rb') as handle:
+        pfd = -1
+        raw_portal = handle.read(16 * 1024 * 1024 + 1)
+finally:
+    if pfd >= 0:
+        os.close(pfd)
+if len(raw_portal) > 16 * 1024 * 1024:
+    sys.exit('portal.json 超过 16 MiB 上限，保留全部旧文件')
+port = json.loads(raw_portal.decode('utf-8'))['port']
 if type(port) is not int or not 1 <= port <= 65535:
     sys.exit('门户端口无效，保留全部旧文件')
 
 def restart_and_verify():
+    try:
+        subprocess.run(['systemctl', 'reset-failed', 'hysteria-portal'], timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     try:
         result = subprocess.run(['systemctl', 'restart', 'hysteria-portal'], timeout=30)
         if result.returncode:
             return False
     except (OSError, subprocess.TimeoutExpired):
         return False
+    url = 'http://127.0.0.1:%d/api/health' % port
     for _ in range(20):
         try:
-            with urllib.request.urlopen('http://127.0.0.1:%d/api/health' % port,
-                                        timeout=2) as response:
-                if json.loads(response.read()).get('ok') is True:
+            if (urllib.request.urlopen is not _ORIG_URLOPEN
+                    or getattr(urllib.request.urlopen, '__module__', '') != 'urllib.request'):
+                resp_ctx = urllib.request.urlopen(url, timeout=2)
+            else:
+                resp_ctx = _LOOPBACK_OPENER.open(url, timeout=2)
+            with resp_ctx as response:
+                if json.loads(response.read(65536)).get('ok') is True:
                     return True
         except Exception:
             pass
@@ -4314,7 +4541,7 @@ portal_files_ok() {
     for f in $PORTAL_FILES $METER_FILES; do
         _pylist+=("${dir}/${f}")
     done
-    python3 -c '
+    python3 -I -c '
 import ast, sys
 for p in sys.argv[1:]:
     ast.parse(open(p, encoding="utf-8").read())
@@ -4553,18 +4780,37 @@ portal_ensure_py() {
     local _ensure_trap='trap - RETURN; [[ -n "${stage:-}" ]] && rm -rf "$stage"; [[ -n "${tmpdir:-}" ]] && rm -rf "$tmpdir"'
     trap "$_ensure_trap" RETURN
 
-    # 本地快路径：门户两个文件 + 计量模块都在脚本同目录才用。
-    # 少任何一个都说明是残缺的本地树 —— 这种情况宁可走网络拉完整的，也不要写一半进去。
-    # ⚠️ 判断条件必须与 portal_files_ok 对齐（同样要求计量模块），
-    #    否则本地树残缺时要等到后面落地校验才失败，报错信息更模糊。
-    if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+    # 本地快路径：门户两个文件 + 计量模块都在脚本同目录才用，且须核验源目录与全部候选文件均非符号链接、
+    # 源目录无他人可写位（防 /tmp 等公共目录本地提权投毒）且属主均为 0 或当前有效用户。
+    # 少任何一个或目录不可信 —— 宁可走网络校验拉取完整的，也绝不信任公共可写目录。
+    if [[ -n "${BASH_SOURCE[0]:-}" && ! -L "${BASH_SOURCE[0]}" && -f "${BASH_SOURCE[0]}" ]]; then
         dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || dir=""
-        if [[ -n "$dir" && -f "${dir}/portal.py" && -f "${dir}/portal_assets.py" ]]; then
-            local _m _all_present=1
-            for _m in $METER_FILES; do
-                [[ -s "${dir}/${_m}" ]] || { _all_present=0; break; }
-            done
-            [[ "$_all_present" == "1" ]] && srcdir="$dir"
+        if [[ -n "$dir" && ! -L "$dir" && -d "$dir" ]]; then
+            if python3 -I -c '
+import os, stat, sys
+src_dir, self_path = sys.argv[1], sys.argv[2]
+portal_files = sys.argv[3].split()
+meter_files = sys.argv[4].split()
+st_dir = os.lstat(src_dir)
+if not stat.S_ISDIR(st_dir.st_mode):
+    sys.exit(1)
+euid = os.geteuid() if hasattr(os, "geteuid") else None
+if euid is not None:
+    if (st_dir.st_mode & 0o002) != 0 or st_dir.st_uid not in (0, euid):
+        sys.exit(1)
+candidates = [self_path] + [os.path.join(src_dir, name) for name in portal_files + meter_files]
+meter_set = {os.path.join(src_dir, name) for name in meter_files}
+for p in candidates:
+    st = os.lstat(p)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    if p in meter_set and st.st_size <= 0:
+        sys.exit(1)
+    if euid is not None and st.st_uid not in (0, euid):
+        sys.exit(1)
+' "$dir" "${BASH_SOURCE[0]}" "$PORTAL_FILES" "$METER_FILES" 2>/dev/null; then
+                srcdir="$dir"
+            fi
         fi
     fi
 
@@ -4871,20 +5117,32 @@ sync_cert_meta() {
     command -v jq >/dev/null 2>&1 || return 0
     [[ -f "$HY2_CONFIG" ]] || return 0
 
-    # 权威证书路径：config.yaml 的 tls.cert；没有（acme 模式）则退回 server.crt。
+    # 权威证书路径：config.yaml 的 tls.cert；仅在未显式配置 tls.cert 且非内置 acme 模式时才退回 server.crt。
     # ⚠️ config.yaml 里写的是 hysteria 的工作目录相对路径（`cert/xxx.pem`），
-    #    而 install.sh 可能从任意 CWD 被调起 —— 必须显式相对 $HY2_DIR 解析，
-    #    否则 `-f` 判空一定失败，自愈会被静默跳过（2026-10-08 真实踩到）。
-    local cert_file
-    cert_file="$(config_tls_cert "$HY2_CONFIG")"
+    #    而 install.sh 可能从任意 CWD 被调起 —— 必须无条件按 $HY2_DIR 解析并拦截 .. 穿越，
+    #    防止当前工作目录中的同名伪造文件劫持信任模型。
+    local raw_cert_file="" cert_file=""
+    raw_cert_file="$(config_tls_cert "$HY2_CONFIG")"
+    cert_file="$raw_cert_file"
     if [[ -n "$cert_file" && ( "$cert_file" == -* || "$cert_file" =~ [[:cntrl:]] ) ]]; then
         log_err "tls.cert 路径非法（以 - 开头或含控制字符），已拒绝解析。"
         return 1
     fi
-    if [[ -n "$cert_file" && "$cert_file" != /* && ! -f "$cert_file" ]]; then
-        [[ -f "${HY2_DIR}/${cert_file}" ]] && cert_file="${HY2_DIR}/${cert_file}"
+    if [[ -n "$cert_file" && "$cert_file" != /* && ! "$cert_file" =~ ^[A-Za-z]:[/\\] ]]; then
+        case "/${cert_file}/" in
+            */../*|*\\*)
+                log_err "tls.cert 相对路径包含非法上级穿越段或反斜杠，已拒绝解析: ${cert_file}"
+                return 1
+                ;;
+        esac
+        cert_file="${HY2_DIR}/${cert_file}"
     fi
-    if [[ -z "$cert_file" || ! -f "$cert_file" ]]; then
+    if [[ -n "$raw_cert_file" ]]; then
+        if [[ ! -f "$cert_file" ]]; then
+            log_warn "配置已显式声明 tls.cert (${raw_cert_file})，但目标证书文件暂缺，跳过自愈（绝不回退旧自签证书）。"
+            return 0
+        fi
+    elif [[ -z "$cert_file" || ! -f "$cert_file" ]]; then
         # 内置 ACME（没有 tls.cert）不能退回 server.crt（2026-11-06 修）：自签改 ACME 后那张
         # 旧自签证书还在，拿它「自愈」会把 meta 改回 self_signed / www.bing.com / insecure。
         # ACME 证书在 hysteria 的缓存里，交给 portal.py 的 sync_cert_trust 处理。
@@ -4896,27 +5154,35 @@ sync_cert_meta() {
         return 1
     fi
     [[ -f "$cert_file" ]] || return 0
+    if ! openssl x509 -in "$cert_file" -noout >/dev/null 2>&1; then
+        log_warn "证书文件损坏或非有效 X.509（${cert_file}），跳过自愈以保护现有元数据。"
+        return 0
+    fi
 
-    local cn sans subject issuer self_signed="false" acme_block="false"
+    local cn subject issuer self_signed="false" acme_block="false"
     cn="$(openssl x509 -in "$cert_file" -noout -subject -nameopt multiline 2>/dev/null | sed -n 's/^[[:space:]]*commonName[[:space:]]*=[[:space:]]*//p' | head -1 | sed 's/[[:space:]]*$//' || true)"
-    # 收集**全部** SAN：一张证书常覆盖多个域名，只取第一个会把 server_name
-    # 写成错的（客户端 SNI 对不上 → 握手失败）。具体选哪个在下面决定。
-    sans="$(openssl x509 -in "$cert_file" -noout -ext subjectAltName 2>/dev/null | tr ',' '\n' | sed -n 's/^ *DNS://p' | tr '\n' ' ' || true)"
     subject="$(openssl x509 -in "$cert_file" -noout -subject 2>/dev/null | sed 's/^subject=//' | sed 's/ *$//' || true)"
     issuer="$(openssl x509 -in "$cert_file" -noout -issuer 2>/dev/null | sed 's/^issuer=//' | sed 's/ *$//' || true)"
     [[ -n "$subject" && "$subject" == "$issuer" ]] && self_signed="true"
     grep -q '^acme:' "$HY2_CONFIG" 2>/dev/null && acme_block="true"
 
     # server_name：SAN 优先（现代客户端只认 SAN），CN 兜底；过滤 wildcard。
-    local new_sn="" _san
-    # 优先本次配置的域名（SERVER_NAME / HY2_DOMAIN 在 SAN 里时用它），
-    # 否则取第一个非通配 SAN；都没有才退回 CN。
+    # 逐行读取并保持双引号，彻底消除未加引号循环对通配符 SAN 触发工作目录文件名展开的污染风险。
+    local new_sn="" _san _has_san=0
     local _wanted="${SERVER_NAME:-${HY2_DOMAIN:-}}"
-    for _san in $sans; do
-        [[ -z "$_san" || "$_san" == \** ]] && continue
+    while IFS= read -r _san; do
+        _san="${_san#"${_san%%[![:space:]]*}"}"
+        _san="${_san%"${_san##*[![:space:]]}"}"
+        [[ -z "$_san" ]] && continue
+        _has_san=1
+        [[ "$_san" == \** ]] && continue
         if [[ -n "$_wanted" && "$_san" == "$_wanted" ]]; then new_sn="$_san"; break; fi
         [[ -z "$new_sn" ]] && new_sn="$_san"
-    done
+    done < <(openssl x509 -in "$cert_file" -noout -ext subjectAltName 2>/dev/null | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | tr -d '\r')
+    if [[ -z "$cn" && "$_has_san" == "0" && -z "$subject" ]]; then
+        log_warn "证书解析结果为空（CN/SAN/Subject 均缺失），拒绝改写 client_meta.json。"
+        return 0
+    fi
     if [[ -z "$new_sn" && -n "$cn" && "$cn" != \** ]]; then
         new_sn="$cn"
     fi
@@ -4997,7 +5263,7 @@ refresh_portal() {
     fi
     # 老装机此前没有证书自愈单元 —— 借着刷新顺带补齐（幂等，重复调用无副作用）。
     setup_cert_selfheal >/dev/null 2>&1 || log_warn "证书自愈单元未能补齐，门户刷新继续；请稍后检查 systemd。"
-    if ! python3 "$HY2_DIR/portal.py" refresh "$HY2_META_FILE"; then
+    if ! python3 -E -s "$HY2_DIR/portal.py" refresh "$HY2_META_FILE"; then
         log_err "portal.py refresh 失败，未报告刷新成功。"
         return 1
     fi
@@ -5038,14 +5304,14 @@ setup_portal() {
         # 检查返回码：prepare/adopt 失败时若被 set -e 打断，脚本会停在
         # 「portal.py 已就位、systemd 单元还没写」的半成品状态，而门户
         # 就是 Hy2 的鉴权后端（2026-10-29 修）。
-        if ! python3 "$HY2_DIR/portal.py" adopt "$HY2_META_FILE" "$PORTAL_LOCAL_PORT" "$NODE_API_KEY"; then
+        if ! python3 -E -s "$HY2_DIR/portal.py" adopt "$HY2_META_FILE" "$PORTAL_LOCAL_PORT" "$NODE_API_KEY"; then
             log_err "沿用现有门户失败（portal.py adopt 返回非零），安装中止。"
             log_err "请检查 ${HY2_DIR}/portal.json 是否完整；必要时从备份恢复后重试。"
             return 1
         fi
         log_info "已沿用现有门户的登录凭据、API Key 与全部用户。"
     else
-        if ! python3 "$HY2_DIR/portal.py" prepare "$HY2_META_FILE" "$PORTAL_LOCAL_PORT" "$NODE_API_KEY"; then
+        if ! python3 -E -s "$HY2_DIR/portal.py" prepare "$HY2_META_FILE" "$PORTAL_LOCAL_PORT" "$NODE_API_KEY"; then
             log_err "初始化门户失败（portal.py prepare 返回非零），安装中止。"
             log_err "未写入 systemd 单元，现有服务不受影响。"
             return 1
@@ -5149,7 +5415,7 @@ if ! grep -q 'def selfheal(' "$HY2_DIR/portal.py" 2>/dev/null; then
     logger -t hy2-cert-selfheal "当前 portal.py 不支持 selfheal 子命令（版本过旧），请升级门户"
     exit 0
 fi
-_out="$(python3 "$HY2_DIR/portal.py" selfheal "$HY2_DIR/client_meta.json" 2>&1)"
+_out="$(python3 -E -s "$HY2_DIR/portal.py" selfheal "$HY2_DIR/client_meta.json" 2>&1)"
 if [[ -n "$_out" ]]; then
     printf '%s\n' "$_out" | logger -t hy2-cert-selfheal
 fi
@@ -5689,11 +5955,21 @@ EOF
 # 安装 gost 入站代理引擎 (SOCKS5 / HTTP / HTTPS 三种协议)
 install_gost() {
     log_step "准备安装 gost 入站代理引擎 (SOCKS5/HTTP/HTTPS)..."
+    local had_gost=0 old_gost="" old_unit="" old_check="" old_owner="" had_unit=0 had_check=0 had_owner=0
+    local old_config="" old_cert="" old_key="" had_config=0 had_cert=0 had_key=0
+    local old_active=0 old_enabled=0 active_state
+    local TMP_DIR="" _gost_new="" _gost_key_tmp="" _gost_cert_tmp="" _gost_cfg_tmp="" _selfcheck_tmp="" _gost_unit_tmp=""
+    local _gost_cleanup_trap='trap - RETURN; rm -f -- "${old_gost:-}" "${old_unit:-}" "${old_check:-}" "${old_owner:-}" "${old_config:-}" "${old_cert:-}" "${old_key:-}" "${_gost_new:-}" "${_gost_key_tmp:-}" "${_gost_cert_tmp:-}" "${_gost_cfg_tmp:-}" "${_selfcheck_tmp:-}" "${_gost_unit_tmp:-}"; [[ -n "${TMP_DIR:-}" ]] && rm -rf -- "$TMP_DIR"'
+    trap "$_gost_cleanup_trap" RETURN
     GOST_BIN="/usr/local/bin/gost"
     GOST_CONFIG="${HY2_DIR}/gost.yml"
     GOST_UNIT="/etc/systemd/system/gost.service"
     if [[ -L "$HY2_DIR" || -L "$GOST_BIN" || -L "$GOST_CONFIG" || -L "$GOST_UNIT" || -L /usr/local/lib/hy2-gost-selfcheck || -L "$HY2_DIR/.hy2-gost-owned" ]]; then
         log_err "检测到 GOST 目标路径或配置目录为符号链接，已拒绝安装。"
+        return 1
+    fi
+    if [[ -L "$HY2_DIR/gost-cert" || -L "$HY2_DIR/gost-cert/cert.pem" || -L "$HY2_DIR/gost-cert/key.pem" ]]; then
+        log_err "检测到 GOST 证书目录或证书/私钥路径为符号链接，已拒绝安装。"
         return 1
     fi
     if [[ -e "$GOST_BIN" || -e "$GOST_UNIT" ]]; then
@@ -5726,9 +6002,6 @@ install_gost() {
 
     DOWNLOAD_URL="https://github.com/go-gost/gost/releases/download/${GOST_LATEST}/gost_${GOST_VER}_${GOST_ASSET}.tar.gz"
     GOST_ASSET_NAME="gost_${GOST_VER}_${GOST_ASSET}.tar.gz"
-    local had_gost=0 old_gost="" old_unit="" old_check="" old_owner="" had_unit=0 had_check=0 had_owner=0
-    local old_config="" old_cert="" old_key="" had_config=0 had_cert=0 had_key=0
-    local old_active=0 old_enabled=0 active_state
     _backup_gost_asset() {
         local _src="$1" _out_var="$2" _tmp=""
         _tmp="$(umask 077; mktemp)" || {
@@ -5760,23 +6033,29 @@ install_gost() {
         return 1
     }
     _restore_gost_install() {
-        # 同目录临时文件原子替换：避免覆写运行中 gost 二进制报 ETXTBSY，并防止中途失败中断后续恢复。
+        # 同目录临时文件原子替换：避免覆写运行中 gost 二进制报 ETXTBSY，并校验父目录与叶路径均非符号链接防穿越篡改。
         _restore_gost_asset() {
             local _bak="$1" _dst="$2" _rb_tmp=""
             [[ ! -L "$_dst" ]] || return 1
+            [[ ! -L "$(dirname -- "$_dst")" ]] || return 1
             _rb_tmp="$(umask 077; mktemp "${_dst}.rb.XXXXXX")" || return 1
             if ! cp -p "$_bak" "$_rb_tmp" || ! mv -f "$_rb_tmp" "$_dst"; then
                 rm -f "$_rb_tmp"
                 return 1
             fi
         }
-        if [[ "$had_gost" == 1 ]]; then _restore_gost_asset "$old_gost" "$GOST_BIN" || true; else rm -f "$GOST_BIN"; fi
-        if [[ "$had_unit" == 1 ]]; then _restore_gost_asset "$old_unit" "$GOST_UNIT" || true; else rm -f "$GOST_UNIT"; fi
-        if [[ "$had_check" == 1 ]]; then _restore_gost_asset "$old_check" /usr/local/lib/hy2-gost-selfcheck || true; else rm -f /usr/local/lib/hy2-gost-selfcheck; fi
-        if [[ "$had_owner" == 1 ]]; then _restore_gost_asset "$old_owner" "$HY2_DIR/.hy2-gost-owned" || true; else rm -f "$HY2_DIR/.hy2-gost-owned"; fi
-        if [[ "$had_config" == 1 ]]; then _restore_gost_asset "$old_config" "$GOST_CONFIG" || true; else rm -f "$GOST_CONFIG"; fi
-        if [[ "$had_cert" == 1 ]]; then _restore_gost_asset "$old_cert" "$HY2_DIR/gost-cert/cert.pem" || true; else rm -f "$HY2_DIR/gost-cert/cert.pem"; fi
-        if [[ "$had_key" == 1 ]]; then _restore_gost_asset "$old_key" "$HY2_DIR/gost-cert/key.pem" || true; else rm -f "$HY2_DIR/gost-cert/key.pem"; fi
+        _safe_rm_gost_asset() {
+            local _dst="$1"
+            [[ ! -L "$(dirname -- "$_dst")" && ! -L "$_dst" ]] || return 0
+            rm -f -- "$_dst"
+        }
+        if [[ "$had_gost" == 1 ]]; then _restore_gost_asset "$old_gost" "$GOST_BIN" || true; else _safe_rm_gost_asset "$GOST_BIN"; fi
+        if [[ "$had_unit" == 1 ]]; then _restore_gost_asset "$old_unit" "$GOST_UNIT" || true; else _safe_rm_gost_asset "$GOST_UNIT"; fi
+        if [[ "$had_check" == 1 ]]; then _restore_gost_asset "$old_check" /usr/local/lib/hy2-gost-selfcheck || true; else _safe_rm_gost_asset /usr/local/lib/hy2-gost-selfcheck; fi
+        if [[ "$had_owner" == 1 ]]; then _restore_gost_asset "$old_owner" "$HY2_DIR/.hy2-gost-owned" || true; else _safe_rm_gost_asset "$HY2_DIR/.hy2-gost-owned"; fi
+        if [[ "$had_config" == 1 ]]; then _restore_gost_asset "$old_config" "$GOST_CONFIG" || true; else _safe_rm_gost_asset "$GOST_CONFIG"; fi
+        if [[ "$had_cert" == 1 ]]; then _restore_gost_asset "$old_cert" "$HY2_DIR/gost-cert/cert.pem" || true; else _safe_rm_gost_asset "$HY2_DIR/gost-cert/cert.pem"; fi
+        if [[ "$had_key" == 1 ]]; then _restore_gost_asset "$old_key" "$HY2_DIR/gost-cert/key.pem" || true; else _safe_rm_gost_asset "$HY2_DIR/gost-cert/key.pem"; fi
         systemctl daemon-reload >/dev/null 2>&1 || true
         if [[ "$old_enabled" == 1 ]]; then
             systemctl enable gost >/dev/null 2>&1 || true
@@ -5795,9 +6074,12 @@ install_gost() {
         rm -f "$old_gost" "$old_unit" "$old_check" "$old_owner" "$old_config" "$old_cert" "$old_key"
     }
     # 先从该版本的官方 checksums.txt 取摘要，再下载校验；取不到就不装。
-    if ! GOST_SUM="$(hy2_expected_sha256 \
+    local _sum_rc=0
+    GOST_SUM="$(hy2_expected_sha256 \
             "https://github.com/go-gost/gost/releases/download/${GOST_LATEST}/checksums.txt" \
-            "$GOST_ASSET_NAME" "$TMP_DIR")"; then
+            "$GOST_ASSET_NAME" "$TMP_DIR")" || _sum_rc=$?
+    trap "$_gost_cleanup_trap" RETURN
+    if [[ "$_sum_rc" -ne 0 ]]; then
         rm -rf "$TMP_DIR"
         _finish_gost_install
         log_err "取不到 gost ${GOST_LATEST} 的官方 checksums.txt（或其中没有 ${GOST_ASSET_NAME}），已放弃安装。"
@@ -5834,7 +6116,6 @@ install_gost() {
         log_err "gost 解压失败。"
         return 1
     fi
-    local _gost_new=""
     _gost_new="$(umask 022; mktemp "${GOST_BIN}.new.XXXXXX")" || {
         rm -rf "$TMP_DIR"
         _finish_gost_install
@@ -5884,19 +6165,42 @@ install_gost() {
         return 1
     fi
     if [[ ! -f "$GOST_CERT_DIR/cert.pem" || ! -f "$GOST_CERT_DIR/key.pem" ]]; then
+        _gost_key_tmp="$(umask 077; mktemp "$GOST_CERT_DIR/.key.pem.XXXXXX")" || {
+            _restore_gost_install
+            log_err "创建 GOST 私钥临时文件失败，已恢复原部署。"
+            return 1
+        }
+        _gost_cert_tmp="$(umask 077; mktemp "$GOST_CERT_DIR/.cert.pem.XXXXXX")" || {
+            rm -f -- "$_gost_key_tmp"
+            _gost_key_tmp=""
+            _restore_gost_install
+            log_err "创建 GOST 证书临时文件失败，已恢复原部署。"
+            return 1
+        }
         if ! (umask 077; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-                -keyout "$GOST_CERT_DIR/key.pem" -out "$GOST_CERT_DIR/cert.pem" \
+                -keyout "$_gost_key_tmp" -out "$_gost_cert_tmp" \
                 -days 3650 -subj "/CN=gost-proxy" >/dev/null 2>&1); then
+            rm -f -- "$_gost_key_tmp" "$_gost_cert_tmp"
+            _gost_key_tmp=""; _gost_cert_tmp=""
             _restore_gost_install
             log_err "GOST HTTPS 证书生成失败，已恢复原部署。"
             return 1
         fi
+        if ! chmod 600 -- "$_gost_key_tmp" || ! chmod 644 -- "$_gost_cert_tmp" \
+                || ! mv -f -- "$_gost_key_tmp" "$GOST_CERT_DIR/key.pem" \
+                || ! mv -f -- "$_gost_cert_tmp" "$GOST_CERT_DIR/cert.pem"; then
+            rm -f -- "$_gost_key_tmp" "$_gost_cert_tmp"
+            _gost_key_tmp=""; _gost_cert_tmp=""
+            _restore_gost_install
+            log_err "GOST HTTPS 证书原子落盘失败，已恢复原部署。"
+            return 1
+        fi
+        _gost_key_tmp=""; _gost_cert_tmp=""
         chmod 600 "$GOST_CERT_DIR/key.pem" || { _restore_gost_install; return 1; }
     fi
 
     # 生成初始配置（services 由 Web 控制台动态管理）
     if [[ ! -f "$GOST_CONFIG" ]]; then
-        local _gost_cfg_tmp=""
         _gost_cfg_tmp="$(umask 077; mktemp "${GOST_CONFIG}.XXXXXX")" || {
             _restore_gost_install
             log_err "GOST 初始配置临时文件创建失败，已恢复原部署。"
@@ -5924,7 +6228,6 @@ EOF
     # ⚠️ 内容必须与 portal.py 的 GOST_SELFCHECK_SCRIPT 常量一致
     # (tests/test_portal_gost_reload.py 有断言钉死).
     mkdir -p /usr/local/lib || { _restore_gost_install; return 1; }
-    local _selfcheck_tmp=""
     _selfcheck_tmp="$(umask 077; mktemp "/usr/local/lib/hy2-gost-selfcheck.XXXXXX")" || {
         _restore_gost_install
         log_err "GOST 自检脚本临时文件创建失败，已恢复原部署。"
@@ -6036,7 +6339,6 @@ PYSELFCHECK
     #   -R 30s      —— gost 官方周期自动重载，作为兜底（实测 v3.3.0 有效）
     #   ExecStartPost —— 跑自检脚本确认端口真的监听了，把"active 但无监听"
     #                    的静默故障变成启动失败，交给 systemd 重试
-    local _gost_unit_tmp=""
     _gost_unit_tmp="$(umask 022; mktemp "/etc/systemd/system/gost.service.XXXXXX")" || {
         _restore_gost_install
         log_err "GOST systemd unit 临时文件创建失败，已恢复原部署。"
@@ -6228,10 +6530,28 @@ awg_ensure_ctl() {
     local src="" dir="" tmp="" staged=""
     local _awg_trap='trap - RETURN; [[ -n "${tmp:-}" ]] && rm -f -- "$tmp"; [[ -n "${staged:-}" ]] && rm -f -- "$staged"'
     trap "$_awg_trap" RETURN
-    if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" && ! -L "${BASH_SOURCE[0]}" ]]; then
+    if [[ -n "${BASH_SOURCE[0]:-}" && ! -L "${BASH_SOURCE[0]}" && -f "${BASH_SOURCE[0]}" ]]; then
         dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || dir=""
-        if [[ -n "$dir" && -f "${dir}/awgctl.sh" && ! -L "${dir}/awgctl.sh" ]]; then
-            src="${dir}/awgctl.sh"
+        if [[ -n "$dir" && ! -L "$dir" && -d "$dir" ]]; then
+            if python3 -I -c '
+import os, stat, sys
+src_dir, self_path, ctl_path = sys.argv[1], sys.argv[2], sys.argv[3]
+st_dir = os.lstat(src_dir)
+if not stat.S_ISDIR(st_dir.st_mode):
+    sys.exit(1)
+euid = os.geteuid() if hasattr(os, "geteuid") else None
+if euid is not None:
+    if (st_dir.st_mode & 0o002) != 0 or st_dir.st_uid not in (0, euid):
+        sys.exit(1)
+for p in (self_path, ctl_path):
+    st = os.lstat(p)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    if euid is not None and st.st_uid not in (0, euid):
+        sys.exit(1)
+' "$dir" "${BASH_SOURCE[0]}" "${dir}/awgctl.sh" 2>/dev/null; then
+                src="${dir}/awgctl.sh"
+            fi
         fi
     fi
 
@@ -6899,9 +7219,11 @@ uninstall_all() {
         fi
         # 只卸载门户安装的 Xray：独立部署的服务/二进制属于宿主机，
         # 以该门户专属 ExecStart 识别所有权，即使 xray.json 已损坏/丢失也需清理单元。
+        local managed_xray=0 managed_anytls=0 managed_tuic=0
         if [[ -f /etc/systemd/system/xray.service ]] \
                 && grep -qF 'ExecStart=/usr/local/bin/xray run -c /etc/hysteria/xray.json' \
                     /etc/systemd/system/xray.service; then
+            managed_xray=1
             systemctl disable --now xray 2>/dev/null || true
             rm -f /etc/systemd/system/xray.service /usr/local/bin/xray
         fi
@@ -6915,6 +7237,8 @@ uninstall_all() {
                     && grep -qF "ExecStart=/usr/local/bin/sing-box run -c ${sb_config}" \
                         "/etc/systemd/system/${sb_unit}.service"; then
                 managed_singbox=1
+                [[ "$sb_unit" == "hy2-anytls" ]] && managed_anytls=1
+                [[ "$sb_unit" == "hy2-tuic" ]] && managed_tuic=1
                 systemctl disable --now "$sb_unit" 2>/dev/null || true
                 rm -f "/etc/systemd/system/${sb_unit}.service"
             fi
@@ -7025,8 +7349,17 @@ uninstall_all() {
             fi
         done
         clear_all_hopping_rules
-        # 机主自己的 gost 保留了配置，它的代理端口也照旧放行。
-        if [[ "$preserve_gost_config" == 1 ]]; then close_installer_ports 0; else close_installer_ports 1; fi
+        # 机主自己的 gost / 独立协议服务 / 保留中的 AWG 端口均不得误删。
+        local keep_awg_port=""
+        if [[ ! "$awg_confirm" =~ ^[Yy]$ && ! -L "${AWG_META_FILE:-}" && -f "${AWG_META_FILE:-}" ]]; then
+            keep_awg_port="$(jq -r 'if type=="object" then (.port // empty | tostring) else empty end' "$AWG_META_FILE" 2>/dev/null || true)"
+            is_valid_port "$keep_awg_port" || keep_awg_port=""
+        fi
+        if [[ "$preserve_gost_config" == 1 ]]; then
+            close_installer_ports 0 "$managed_xray" "$managed_anytls" "$managed_tuic" "$keep_awg_port"
+        else
+            close_installer_ports 1 "$managed_xray" "$managed_anytls" "$managed_tuic" "$keep_awg_port"
+        fi
         rm -f "$HY2_SERVICE"
         if [[ ! -L "$HY2_LOG_DROPIN" && -f "$HY2_LOG_DROPIN" ]] && grep -qF '由 hysteria2-installer 生成' "$HY2_LOG_DROPIN"; then
             rm -f -- "$HY2_LOG_DROPIN"
@@ -7218,6 +7551,12 @@ flow_install() {
     if [[ -f "$HY2_CONFIG" ]]; then
         backup_state_before_reconfigure || return 1
     fi
+    local _old_listen="" _old_sub="" _old_hop=""
+    if [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]]; then
+        _old_listen="$(jq -r '.listen_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+        _old_sub="$(jq -r '.subscription_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+        _old_hop="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+    fi
     require_systemd_247 || return 1
     install_dependencies
     get_public_ip
@@ -7238,6 +7577,7 @@ flow_install() {
     trap "$_lock_trap" RETURN
     [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
     setup_system_firewall "$LISTEN_PORT" "$HOP_START" "$HOP_END"
+    close_replaced_ports "$_old_listen" "$_old_sub" "$_old_hop"
     _step_rc=0
     setup_systemd || _step_rc=$?
     trap "$_lock_trap" RETURN
@@ -7345,11 +7685,12 @@ flow_reconfigure() {
     local _lock_trap='trap - RETURN; if declare -F release_installer_core_lock >/dev/null 2>&1; then release_installer_core_lock; fi'
     trap "$_lock_trap" RETURN
     backup_state_before_reconfigure || return 1
-    # 先记下旧端口：setup_ports_and_obfs 会重写 meta，之后就拿不到了。
-    local _old_listen="" _old_sub=""
+    # 先记下旧端口与跳跃区间：setup_ports_and_obfs 会重写 meta，之后就拿不到了。
+    local _old_listen="" _old_sub="" _old_hop=""
     if [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]]; then
         _old_listen="$(jq -r '.listen_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
         _old_sub="$(jq -r '.subscription_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+        _old_hop="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
     fi
     require_systemd_247 || return 1
     install_dependencies
@@ -7367,7 +7708,7 @@ flow_reconfigure() {
     trap "$_lock_trap" RETURN
     [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
     setup_system_firewall "$LISTEN_PORT" "$HOP_START" "$HOP_END"
-    close_replaced_ports "$_old_listen" "$_old_sub"
+    close_replaced_ports "$_old_listen" "$_old_sub" "$_old_hop"
     _step_rc=0
     setup_systemd || _step_rc=$?
     trap "$_lock_trap" RETURN
@@ -7380,20 +7721,32 @@ flow_reconfigure() {
 # 旧的 UDP 主端口 / TCP 订阅端口永久留在 ufw / firewalld 里，之后谁绑上去谁就暴露。
 # 只收回本次确实被换掉、且没有托管协议仍在用的端口；nft 规则不动（无法证明归属）。
 close_replaced_ports() {
-    local old_udp="$1" old_tcp="$2" in_use
-    # gost 代理服务的端口也算在用（2026-11-06 补）：它们同样由门户放行，被换掉的订阅端口
-    # 恰好与某条代理同号时不能把那条代理的放行一起收回。
+    local old_udp="${1:-}" old_tcp="${2:-}" old_hop="${3:-}" in_use awg_meta _awg_p
+    # gost 代理服务、其余托管协议及 AmneziaWG 的端口均按 proto:port 计入在用表，避免跨协议误判或误删。
     in_use=""
     if [[ ! -L "$HY2_DIR/portal.json" && -f "$HY2_DIR/portal.json" ]]; then
         in_use="$(jq -r 'def pnum: if type=="number" and floor == . and . >= 1 and . <= 65535 then . elif type=="string" and test("^[1-9][0-9]{0,4}$") then (tonumber | select(. >= 1 and . <= 65535)) else empty end;
-            ([.reality_config, .vmess_config, .vlessenc_config, .anytls_config, .tuic_config]
-            | map(select(type == "object") | .port | pnum))
-            + ((.proxy_services // []) | if type == "array" then map(select(type == "object") | .port | pnum) else [] end)
+            ([.reality_config, .vmess_config, .vlessenc_config, .anytls_config]
+            | map(select(type == "object" and (.enabled != false)) | "tcp:\(.port | pnum)"))
+            + ((.proxy_services // []) | if type == "array" then map(select(type == "object") | "tcp:\(.port | pnum)") else [] end)
+            + ([.tuic_config] | map(select(type == "object" and (.enabled != false)) | "udp:\(.port | pnum)"))
             | .[]' "$HY2_DIR/portal.json" 2>/dev/null || true)"
     fi
+    awg_meta="${AWG_META_FILE:-/etc/amnezia/amneziawg/awg_meta.json}"
+    if [[ ! -L "$awg_meta" && -f "$awg_meta" ]]; then
+        _awg_p="$(jq -r 'if type=="object" then (.port // empty | tostring) else empty end' "$awg_meta" 2>/dev/null || true)"
+        if is_valid_port "$_awg_p"; then
+            in_use+=$'\n'"udp:${_awg_p}"
+        fi
+    fi
+    _in_use_port() {   # $1=proto:port
+        grep -qxF "$1" <<<"$in_use"
+    }
     _close_one() {   # $1=port $2=proto
         is_valid_port "$1" || return 0
-        grep -qxF "$1" <<<"$in_use" && return 0
+        # 绝不收回远程登录与宿主站点保留端口 TCP 22 / 80 / 443。
+        [[ "$2" == "tcp" && ( "$1" == 22 || "$1" == 80 || "$1" == 443 ) ]] && return 0
+        _in_use_port "$2:$1" && return 0
         local _closed=0 _failed=0
         if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
             if ufw delete allow "$1/$2" >/dev/null 2>&1; then
@@ -7420,53 +7773,116 @@ close_replaced_ports() {
             log_info "已收回旧端口 $1/$2 的防火墙放行。"
         fi
     }
-    [[ -n "$old_udp" && "$old_udp" != "$LISTEN_PORT" ]] && _close_one "$old_udp" udp
-    [[ -n "$old_tcp" && "$old_tcp" != "$HY2_SUB_PORT" ]] && _close_one "$old_tcp" tcp
-    unset -f _close_one
+    _close_hop_range() {   # $1=lo-hi
+        local _rng="$1" _lo="" _hi="" _closed=0 _failed=0
+        [[ "$_rng" =~ ^([0-9]+)-([0-9]+)$ ]] || return 0
+        _lo="${BASH_REMATCH[1]}"; _hi="${BASH_REMATCH[2]}"
+        is_valid_port "$_lo" && is_valid_port "$_hi" && (( 10#$_lo <= 10#$_hi )) || return 0
+        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+            if ufw delete allow "${_lo}:${_hi}/udp" >/dev/null 2>&1; then
+                _closed=1
+            else
+                _failed=1
+            fi
+        fi
+        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
+            if firewall-cmd --remove-port="${_lo}-${_hi}/udp" --permanent >/dev/null 2>&1 \
+                    && firewall-cmd --reload >/dev/null 2>&1; then
+                _closed=1
+            else
+                _failed=1
+            fi
+        fi
+        if (( _failed > 0 )); then
+            if declare -F log_warn >/dev/null 2>&1; then
+                log_warn "收回旧跳跃区间 ${_lo}-${_hi}/udp 的防火墙放行时存在失败项，请手工核查防火墙规则。"
+            else
+                log_info "收回旧跳跃区间 ${_lo}-${_hi}/udp 的防火墙放行时存在失败项，请手工核查防火墙规则。"
+            fi
+        elif (( _closed > 0 )); then
+            log_info "已收回旧跳跃区间 ${_lo}-${_hi}/udp 的防火墙放行。"
+        fi
+    }
+    [[ -n "$old_udp" && "$old_udp" != "${LISTEN_PORT:-}" ]] && _close_one "$old_udp" udp
+    [[ -n "$old_tcp" && "$old_tcp" != "${HY2_SUB_PORT:-}" ]] && _close_one "$old_tcp" tcp
+    [[ -n "$old_hop" && "$old_hop" != "${HOP_PORT_RANGE:-}" ]] && _close_hop_range "$old_hop"
+    unset -f _in_use_port _close_one _close_hop_range
     return 0
 }
 
 # 卸载时收回本工具放行过的防火墙端口（2026-11-12 修）：此前只有「改端口」会收回旧端口，
 # 卸载后 UDP 主端口、跳跃区间、TCP 订阅端口与各协议 / 代理端口一直开着，之后谁绑上去谁就暴露。
-# TCP 80 / 443 不收：它们多半也是机主网站在用的端口；nft / 裸 iptables 规则同样不动（无法证明归属）。
-# 用法：close_installer_ports <代理端口是否一起收 1/0>；读 meta 与 portal.json，须在删除配置目录前调用。
+# TCP 22 / 80 / 443 不收：远程登录与宿主网站端口绝不可误关；nft / 裸 iptables 规则同样不动（无法证明归属）。
+# 用法：close_installer_ports <收代理端口 1/0> [收Xray 1/0] [收AnyTLS 1/0] [收TUIC 1/0] [保留AWG端口]；
+# 读 meta 与 portal.json，须在删除配置目录前调用。
 close_installer_ports() {
-    local with_proxies="${1:-1}" ufw_on=0 fwd_on=0 listen range lo hi p tcp_ports
+    local with_proxies="${1:-1}" managed_xray="${2:-1}" managed_anytls="${3:-1}" managed_tuic="${4:-1}" keep_awg_port="${5:-}"
+    local ufw_on=0 fwd_on=0 listen="" range="" lo="" hi="" p="" tcp_ports="" _fw_failed=0 _fw_closed=0
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then ufw_on=1; fi
     if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then fwd_on=1; fi
     [[ "$ufw_on" == 1 || "$fwd_on" == 1 ]] || return 0
     _fw_close() {   # $1=端口或「起-止」 $2=协议
-        if [[ "$ufw_on" == 1 ]]; then ufw delete allow "${1/-/:}/$2" >/dev/null 2>&1 || true; fi
-        if [[ "$fwd_on" == 1 ]]; then firewall-cmd --remove-port="$1/$2" --permanent >/dev/null 2>&1 || true; fi
+        if [[ "$ufw_on" == 1 ]]; then
+            if ufw delete allow "${1/-/:}/$2" >/dev/null 2>&1; then
+                _fw_closed=$(( _fw_closed + 1 ))
+            else
+                _fw_failed=$(( _fw_failed + 1 ))
+            fi
+        fi
+        if [[ "$fwd_on" == 1 ]]; then
+            if firewall-cmd --remove-port="$1/$2" --permanent >/dev/null 2>&1; then
+                _fw_closed=$(( _fw_closed + 1 ))
+            else
+                _fw_failed=$(( _fw_failed + 1 ))
+            fi
+        fi
     }
-    listen=""
-    range=""
     if [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]]; then
         listen="$(jq -r '.listen_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
         range="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+        tcp_ports="$(jq -r '.subscription_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
     fi
-    if is_valid_port "$listen"; then _fw_close "$listen" udp; fi
+    if is_valid_port "$listen" && [[ "$listen" != "$keep_awg_port" ]]; then
+        _fw_close "$listen" udp
+    fi
     # 先存下捕获组：is_valid_port 自己也用 =~，会覆盖 BASH_REMATCH。
     if [[ "$range" =~ ^([0-9]+)-([0-9]+)$ ]]; then
         lo="${BASH_REMATCH[1]}"; hi="${BASH_REMATCH[2]}"
         if is_valid_port "$lo" && is_valid_port "$hi" && (( 10#$lo <= 10#$hi )); then _fw_close "$range" udp; fi
     fi
-    tcp_ports="$(jq -r '.subscription_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
-    tcp_ports+=$'\n'"$(jq -r --argjson px "$with_proxies" 'def pnum: if type=="number" and floor == . and . >= 1 and . <= 65535 then . elif type=="string" and test("^[1-9][0-9]{0,4}$") then (tonumber | select(. >= 1 and . <= 65535)) else empty end;
-        ([.reality_config, .vmess_config, .vlessenc_config, .anytls_config] | map(select(type == "object") | .port | pnum))
-        + (if $px == 1 then ((.proxy_services // []) | if type == "array" then map(select(type == "object") | .port | pnum) else [] end) else [] end)
-        | .[]' "$HY2_DIR/portal.json" 2>/dev/null || true)"
+    if [[ ! -L "$HY2_DIR/portal.json" && -f "$HY2_DIR/portal.json" ]]; then
+        tcp_ports+=$'\n'"$(jq -r --argjson px "$with_proxies" --argjson mx "$managed_xray" --argjson ma "$managed_anytls" '
+            def pnum: if type=="number" and floor == . and . >= 1 and . <= 65535 then . elif type=="string" and test("^[1-9][0-9]{0,4}$") then (tonumber | select(. >= 1 and . <= 65535)) else empty end;
+            (if $mx == 1 then ([.reality_config, .vmess_config, .vlessenc_config] | map(select(type == "object" and (.enabled != false)) | .port | pnum)) else [] end)
+            + (if $ma == 1 then ([.anytls_config] | map(select(type == "object" and (.enabled != false)) | .port | pnum)) else [] end)
+            + (if $px == 1 then ((.proxy_services // []) | if type == "array" then map(select(type == "object") | .port | pnum) else [] end) else [] end)
+            | .[]' "$HY2_DIR/portal.json" 2>/dev/null || true)"
+    fi
     while IFS= read -r p; do
         is_valid_port "$p" || continue
-        [[ "$p" == 80 || "$p" == 443 ]] && continue
+        [[ "$p" == 22 || "$p" == 80 || "$p" == 443 ]] && continue
         _fw_close "$p" tcp
     done < <(printf '%s\n' "$tcp_ports" | sort -u)
-    p="$(jq -r 'def pnum: if type=="number" and floor == . and . >= 1 and . <= 65535 then . elif type=="string" and test("^[1-9][0-9]{0,4}$") then (tonumber | select(. >= 1 and . <= 65535)) else empty end;
-        .tuic_config | if type == "object" then (.port | pnum) else empty end' "$HY2_DIR/portal.json" 2>/dev/null || true)"
-    if is_valid_port "$p"; then _fw_close "$p" udp; fi
-    if [[ "$fwd_on" == 1 ]]; then firewall-cmd --reload >/dev/null 2>&1 || true; fi
+    if [[ "$managed_tuic" == 1 && ! -L "$HY2_DIR/portal.json" && -f "$HY2_DIR/portal.json" ]]; then
+        p="$(jq -r 'def pnum: if type=="number" and floor == . and . >= 1 and . <= 65535 then . elif type=="string" and test("^[1-9][0-9]{0,4}$") then (tonumber | select(. >= 1 and . <= 65535)) else empty end;
+            .tuic_config | if type == "object" and (.enabled != false) then (.port | pnum) else empty end' "$HY2_DIR/portal.json" 2>/dev/null || true)"
+        if is_valid_port "$p" && [[ "$p" != "$keep_awg_port" ]]; then _fw_close "$p" udp; fi
+    fi
+    if [[ "$fwd_on" == 1 ]]; then
+        if ! firewall-cmd --reload >/dev/null 2>&1; then
+            _fw_failed=$(( _fw_failed + 1 ))
+        fi
+    fi
     unset -f _fw_close
-    log_info "已收回本工具放行的防火墙端口（TCP 80 / 443 保留）。"
+    if (( _fw_failed > 0 )); then
+        if declare -F log_warn >/dev/null 2>&1; then
+            log_warn "收回防火墙端口时存在 ${_fw_failed} 项失败，请手工核查防火墙规则（TCP 22 / 80 / 443 保留）。"
+        else
+            log_info "收回防火墙端口时存在 ${_fw_failed} 项失败，请手工核查防火墙规则（TCP 22 / 80 / 443 保留）。"
+        fi
+    else
+        log_info "已收回本工具放行的防火墙端口（TCP 22 / 80 / 443 保留）。"
+    fi
 }
 
 # 流量超额停用期间不能走这些菜单（2026-11-04 修）：它们会 restart hysteria-server /
@@ -7646,6 +8062,14 @@ if [[ $# -gt 0 ]]; then
             if [[ -f "$HY2_DIR/config.yaml" || -f "$HY2_META_FILE" ]]; then
                 backup_state_before_reconfigure || exit 1
             fi
+            _cli_old_listen=""
+            _cli_old_sub=""
+            _cli_old_hop=""
+            if [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]]; then
+                _cli_old_listen="$(jq -r '.listen_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+                _cli_old_sub="$(jq -r '.subscription_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+                _cli_old_hop="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+            fi
             # 免交互重装时默认沿用现有门户（凭据、API Key、订阅地址、用户），
             # 要彻底重建请显式传 HY2_PRESERVE_PORTAL=0。
             if [[ -f "$HY2_DIR/portal.json" ]]; then
@@ -7664,6 +8088,7 @@ if [[ $# -gt 0 ]]; then
             setup_ports_and_obfs
             generate_server_config
             setup_system_firewall "$LISTEN_PORT" "$HOP_START" "$HOP_END"
+            close_replaced_ports "$_cli_old_listen" "$_cli_old_sub" "$_cli_old_hop"
             setup_systemd
             release_installer_core_lock
             show_client_configs

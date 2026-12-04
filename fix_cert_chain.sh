@@ -68,7 +68,9 @@ leaf_pub () {
 # 正则，key: "/x/a.cer.key" 这种同前缀路径会一起被改坏，hysteria 随即起不来。
 set_tls_cert () {   # $1=config $2=new path
     local tmp=""
-    trap 'trap - RETURN; rm -f "${tmp:-}"' RETURN
+    trap 'trap - RETURN; trap - INT TERM; rm -f "${tmp:-}"' RETURN
+    trap 'rm -f "${tmp:-}"; exit 130' INT
+    trap 'rm -f "${tmp:-}"; exit 143' TERM
     [[ -n "${1:-}" && "$1" != -* && ! -L "$1" && -f "$1" ]] || return 1
     [[ -n "${2:-}" ]] || return 1
     case "$2" in
@@ -86,15 +88,28 @@ set_tls_cert () {   # $1=config $2=new path
         {print}
         END { if (!done) exit 1 }' "$1" > "$tmp" || { rm -f "$tmp"; return 1; }
     chmod --reference="$1" "$tmp" 2>/dev/null || chmod 600 "$tmp" 2>/dev/null || true
+    chown --reference="$1" "$tmp" 2>/dev/null || true
     mv -f "$tmp" "$1" || { rm -f "$tmp"; return 1; }
 }
-# 通过同目录临时文件原子回滚配置，避免覆盖过程中断留下半截 config.yaml。
-restore_config_file () {   # $1=backup $2=target
-    local tmp=""
-    trap 'trap - RETURN; rm -f "${tmp:-}"' RETURN
+# 通过同目录临时文件原子回滚配置，避免覆盖过程中断留下半截 config.yaml，并显式恢复原权限与属主属组。
+restore_config_file () {   # $1=backup $2=target [$3=orig_mode] [$4=orig_owner]
+    local tmp="" orig_mode="${3:-}" orig_owner="${4:-}"
+    trap 'trap - RETURN; trap - INT TERM; rm -f "${tmp:-}"' RETURN
+    trap 'rm -f "${tmp:-}"; exit 130' INT
+    trap 'rm -f "${tmp:-}"; exit 143' TERM
     [[ -n "${1:-}" && -n "${2:-}" && "$2" != -* && ! -L "$2" ]] || return 1
     tmp="$(umask 077 && mktemp "${2}.restore.XXXXXX")" || return 1
     cp -a -- "$1" "$tmp" || { rm -f "$tmp"; return 1; }
+    if [[ -n "$orig_mode" ]]; then
+        chmod "$orig_mode" "$tmp" 2>/dev/null || chmod --reference="$2" "$tmp" 2>/dev/null || true
+    elif [[ -f "$2" ]]; then
+        chmod --reference="$2" "$tmp" 2>/dev/null || true
+    fi
+    if [[ -n "$orig_owner" ]]; then
+        chown "$orig_owner" "$tmp" 2>/dev/null || chown --reference="$2" "$tmp" 2>/dev/null || true
+    elif [[ -f "$2" ]]; then
+        chown --reference="$2" "$tmp" 2>/dev/null || true
+    fi
     mv -f "$tmp" "$2" || { rm -f "$tmp"; return 1; }
 }
 # 重启前先清失败计数（2026-11-12 修，与 do_upgrade.sh 同理）：证书出问题时服务常已反复崩溃、
@@ -203,14 +218,17 @@ else
         exit 0
     fi
 
+    ORIG_MODE="$(stat -c '%a' -- "$CONFIG" 2>/dev/null || stat -f '%Lp' -- "$CONFIG" 2>/dev/null || true)"
+    ORIG_OWNER="$(stat -c '%u:%g' -- "$CONFIG" 2>/dev/null || stat -f '%u:%g' -- "$CONFIG" 2>/dev/null || true)"
     BK="$(umask 077 && mktemp "${CONFIG}.bak.$(date +%Y%m%d%H%M%S).$$.XXXXXX")" || { err "创建备份文件失败，未做任何修改。"; exit 1; }
-    (umask 077 && cp -a -- "$CONFIG" "$BK" && chmod 600 "$BK") || { rm -f "$BK"; err "备份配置失败，未做任何修改。"; exit 1; }
+    # 以私有掩码重定向复制内容而非 cp -a，彻底消除备份期间短暂放宽原宽松权限的泄露窗口。
+    (umask 077 && cat -- "$CONFIG" > "$BK" && chmod 600 "$BK") || { rm -f "$BK"; err "备份配置失败，未做任何修改。"; exit 1; }
     info "已备份原配置：$BK"
 
-    set_tls_cert "$CONFIG" "$FULL" || { restore_config_file "$BK" "$CONFIG" || true; err "写入配置失败，已恢复备份。"; exit 1; }
+    set_tls_cert "$CONFIG" "$FULL" || { restore_config_file "$BK" "$CONFIG" "$ORIG_MODE" "$ORIG_OWNER" || true; err "写入配置失败，已恢复备份。"; exit 1; }
     NEW="$(cert_of "$CONFIG")"
     if [[ "$NEW" != "$FULL" ]]; then
-        restore_config_file "$BK" "$CONFIG" || true
+        restore_config_file "$BK" "$CONFIG" "$ORIG_MODE" "$ORIG_OWNER" || true
         err "写入后回读校验不一致（期望：$FULL，实际：${NEW:-空}），已恢复备份。"
         exit 1
     fi
@@ -231,7 +249,7 @@ if [[ "$CHANGED" == "1" ]]; then
     # 起不来就恢复原配置（2026-11-04 修）：旧实现留着改坏的配置，节点直接掉线。
     if ! systemctl is-active --quiet hysteria-server 2>/dev/null; then
         err "新配置下 hysteria-server 未能启动，已恢复原配置：$BK"
-        restore_config_file "$BK" "$CONFIG" || true
+        restore_config_file "$BK" "$CONFIG" "$ORIG_MODE" "$ORIG_OWNER" || true
         restart_hysteria
         sleep 2
         if ! systemctl is-active --quiet hysteria-server 2>/dev/null; then

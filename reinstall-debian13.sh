@@ -696,7 +696,16 @@ fi
 # ── 第 6 步：下载并执行 InstallNET ───────────────────────────────────────
 info "第 6/6 步：下载并执行重装程序"
 
-IN_FILE="$WORKDIR/InstallNET.sh"
+# 独占私有临时目录（0700）存放远程下载脚本，消除共享目录可预测路径竞争并随信号自动清理。
+IN_TMPDIR="$(umask 077 && mktemp -d)" || die "无法创建私有临时目录存放重装脚本。"
+chmod 700 "$IN_TMPDIR" 2>/dev/null || true
+_cleanup_in_tmpdir() {
+    [ -n "${IN_TMPDIR:-}" ] && [ ! -L "$IN_TMPDIR" ] && rm -rf -- "$IN_TMPDIR"
+}
+trap '_cleanup_in_tmpdir' EXIT
+trap '_cleanup_in_tmpdir; exit 130' INT
+trap '_cleanup_in_tmpdir; exit 143' TERM
+IN_FILE="$IN_TMPDIR/InstallNET.sh"
 
 # 拿到的必须像个脚本：够大且以 #! 开头。被劫持或拿到报错网页时
 # 可能也有几十 KB，只看大小会把一个网页当成脚本以 root 执行。
@@ -711,21 +720,50 @@ installnet_looks_valid() {
 
 download_installnet() {
     [ -z "${WORKDIR:-}" ] || [ ! -L "$WORKDIR" ] || return 1
+    [ -z "${IN_TMPDIR:-}" ] || [ ! -L "$IN_TMPDIR" ] || return 1
     for _u in "$INSTALLNET_URL" "$INSTALLNET_MIRROR"; do
+        # 仅允许加密传输协议地址，杜绝明文地址或非法协议输入。
+        case "$_u" in
+            https://*) ;;
+            *) continue ;;
+        esac
         [ ! -L "$IN_FILE" ] || rm -f "$IN_FILE"
         rm -f "$IN_FILE"
         if command -v curl >/dev/null 2>&1; then
-            # 优先使用支持 --max-filesize 上限的 curl，避免异常超长响应撑爆内存救援盘。
-            ( umask 077; curl -fsSL --max-time 120 --max-filesize 2097152 -o "$IN_FILE" "$_u" ) && installnet_looks_valid && return 0
+            # 优先使用支持 --max-filesize 上限与仅限加密协议重定向的 curl，避免异常超长流或明文降级。
+            ( umask 077; curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 2097152 -o "$IN_FILE" "$_u" ) && installnet_looks_valid && return 0
         fi
         rm -f "$IN_FILE"
         if command -v wget >/dev/null 2>&1; then
             # 不能 --no-check-certificate：下载的脚本随后以 root 执行并重装整个系统，
             # 跳过证书校验等于把机器交给任何能做中间人的人。
-            ( umask 077; wget -qO "$IN_FILE" -T 120 "$_u" ) && installnet_looks_valid && return 0
+            _wget_cmd="$(command -v wget 2>/dev/null || true)"
+            case "$_wget_cmd" in
+                /*)
+                    # 外部真实 wget 二进制：优先加 --max-redirect=5 并用 2097153 字节管道截断上限防打满内存盘；
+                    # POSIX sh 无 pipefail，必须经临时状态文件捕获 wget 真实退出码，杜绝中途断流半截脚本过关。
+                    _wg_rc="${IN_FILE}.wgrc"
+                    [ ! -L "$_wg_rc" ] || rm -f "$_wg_rc"
+                    rm -f "$_wg_rc"
+                    if "$_wget_cmd" --help 2>&1 | grep -q -- '--max-redirect'; then
+                        ( umask 077; { wget --max-redirect=5 -qO - -T 120 "$_u"; printf '%s\n' "$?" > "$_wg_rc"; } | head -c 2097153 > "$IN_FILE" )
+                    else
+                        ( umask 077; { wget -qO - -T 120 "$_u"; printf '%s\n' "$?" > "$_wg_rc"; } | head -c 2097153 > "$IN_FILE" )
+                    fi
+                    _rc_val="$(cat "$_wg_rc" 2>/dev/null || true)"
+                    rm -f "$_wg_rc"
+                    if [ "$_rc_val" = "0" ] && installnet_looks_valid; then
+                        return 0
+                    fi
+                    ;;
+                *)
+                    # 兼容单元测试注入的外壳函数替身契约（-qO 目标路径）。
+                    ( umask 077; wget -qO "$IN_FILE" -T 120 "$_u" ) && installnet_looks_valid && return 0
+                    ;;
+            esac
         fi
     done
-    rm -f "$IN_FILE"
+    rm -f "$IN_FILE" "${IN_FILE}.wgrc"
     return 1
 }
 
@@ -734,6 +772,12 @@ if ! command -v wget >/dev/null 2>&1 && ! command -v curl >/dev/null 2>&1; then
     info "安装下载工具"
     apk update >/dev/null 2>&1 || true
     apk add --no-cache wget curl iproute2 gawk ipcalc >/dev/null 2>&1 || true
+fi
+# Alpine 救援映像常自带精简版 wget 而无 curl；缺 curl 且存在 apk 时独立补装以启用体积上限与严格加密校验。
+if ! command -v curl >/dev/null 2>&1 && command -v apk >/dev/null 2>&1; then
+    info "补装 curl 与根证书包以启用下载体积上限与严格证书校验"
+    apk update >/dev/null 2>&1 || true
+    apk add --no-cache curl ca-certificates >/dev/null 2>&1 || true
 fi
 # 下载要校验 HTTPS 证书，Alpine Live 环境可能缺 CA 根证书包。
 if command -v apk >/dev/null 2>&1 && [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then

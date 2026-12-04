@@ -403,11 +403,13 @@ class TestSelfhealScriptGuards(unittest.TestCase):
         """症状：自愈脚本 `>/dev/null 2>&1 || true` 把失败完全吞掉 ——
         「服务显示成功、其实啥也没修」，正是本项目最忌的静默降级。"""
         text = INSTALL.read_text(encoding="utf-8")
-        i = text.index("hy2-cert-selfheal.sh <<")
-        j = text.index("\nEOCS", i)
-        body = text[i:j]
-        self.assertNotIn(">/dev/null 2>&1 || true", body)
-        self.assertIn("logger", body, "自愈输出必须进 journal 留痕")
+        # repair-config.sh（EOCS2）与 setup_cert_selfheal（EOCS）均已改用同目录临时文件原子落盘，逐一核验不吞错。
+        for marker in ("<<'EOCS2'\n", "<<'EOCS'\n"):
+            i = text.index(marker)
+            j = text.index("\nEOCS", i + len(marker))
+            body = text[i:j]
+            self.assertNotIn(">/dev/null 2>&1 || true", body)
+            self.assertIn("logger", body, f"自愈脚本 {marker.strip()} 输出必须进 journal 留痕")
 
 
 # ==============================================================================
