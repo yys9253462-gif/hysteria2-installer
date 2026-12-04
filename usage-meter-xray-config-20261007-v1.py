@@ -246,21 +246,43 @@ def add_iplimit_routing(cfg):
     if isinstance(outbounds[0], dict) and outbounds[0].get('tag')==IPLIMIT_OUTBOUND_TAG:
         # 保留原默认出口的行为，托管 tag 留给后面的黑洞。首个出站本身就是托管黑洞时
         # 不能照抄：无 tag 的黑洞成了默认出站，全部流量被丢弃（2026-11-04 修）。
+        # 若后续已含 tag='direct' 的自由出站则优先提升至首位，若已有非自由直连同名标签则省略 tag 键，
+        # 彻底避免产出重复 tag='direct' 致射线核心拒载。
         if outbounds[0].get('protocol')=='blackhole':
-            default={'protocol':'freedom','tag':'direct'}
+            direct_freedom_idx=next(
+                (idx for idx, ob in enumerate(outbounds[1:], 1)
+                 if ob.get('tag')=='direct' and ob.get('protocol')=='freedom'),
+                None,
+            )
+            if direct_freedom_idx is not None:
+                default=outbounds.pop(direct_freedom_idx)
+            elif any(ob.get('tag')=='direct' for ob in outbounds[1:]):
+                default={'protocol':'freedom'}
+            else:
+                default={'protocol':'freedom','tag':'direct'}
         else:
             default=copy.deepcopy(outbounds[0])
             default.pop('tag')
         outbounds.insert(0,default)
-    # 去重所有重复的托管黑洞 tag，保证 outbounds[1:] 中只保留一条干净的 blackhole 出站。
+    # 去重所有重复的托管黑洞 tag，保证 outbounds[1:] 中只保留一条干净的 blackhole 出站；
+    # 同时防御历史配置已含重复 tag='direct' 自由出站导致校验失败。
     deduped = []
     seen_block = False
+    seen_direct = False
     for outbound in outbounds:
         if isinstance(outbound, dict) and outbound.get('tag') == IPLIMIT_OUTBOUND_TAG:
             if not seen_block:
                 deduped.append({'protocol': 'blackhole', 'tag': IPLIMIT_OUTBOUND_TAG})
                 seen_block = True
             continue
+        if isinstance(outbound, dict) and outbound.get('tag') == 'direct':
+            if seen_direct:
+                if outbound.get('protocol') == 'freedom':
+                    continue
+                if deduped and deduped[0].get('tag') == 'direct' and deduped[0].get('protocol') == 'freedom':
+                    deduped[0] = copy.deepcopy(deduped[0])
+                    deduped[0].pop('tag', None)
+            seen_direct = True
         deduped.append(outbound)
     if not seen_block:
         deduped.append({'protocol': 'blackhole', 'tag': IPLIMIT_OUTBOUND_TAG})
@@ -309,6 +331,13 @@ def iplimit_routing_ready(cfg):
         return False
     if outbounds[0].get('tag')==IPLIMIT_OUTBOUND_TAG:
         return False
+    seen_tags=set()
+    for outbound in outbounds:
+        tag=outbound.get('tag')
+        if tag is not None and tag != '':
+            if not isinstance(tag, str) or tag in seen_tags:
+                return False
+            seen_tags.add(tag)
     block_outbounds=[o for o in outbounds[1:] if o.get('tag')==IPLIMIT_OUTBOUND_TAG]
     return ('RoutingService' in services and
             len(block_outbounds)==1 and

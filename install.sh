@@ -2036,7 +2036,7 @@ setup_cert_via_nginx() {
 
     if nginx_has_server_name "$domain"; then
         log_step "Nginx 已有 ${domain} 的站点，用 acme.sh --nginx 模式临时插入验证路径..."
-        "$acct" --issue --nginx -d "$domain" "${_ng_acme_args[@]}" || rc=$?
+        (umask 077; "$acct" --issue --nginx -d "$domain" "${_ng_acme_args[@]}") || rc=$?
     else
         conf="/etc/nginx/conf.d/hy2-acme-${domain}.conf"
         if [[ -e "$conf" || -L "$conf" ]]; then
@@ -2115,9 +2115,12 @@ EOF
             log_warn "Nginx 里已有 ${domain} 的站点，新增配置会与它冲突，已撤销。"
             return 1
         fi
-        "$acct" --issue -w "$HY2_ACME_WEBROOT" -d "$domain" "${_ng_acme_args[@]}" || rc=$?
+        (umask 077; "$acct" --issue -w "$HY2_ACME_WEBROOT" -d "$domain" "${_ng_acme_args[@]}") || rc=$?
     fi
 
+    if [[ ! -L "${HOME}/.acme.sh/account.conf" && -f "${HOME}/.acme.sh/account.conf" ]]; then
+        chmod 600 "${HOME}/.acme.sh/account.conf" 2>/dev/null || true
+    fi
     local certdir="$HOME/.acme.sh/${domain}_ecc"
     # acme.sh 返回 2 表示「证书仍有效、本次跳过」，同样算成功。
     if [[ ( $rc -ne 0 && $rc -ne 2 ) || ! -s "$certdir/fullchain.cer" || ! -s "$certdir/${domain}.key" ]]; then
@@ -2128,6 +2131,27 @@ EOF
         fi
         log_err "借 Nginx 签发失败（acme.sh 返回 ${rc}）。常见原因：域名没解析到本机、云安全组没放行 TCP 80。"
         return 1
+    fi
+    # 签发成功后立即收紧账户配置与原始签发私钥权限，防止其他本地用户读取凭据或私钥。
+    if [[ ! -L "${HOME}/.acme.sh/account.conf" && -f "${HOME}/.acme.sh/account.conf" ]]; then
+        chmod 600 "${HOME}/.acme.sh/account.conf" || {
+            if [[ "$created_owned_conf" == 1 && -n "$conf" ]]; then
+                rm -f "$conf"
+                nginx_reload_checked || true
+            fi
+            log_err "无法收紧证书账户配置权限: ${HOME}/.acme.sh/account.conf"
+            return 1
+        }
+    fi
+    if [[ ! -L "$certdir/${domain}.key" && -f "$certdir/${domain}.key" ]]; then
+        chmod 600 "$certdir/${domain}.key" || {
+            if [[ "$created_owned_conf" == 1 && -n "$conf" ]]; then
+                rm -f "$conf"
+                nginx_reload_checked || true
+            fi
+            log_err "无法收紧签发私钥权限: ${certdir}/${domain}.key"
+            return 1
+        }
     fi
     # 复制到 /etc/hysteria/cert 并登记续期后的重启命令：Hysteria / Xray / sing-box
     # 都只在启动时读证书，续期后不重启就一直用旧证书，到期即全部握手失败。
@@ -2197,66 +2221,65 @@ setup_cert_via_dns_api() {
         log_err "DNS API 签发拒绝非法域名: ${domain}"
         return 1
     fi
-    if [[ -n "$email" ]] && { [[ "$email" == -* ]] || [[ "$email" =~ [[:space:][:cntrl:]] ]]; }; then
+    local _cred_re='^[A-Za-z0-9._:+/@=-]+$' _em_re='^[A-Za-z0-9._%+][A-Za-z0-9._%+-]{0,63}@[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$'
+    _dns_em_ok() {
+        local _e="$1"
+        [[ "$_e" != -* && ! "$_e" =~ [[:space:][:cntrl:]] ]] || return 1
+        if declare -F is_valid_email >/dev/null 2>&1 && declare -F is_valid_domain >/dev/null 2>&1; then is_valid_email "$_e"; return $?; fi
+        [[ "$_e" != *..* ]] && ( export LC_ALL=C; [[ "$_e" =~ $_em_re ]] )
+    }
+    if [[ -n "$email" ]] && ! _dns_em_ok "$email"; then
+        unset -f _dns_em_ok
         log_err "DNS API 签发拒绝非法通知邮箱（不得以短横线开头或含空白控制字符）。"
         return 1
     fi
 
-    # 🔴🔴 必须【先选凭据、后装 acme.sh】。
-    # 旧顺序是「先装 acme.sh → 再看有没有凭据」，两个后果：
-    #   1. 没凭据时白装一次（下载+解压几十 MB），纯属浪费；
-    #   2. 更糟：HOME 不可写或网络受限时会在安装步骤 return 1，
-    #      把「没有凭据」误报成「acme.sh 安装失败」——
-    #      用户会去查网络/目录权限，而真正该做的是导出凭据。2026-10-08 实测命中。
+    # 凭据先校验后装 acme.sh；严格白名单拦截空白、控制字符与外壳元字符，防 account.conf 注入。
     local provider="" prov_env=""
-    # Cloudflare 两种凭据分开认（2026-11-12 修）：API Token 不需要邮箱，旧实现却要求
-    # HY2_CF_EMAIL 才认 Cloudflare，只有 Token（官方推荐）的用户被当成「没有凭据」；
-    # Global API Key 要走 CF_Key + CF_Email，旧实现只能塞进 CF_Token，被当成 Bearer 认证失败。
     if [[ -n "${HY2_CF_TOKEN:-}" ]]; then
-        if [[ "$HY2_CF_TOKEN" =~ [[:cntrl:]] || "${HY2_CF_EMAIL:-}" =~ [[:cntrl:]] ]]; then
-            log_err "Cloudflare DNS API 凭据包含换行或控制字符，请清理后重试。"
-            return 1
+        if [[ "$HY2_CF_TOKEN" =~ [[:cntrl:][:space:]] ]] || ! ( export LC_ALL=C; [[ "$HY2_CF_TOKEN" =~ $_cred_re ]] ); then
+            unset -f _dns_em_ok; log_err "Cloudflare DNS API 凭据包含控制字符或非法字符，请清理后重试。"; return 1
+        fi
+        if [[ -n "${HY2_CF_EMAIL:-}" ]] && ! _dns_em_ok "$HY2_CF_EMAIL"; then
+            unset -f _dns_em_ok; log_err "Cloudflare DNS API 邮箱包含控制字符或格式不合法，请清理后重试。"; return 1
         fi
         provider="Cloudflare"; prov_env="HY2_CF_TOKEN"
     elif [[ -n "${HY2_CF_KEY:-}" ]]; then
         if [[ -z "${HY2_CF_EMAIL:-}" ]]; then
-            log_err "Cloudflare Global API Key 需要 HY2_CF_KEY 与 HY2_CF_EMAIL 两项，缺 HY2_CF_EMAIL。"
-            return 1
+            unset -f _dns_em_ok; log_err "Cloudflare Global API Key 需要 HY2_CF_KEY 与 HY2_CF_EMAIL 两项，缺 HY2_CF_EMAIL。"; return 1
         fi
-        if [[ "$HY2_CF_KEY" =~ [[:cntrl:]] || "$HY2_CF_EMAIL" =~ [[:cntrl:]] ]]; then
-            log_err "Cloudflare DNS API 凭据包含换行或控制字符，请清理后重试。"
-            return 1
+        if [[ "$HY2_CF_KEY" =~ [[:cntrl:][:space:]] ]] || ! ( export LC_ALL=C; [[ "$HY2_CF_KEY" =~ $_cred_re ]] ); then
+            unset -f _dns_em_ok; log_err "Cloudflare DNS API 凭据包含控制字符或非法字符，请清理后重试。"; return 1
+        fi
+        if ! _dns_em_ok "$HY2_CF_EMAIL"; then
+            unset -f _dns_em_ok; log_err "Cloudflare DNS API 邮箱包含控制字符或格式不合法，请清理后重试。"; return 1
         fi
         provider="Cloudflare"; prov_env="HY2_CF_KEY + HY2_CF_EMAIL"
     elif [[ -n "${HY2_ALICLOUD_KEY:-}" ]]; then
-        # 缺 Secret 时直接说清楚，旧实现照样去签发，最后只报一句看不出原因的认证失败。
         if [[ -z "${HY2_ALICLOUD_SECRET:-}" ]]; then
-            log_err "阿里云 DNS API 需要 HY2_ALICLOUD_KEY 与 HY2_ALICLOUD_SECRET 两项，缺 HY2_ALICLOUD_SECRET。"
-            return 1
+            unset -f _dns_em_ok; log_err "阿里云 DNS API 需要 HY2_ALICLOUD_KEY 与 HY2_ALICLOUD_SECRET 两项，缺 HY2_ALICLOUD_SECRET。"; return 1
         fi
-        if [[ "$HY2_ALICLOUD_KEY" =~ [[:cntrl:]] || "$HY2_ALICLOUD_SECRET" =~ [[:cntrl:]] ]]; then
-            log_err "阿里云 DNS API 凭据包含换行或控制字符，请清理后重试。"
-            return 1
+        if [[ "$HY2_ALICLOUD_KEY" =~ [[:cntrl:][:space:]] || "$HY2_ALICLOUD_SECRET" =~ [[:cntrl:][:space:]] ]] \
+                || ! ( export LC_ALL=C; [[ "$HY2_ALICLOUD_KEY" =~ $_cred_re && "$HY2_ALICLOUD_SECRET" =~ $_cred_re ]] ); then
+            unset -f _dns_em_ok; log_err "阿里云 DNS API 凭据包含控制字符或非法字符，请清理后重试。"; return 1
         fi
         provider="阿里云";    prov_env="HY2_ALICLOUD_KEY + HY2_ALICLOUD_SECRET"
     elif [[ -n "${HY2_DP_TOKEN:-}" ]]; then
-        if [[ "$HY2_DP_TOKEN" =~ [[:cntrl:]] ]]; then
-            log_err "DuckDNS API 凭据包含换行或控制字符，请清理后重试。"
-            return 1
+        if [[ "$HY2_DP_TOKEN" =~ [[:cntrl:][:space:]] ]] || ! ( export LC_ALL=C; [[ "$HY2_DP_TOKEN" =~ $_cred_re ]] ); then
+            unset -f _dns_em_ok; log_err "DuckDNS API 凭据包含控制字符或非法字符，请清理后重试。"; return 1
         fi
         provider="DuckDNS";   prov_env="HY2_DP_TOKEN"
     else
+        unset -f _dns_em_ok
         log_warn "没有可用的 DNS API 凭据，跳过 DNS API 签发。"
-        return 2      # 2 = 无凭据（不是失败，是"这条路走不了"）
+        return 2
     fi
+    unset -f _dns_em_ok
 
     local acct="${HOME}/.acme.sh/acme.sh"
     hy2_acme_ensure || return 1
 
     log_info "使用 ${provider} DNS API 签发..."
-    # 注意：上游 acme.sh **没有** SKIP_ACME_SH_UPGRADE 这个开关（grep 全文件 0 次命中），
-    # 真正生效的是 account.conf 里的 AUTO_UPGRADE='0'（安装/检查时已写入）。
-    # 这里保留导出只是为了兼容旧脚本行为，不要指望它阻止升级。
     export SKIP_ACME_SH_UPGRADE=1
     local -a _acme_issue_args=(--server letsencrypt --keylength ec-256)
     if [[ -n "$email" ]]; then
@@ -2264,41 +2287,43 @@ setup_cert_via_dns_api() {
     fi
     local rc=0
     case "$provider" in
-        # acme.sh 的 DNS 插件从环境变量读凭据（2026-11-04 修）：旧实现传 --dns_cf_token
-        # 之类的参数，acme.sh 不认识，直接报 Unknown parameter 退出，DNS API 签发从未成功过。
-        # DuckDNS 的插件是 dns_duckdns（旧实现写成了 DNSPod 的 dns_dp）。
         Cloudflare)
             if [[ -n "${HY2_CF_TOKEN:-}" ]]; then
-                CF_Token="$HY2_CF_TOKEN" CF_Email="${HY2_CF_EMAIL:-}" \
-                    "$acct" --issue --dns dns_cf -d "$domain" "${_acme_issue_args[@]}" || rc=$?
+                (umask 077; CF_Token="$HY2_CF_TOKEN" CF_Email="${HY2_CF_EMAIL:-}" \
+                    "$acct" --issue --dns dns_cf -d "$domain" "${_acme_issue_args[@]}") || rc=$?
             else
-                CF_Key="$HY2_CF_KEY" CF_Email="$HY2_CF_EMAIL" \
-                    "$acct" --issue --dns dns_cf -d "$domain" "${_acme_issue_args[@]}" || rc=$?
+                (umask 077; CF_Key="$HY2_CF_KEY" CF_Email="$HY2_CF_EMAIL" \
+                    "$acct" --issue --dns dns_cf -d "$domain" "${_acme_issue_args[@]}") || rc=$?
             fi
             ;;
         阿里云)
-            Ali_Key="$HY2_ALICLOUD_KEY" Ali_Secret="$HY2_ALICLOUD_SECRET" \
-                "$acct" --issue --dns dns_ali -d "$domain" "${_acme_issue_args[@]}" || rc=$?
+            (umask 077; Ali_Key="$HY2_ALICLOUD_KEY" Ali_Secret="$HY2_ALICLOUD_SECRET" \
+                "$acct" --issue --dns dns_ali -d "$domain" "${_acme_issue_args[@]}") || rc=$?
             ;;
         DuckDNS)
-            DuckDNS_Token="$HY2_DP_TOKEN" \
-                "$acct" --issue --dns dns_duckdns -d "$domain" "${_acme_issue_args[@]}" || rc=$?
+            (umask 077; DuckDNS_Token="$HY2_DP_TOKEN" \
+                "$acct" --issue --dns dns_duckdns -d "$domain" "${_acme_issue_args[@]}") || rc=$?
             ;;
     esac
 
-    # 与借 Nginx 签发保持一致：acme.sh 返回 2 表示证书仍在有效期内本次跳过，同样算成功。
+    [[ ! -L "${HOME}/.acme.sh/account.conf" && -f "${HOME}/.acme.sh/account.conf" ]] && chmod 600 "${HOME}/.acme.sh/account.conf" 2>/dev/null || true
+    # acme.sh 返回 2 表示证书仍在有效期内本次跳过，同样算成功。
     if [[ $rc -ne 0 && $rc -ne 2 ]]; then
         log_err "${provider} DNS API 签发失败（凭据来源：${prov_env}，退出码：${rc}）。"
         log_err "常见原因：token 权限不足 / 域名未托管在该 DNS 服务商下。"
         return 1
     fi
 
-    # acme.sh 的输出布局：$HOME/.acme.sh/<domain>_ecc/
-    local certdir="$HOME/.acme.sh/${domain}_ecc"
+    local certdir="$HOME/.acme.sh/${domain}_ecc" _sec_f=""
     if [[ ! -s "$certdir/fullchain.cer" || ! -s "$certdir/${domain}.key" ]]; then
         log_err "acme.sh 未产出完整的 fullchain.cer 与私钥，请检查上方报错。"
         return 1
     fi
+    for _sec_f in "${HOME}/.acme.sh/account.conf" "$certdir/${domain}.key"; do
+        if [[ ! -L "$_sec_f" && -f "$_sec_f" ]]; then
+            chmod 600 "$_sec_f" || { log_err "无法收紧敏感文件权限: ${_sec_f}"; return 1; }
+        fi
+    done
     # 与 Nginx HTTP-01 路径一致：安装到 Hysteria 稳定读取的证书路径，
     # 并给 acme.sh 注册 deploy/reload hook；否则 --cron 只换磁盘文件，
     # Hysteria 仍会在内存里继续提供旧证书直到重启。
@@ -2835,11 +2860,12 @@ setup_system_firewall() {
     # 直连会超时（面板测试 -1 / 客户端连不上）。
     # 只在确有一条 hook input + policy drop 的 base chain 时才动它，
     # 避免误伤默认放行的机器。
+    local _nft_handled=0
     if command -v nft >/dev/null 2>&1 && ! { command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; } \
        && ! { command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; }; then
         # 用 list ruleset 的层级结构解析（格式在所有 nft 版本间稳定）：
         # 先记下当前所在的 table（"table <family> <name>"）/ chain，
-        # 遇到 "hook input ... policy drop" 就输出 "<family> <table> <chain>"。
+        # 遇到 "hook input ... policy drop" 或无条件末端 drop/reject（含 counter/log/limit 修饰前缀）就输出 "<family> <table> <chain>"。
         # 收集**所有**会拦截的 input 链（2026-11-06 修）：旧实现只取第一条 policy drop 链就 exit，
         # 双栈主机上 ip6 的 INPUT 链没放行，IPv6 客户端连不上；以「policy accept + 末尾 drop」
         # 方式写的链（nftables.conf 常见写法）则完全被跳过，一个端口都没放。
@@ -2849,10 +2875,40 @@ setup_system_firewall() {
         if _nft_ruleset="$(nft list ruleset 2>/dev/null)"; then
             nft_inputs="$(awk '
                 function flush() { if (cur != "" && (pdrop || tdrop)) print cur; cur=""; pdrop=0; tdrop=0 }
-                /^table /                 { flush(); tbl=$2" "$3 }
+                function is_unconditional_drop(s,    prev) {
+                    sub(/^[[:space:]]+/, "", s)
+                    sub(/[[:space:]]*;?[[:space:]]*$/, "", s)
+                    sub(/[[:space:]]+comment[[:space:]]+"[^"]*"$/, "", s)
+                    do {
+                        prev = s
+                        if (s ~ /^counter([[:space:]]+packets[[:space:]]+[0-9]+[[:space:]]+bytes[[:space:]]+[0-9]+)?([[:space:]]+|$)/) {
+                            sub(/^counter([[:space:]]+packets[[:space:]]+[0-9]+[[:space:]]+bytes[[:space:]]+[0-9]+)?[[:space:]]*/, "", s)
+                        } else if (s ~ /^log([[:space:]]+|$)/) {
+                            sub(/^log[[:space:]]*/, "", s)
+                            while (s != "") {
+                                if (s ~ /^prefix[[:space:]]+"[^"]*"/) {
+                                    sub(/^prefix[[:space:]]+"[^"]*"[[:space:]]*/, "", s)
+                                } else if (s ~ /^(group|snaplen|queue-threshold)[[:space:]]+[0-9]+/) {
+                                    sub(/^(group|snaplen|queue-threshold)[[:space:]]+[0-9]+[[:space:]]*/, "", s)
+                                } else if (s ~ /^level[[:space:]]+[a-z]+/) {
+                                    sub(/^level[[:space:]]+[a-z]+[[:space:]]*/, "", s)
+                                } else if (s ~ /^flags[[:space:]]+[a-z,]+/) {
+                                    sub(/^flags[[:space:]]+[a-z,]+[[:space:]]*/, "", s)
+                                } else {
+                                    break
+                                }
+                            }
+                        } else if (s ~ /^limit[[:space:]]+rate[[:space:]]+/) {
+                            sub(/^limit[[:space:]]+rate[[:space:]]+(over[[:space:]]+)?[0-9]+\/(second|minute|hour|day|week)([[:space:]]+burst[[:space:]]+[0-9]+[[:space:]]+(packets|bytes|kbytes|mbytes))?[[:space:]]*/, "", s)
+                        }
+                    } while (s != prev)
+                    return (s ~ /^(drop|reject)([[:space:]]|$)/)
+                }
+                /^table /                 { flush(); tbl=$2" "$3; inchain=0; hooked=0 }
                 /^[[:space:]]*chain /     { flush(); chain=$2; sub(/\{.*/,"",chain); sub(/:$/,"",chain); inchain=1; hooked=0 }
+                /^[[:space:]]*\}[[:space:]]*$/ { if (inchain) { flush(); inchain=0; hooked=0 } }
                 inchain && /hook input/   { hooked=1; cur=tbl " " chain; if (/policy drop/) pdrop=1 }
-                inchain && hooked && /^[[:space:]]*(drop|reject)([[:space:]]|$)/ { tdrop=1 }
+                inchain && hooked && is_unconditional_drop($0) { tdrop=1 }
                 END { flush() }
             ' <<<"$_nft_ruleset" || true)"
         else
@@ -2880,8 +2936,7 @@ setup_system_firewall() {
             _nft_has() { grep -qE "(^|[[:space:]])$1[[:space:]]+dport[[:space:]]+$2[[:space:]].*accept([[:space:]]|;|$)" <<<"$3"; }
             _nft_ensure() {   # $1=proto $2=dport 表达式 $3=规则列表
                 _nft_has "$1" "$2" "$3" && return 0
-                # Insert before existing terminal drops; appending an accept after
-                # a drop policy/rule leaves the listener unreachable.
+                # 插入在链首：位于末端拒绝规则之前，避免追加到末尾导致端口仍被拦截。
                 if ! nft insert rule "$nft_fam" "$nft_tbl" "$nft_chain" "$1" dport "$2" accept >/dev/null 2>&1; then
                     log_err "无法在 nftables 链 ${nft_fam} ${nft_tbl}/${nft_chain} 插入 $1 dport $2；端口未确认放行。"
                     return 1
@@ -2896,6 +2951,7 @@ setup_system_firewall() {
             if [[ "$CERT_TYPE" == "acme" ]]; then
                 if ! _nft_ensure tcp 80 "$_nft_rules"; then unset -f _nft_has _nft_ensure; return 1; fi
             fi
+            _nft_handled=1
             if [[ "$_changed" == "1" ]]; then
                 log_info "nftables ($nft_fam $nft_tbl/$nft_chain) 已放行 tcp ${HY2_SUB_PORT} + udp ${port}$([[ -n "$s_port" ]] && echo " + udp ${s_port}-${e_port}")。"
                 log_warn "注意：nft 规则默认不持久化。若本机有 /etc/nftables.conf 或自建加载服务，请同步写入以防重启丢失。"
@@ -2905,12 +2961,13 @@ setup_system_firewall() {
             unset -f _nft_has _nft_ensure
         done <<<"$nft_inputs"
     fi
-    # 裸 iptables / ip6tables 兜底（既无 ufw/firewalld，也无 nft 的情况）。
+    # 裸 iptables / ip6tables 兜底（既无 ufw/firewalld，且 nft 未命中任何有效入站拦截链的情况，
+    # 兼容装有 nft 命令但实际启用传统 iptables 或未加载 nf_tables 的宿主机）。
     # 同时覆盖 IPv4 与 IPv6，并识别「policy DROP/REJECT」以及「policy ACCEPT + 链内 DROP/REJECT 规则」。
     if { command -v iptables >/dev/null 2>&1 || command -v ip6tables >/dev/null 2>&1; } \
        && ! { command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; } \
        && ! { command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; } \
-       && ! command -v nft >/dev/null 2>&1; then
+       && [[ "$_nft_handled" == "0" ]]; then
         local _ipt _ipt_list _ipt_policy _ipt_saved=0
         for _ipt in iptables ip6tables; do
             command -v "$_ipt" >/dev/null 2>&1 || continue
@@ -8304,6 +8361,88 @@ _rollback_port_hopping() {
     fi
 }
 
+# 延迟端口跳跃降级补偿：当延迟调用的 setup_iptables_port_hopping 因内核或工具限制跳过跳跃时，
+# 立即原子清空元数据中的 hop_port_range、刷新门户移除订阅中的 mport，并仅回收刚放行的跳跃端口区间防火墙规则。
+_reconcile_skipped_port_hopping() {
+    local planned_hop="${1:-}" _lo="" _hi="" _meta_tmp=""
+    local _ufw_on=0 _fwd_on=0 _ipt_deleted=0 _ipt="" _del_try=0
+    local _nft_rs="" _nft_hits="" _nft_hit="" _nft_fam="" _nft_tbl="" _nft_chain="" _nft_hdl=""
+
+    if [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]]; then
+        trap 'rm -f -- "${_meta_tmp:-}"; trap - RETURN' RETURN
+        _meta_tmp="$(umask 077; mktemp "${HY2_META_FILE}.XXXXXX")" || _meta_tmp=""
+        if [[ -n "$_meta_tmp" ]] && jq '.hop_port_range = ""' "$HY2_META_FILE" > "$_meta_tmp" 2>/dev/null \
+                && [[ -s "$_meta_tmp" ]] && chmod 600 "$_meta_tmp" && mv -f "$_meta_tmp" "$HY2_META_FILE"; then
+            _meta_tmp=""
+            log_info "已清空客户端元数据中的端口跳跃区间，防止下发不可达的跳跃配置。"
+        else
+            rm -f -- "${_meta_tmp:-}"
+            _meta_tmp=""
+            log_warn "清理客户端元数据中的端口跳跃区间失败，请检查 ${HY2_META_FILE}。"
+        fi
+        trap - RETURN
+    fi
+
+    if [[ ! -L "$HY2_DIR/portal.json" && -f "$HY2_DIR/portal.json" ]] && declare -F refresh_portal >/dev/null 2>&1; then
+        refresh_portal || log_warn "端口跳跃降级后刷新门户失败，请稍后手动执行刷新信息页同步移除 mport。"
+    fi
+
+    if [[ "$planned_hop" =~ ^([1-9][0-9]{0,4})-([1-9][0-9]{0,4})$ ]]; then
+        _lo="${BASH_REMATCH[1]}"
+        _hi="${BASH_REMATCH[2]}"
+    fi
+    if ! is_valid_port "$_lo" || ! is_valid_port "$_hi" || (( 10#$_lo > 10#$_hi )); then
+        return 0
+    fi
+
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        _ufw_on=1
+        ufw delete allow "${_lo}:${_hi}/udp" >/dev/null 2>&1 || true
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
+        _fwd_on=1
+        if firewall-cmd --remove-port="${_lo}-${_hi}/udp" --permanent >/dev/null 2>&1; then
+            firewall-cmd --reload >/dev/null 2>&1 || true
+        fi
+    fi
+    if [[ "$_ufw_on" == "0" && "$_fwd_on" == "0" ]]; then
+        if command -v nft >/dev/null 2>&1 && _nft_rs="$(nft -a list ruleset 2>/dev/null)"; then
+            _nft_hits="$(awk -v rng="${_lo}-${_hi}" '
+                /^table / { tbl=$2" "$3; inchain=0; hooked=0 }
+                /^[[:space:]]*chain / { chain=$2; sub(/\{.*/,"",chain); sub(/:$/,"",chain); inchain=1; hooked=0 }
+                /^[[:space:]]*\}[[:space:]]*$/ { if (inchain) { inchain=0; hooked=0 } }
+                inchain && /hook input/ { hooked=1 }
+                inchain && hooked && $0 ~ ("(^|[[:space:]])udp[[:space:]]+dport[[:space:]]+" rng "[[:space:]]+accept([[:space:]]|;|$)") {
+                    if (match($0, /#[[:space:]]*handle[[:space:]]+[0-9]+/)) {
+                        h = substr($0, RSTART, RLENGTH)
+                        sub(/^#[[:space:]]*handle[[:space:]]+/, "", h)
+                        print tbl " " chain " " h
+                    }
+                }
+            ' <<<"$_nft_rs" || true)"
+            while IFS= read -r _nft_hit; do
+                [[ -n "$_nft_hit" ]] || continue
+                read -r _nft_fam _nft_tbl _nft_chain _nft_hdl <<<"$_nft_hit"
+                if ( export LC_ALL=C; [[ "$_nft_fam" =~ ^[A-Za-z0-9_.][A-Za-z0-9_.-]*$ && "$_nft_tbl" =~ ^[A-Za-z0-9_.][A-Za-z0-9_.-]*$ && "$_nft_chain" =~ ^[A-Za-z0-9_.][A-Za-z0-9_.-]*$ && "$_nft_hdl" =~ ^[0-9]+$ ]] ); then
+                    nft delete rule "$_nft_fam" "$_nft_tbl" "$_nft_chain" handle "$_nft_hdl" >/dev/null 2>&1 || true
+                fi
+            done <<<"$_nft_hits"
+        fi
+        for _ipt in iptables ip6tables; do
+            command -v "$_ipt" >/dev/null 2>&1 || continue
+            _del_try=0
+            while (( _del_try < 8 )) && "$_ipt" -D INPUT -p udp --dport "${_lo}:${_hi}" -j ACCEPT >/dev/null 2>&1; do
+                _ipt_deleted=1
+                _del_try=$(( _del_try + 1 ))
+            done
+        done
+        if [[ "$_ipt_deleted" == "1" ]] && command -v netfilter-persistent >/dev/null 2>&1; then
+            netfilter-persistent save >/dev/null 2>&1 || true
+        fi
+    fi
+    log_info "已回收降级取消的端口跳跃防火墙区间: UDP ${_lo}-${_hi}。"
+}
+
 flow_install() {
     check_root
     check_arch
@@ -8356,7 +8495,7 @@ flow_install() {
     trap "$_lock_trap" RETURN
     [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
     setup_system_firewall "$LISTEN_PORT" "$HOP_START" "$HOP_END"
-    local _hop_applied=0
+    local _hop_applied=0 _planned_hop="${HOP_PORT_RANGE:-}"
     if [[ -n "${HOP_PORT_RANGE:-}" && -n "${HOP_START:-}" && -n "${HOP_END:-}" ]]; then
         _step_rc=0
         setup_iptables_port_hopping "$LISTEN_PORT" "$HOP_START" "$HOP_END" || _step_rc=$?
@@ -8365,6 +8504,9 @@ flow_install() {
         if [[ -n "${HOP_PORT_RANGE:-}" ]]; then
             _hop_applied=1
             log_info "端口跳跃已默认自动启用: UDP ${HOP_PORT_RANGE} -> ${LISTEN_PORT}"
+        elif [[ -n "$_planned_hop" ]]; then
+            _reconcile_skipped_port_hopping "$_planned_hop"
+            trap "$_lock_trap" RETURN
         fi
     fi
     _step_rc=0
@@ -8504,7 +8646,7 @@ flow_reconfigure() {
     trap "$_lock_trap" RETURN
     [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
     setup_system_firewall "$LISTEN_PORT" "$HOP_START" "$HOP_END"
-    local _hop_applied=0
+    local _hop_applied=0 _planned_hop="${HOP_PORT_RANGE:-}"
     if [[ -n "${HOP_PORT_RANGE:-}" && -n "${HOP_START:-}" && -n "${HOP_END:-}" ]]; then
         _step_rc=0
         setup_iptables_port_hopping "$LISTEN_PORT" "$HOP_START" "$HOP_END" || _step_rc=$?
@@ -8513,6 +8655,9 @@ flow_reconfigure() {
         if [[ -n "${HOP_PORT_RANGE:-}" ]]; then
             _hop_applied=1
             log_info "端口跳跃已默认自动启用: UDP ${HOP_PORT_RANGE} -> ${LISTEN_PORT}"
+        elif [[ -n "$_planned_hop" ]]; then
+            _reconcile_skipped_port_hopping "$_planned_hop"
+            trap "$_lock_trap" RETURN
         fi
     fi
     _step_rc=0
@@ -8907,11 +9052,14 @@ if [[ $# -gt 0 ]]; then
             generate_server_config
             setup_system_firewall "$LISTEN_PORT" "$HOP_START" "$HOP_END"
             _cli_hop_applied=0
+            _cli_planned_hop="${HOP_PORT_RANGE:-}"
             if [[ -n "${HOP_PORT_RANGE:-}" && -n "${HOP_START:-}" && -n "${HOP_END:-}" ]]; then
                 setup_iptables_port_hopping "$LISTEN_PORT" "$HOP_START" "$HOP_END"
                 if [[ -n "${HOP_PORT_RANGE:-}" ]]; then
                     _cli_hop_applied=1
                     log_info "端口跳跃已默认自动启用: UDP ${HOP_PORT_RANGE} -> ${LISTEN_PORT}"
+                elif [[ -n "$_cli_planned_hop" ]]; then
+                    _reconcile_skipped_port_hopping "$_cli_planned_hop"
                 fi
             fi
             _cli_step_rc=0

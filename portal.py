@@ -521,7 +521,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.90'
+PORTAL_VERSION = '2.91'
 
 # 记录模块初始标准库引用，用于区分真实系统运行态与单测替换桩
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -1035,6 +1035,135 @@ def _renderable_outbounds(outbounds):
             continue
         result.append(cleaned)
     return result
+
+
+_HTTP_PROXY_AUTH_RE = re.compile(r'^(https?)://([^/\s]+)@(\[[0-9a-fA-F:]+\](?::[0-9]+)?|[^/\s@?#]+)(.*)$', re.I)
+
+
+def _mask_http_outbound_url(url):
+    """脱敏超文本代理地址中的认证密码段，返回 (脱敏后地址, 是否存在密码)。"""
+    if not isinstance(url, str) or not url:
+        return (url if isinstance(url, str) else ''), False
+    m = _HTTP_PROXY_AUTH_RE.match(url)
+    if not m:
+        return url, False
+    scheme, userinfo, hostport, rest = m.groups()
+    if ':' in userinfo:
+        user, pwd = userinfo.split(':', 1)
+        if not pwd:
+            return url, False
+        return '%s://%s:******@%s%s' % (scheme, user, hostport, rest), True
+    return '%s://******@%s%s' % (scheme, hostport, rest), True
+
+
+def _sanitize_outbound_for_client(ob):
+    """对下发浏览器的单条自定义出站执行服务端脱敏，绝不回传明文代理密码。"""
+    if not isinstance(ob, dict):
+        return ob
+    out = dict(ob)
+    otype = str(out.get('type') or '').strip().lower()
+    if otype == 'socks5':
+        raw_pw = out.get('password')
+        has_pw = isinstance(raw_pw, str) and bool(raw_pw)
+        out['password'] = ''
+        out['has_password'] = has_pw
+    elif otype == 'http':
+        masked_url, has_pw = _mask_http_outbound_url(out.get('url', ''))
+        out['url'] = masked_url
+        out['has_password'] = has_pw
+    return out
+
+
+def _preserve_masked_http_url(new_url, old_url):
+    """编辑同名超文本出站时，若提交地址仍含脱敏密码且协议、用户名、主机、端口未变，自动保留原认证串。"""
+    if not isinstance(new_url, str) or not isinstance(old_url, str):
+        return new_url
+    m_new = _HTTP_PROXY_AUTH_RE.match(new_url)
+    m_old = _HTTP_PROXY_AUTH_RE.match(old_url)
+    if not m_new or not m_old:
+        return new_url
+    n_scheme, n_userinfo, n_hostport, n_rest = m_new.groups()
+    o_scheme, o_userinfo, o_hostport, _o_rest = m_old.groups()
+    if n_scheme.lower() != o_scheme.lower():
+        return new_url
+    try:
+        p_new = urlsplit('%s://%s' % (n_scheme, n_hostport))
+        p_old = urlsplit('%s://%s' % (o_scheme, o_hostport))
+        if (p_new.hostname or '').lower() != (p_old.hostname or '').lower():
+            return new_url
+        if p_new.port != p_old.port:
+            return new_url
+    except ValueError:
+        return new_url
+    if ':' in n_userinfo:
+        n_user, n_pwd = n_userinfo.split(':', 1)
+        if n_pwd != '******' or ':' not in o_userinfo:
+            return new_url
+        o_user, o_pwd = o_userinfo.split(':', 1)
+        if n_user != o_user or not o_pwd:
+            return new_url
+        return '%s://%s:%s@%s%s' % (n_scheme, n_user, o_pwd, n_hostport, n_rest)
+    if n_userinfo == '******' and ':' not in o_userinfo and o_userinfo:
+        return '%s://%s@%s%s' % (n_scheme, o_userinfo, n_hostport, n_rest)
+    return new_url
+
+
+def _header_values_ci(headers, name):
+    """兼容消息头对象与普通字典测试桩的大小写不敏感请求头取值列表。"""
+    if headers is None:
+        return []
+    target = name.lower()
+    if hasattr(headers, 'get_all'):
+        vals = headers.get_all(name)
+        if vals:
+            return list(vals)
+        if hasattr(headers, 'items'):
+            return [v for k, v in headers.items() if isinstance(k, str) and k.lower() == target]
+        return []
+    if isinstance(headers, dict):
+        return [v for k, v in headers.items() if isinstance(k, str) and k.lower() == target]
+    val = headers.get(name) if hasattr(headers, 'get') else None
+    return [] if val is None else [val]
+
+
+def _parse_request_body_length(
+    headers,
+    max_bytes=1024 * 1024,
+    over_limit_code=413,
+    over_limit_msg='Request body exceeds 1 MiB',
+    invalid_msg='Invalid Content-Length',
+):
+    """统一校验请求头的传输编码与内容长度，阻断分块空体执行与头解同步。
+
+    返回 (length, err_code, err_msg)：正常时 err_code 为 None；非法时 length 为 None。
+    """
+    te_vals = _header_values_ci(headers, 'Transfer-Encoding')
+    has_te = any(
+        (isinstance(v, str) and v.strip() != '')
+        or (v is not None and not isinstance(v, str) and str(v).strip() != '')
+        for v in te_vals
+    )
+    cl_vals = _header_values_ci(headers, 'Content-Length')
+    if has_te:
+        if cl_vals:
+            return None, 400, 'Transfer-Encoding and Content-Length cannot both be present'
+        return None, 501, 'Transfer-Encoding is not supported'
+    if len(cl_vals) > 1:
+        return None, 400, invalid_msg
+    raw_cl = cl_vals[0] if cl_vals else '0'
+    if isinstance(raw_cl, int) and not isinstance(raw_cl, bool):
+        raw_cl = str(raw_cl)
+    if not isinstance(raw_cl, str):
+        return None, 400, invalid_msg
+    raw_cl_s = raw_cl.strip()
+    if not raw_cl_s or not raw_cl_s.isascii() or not raw_cl_s.isdigit():
+        return None, 400, invalid_msg
+    if len(raw_cl_s) > 10:
+        return None, 413, over_limit_msg
+    body_length = int(raw_cl_s)
+    if body_length > max_bytes:
+        return None, over_limit_code, over_limit_msg
+    return body_length, None, None
 
 
 def render_outbound_yaml(entry):
@@ -8061,6 +8190,63 @@ def singbox_unit_foreign(
     return ANYTLS_BINARY in text
 
 
+def _unit_owned_for_suspend(unit_name, path_cls=None):
+    """判定待停服系统服务单元是否归本工具托管，避免整机熔断误杀宿主机第三方服务。
+
+    仅当宿主机或虚拟文件系统存在对应单元文件且明确属于第三方时返回 False；
+    单元文件未落盘的纯内存单测桩默认按托管放行，保障既有单测兼容。
+    """
+    _pcls = path_cls if path_cls is not None else Path
+    try:
+        if unit_name == 'xray':
+            unit = _pcls(XRAY_UNIT_PATH)
+            if not (unit.exists() or unit.is_symlink()):
+                return True
+            if unit.is_symlink():
+                return False
+            st = unit.lstat()
+            raw_mode = getattr(st, 'st_mode', 0)
+            if raw_mode and stat.S_IFMT(raw_mode) and not stat.S_ISREG(raw_mode):
+                return False
+            if st.st_size > 1024 * 1024:
+                return False
+            text = unit.read_bytes().decode('utf-8', errors='replace')
+            return '/etc/hysteria/xray.json' in text
+        if unit_name == 'gost':
+            unit = _pcls('/etc/systemd/system/gost.service')
+            if not (unit.exists() or unit.is_symlink()):
+                return True
+            if unit.is_symlink():
+                return False
+            st = unit.lstat()
+            raw_mode = getattr(st, 'st_mode', 0)
+            if raw_mode and stat.S_IFMT(raw_mode) and not stat.S_ISREG(raw_mode):
+                return False
+            if st.st_size > 1024 * 1024:
+                return False
+            text = unit.read_bytes().decode('utf-8', errors='replace')
+            marker = _pcls('/etc/hysteria/.hy2-gost-owned')
+            has_marker = False
+            try:
+                has_marker = (not marker.is_symlink()) and marker.is_file()
+            except OSError:
+                has_marker = False
+            return has_marker or ('/etc/hysteria/gost.yml' in text)
+        if unit_name in (ANYTLS_SERVICE, TUIC_SERVICE):
+            unit_path = SINGBOX_ANYTLS_UNIT_PATH if unit_name == ANYTLS_SERVICE else SINGBOX_TUIC_UNIT_PATH
+            unit = _pcls(unit_path)
+            if not (unit.exists() or unit.is_symlink()):
+                return True
+            return not singbox_unit_foreign(
+                anytls_unit_path=_pcls(SINGBOX_ANYTLS_UNIT_PATH),
+                tuic_unit_path=_pcls(SINGBOX_TUIC_UNIT_PATH),
+                upstream_unit_path=_pcls(SINGBOX_UNIT_PATH),
+            )
+    except (OSError, UnicodeDecodeError):
+        return False
+    return True
+
+
 def write_xray_unit():
     """写 xray.service 并 daemon-reload；不 enable —— 没有任何协议配置时
     开机自启只会让它每 3 秒失败重启一次。由首次成功应用配置时再 enable。"""
@@ -11500,6 +11686,7 @@ def serve(path):
     data_lock = threading.RLock()
     portal_upgrade_lock = threading.Lock()
     warp_apply_lock = threading.Lock()
+    egress_mutate_lock = threading.Lock()
     reality_apply_lock = threading.Lock()
     gost_operation_lock = threading.RLock()
     for key in ('warp_applying', 'egress_applying', '_egress_pending'):
@@ -11949,22 +12136,27 @@ def serve(path):
         results = {}
         _retired = set()
         _active_before_stop = set()
+        _path_cls = globals().get('Path')
+        _owned_fn = globals().get('_unit_owned_for_suspend')
+        _unit_is_owned = (lambda _n: _owned_fn(_n, _path_cls)) if callable(_owned_fn) else (lambda _n: True)
         if suspend:
             _next_reasons = list(_cur_reasons)
             if _reason not in _next_reasons:
                 _next_reasons.append(_reason)
             units = state.get('units') if state.get('suspended') else None
             if units is None:
-                units = [u for u in TRAFFIC_SUSPEND_UNITS if _unit_active(u)]
+                units = [u for u in TRAFFIC_SUSPEND_UNITS if _unit_is_owned(u) and _unit_active(u)]
                 _active_before_stop = set(units)
             else:
+                # 剔除宿主机第三方服务单元，绝不因历史记录或重放误杀非本工具管理的服务。
+                units = [u for u in units if _unit_is_owned(u)]
                 # 已处于停用状态时也要复核一遍：停用期间有人手动
                 # systemctl start 起来的服务，必须重新停掉，否则整机超额
                 # 状态形同虚设（2026-10-29 修）。同时只记下原本确实运行的服务，
                 # 防止后续落盘失败补偿分支把原本早已停用的服务误重新拉起。
                 _active_before_stop = {u for u in units if _unit_active(u)}
                 for _u in TRAFFIC_SUSPEND_UNITS:
-                    if _u not in units and _unit_active(_u):
+                    if _u not in units and _unit_is_owned(_u) and _unit_active(_u):
                         units.append(_u)
                         _active_before_stop.add(_u)
             for u in units:
@@ -12008,7 +12200,6 @@ def serve(path):
                         if not _enabled_proxies:
                             _retired.add('gost')
 
-                _path_cls = globals().get('Path')
                 _orig_path = globals().get('_ORIG_PATH')
                 _orig_path_exists = globals().get('_ORIG_PATH_EXISTS')
                 _orig_sp_run = globals().get('_ORIG_SUBPROCESS_RUN')
@@ -12026,6 +12217,12 @@ def serve(path):
                         if unit_name == 'amneziawg-server':
                             return (not _path_cls('/etc/systemd/system/amneziawg-server.service').exists()
                                     or not _path_cls('/usr/local/bin/amneziawg-go').exists())
+                        if unit_name == ANYTLS_SERVICE:
+                            return (not _path_cls('/etc/systemd/system/hy2-anytls.service').exists()
+                                    or not _path_cls('/usr/local/bin/sing-box').exists())
+                        if unit_name == TUIC_SERVICE:
+                            return (not _path_cls('/etc/systemd/system/hy2-tuic.service').exists()
+                                    or not _path_cls('/usr/local/bin/sing-box').exists())
                     except OSError:
                         return False
                     return False
@@ -12045,8 +12242,9 @@ def serve(path):
                     except OSError:
                         _real_systemd_host = False
 
+                _retire_check_units = ('xray', 'gost', 'amneziawg-server', ANYTLS_SERVICE, TUIC_SERVICE)
                 if _path_patched or _real_systemd_host:
-                    for _cand in ('xray', 'gost', 'amneziawg-server'):
+                    for _cand in _retire_check_units:
                         if _unit_assets_missing(_cand):
                             _retired.add(_cand)
 
@@ -12074,7 +12272,7 @@ def serve(path):
                                 or 'could not be found' in _err_txt
                                 or 'no such file' in _err_txt
                             )
-                            if (u in ('xray', 'gost', 'amneziawg-server')
+                            if (u in _retire_check_units
                                     and _not_found_err and _unit_assets_missing(u)):
                                 _retired.add(u)
                                 results[u] = True
@@ -12226,7 +12424,13 @@ def serve(path):
                     except Exception:
                         pass
             elif need_recheck_units:
-                revived = [u for u in TRAFFIC_SUSPEND_UNITS if _unit_active(u)]
+                _recheck_path_cls = globals().get('Path')
+                _recheck_owned_fn = globals().get('_unit_owned_for_suspend')
+                revived = [
+                    u for u in TRAFFIC_SUSPEND_UNITS
+                    if (not callable(_recheck_owned_fn) or _recheck_owned_fn(u, _recheck_path_cls))
+                    and _unit_active(u)
+                ]
                 if revived or not was_suspended:
                     print('[quota] 本机超量熔断防复活检测发现仍在运行的服务: %s，立即再次强行关停'
                           % (','.join(revived) or '停用状态修复'), file=sys.stderr)
@@ -13754,8 +13958,11 @@ if __name__ == '__main__':
               * 每刷新一次 Reality，**所有客户端的链接全部失效**；
               * 多用户共用同一个 UUID —— 任何一个人销户都会连累所有人。
 
-            现在：密钥对只在「首次」生成（已有就复用），clients 由
+            现在：密钥对只在「首次」生成（已有且合法就复用，损坏则重生成），clients 由
             reality_clients(data) 从 data['users'] 派生，一个用户一个 UUID。
+            旧配置读取、密钥校验与生成、xray.json 读盘、保留端口汇总与选口全部纳入
+            reality_apply_lock 临界区，并在写盘前于 data_lock 内提前发布启用态与同步构造
+            最新客户端列表，彻底消除锁外竞态、撤权逃逸与过期返回值。
 
             force=True —— 只给「重置密钥对」按钮用：
             强制重新生成 private/public key 与 short_id。
@@ -13763,158 +13970,62 @@ if __name__ == '__main__':
             所以重置密钥不会让已发出去的链接全挂 —— 只有私钥变了，
             客户端的 pbk（公钥）需要更新。
             """
-            with data_lock:
-                rcfg_old = dict(config_section(data, 'reality_config'))
-            old_port = _valid_port(rcfg_old.get('port')) or 0
+            def _valid_reality_key(val):
+                return (
+                    isinstance(val, str)
+                    and bool(val)
+                    and len(val) <= 128
+                    and all(
+                        ('A' <= ch <= 'Z') or ('a' <= ch <= 'z') or ('0' <= ch <= '9') or ch in '+/_=-'
+                        for ch in val
+                    )
+                )
 
-            priv_key = '' if force else rcfg_old.get('private_key', '')
-            pub_key = '' if force else rcfg_old.get('public_key', '')
-            if not (priv_key and pub_key):
-                # 生成失败就停止，不能让不同节点共用硬编码私钥。
-                p = None
-                try:
-                    p = subprocess.run(['/usr/local/bin/xray', 'x25519'],
-                                       capture_output=True, text=True, errors='replace', timeout=5)
-                    for line in p.stdout.splitlines():
-                        if 'PrivateKey:' in line:
-                            priv_key = line.split('PrivateKey:', 1)[1].strip()
-                        elif 'Password (PublicKey):' in line or 'PublicKey:' in line:
-                            pub_key = line.split(':', 1)[1].strip()
-                except Exception:
-                    priv_key = pub_key = ''
-                if not priv_key or not pub_key or p is None or p.returncode != 0:
-                    raise RuntimeError('X25519 密钥生成失败，原密钥和配置未修改')
+            def _valid_reality_short_id(val):
+                return (
+                    isinstance(val, str)
+                    and bool(val)
+                    and len(val) <= 16
+                    and (len(val) % 2 == 0)
+                    and all(ch in '0123456789abcdefABCDEF' for ch in val)
+                )
 
-            short_id = (secrets.token_hex(4) if force
-                        else (rcfg_old.get('short_id') or secrets.token_hex(4)))
-            dest_sni = _clean_host_scalar(rcfg_old.get('dest_sni')) or 'www.apple.com'
-
-            # ---- 端口：自动避让，绝不硬塞（2026-10-04 加）----
-            #
-            # 旧实现是 `rcfg_old.get('port') or 443` —— **首次安装无脑用 443**。
-            # 后果（洛杉矶-NTT 实测）：该机 8443 是 hysteria 的订阅端口、
-            # 443 也常被 Caddy 之类的服务占着，闭眼选必然撞车；
-            # 而撞车的表现是「Reality 起不来或端口被抢」，排查成本很高。
-            #
-            # 现在改为：先问内核「哪些端口已在监听」，再从候选表里挑第一个空闲的。
-            # 已有配置且仍空闲 ⇒ 保持原端口不变（不给老节点无谓改配置）。
-            #
-            # 注意：这里**只读**监听表，不做 bind 探测 ——
-            # 本文件 gost 段记着血泪：「不再用 socket bind 做端口探测(在某些环境会卡住)」。
-            m = read_meta_file(meta_path)
-            _avoid = set()
-            for _k in ('listen_port', 'subscription_port'):
-                _p = _valid_port(m.get(_k))
-                if _p:
-                    _avoid.add(_p)
-
-            # 避开所有托管协议已占用的端口，而不只是 hy2 / 订阅端口。
-            try:
-                _xp_cfg = Path('/etc/hysteria/xray.json')
-                if _xp_cfg.exists() and not _xp_cfg.is_symlink() and _xp_cfg.is_file() and _xp_cfg.lstat().st_size <= 4 * 1024 * 1024:
-                    _parsed_xcfg = json.loads(_xp_cfg.read_bytes().decode('utf-8', errors='replace'))
-                    _cfg_now = _parsed_xcfg if isinstance(_parsed_xcfg, dict) else None
-                else:
-                    _cfg_now = None
-            except (OSError, ValueError):
-                _cfg_now = None
-            with data_lock:
-                _data_now = dict(data)
-            _avoid |= managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='reality_config', keep_disabled=True)
-            # 已关闭的 Reality 保留下来的端口不算「自己的」（2026-11-04 修，与 VMess /
-            # VLESS-Enc / AnyTLS 一致）：停用期间 Caddy / Nginx 可能已占了它，再开启时
-            # 照旧沿用就绑不上、回 500，而不是换一个空闲端口。
-            listen_port, port_reason = _pick_reality_port(
-                preferred=rcfg_old.get('port'), extra_blocked=_avoid,
-                own_active=has_managed_inbound(_cfg_now or {}, REALITY_INBOUND_TAG))
-            if not listen_port:
-                # 找不到空闲端口 ⇒ **明确失败**，不生成一份注定冲突的配置。
-                #
-                # ⚠️ 用抛异常而不是改返回值：本函数有 3 个调用点
-                # （install-xray 之后、reality-toggle、reality-reset），
-                # 改签名要同时改三处、且每处后续逻辑不同，很容易漏掉一处
-                # 导致「看起来成功、实际没配置」。抛异常让**所有**调用点
-                # 统一走各自的错误分支，不会有人悄悄拿到 None 当成功用。
-                raise RuntimeError(port_reason)
-            # 端口发生了变更才提示；复用上方经 _valid_port 校验的 old_port 防止非法/非有限值崩溃。
-            if old_port and old_port != listen_port:
-                print('[portal] Reality 端口变更: %s' % port_reason,
-                      file=sys.stderr)
-
-            _resolve_host = globals().get('_resolve_node_public_host')
-            if callable(_resolve_host):
-                public_ip = _resolve_host(m)
-            else:
-                _cni = globals().get('clean_node_identity')
-                _chs = globals().get('_clean_host_scalar')
-                _has_ident = bool(
-                    (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
-                    or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
-                ) if isinstance(m, dict) else False
-                if _has_ident and callable(_cni):
-                    public_ip = _cni(m)[2]
-                elif isinstance(m, dict):
-                    _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
-                    _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
-                    public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
-                else:
-                    public_ip = '127.0.0.1'
-
-            new_rcfg = {
-                'private_key': priv_key, 'public_key': pub_key, 'short_id': short_id,
-                'dest_sni': dest_sni, 'port': listen_port, 'enabled': True,
-            }
-            new_rcfg['uuid'] = reality_uuid_for_user(MASTER_USER_ID)
-            new_rcfg['uri'] = reality_uri_for_user(new_rcfg, MASTER_USER_ID, public_ip,
-                                                 label='Teyir-VLESS-Reality')
-            with data_lock:
-                clients = reality_clients(data)
-
-            xray_json = {
-                "log": {"loglevel": "warning"},
-                "inbounds": [
-                    {
-                        "tag": "vless-reality-in",
-                        "port": listen_port,
-                        "protocol": "vless",
-                        "settings": {
-                            "clients": clients,
-                            "decryption": "none"
-                        },
-                        "streamSettings": {
-                            "network": "tcp",
-                            "security": "reality",
-                            "realitySettings": {
-                                "show": False,
-                                "dest": f"{dest_sni}:443",
-                                "xver": 0,
-                                "serverNames": [dest_sni],
-                                "privateKey": priv_key,
-                                "shortIds": [short_id]
-                            }
-                        },
-                        "sniffing": {
-                            "enabled": True,
-                            "destOverride": ["http", "tls", "quic"]
-                        }
-                    }
-                ],
-                "outbounds": [{"protocol": "freedom", "tag": "direct"}]
-            }
             xray_path = Path('/etc/hysteria/xray.json')
-            desired_inbound = xray_json['inbounds'][0]
-            # 🔴 读-改-写必须整体在 reality_apply_lock 内（2026-10-24 修）。
-            # 旧实现在锁外读 xray.json、锁内才写：两个协议同时启用时，
-            # 后拿到锁的那次会用**较早读到的旧快照**覆盖磁盘，把先写入的
-            # 另一个协议静默丢掉（两个请求都返回成功，用户下次重启才发现）。
+            # 🔴 读旧配置、密钥校验/生成、读 xray.json、选口与写回必须整体在 reality_apply_lock 内：
+            # 防止双请求锁外撞口或用旧快照覆盖并发写入，并在写盘前提前发布启用态防撤权逃逸。
             with reality_apply_lock:
                 if refuse_if_suspended and unit_suspended('xray'):
                     raise _UnitSuspendedError('节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动')
-                # clients 也要在锁内重新取（2026-11-04 修，与 VMess / VLESS-Enc 一致）：上面
-                # 那份是锁外拍的快照，等锁期间 apply_access 可能已撤掉某个刚删 / 到期的用户
-                # 并清掉待撤销记录，再写旧快照就把他加回 Reality，且不会再被撤销。
                 with data_lock:
-                    desired_inbound['settings']['clients'] = reality_clients(data)
+                    rcfg_old = copy.deepcopy(config_section(data, 'reality_config'))
+                    _data_now = dict(data)
+                old_port = _valid_port(rcfg_old.get('port')) or 0
+
+                raw_priv = '' if force else rcfg_old.get('private_key', '')
+                raw_pub = '' if force else rcfg_old.get('public_key', '')
+                priv_key = raw_priv if _valid_reality_key(raw_priv) else ''
+                pub_key = raw_pub if _valid_reality_key(raw_pub) else ''
+                if not (priv_key and pub_key):
+                    # 生成失败就停止，不能让不同节点共用硬编码私钥。
+                    p = None
+                    try:
+                        p = subprocess.run(['/usr/local/bin/xray', 'x25519'],
+                                           capture_output=True, text=True, errors='replace', timeout=5)
+                        for line in p.stdout.splitlines():
+                            if 'PrivateKey:' in line:
+                                priv_key = line.split('PrivateKey:', 1)[1].strip()
+                            elif 'Password (PublicKey):' in line or 'PublicKey:' in line:
+                                pub_key = line.split(':', 1)[1].strip()
+                    except Exception:
+                        priv_key = pub_key = ''
+                    if (not _valid_reality_key(priv_key) or not _valid_reality_key(pub_key)
+                            or p is None or p.returncode != 0):
+                        raise RuntimeError('X25519 密钥生成失败，原密钥和配置未修改')
+
+                raw_short_id = '' if force else rcfg_old.get('short_id', '')
+                short_id = raw_short_id if _valid_reality_short_id(raw_short_id) else secrets.token_hex(4)
+                dest_sni = _clean_host_scalar(rcfg_old.get('dest_sni')) or 'www.apple.com'
+
                 if xray_path.is_symlink():
                     raise RuntimeError('xray.json 不允许为符号链接')
                 if xray_path.exists():
@@ -13927,77 +14038,166 @@ if __name__ == '__main__':
                 else:
                     previous_xray_bytes = None
                     previous_xray = None
+
+                # ---- 端口：在协议锁内自动避让，绝不硬塞 ----
+                m = read_meta_file(meta_path)
+                _avoid = set()
+                for _k in ('listen_port', 'subscription_port'):
+                    _p = _valid_port(m.get(_k))
+                    if _p:
+                        _avoid.add(_p)
+                _avoid |= managed_reserved_ports(m, _data_now, previous_xray, exclude_key='reality_config', keep_disabled=True)
+                listen_port, port_reason = _pick_reality_port(
+                    preferred=rcfg_old.get('port'), extra_blocked=_avoid,
+                    own_active=has_managed_inbound(previous_xray or {}, REALITY_INBOUND_TAG))
+                if not listen_port:
+                    raise RuntimeError(port_reason)
+                # 端口发生了变更才提示；复用上方经 _valid_port 校验的 old_port 防止非法/非有限值崩溃。
+                if old_port and old_port != listen_port:
+                    print('[portal] Reality 端口变更: %s' % port_reason,
+                          file=sys.stderr)
+
+                _resolve_host = globals().get('_resolve_node_public_host')
+                if callable(_resolve_host):
+                    public_ip = _resolve_host(m)
+                else:
+                    _cni = globals().get('clean_node_identity')
+                    _chs = globals().get('_clean_host_scalar')
+                    _has_ident = bool(
+                        (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
+                        or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
+                    ) if isinstance(m, dict) else False
+                    if _has_ident and callable(_cni):
+                        public_ip = _cni(m)[2]
+                    elif isinstance(m, dict):
+                        _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
+                        _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
+                        public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
+                    else:
+                        public_ip = '127.0.0.1'
+
+                new_rcfg = {
+                    'private_key': priv_key, 'public_key': pub_key, 'short_id': short_id,
+                    'dest_sni': dest_sni, 'port': listen_port, 'enabled': True,
+                }
+                new_rcfg['uuid'] = reality_uuid_for_user(MASTER_USER_ID)
+                new_rcfg['uri'] = reality_uri_for_user(new_rcfg, MASTER_USER_ID, public_ip,
+                                                       label='Teyir-VLESS-Reality')
+
                 _, _prev_in = (managed_inbound_index(previous_xray, REALITY_INBOUND_TAG)
                                if previous_xray is not None else (-1, None))
                 prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
                 previous_service_state = _systemd_service_snapshot('xray')
-                if previous_xray is not None:
-                    # 只按 tag 替换 Reality 自己那一条；VMess 入站、统计 api 入站、
-                    # routing、outbounds 一律原样保留。旧版无 tag 的 Reality 由
-                    # managed_inbound_index 的 legacy 匹配接住，写入时补上 tag。
-                    xray_json = upsert_managed_inbound(copy.deepcopy(previous_xray), REALITY_INBOUND_TAG, desired_inbound)
 
-                # 重生成 Reality 配置时保留计量能力；仅添加回环 StatsService。
-                # add_stats 是幂等的，且**不改任何 clients**（有断言兜底），
-                # 所以 VMess / VLESS Encryption 入站及其 clients 不会被它重置。
-                _meter_config_path = portal_path.parent / 'usage-meter-config.json'
-                if _meter_config_path.exists():
-                    if _meter_config_path.is_symlink() or _meter_config_path.lstat().st_size > 1024 * 1024:
-                        raise RuntimeError('计量配置文件非法或超过 1 MiB 上限')
-                    _meter_config = json.loads(_meter_config_path.read_bytes().decode('utf-8', errors='replace'))
-                    _meter_reality = _meter_config.get('reality') if isinstance(_meter_config, dict) else None
-                    if isinstance(_meter_reality, dict):
-                        _address = _meter_reality.get('address')
-                        if not isinstance(_address, str) or not _address.startswith('127.0.0.1:'):
-                            raise ValueError('统计接口必须为回环地址')
-                        _stats_port = _valid_port(_address.rsplit(':', 1)[1])
-                        if not _stats_port:
-                            raise ValueError('统计接口端口不合法')
-                        _stats_path = Path(__file__).parent / 'usage-meter-xray-config-20261007-v1.py'
-                        _stats_spec = importlib.util.spec_from_file_location('portal_stats_cfg', _stats_path)
-                        if _stats_spec is None or _stats_spec.loader is None:
-                            raise RuntimeError('无法加载计量配置模块')
-                        _stats_mod = importlib.util.module_from_spec(_stats_spec)
-                        _stats_spec.loader.exec_module(_stats_mod)
-                        xray_json = _stats_mod.add_stats(xray_json, _stats_port)
-                # 统一补内网 / 云元数据拦截（Reality 入站同样适用）。
-                xray_json = add_private_network_guard(xray_json)
-                # 流量超额停用期间只落配置、不重启，否则等于替 Reality 解除了停用。
-                apply_xray_config_transaction(xray_json, config_path=str(xray_path),
-                                              binary=str(Path('/usr/local/bin/xray')),
-                                              restart=restart and not unit_suspended('xray'))
+                # 写入 xray.json 前在 data_lock 内深拷贝旧配置并提前发布启用态，同时同步构造最新客户端列表，
+                # 确保并发删号/停权立即观测到启用态并在 reality_apply_lock 上排队补同步。
                 with data_lock:
+                    previous_cfg_exists = 'reality_config' in data
                     previous_cfg = copy.deepcopy(config_section(data, 'reality_config'))
                     data['reality_config'] = new_rcfg
+                    clients = reality_clients(data)
+
+                desired_inbound = {
+                    "tag": "vless-reality-in",
+                    "port": listen_port,
+                    "protocol": "vless",
+                    "settings": {
+                        "clients": clients,
+                        "decryption": "none"
+                    },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "reality",
+                        "realitySettings": {
+                            "show": False,
+                            "dest": f"{dest_sni}:443",
+                            "xver": 0,
+                            "serverNames": [dest_sni],
+                            "privateKey": priv_key,
+                            "shortIds": [short_id]
+                        }
+                    },
+                    "sniffing": {
+                        "enabled": True,
+                        "destOverride": ["http", "tls", "quic"]
+                    }
+                }
+                xray_json = {
+                    "log": {"loglevel": "warning"},
+                    "inbounds": [desired_inbound],
+                    "outbounds": [{"protocol": "freedom", "tag": "direct"}]
+                }
+
+                xray_applied = False
                 try:
+                    if previous_xray is not None:
+                        # 只按 tag 替换 Reality 自己那一条；VMess 入站、统计 api 入站、
+                        # routing、outbounds 一律原样保留。旧版无 tag 的 Reality 由
+                        # managed_inbound_index 的 legacy 匹配接住，写入时补上 tag。
+                        xray_json = upsert_managed_inbound(copy.deepcopy(previous_xray), REALITY_INBOUND_TAG, desired_inbound)
+
+                    # 重生成 Reality 配置时保留计量能力；仅添加回环 StatsService。
+                    # add_stats 是幂等的，且**不改任何 clients**（有断言兜底），
+                    # 所以 VMess / VLESS Encryption 入站及其 clients 不会被它重置。
+                    _meter_config_path = portal_path.parent / 'usage-meter-config.json'
+                    if _meter_config_path.exists():
+                        if _meter_config_path.is_symlink() or _meter_config_path.lstat().st_size > 1024 * 1024:
+                            raise RuntimeError('计量配置文件非法或超过 1 MiB 上限')
+                        _meter_config = json.loads(_meter_config_path.read_bytes().decode('utf-8', errors='replace'))
+                        _meter_reality = _meter_config.get('reality') if isinstance(_meter_config, dict) else None
+                        if isinstance(_meter_reality, dict):
+                            _address = _meter_reality.get('address')
+                            if not isinstance(_address, str) or not _address.startswith('127.0.0.1:'):
+                                raise ValueError('统计接口必须为回环地址')
+                            _stats_port = _valid_port(_address.rsplit(':', 1)[1])
+                            if not _stats_port:
+                                raise ValueError('统计接口端口不合法')
+                            _stats_path = Path(__file__).parent / 'usage-meter-xray-config-20261007-v1.py'
+                            _stats_spec = importlib.util.spec_from_file_location('portal_stats_cfg', _stats_path)
+                            if _stats_spec is None or _stats_spec.loader is None:
+                                raise RuntimeError('无法加载计量配置模块')
+                            _stats_mod = importlib.util.module_from_spec(_stats_spec)
+                            _stats_spec.loader.exec_module(_stats_mod)
+                            xray_json = _stats_mod.add_stats(xray_json, _stats_port)
+                    # 统一补内网 / 云元数据拦截（Reality 入站同样适用）。
+                    xray_json = add_private_network_guard(xray_json)
+                    # 流量超额停用期间只落配置、不重启，否则等于替 Reality 解除了停用。
+                    apply_xray_config_transaction(xray_json, config_path=str(xray_path),
+                                                  binary=str(Path('/usr/local/bin/xray')),
+                                                  restart=restart and not unit_suspended('xray'))
+                    xray_applied = True
                     save_data()
                 except AtomicWriteDurabilityError:
                     raise
-                except OSError:
+                except Exception:
                     with data_lock:
-                        data['reality_config'] = previous_cfg
-                    if previous_xray is None:
-                        xray_path.unlink(missing_ok=True)
-                    else:
-                        # 仅增量恢复本协议入站并叠加最新准入名单，绝不整文件覆盖并发新增入站或复活已撤销用户。
-                        with data_lock:
-                            _latest_clients = reality_clients(data)
-                        rollback_cfg = _build_xray_inbound_rollback_config(
-                            xray_path, REALITY_INBOUND_TAG, prev_inbound,
-                            previous_xray, latest_clients=_latest_clients)
-                        if rollback_cfg is not None:
-                            apply_xray_config_transaction(
-                                rollback_cfg, config_path=str(xray_path),
-                                binary='/usr/local/bin/xray', restart=False, enable=False)
-                    if not _restore_systemd_service_state('xray', previous_service_state):
-                        raise RuntimeError('Reality 保存失败，且 Xray 原服务状态未能完整恢复')
+                        if previous_cfg_exists:
+                            data['reality_config'] = previous_cfg
+                        else:
+                            data.pop('reality_config', None)
+                    if xray_applied:
+                        if previous_xray is None:
+                            xray_path.unlink(missing_ok=True)
+                        else:
+                            # 仅增量恢复本协议入站并叠加最新准入名单，绝不整文件覆盖并发新增入站或复活已撤销用户。
+                            with data_lock:
+                                _latest_clients = reality_clients(data)
+                            rollback_cfg = _build_xray_inbound_rollback_config(
+                                xray_path, REALITY_INBOUND_TAG, prev_inbound,
+                                previous_xray, latest_clients=_latest_clients)
+                            if rollback_cfg is not None:
+                                apply_xray_config_transaction(
+                                    rollback_cfg, config_path=str(xray_path),
+                                    binary='/usr/local/bin/xray', restart=False, enable=False)
+                        if not _restore_systemd_service_state('xray', previous_service_state):
+                            raise RuntimeError('Reality 保存失败，且 Xray 原服务状态未能完整恢复')
                     raise
             # 先放行新端口再回收旧端口：避免放行新端口失败时旧端口已被提前关闭导致节点失联。
             if not firewall_port(new_rcfg.get('port'), 'tcp', open_=True):
                 raise RuntimeError('Reality 已配置，但防火墙放行端口失败')
             if old_port and old_port != new_rcfg.get('port'):
                 close_protocol_port(old_port, 'tcp', 'reality_config')
-            return clients
+            return desired_inbound['settings']['clients']
 
         server_version = 'Gateway'
         sys_version = ''
@@ -14436,26 +14636,68 @@ if __name__ == '__main__':
                 except Exception:
                     self.close_connection = True
 
+        def _read_request_body_length(
+            self,
+            max_bytes=1024 * 1024,
+            over_limit_code=413,
+            over_limit_msg='Request body exceeds 1 MiB',
+            invalid_msg='Invalid Content-Length',
+        ):
+            """校验请求头传输编码与内容长度：拒收 TE+CL 组合（400）与分块传输编码（501）。"""
+            return _parse_request_body_length(
+                getattr(self, 'headers', None),
+                max_bytes=max_bytes,
+                over_limit_code=over_limit_code,
+                over_limit_msg=over_limit_msg,
+                invalid_msg=invalid_msg,
+            )
+
         def do_POST(self):
-            _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-            if _cl_vals is not None:
-                if len(_cl_vals) > 1:
-                    return self.reply_json(400, {'ok': False, 'error': 'Invalid Content-Length'})
-                _raw_cl = _cl_vals[0] if _cl_vals else '0'
+            _len_reader = getattr(self, '_read_request_body_length', None)
+            _len_parser = globals().get('_parse_request_body_length')
+            if callable(_len_reader):
+                body_length, _len_err_code, _len_err_msg = _len_reader()
+            elif callable(_len_parser):
+                body_length, _len_err_code, _len_err_msg = _len_parser(getattr(self, 'headers', None))
             else:
-                _raw_cl = self.headers.get('Content-Length', '0')
-            if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                _raw_cl = str(_raw_cl)
-            if not isinstance(_raw_cl, str):
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid Content-Length'})
-            _raw_cl_s = _raw_cl.strip()
-            if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid Content-Length'})
-            if len(_raw_cl_s) > 10:
-                return self.reply_json(413, {'ok': False, 'error': 'Request body exceeds 1 MiB'})
-            body_length = int(_raw_cl_s)
-            if body_length > 1024 * 1024:
-                return self.reply_json(413, {'ok': False, 'error': 'Request body exceeds 1 MiB'})
+                _hdrs = getattr(self, 'headers', None)
+                if hasattr(_hdrs, 'get_all'):
+                    _te_vals = list(_hdrs.get_all('Transfer-Encoding') or [])
+                    _cl_vals = list(_hdrs.get_all('Content-Length') or [])
+                elif isinstance(_hdrs, dict):
+                    _te_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'transfer-encoding']
+                    _cl_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'content-length']
+                else:
+                    _te_vals, _cl_vals = [], []
+                _has_te = any(
+                    (isinstance(v, str) and v.strip() != '')
+                    or (v is not None and not isinstance(v, str) and str(v).strip() != '')
+                    for v in _te_vals
+                )
+                if _has_te:
+                    if _cl_vals:
+                        body_length, _len_err_code, _len_err_msg = None, 400, 'Transfer-Encoding and Content-Length cannot both be present'
+                    else:
+                        body_length, _len_err_code, _len_err_msg = None, 501, 'Transfer-Encoding is not supported'
+                elif len(_cl_vals) > 1:
+                    body_length, _len_err_code, _len_err_msg = None, 400, 'Invalid Content-Length'
+                else:
+                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
+                    if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
+                        _raw_cl = str(_raw_cl)
+                    if not isinstance(_raw_cl, str):
+                        body_length, _len_err_code, _len_err_msg = None, 400, 'Invalid Content-Length'
+                    else:
+                        _raw_cl_s = _raw_cl.strip()
+                        if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
+                            body_length, _len_err_code, _len_err_msg = None, 400, 'Invalid Content-Length'
+                        elif len(_raw_cl_s) > 10 or int(_raw_cl_s) > 1024 * 1024:
+                            body_length, _len_err_code, _len_err_msg = None, 413, 'Request body exceeds 1 MiB'
+                        else:
+                            body_length, _len_err_code, _len_err_msg = int(_raw_cl_s), None, None
+            if _len_err_code is not None:
+                self.close_connection = True
+                return self.reply_json(_len_err_code, {'ok': False, 'error': _len_err_msg})
             # 1. Hysteria 2 本地 HTTP 动态鉴权、实时流量统计与 IP 限额拦截端点
             #
             # 🔴 这里必须限流（2026-10-09 修）：原注释写「来自 127.0.0.1 豁免限流」，
@@ -14475,23 +14717,34 @@ if __name__ == '__main__':
                     return self.reply_json(200, {'ok': False, 'msg': 'Forbidden'})
                 # 先解析出客户端地址再限流：限流按来源分桶（H4，2026-11-02）。
                 try:
-                    _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                    if _cl_vals is not None:
-                        if len(_cl_vals) > 1:
-                            raise ValueError('duplicate auth content-length')
-                        _raw_cl = _cl_vals[0] if _cl_vals else '0'
+                    _auth_reader = getattr(self, '_read_request_body_length', None)
+                    _auth_parser = globals().get('_parse_request_body_length')
+                    if callable(_auth_reader):
+                        length, _auth_len_err, _ = _auth_reader(max_bytes=65536)
+                        if _auth_len_err is not None or length is None:
+                            raise ValueError('invalid auth content-length')
+                    elif callable(_auth_parser):
+                        length, _auth_len_err, _ = _auth_parser(getattr(self, 'headers', None), max_bytes=65536)
+                        if _auth_len_err is not None or length is None:
+                            raise ValueError('invalid auth content-length')
                     else:
-                        _raw_cl = self.headers.get('Content-Length', '0')
-                    if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                        _raw_cl = str(_raw_cl)
-                    if not isinstance(_raw_cl, str):
-                        raise ValueError('invalid auth content-length')
-                    _raw_cl_s = _raw_cl.strip()
-                    if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit() or len(_raw_cl_s) > 10:
-                        raise ValueError('invalid auth content-length')
-                    length = int(_raw_cl_s)
-                    if length > 65536:
-                        raise ValueError('invalid auth content-length')
+                        _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
+                        if _cl_vals is not None:
+                            if len(_cl_vals) > 1:
+                                raise ValueError('duplicate auth content-length')
+                            _raw_cl = _cl_vals[0] if _cl_vals else '0'
+                        else:
+                            _raw_cl = self.headers.get('Content-Length', '0')
+                        if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
+                            _raw_cl = str(_raw_cl)
+                        if not isinstance(_raw_cl, str):
+                            raise ValueError('invalid auth content-length')
+                        _raw_cl_s = _raw_cl.strip()
+                        if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit() or len(_raw_cl_s) > 10:
+                            raise ValueError('invalid auth content-length')
+                        length = int(_raw_cl_s)
+                        if length > 65536:
+                            raise ValueError('invalid auth content-length')
                     body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
                     req_data = json.loads(body)
                     if not isinstance(req_data, dict):
@@ -17262,25 +17515,57 @@ if __name__ == '__main__':
                     self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
+                _len_reader = getattr(self, '_read_request_body_length', None)
+                _len_parser = globals().get('_parse_request_body_length')
+                if callable(_len_reader):
+                    length, _len_err_code, _len_err_msg = _len_reader(
+                        max_bytes=65536, over_limit_code=400,
+                        over_limit_msg='请求体过大', invalid_msg='请求体长度不合法')
+                elif callable(_len_parser):
+                    length, _len_err_code, _len_err_msg = _len_parser(
+                        getattr(self, 'headers', None), max_bytes=65536, over_limit_code=400,
+                        over_limit_msg='请求体过大', invalid_msg='请求体长度不合法')
                 else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
+                    _hdrs = getattr(self, 'headers', None)
+                    if hasattr(_hdrs, 'get_all'):
+                        _te_vals = list(_hdrs.get_all('Transfer-Encoding') or [])
+                        _cl_vals = list(_hdrs.get_all('Content-Length') or [])
+                    elif isinstance(_hdrs, dict):
+                        _te_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'transfer-encoding']
+                        _cl_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'content-length']
+                    else:
+                        _te_vals, _cl_vals = [], []
+                    _has_te = any(
+                        (isinstance(v, str) and v.strip() != '')
+                        or (v is not None and not isinstance(v, str) and str(v).strip() != '')
+                        for v in _te_vals
+                    )
+                    if _has_te:
+                        if _cl_vals:
+                            length, _len_err_code, _len_err_msg = None, 400, 'Transfer-Encoding and Content-Length cannot both be present'
+                        else:
+                            length, _len_err_code, _len_err_msg = None, 501, 'Transfer-Encoding is not supported'
+                    elif len(_cl_vals) > 1:
+                        length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
+                    else:
+                        _raw_cl = _cl_vals[0] if _cl_vals else '0'
+                        if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
+                            _raw_cl = str(_raw_cl)
+                        if not isinstance(_raw_cl, str):
+                            length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
+                        else:
+                            _raw_cl_s = _raw_cl.strip()
+                            if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
+                                length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
+                            elif len(_raw_cl_s) > 10:
+                                length, _len_err_code, _len_err_msg = None, 413, '请求体过大'
+                            elif int(_raw_cl_s) > 65536:
+                                length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
+                            else:
+                                length, _len_err_code, _len_err_msg = int(_raw_cl_s), None, None
+                if _len_err_code is not None:
+                    self.close_connection = True
+                    return self.reply_json(_len_err_code, {'ok': False, 'error': _len_err_msg})
                 body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
                 form = parse_qs(body)
                 action = form.get('action', ['toggle'])[0]
@@ -17291,55 +17576,86 @@ if __name__ == '__main__':
                 bad_domain = False
                 too_many_rules = False
                 warp_not_installed = False
-                # 文件系统探测放在 data_lock 外执行，避免磁盘抖动时阻塞 /auth 鉴权。
+                # 文件系统探测放在互斥锁与 data_lock 外执行，避免磁盘抖动阻塞其他请求或 /auth 鉴权。
                 warp_installed = warp_backend_installed() if action in ('toggle', 'enable') else True
-                with data_lock:
-                    previous_warp_state_exists = 'warp_enabled' in data
-                    previous_warp_rules_exists = 'warp_rules' in data
-                    previous_warp_state = copy.deepcopy(data.get('warp_enabled', False))
-                    previous_warp_rules = copy.deepcopy(data.get('warp_rules', DEFAULT_WARP_DOMAINS))
-                    if action == 'toggle':
-                        data['warp_enabled'] = not bool(data.get('warp_enabled'))
-                    elif action in ('enable', 'disable'):
-                        data['warp_enabled'] = action == 'enable'
-                    # 没装 WARP 就不能开（2026-11-04 修）：旧实现照样置 True，渲染出指向
-                    # 127.0.0.1:19898 的 warp_socks 出站，AI 等默认分流域名全部发往一个没人
-                    # 监听的端口，用户只看到这些网站打不开。关闭始终允许。
-                    warp_not_installed = (data.get('warp_enabled') and not previous_warp_state
-                                          and not warp_installed)
-                    if warp_not_installed:
-                        if previous_warp_state_exists:
-                            data['warp_enabled'] = previous_warp_state
-                        else:
-                            data.pop('warp_enabled', None)
-                    # 没保存过名单时与页面显示同一口径（routing_state）：WARP 开着、或这次被打开 /
-                    # 关掉，才落成默认名单。旧实现无条件从默认名单起步 —— WARP 关着时页面显示
-                    # 「0 个已配置」，点「+ Netflix」后却冒出整套默认域名（2026-11-12 修）。
-                    defaults_apply = bool(previous_warp_state) or bool(data.get('warp_enabled'))
-                    rules = normalize_route_rules(
-                        routing_state(dict(data, warp_enabled=defaults_apply))['warp_rules'])
-                    if action == 'add_rule':
-                        domain = _clean_route_domain(form.get('domain', [''])[0])
-                        if not _valid_route_domain(domain):
-                            bad_domain = True
-                        elif not any(r['domain'] == domain for r in rules) and len(rules) >= 500:
-                            too_many_rules = True
-                        else:
-                            rules = [r for r in rules if r['domain'] != domain]
-                            rules.append({'domain': domain, 'outbound': 'warp_socks'})
-                    elif action == 'del_rule':
-                        raw = form.get('domain', [''])[0].strip().lower()
-                        domain = _clean_route_domain(raw) or raw
-                        rules = [r for r in rules if not (r['domain'] in (domain, raw) and r['outbound'] in ('warp', 'warp_socks'))]
-                    elif action == 'reset_rules':
-                        rules = [r for r in rules if r['outbound'] not in ('warp', 'warp_socks')]
-                        keep = {r['domain'] for r in rules}
-                        rules.extend({'domain': d, 'outbound': 'warp_socks'} for d in DEFAULT_WARP_DOMAINS if d not in keep)
-                    # 域名不合法、规则超上限或未安装 WARP 时直接拒绝、不落盘，锁内也不能先写脏规则。
-                    if not bad_domain and not too_many_rules and not warp_not_installed and (rules or previous_warp_rules_exists):
-                        data['warp_rules'] = rules
-                    new_state = bool(data.get('warp_enabled'))
-                    current_rules = [r['domain'] for r in rules if r['outbound'] in ('warp', 'warp_socks')]
+                try:
+                    _mutate_lock = egress_mutate_lock
+                except NameError:
+                    _mutate_lock = globals().get('egress_mutate_lock')
+                _lock_acquired = False
+                if _mutate_lock is not None:
+                    if not _mutate_lock.acquire(blocking=False):
+                        return self.reply_json(409, {'ok': False, 'error': '另一项出站或 WARP 配置修改正在保存中，请稍后重试'})
+                    _lock_acquired = True
+                _durability_err = False
+                try:
+                    with data_lock:
+                        previous_warp_state_exists = 'warp_enabled' in data
+                        previous_warp_rules_exists = 'warp_rules' in data
+                        previous_warp_state = copy.deepcopy(data.get('warp_enabled', False))
+                        previous_warp_rules = copy.deepcopy(data.get('warp_rules', DEFAULT_WARP_DOMAINS))
+                        if action == 'toggle':
+                            data['warp_enabled'] = not bool(data.get('warp_enabled'))
+                        elif action in ('enable', 'disable'):
+                            data['warp_enabled'] = action == 'enable'
+                        # 没装 WARP 就不能开（2026-11-04 修）：旧实现照样置 True，渲染出指向
+                        # 127.0.0.1:19898 的 warp_socks 出站，AI 等默认分流域名全部发往一个没人
+                        # 监听的端口，用户只看到这些网站打不开。关闭始终允许。
+                        warp_not_installed = (data.get('warp_enabled') and not previous_warp_state
+                                              and not warp_installed)
+                        if warp_not_installed:
+                            if previous_warp_state_exists:
+                                data['warp_enabled'] = previous_warp_state
+                            else:
+                                data.pop('warp_enabled', None)
+                        # 没保存过名单时与页面显示同一口径（routing_state）：WARP 开着、或这次被打开 /
+                        # 关掉，才落成默认名单。旧实现无条件从默认名单起步 —— WARP 关着时页面显示
+                        # 「0 个已配置」，点「+ Netflix」后却冒出整套默认域名（2026-11-12 修）。
+                        defaults_apply = bool(previous_warp_state) or bool(data.get('warp_enabled'))
+                        rules = normalize_route_rules(
+                            routing_state(dict(data, warp_enabled=defaults_apply))['warp_rules'])
+                        if action == 'add_rule':
+                            domain = _clean_route_domain(form.get('domain', [''])[0])
+                            if not _valid_route_domain(domain):
+                                bad_domain = True
+                            elif not any(r['domain'] == domain for r in rules) and len(rules) >= 500:
+                                too_many_rules = True
+                            else:
+                                rules = [r for r in rules if r['domain'] != domain]
+                                rules.append({'domain': domain, 'outbound': 'warp_socks'})
+                        elif action == 'del_rule':
+                            raw = form.get('domain', [''])[0].strip().lower()
+                            domain = _clean_route_domain(raw) or raw
+                            rules = [r for r in rules if not (r['domain'] in (domain, raw) and r['outbound'] in ('warp', 'warp_socks'))]
+                        elif action == 'reset_rules':
+                            rules = [r for r in rules if r['outbound'] not in ('warp', 'warp_socks')]
+                            keep = {r['domain'] for r in rules}
+                            rules.extend({'domain': d, 'outbound': 'warp_socks'} for d in DEFAULT_WARP_DOMAINS if d not in keep)
+                        # 域名不合法、规则超上限或未安装 WARP 时直接拒绝、不落盘，锁内也不能先写脏规则。
+                        if not bad_domain and not too_many_rules and not warp_not_installed and (rules or previous_warp_rules_exists):
+                            data['warp_rules'] = rules
+                        new_state = bool(data.get('warp_enabled'))
+                        current_rules = [r['domain'] for r in rules if r['outbound'] in ('warp', 'warp_socks')]
+
+                    if not bad_domain and not too_many_rules and not warp_not_installed:
+                        try:
+                            save_data()
+                        except AtomicWriteDurabilityError:
+                            _durability_err = True
+                        except OSError:
+                            with data_lock:
+                                if previous_warp_state_exists:
+                                    data['warp_enabled'] = previous_warp_state
+                                else:
+                                    data.pop('warp_enabled', None)
+                                if previous_warp_rules_exists:
+                                    data['warp_rules'] = previous_warp_rules
+                                else:
+                                    data.pop('warp_rules', None)
+                            raise
+                finally:
+                    if _lock_acquired:
+                        _mutate_lock.release()
 
                 if bad_domain:
                     # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
@@ -17349,22 +17665,9 @@ if __name__ == '__main__':
                 if warp_not_installed:
                     return self.reply_json(409, {'ok': False, 'error':
                         '本机尚未安装 WARP（wireproxy），请先在「出站分流」里安装 WARP 再开启'})
-                try:
-                    save_data()
-                except AtomicWriteDurabilityError:
+                if _durability_err:
                     return self.reply_json(503, {'ok': False,
                         'error': 'WARP 设置已落盘，但目录持久化同步不确定，请刷新页面核对后重试'})
-                except OSError:
-                    with data_lock:
-                        if previous_warp_state_exists:
-                            data['warp_enabled'] = previous_warp_state
-                        else:
-                            data.pop('warp_enabled', None)
-                        if previous_warp_rules_exists:
-                            data['warp_rules'] = previous_warp_rules
-                        else:
-                            data.pop('warp_rules', None)
-                    raise
 
                 return self._reply_with_warp_apply({
                     'enabled': new_state,
@@ -22420,11 +22723,39 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             except Exception:
                 applied = False
 
+            _san_ob_fn = globals().get('_sanitize_outbound_for_client')
+            if callable(_san_ob_fn):
+                safe_outs = [_san_ob_fn(o) for o in outs if isinstance(o, dict)]
+            else:
+                safe_outs = []
+                for _o in outs:
+                    if not isinstance(_o, dict):
+                        continue
+                    _copy_o = dict(_o)
+                    _ot = str(_copy_o.get('type') or '').strip().lower()
+                    if _ot == 'socks5':
+                        _copy_o['has_password'] = isinstance(_copy_o.get('password'), str) and bool(_copy_o.get('password'))
+                        _copy_o['password'] = ''
+                    elif _ot == 'http':
+                        _u = _copy_o.get('url') if isinstance(_copy_o.get('url'), str) else ''
+                        if '@' in _u and '://' in _u:
+                            _sch, _rest = _u.split('://', 1)
+                            _head, _, _tail = _rest.partition('/')
+                            if '@' in _head:
+                                _ui, _hp = _head.rsplit('@', 1)
+                                _user = (_ui.split(':', 1)[0] + ':******') if ':' in _ui else '******'
+                                _copy_o['url'] = '%s://%s@%s%s' % (_sch, _user, _hp, ('/' + _tail) if _tail else '')
+                                _copy_o['has_password'] = True
+                            else:
+                                _copy_o['has_password'] = False
+                        else:
+                            _copy_o['has_password'] = False
+                    safe_outs.append(_copy_o)
             return self.reply_json(200, {
                 'ok': True,
                 'mode': mode,
                 'applying': applying, 'applied': applied and not applying, 'apply_error': error,
-                'outbounds': outs,
+                'outbounds': safe_outs,
                 # 规则里的旧格式是纯字符串（只有域名），前端需要渲染成对象
                 'rules': [({'domain': r, 'outbound': 'warp_socks'} if isinstance(r, str)
                            else dict(r)) for r in rules],
@@ -22445,25 +22776,57 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '探测请求无效，请刷新页面后重试'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
+                _len_reader = getattr(self, '_read_request_body_length', None)
+                _len_parser = globals().get('_parse_request_body_length')
+                if callable(_len_reader):
+                    length, _len_err_code, _len_err_msg = _len_reader(
+                        max_bytes=8192, over_limit_code=413,
+                        over_limit_msg='探测请求过大，请刷新页面后重试',
+                        invalid_msg='探测请求无效，请刷新页面后重试')
+                elif callable(_len_parser):
+                    length, _len_err_code, _len_err_msg = _len_parser(
+                        getattr(self, 'headers', None), max_bytes=8192, over_limit_code=413,
+                        over_limit_msg='探测请求过大，请刷新页面后重试',
+                        invalid_msg='探测请求无效，请刷新页面后重试')
                 else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '探测请求无效，请刷新页面后重试'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '探测请求无效，请刷新页面后重试'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '探测请求过大，请刷新页面后重试'})
-                length = int(_raw_cl_s)
-                if length > 8192:
-                    return self.reply_json(413, {'ok': False, 'error': '探测请求过大，请刷新页面后重试'})
+                    _hdrs = getattr(self, 'headers', None)
+                    if hasattr(_hdrs, 'get_all'):
+                        _te_vals = list(_hdrs.get_all('Transfer-Encoding') or [])
+                        _cl_vals = list(_hdrs.get_all('Content-Length') or [])
+                    elif isinstance(_hdrs, dict):
+                        _te_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'transfer-encoding']
+                        _cl_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'content-length']
+                    else:
+                        _te_vals, _cl_vals = [], []
+                    _has_te = any(
+                        (isinstance(v, str) and v.strip() != '')
+                        or (v is not None and not isinstance(v, str) and str(v).strip() != '')
+                        for v in _te_vals
+                    )
+                    if _has_te:
+                        if _cl_vals:
+                            length, _len_err_code, _len_err_msg = None, 400, 'Transfer-Encoding and Content-Length cannot both be present'
+                        else:
+                            length, _len_err_code, _len_err_msg = None, 501, 'Transfer-Encoding is not supported'
+                    elif len(_cl_vals) > 1:
+                        length, _len_err_code, _len_err_msg = None, 400, '探测请求无效，请刷新页面后重试'
+                    else:
+                        _raw_cl = _cl_vals[0] if _cl_vals else '0'
+                        if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
+                            _raw_cl = str(_raw_cl)
+                        if not isinstance(_raw_cl, str):
+                            length, _len_err_code, _len_err_msg = None, 400, '探测请求无效，请刷新页面后重试'
+                        else:
+                            _raw_cl_s = _raw_cl.strip()
+                            if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
+                                length, _len_err_code, _len_err_msg = None, 400, '探测请求无效，请刷新页面后重试'
+                            elif len(_raw_cl_s) > 10 or int(_raw_cl_s) > 8192:
+                                length, _len_err_code, _len_err_msg = None, 413, '探测请求过大，请刷新页面后重试'
+                            else:
+                                length, _len_err_code, _len_err_msg = int(_raw_cl_s), None, None
+                if _len_err_code is not None:
+                    self.close_connection = True
+                    return self.reply_json(_len_err_code, {'ok': False, 'error': _len_err_msg})
                 form = parse_qs(self.rfile.read(length).decode('utf-8', errors='replace'))
             except (ValueError, TypeError, OSError):
                 return self.reply_json(400, {'ok': False, 'error': '探测请求无效，请刷新页面后重试'})
@@ -22533,25 +22896,57 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
+                _len_reader = getattr(self, '_read_request_body_length', None)
+                _len_parser = globals().get('_parse_request_body_length')
+                if callable(_len_reader):
+                    length, _len_err_code, _len_err_msg = _len_reader(
+                        max_bytes=65536, over_limit_code=400,
+                        over_limit_msg='请求体过大', invalid_msg='请求体长度不合法')
+                elif callable(_len_parser):
+                    length, _len_err_code, _len_err_msg = _len_parser(
+                        getattr(self, 'headers', None), max_bytes=65536, over_limit_code=400,
+                        over_limit_msg='请求体过大', invalid_msg='请求体长度不合法')
                 else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
+                    _hdrs = getattr(self, 'headers', None)
+                    if hasattr(_hdrs, 'get_all'):
+                        _te_vals = list(_hdrs.get_all('Transfer-Encoding') or [])
+                        _cl_vals = list(_hdrs.get_all('Content-Length') or [])
+                    elif isinstance(_hdrs, dict):
+                        _te_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'transfer-encoding']
+                        _cl_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'content-length']
+                    else:
+                        _te_vals, _cl_vals = [], []
+                    _has_te = any(
+                        (isinstance(v, str) and v.strip() != '')
+                        or (v is not None and not isinstance(v, str) and str(v).strip() != '')
+                        for v in _te_vals
+                    )
+                    if _has_te:
+                        if _cl_vals:
+                            length, _len_err_code, _len_err_msg = None, 400, 'Transfer-Encoding and Content-Length cannot both be present'
+                        else:
+                            length, _len_err_code, _len_err_msg = None, 501, 'Transfer-Encoding is not supported'
+                    elif len(_cl_vals) > 1:
+                        length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
+                    else:
+                        _raw_cl = _cl_vals[0] if _cl_vals else '0'
+                        if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
+                            _raw_cl = str(_raw_cl)
+                        if not isinstance(_raw_cl, str):
+                            length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
+                        else:
+                            _raw_cl_s = _raw_cl.strip()
+                            if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
+                                length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
+                            elif len(_raw_cl_s) > 10:
+                                length, _len_err_code, _len_err_msg = None, 413, '请求体过大'
+                            elif int(_raw_cl_s) > 65536:
+                                length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
+                            else:
+                                length, _len_err_code, _len_err_msg = int(_raw_cl_s), None, None
+                if _len_err_code is not None:
+                    self.close_connection = True
+                    return self.reply_json(_len_err_code, {'ok': False, 'error': _len_err_msg})
                 body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
                 form = parse_qs(body)
             except Exception:
@@ -22559,159 +22954,206 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             action = (form.get('action', [''])[0] or '').strip().lower()
             if not action:
                 return self.reply_json(400, {'ok': False, 'error': '缺少 action 参数'})
-
-            msg = ''
-            previous_egress = {}
-            # ---------- 出站增删改 ----------
-            if action in ('save', 'delete'):
-                if action == 'save':
-                    entry = {
-                        'name': (form.get('name', [''])[0] or '').strip(),
-                        'type': (form.get('type', [''])[0] or '').strip().lower(),
-                        'addr': (form.get('addr', [''])[0] or '').strip(),
-                        'url': (form.get('url', [''])[0] or '').strip(),
-                        'username': (form.get('username', [''])[0] or '').strip(),
-                        'password': (form.get('password', [''])[0] or '').strip(),
-                        'insecure': (form.get('insecure', [''])[0] or '').strip(),
-                        # 🔴 键名必须与 validate_outbound / render_outbound_yaml 一致。
-                        #   原来这里读 form 的 'ob_mode' 写进 'mode'，
-                        #   而 validate 里只认 entry['mode']（表单里没有这个字段名），
-                        #   导致 direct 的 mode **永远校验不到** —— 用户填任何值都被当作
-                        #   "未填"而放行，错值直接进 config.yaml ⇒ hysteria 起不来。
-                        #   表单侧按type 切换字段，两个键名现已统一为 mode。
-                        'mode': (form.get('mode', [''])[0] or '').strip(),
-                    }
-                    ok, cleaned, err = validate_outbound(entry)
-                    if not ok:
-                        return self.reply_json(400, {'ok': False, 'error': err})
-                    too_many_outbounds = False
-                    with data_lock:
-                        previous_egress = {'custom_outbounds': ('custom_outbounds' in data,
-                                                                copy.deepcopy(data.get('custom_outbounds')))}
-                        # 容器被改坏成 null / 数字时按空表处理（2026-11-04 修，与删除一致）：
-                        # 旧写法 list(None) 在 data_lock 内抛 TypeError，新增出站一律失败。
-                        outs = [o for o in routing_state(data)['custom_outbounds'] if isinstance(o, dict)]
-                        existing_index = next(
-                            (i for i, outbound in enumerate(outs)
-                             if isinstance(outbound, dict) and outbound.get('name') == cleaned['name']),
-                            None)
-                        if existing_index is None:
-                            if len(outs) >= 64:
-                                too_many_outbounds = True
-                            else:
-                                outs.append(cleaned)
-                        else:
-                            outs[existing_index] = cleaned
-                        if not too_many_outbounds:
-                            data['custom_outbounds'] = outs
-                    if too_many_outbounds:
-                        return self.reply_json(400, {'ok': False, 'error': '自定义出站数量已达上限（最多 64 个），请先删除不需要的出站'})
-                    msg = '出站「%s」已保存' % cleaned['name']
-                else:
-                    name = (form.get('name', [''])[0] or '').strip()
-                    if not name:
-                        return self.reply_json(400, {'ok': False, 'error': '缺少 name 参数'})
-                    missing_outbound = False
-                    with data_lock:
-                        # 容器或条目被改坏时只丢坏条目（2026-11-03 修）：旧写法 o.get 遇到
-                        # 字符串条目、`for r in 7` 遇到数字容器都在 data_lock 内抛异常，
-                        # 连接被掐断，这个出站从面板上永远删不掉。
-                        state = routing_state(data)
-                        outs = [o for o in state['custom_outbounds'] if isinstance(o, dict)]
-                        if not any(o.get('name') == name for o in outs):
-                            missing_outbound = True
-                        else:
-                            previous_egress = {key: (key in data, copy.deepcopy(data.get(key))) for key in
-                                               ('custom_outbounds', 'warp_rules', 'outbound_mode')}
-                            data['custom_outbounds'] = [o for o in outs if o.get('name') != name]
-                            # 删光最后一个可渲染自定义出站时同步切回按域名分流，避免持久化留下 global + 无可用出站。
-                            _remain_valid = [o for o in clean_outbounds(data['custom_outbounds']) if validate_outbound(o)[0]]
-                            if not _remain_valid and data.get('outbound_mode') == 'global':
-                                data['outbound_mode'] = 'rules'
-                            # 🔴 必须同步清理引用它的分流规则，否则 ACL 里会留下
-                            #    不存在的出站名 ⇒ Hysteria 启动失败（且用户毫无察觉）。
-                            data['warp_rules'] = [r for r in normalize_route_rules(state['warp_rules'])
-                                                  if r.get('outbound') != name]
-                    if missing_outbound:
-                        # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                        return self.reply_json(404, {'ok': False, 'error': '出站不存在'})
-                    msg = '出站「%s」已删除' % name
-
-            # ---------- 模式切换 ----------
-            elif action == 'mode':
-                mode = (form.get('mode', [''])[0] or '').strip().lower()
-                if mode not in ('rules', 'global'):
-                    return self.reply_json(400, {
-                        'ok': False,
-                        'error': '模式只能是 rules（按域名分流）或 global（全局出口）'})
-                no_valid_outbounds = False
-                with data_lock:
-                    valid_outs = clean_outbounds(routing_state(data)['custom_outbounds'])
-                    valid_outs = [o for o in valid_outs if validate_outbound(o)[0]]
-                    if mode == 'global' and not valid_outs:
-                        no_valid_outbounds = True
-                    else:
-                        previous_egress = {'outbound_mode': ('outbound_mode' in data,
-                                                             copy.deepcopy(data.get('outbound_mode')))}
-                        data['outbound_mode'] = mode
-                if no_valid_outbounds:
-                    return self.reply_json(400, {'ok': False, 'error': '请先新增一个出站，再切换全局出口'})
-                msg = '已切换到' + ('全局出口' if mode == 'global' else '按域名分流')
-
-            # ---------- 分流规则增删 ----------
-            elif action in ('rule-add', 'rule-del'):
-                dom = (form.get('domain', [''])[0] or '').strip().lower()
-                if not dom:
-                    return self.reply_json(400, {'ok': False, 'error': '缺少 domain 参数'})
-                rule_error = None
-                with data_lock:
-                    # 与 render_egress_config 同一套归一化：缺 domain 的对象、数字等坏条目
-                    # 在这里 r['domain'] 抛 KeyError，所有规则增删都 500（2026-11-03 修）。
-                    state = routing_state(data)
-                    rules = normalize_route_rules(state['warp_rules'])
-                    if action == 'rule-add':
-                        cleaned = _clean_route_domain(dom)
-                        target = (form.get('outbound', ['warp_socks'])[0] or 'warp_socks').strip()
-                        _usable_outs = [o for o in clean_outbounds(state['custom_outbounds']) if validate_outbound(o)[0]]
-                        if not _valid_route_domain(cleaned):
-                            rule_error = '域名格式不正确'
-                        elif not outbound_target_exists(target, _usable_outs):
-                            rule_error = '所选出站不存在，请刷新页面后重新选择已配置的出站'
-                        elif not any(r['domain'] == cleaned for r in rules) and len(rules) >= 500:
-                            rule_error = '分流规则数量已达上限（最多 500 条），请先删除不需要的规则'
-                        else:
-                            rules = [r for r in rules if r['domain'] != cleaned]
-                            rules.append({'domain': cleaned, 'outbound': target})
-                            msg = '规则「%s」→ %s 已添加' % (cleaned, target)
-                    else:
-                        cleaned = _clean_route_domain(dom) or dom
-                        rules = [r for r in rules if r['domain'] not in (cleaned, dom)]
-                        msg = '规则「%s」已删除' % cleaned
-                    if rule_error is None:
-                        previous_egress = {'warp_rules': ('warp_rules' in data,
-                                                          copy.deepcopy(data.get('warp_rules')))}
-                        data['warp_rules'] = rules
-                if rule_error is not None:
-                    # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                    return self.reply_json(400, {'ok': False, 'error': rule_error})
-            else:
+            if action not in ('save', 'delete', 'mode', 'rule-add', 'rule-del'):
                 safe_action = ''.join(ch for ch in action if ord(ch) >= 32 and ord(ch) != 127)[:64]
                 return self.reply_json(400, {'ok': False, 'error': '未知的操作类型：' + safe_action})
 
             try:
-                save_data()
-            except AtomicWriteDurabilityError:
-                return self.reply_json(503, {'ok': False,
-                    'error': '出站设置已落盘，但目录持久化同步不确定，请刷新页面核对后重试'})
-            except OSError as exc:
-                with data_lock:
-                    for key, (existed, value) in previous_egress.items():
-                        if existed:
-                            data[key] = value
+                _mutate_lock = egress_mutate_lock
+            except NameError:
+                _mutate_lock = globals().get('egress_mutate_lock')
+            _lock_acquired = False
+            if _mutate_lock is not None:
+                if not _mutate_lock.acquire(blocking=False):
+                    return self.reply_json(409, {'ok': False, 'error': '另一项出站或 WARP 配置修改正在保存中，请稍后重试'})
+                _lock_acquired = True
+
+            msg = ''
+            previous_egress = {}
+            _early_resp = None
+            try:
+                # ---------- 出站增删改 ----------
+                if action in ('save', 'delete'):
+                    if action == 'save':
+                        clear_password = (form.get('clear_password', [''])[0] or '').strip().lower() in ('1', 'true', 'yes', 'on')
+                        entry = {
+                            'name': (form.get('name', [''])[0] or '').strip(),
+                            'type': (form.get('type', [''])[0] or '').strip().lower(),
+                            'addr': (form.get('addr', [''])[0] or '').strip(),
+                            'url': (form.get('url', [''])[0] or '').strip(),
+                            'username': (form.get('username', [''])[0] or '').strip(),
+                            'password': (form.get('password', [''])[0] or '').strip(),
+                            'insecure': (form.get('insecure', [''])[0] or '').strip(),
+                            # 🔴 键名必须与 validate_outbound / render_outbound_yaml 一致。
+                            #   原来这里读 form 的 'ob_mode' 写进 'mode'，
+                            #   而 validate 里只认 entry['mode']（表单里没有这个字段名），
+                            #   导致 direct 的 mode **永远校验不到** —— 用户填任何值都被当作
+                            #   "未填"而放行，错值直接进 config.yaml ⇒ hysteria 起不来。
+                            #   表单侧按type 切换字段，两个键名现已统一为 mode。
+                            'mode': (form.get('mode', [''])[0] or '').strip(),
+                        }
+                        # 同名编辑已存在出站时，留空 SOCKS5 密码或保留 HTTP 脱敏掩码且主机未变则沿用已存凭据。
+                        _san_name_fn = globals().get('sanitize_outbound_name')
+                        _norm_name = _san_name_fn(entry['name']) if callable(_san_name_fn) else entry['name'].strip()
+                        if _norm_name:
+                            with data_lock:
+                                _cur_outs = [o for o in routing_state(data)['custom_outbounds'] if isinstance(o, dict)]
+                                _existing_ob = next(
+                                    (dict(o) for o in _cur_outs if o.get('name') == _norm_name),
+                                    None,
+                                )
+                            if _existing_ob is not None and _existing_ob.get('type') == entry['type']:
+                                if entry['type'] == 'socks5' and not entry['password'] and not clear_password:
+                                    _saved_pw = _existing_ob.get('password')
+                                    if isinstance(_saved_pw, str) and _saved_pw:
+                                        entry['password'] = _saved_pw
+                                elif entry['type'] == 'http' and entry['url']:
+                                    _saved_url = _existing_ob.get('url')
+                                    _keep_http_fn = globals().get('_preserve_masked_http_url')
+                                    if isinstance(_saved_url, str) and _saved_url and callable(_keep_http_fn):
+                                        entry['url'] = _keep_http_fn(entry['url'], _saved_url)
+                        ok, cleaned, err = validate_outbound(entry)
+                        if not ok:
+                            _early_resp = (400, {'ok': False, 'error': err})
                         else:
-                            data.pop(key, None)
-                return self.reply_json(500, {'ok': False, 'error':
-                    '保存出站设置失败：%s' % exc})
+                            too_many_outbounds = False
+                            with data_lock:
+                                previous_egress = {'custom_outbounds': ('custom_outbounds' in data,
+                                                                        copy.deepcopy(data.get('custom_outbounds')))}
+                                # 容器被改坏成 null / 数字时按空表处理（2026-11-04 修，与删除一致）：
+                                # 旧写法 list(None) 在 data_lock 内抛 TypeError，新增出站一律失败。
+                                outs = [o for o in routing_state(data)['custom_outbounds'] if isinstance(o, dict)]
+                                existing_index = next(
+                                    (i for i, outbound in enumerate(outs)
+                                     if isinstance(outbound, dict) and outbound.get('name') == cleaned['name']),
+                                    None)
+                                if existing_index is None:
+                                    if len(outs) >= 64:
+                                        too_many_outbounds = True
+                                    else:
+                                        outs.append(cleaned)
+                                else:
+                                    outs[existing_index] = cleaned
+                                if not too_many_outbounds:
+                                    data['custom_outbounds'] = outs
+                            if too_many_outbounds:
+                                _early_resp = (400, {'ok': False, 'error': '自定义出站数量已达上限（最多 64 个），请先删除不需要的出站'})
+                            else:
+                                msg = '出站「%s」已保存' % cleaned['name']
+                    else:
+                        name = (form.get('name', [''])[0] or '').strip()
+                        if not name:
+                            _early_resp = (400, {'ok': False, 'error': '缺少 name 参数'})
+                        else:
+                            missing_outbound = False
+                            with data_lock:
+                                # 容器或条目被改坏时只丢坏条目（2026-11-03 修）：旧写法 o.get 遇到
+                                # 字符串条目、`for r in 7` 遇到数字容器都在 data_lock 内抛异常，
+                                # 连接被掐断，这个出站从面板上永远删不掉。
+                                state = routing_state(data)
+                                outs = [o for o in state['custom_outbounds'] if isinstance(o, dict)]
+                                if not any(o.get('name') == name for o in outs):
+                                    missing_outbound = True
+                                else:
+                                    previous_egress = {key: (key in data, copy.deepcopy(data.get(key))) for key in
+                                                       ('custom_outbounds', 'warp_rules', 'outbound_mode')}
+                                    data['custom_outbounds'] = [o for o in outs if o.get('name') != name]
+                                    # 删光最后一个可渲染自定义出站时同步切回按域名分流，避免持久化留下 global + 无可用出站。
+                                    _remain_valid = [o for o in clean_outbounds(data['custom_outbounds']) if validate_outbound(o)[0]]
+                                    if not _remain_valid and data.get('outbound_mode') == 'global':
+                                        data['outbound_mode'] = 'rules'
+                                    # 🔴 必须同步清理引用它的分流规则，否则 ACL 里会留下
+                                    #    不存在的出站名 ⇒ Hysteria 启动失败（且用户毫无察觉）。
+                                    data['warp_rules'] = [r for r in normalize_route_rules(state['warp_rules'])
+                                                          if r.get('outbound') != name]
+                            if missing_outbound:
+                                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                                _early_resp = (404, {'ok': False, 'error': '出站不存在'})
+                            else:
+                                msg = '出站「%s」已删除' % name
+
+                # ---------- 模式切换 ----------
+                elif action == 'mode':
+                    mode = (form.get('mode', [''])[0] or '').strip().lower()
+                    if mode not in ('rules', 'global'):
+                        _early_resp = (400, {
+                            'ok': False,
+                            'error': '模式只能是 rules（按域名分流）或 global（全局出口）'})
+                    else:
+                        no_valid_outbounds = False
+                        with data_lock:
+                            valid_outs = clean_outbounds(routing_state(data)['custom_outbounds'])
+                            valid_outs = [o for o in valid_outs if validate_outbound(o)[0]]
+                            if mode == 'global' and not valid_outs:
+                                no_valid_outbounds = True
+                            else:
+                                previous_egress = {'outbound_mode': ('outbound_mode' in data,
+                                                                     copy.deepcopy(data.get('outbound_mode')))}
+                                data['outbound_mode'] = mode
+                        if no_valid_outbounds:
+                            _early_resp = (400, {'ok': False, 'error': '请先新增一个出站，再切换全局出口'})
+                        else:
+                            msg = '已切换到' + ('全局出口' if mode == 'global' else '按域名分流')
+
+                # ---------- 分流规则增删 ----------
+                elif action in ('rule-add', 'rule-del'):
+                    dom = (form.get('domain', [''])[0] or '').strip().lower()
+                    if not dom:
+                        _early_resp = (400, {'ok': False, 'error': '缺少 domain 参数'})
+                    else:
+                        rule_error = None
+                        with data_lock:
+                            # 与 render_egress_config 同一套归一化：缺 domain 的对象、数字等坏条目
+                            # 在这里 r['domain'] 抛 KeyError，所有规则增删都 500（2026-11-03 修）。
+                            state = routing_state(data)
+                            rules = normalize_route_rules(state['warp_rules'])
+                            if action == 'rule-add':
+                                cleaned = _clean_route_domain(dom)
+                                target = (form.get('outbound', ['warp_socks'])[0] or 'warp_socks').strip()
+                                _usable_outs = [o for o in clean_outbounds(state['custom_outbounds']) if validate_outbound(o)[0]]
+                                if not _valid_route_domain(cleaned):
+                                    rule_error = '域名格式不正确'
+                                elif not outbound_target_exists(target, _usable_outs):
+                                    rule_error = '所选出站不存在，请刷新页面后重新选择已配置的出站'
+                                elif not any(r['domain'] == cleaned for r in rules) and len(rules) >= 500:
+                                    rule_error = '分流规则数量已达上限（最多 500 条），请先删除不需要的规则'
+                                else:
+                                    rules = [r for r in rules if r['domain'] != cleaned]
+                                    rules.append({'domain': cleaned, 'outbound': target})
+                                    msg = '规则「%s」→ %s 已添加' % (cleaned, target)
+                            else:
+                                cleaned = _clean_route_domain(dom) or dom
+                                rules = [r for r in rules if r['domain'] not in (cleaned, dom)]
+                                msg = '规则「%s」已删除' % cleaned
+                            if rule_error is None:
+                                previous_egress = {'warp_rules': ('warp_rules' in data,
+                                                                  copy.deepcopy(data.get('warp_rules')))}
+                                data['warp_rules'] = rules
+                        if rule_error is not None:
+                            # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                            _early_resp = (400, {'ok': False, 'error': rule_error})
+
+                if _early_resp is None:
+                    try:
+                        save_data()
+                    except AtomicWriteDurabilityError:
+                        _early_resp = (503, {'ok': False,
+                            'error': '出站设置已落盘，但目录持久化同步不确定，请刷新页面核对后重试'})
+                    except OSError as exc:
+                        with data_lock:
+                            for key, (existed, value) in previous_egress.items():
+                                if existed:
+                                    data[key] = value
+                                else:
+                                    data.pop(key, None)
+                        _early_resp = (500, {'ok': False, 'error':
+                            '保存出站设置失败：%s' % exc})
+            finally:
+                if _lock_acquired:
+                    _mutate_lock.release()
+
+            if _early_resp is not None:
+                return self.reply_json(_early_resp[0], _early_resp[1])
             return self._reply_with_egress_apply({'message': msg}, kind='outbound')
 
         def _h_get_warp_status(self, subpath):
@@ -23107,6 +23549,9 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         with data_lock:
             _susp = suspend_state(data)
         if _susp.get('suspended'):
+            _replay_path_cls = globals().get('Path')
+            _replay_owned_fn = globals().get('_unit_owned_for_suspend')
+            _replay_owned = (lambda _n: _replay_owned_fn(_n, _replay_path_cls)) if callable(_replay_owned_fn) else (lambda _n: True)
             _raw_units = _susp.get('units')
             _units = [
                 _u.strip() for _u in (_raw_units if isinstance(_raw_units, (list, tuple)) else [])
@@ -23114,12 +23559,13 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 and _u.strip()
                 and not _u.strip().startswith('-')
                 and not any(_c.isspace() or ord(_c) < 32 for _c in _u.strip())
+                and _replay_owned(_u.strip())
             ]
             # 整机任一停用原因（controller / local_quota / 历史无 reasons）启动时均补扫全部托管单元，
-            # 防止停用期间被绕过或开机自启误活的代理服务继续运行；孤立单测命名空间缺符号时安全跳过。
+            # 防止停用期间被绕过或开机自启误活的代理服务继续运行；严格跳过第三方宿主机单元。
             try:
                 for _tu in TRAFFIC_SUSPEND_UNITS:
-                    if _tu not in _units and _unit_active(_tu):
+                    if _tu not in _units and _replay_owned(_tu) and _unit_active(_tu):
                         _units.append(_tu)
             except NameError:
                 pass

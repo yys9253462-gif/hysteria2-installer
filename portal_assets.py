@@ -1545,21 +1545,17 @@ const OB_TYPE_LABEL = {
 function obMaskProxyUrl(raw) {
   const s = String(raw == null ? '' : raw);
   if (!s) return '';
-  const mScheme = /^(https?:\/\/)([^/?#]+)([\s\S]*)$/i.exec(s);
-  if (mScheme) {
-    const authHost = mScheme[2];
-    const at = authHost.lastIndexOf('@');
-    if (at >= 0) {
-      const userinfo = authHost.slice(0, at);
-      const hostPart = authHost.slice(at + 1);
-      const colon = userinfo.indexOf(':');
-      const maskedAuth = colon >= 0
-        ? (userinfo.slice(0, colon) ? userinfo.slice(0, colon) + ':******@' : '******@')
-        : '******@';
-      return mScheme[1] + maskedAuth + hostPart + mScheme[3];
-    }
-    return s;
+  const mAuth = /^(https?:\/\/)([^/\s]+)@(\[[0-9a-fA-F:]+\](?::[0-9]+)?|[^/\s@?#]+)([\s\S]*)$/i.exec(s);
+  if (mAuth) {
+    const userinfo = mAuth[2];
+    const hostPart = mAuth[3];
+    const colon = userinfo.indexOf(':');
+    const maskedAuth = colon >= 0
+      ? (userinfo.slice(0, colon) ? userinfo.slice(0, colon) + ':******@' : '******@')
+      : '******@';
+    return mAuth[1] + maskedAuth + hostPart + mAuth[4];
   }
+  if (/^https?:\/\//i.test(s)) return s;
   const atPlain = s.lastIndexOf('@');
   if (atPlain >= 0) {
     const userinfo = s.slice(0, atPlain);
@@ -1579,7 +1575,7 @@ function obMetaOf(o) {
   if (o.type === 'socks5') {
     let s = obMaskProxyUrl(o.addr || '');
     if (o.username) s += ' · 认证 ' + o.username + ':******';
-    else if (o.password) s += ' · 密码已设置';
+    else if (o.has_password || o.password) s += ' · 密码已设置';
     return s;
   }
   if (o.type === 'http') return obMaskProxyUrl(o.url || '') + (o.insecure ? ' · 跳过证书校验' : '');
@@ -1663,7 +1659,13 @@ function renderOutboundRules(rules, outs, builtin) {
       return '<option value="' + obEsc(o.name) + '">' + obEsc(o.name)
         + (t ? ' (' + obEsc(t.label) + ')' : '') + '</option>';
     }).join('');
-    if (cur) obEls.ruleOutbound.value = cur;
+    if (cur && uniq.some(o => o.name === cur)) {
+      obEls.ruleOutbound.value = cur;
+    } else if (uniq.length > 0) {
+      obEls.ruleOutbound.value = uniq[0].name;
+    } else {
+      obEls.ruleOutbound.value = '';
+    }
   }
 
   if (!norm.length) {
@@ -1877,7 +1879,10 @@ function obResetForm() {
   if (obEls.name) obEls.name.value = '';
   if (obEls.socksAddr) obEls.socksAddr.value = '';
   if (obEls.socksUser) obEls.socksUser.value = '';
-  if (obEls.socksPass) obEls.socksPass.value = '';
+  if (obEls.socksPass) {
+    obEls.socksPass.value = '';
+    obEls.socksPass.placeholder = '选填';
+  }
   if (obEls.httpUrl) obEls.httpUrl.value = '';
   if (obEls.httpInsecure) obEls.httpInsecure.checked = false;
   if (obEls.directMode) obEls.directMode.value = 'auto';
@@ -1992,7 +1997,10 @@ function obApplyQuick() {
     if (obEls.type) obEls.type.value = 'socks5';
     if (obEls.socksAddr) obEls.socksAddr.value = '';
     if (obEls.socksUser) obEls.socksUser.value = '';
-    if (obEls.socksPass) obEls.socksPass.value = '';
+    if (obEls.socksPass) {
+    obEls.socksPass.value = '';
+    obEls.socksPass.placeholder = '选填';
+  }
     if (obEls.httpUrl) obEls.httpUrl.value = '';
     if (obEls.httpInsecure) obEls.httpInsecure.checked = false;
     obTypeSwitch();
@@ -2108,8 +2116,15 @@ function obFillForm(o) {
   if (obEls.type) obEls.type.value = o.type;
   if (obEls.socksAddr) obEls.socksAddr.value = o.addr || '';
   if (obEls.socksUser) obEls.socksUser.value = o.username || '';
-  if (obEls.socksPass) obEls.socksPass.value = o.password || '';
-  if (obEls.httpUrl) obEls.httpUrl.value = o.url || '';
+  if (obEls.socksPass) {
+    // 编辑已保存出站时绝不回填明文密码；留空提交由服务端保留原密码。
+    obEls.socksPass.value = '';
+    obEls.socksPass.placeholder = (o.has_password || o.password) ? '留空保持原密码不变' : '选填';
+  }
+  if (obEls.httpUrl) {
+    const rawUrl = o.url || '';
+    obEls.httpUrl.value = (typeof obMaskProxyUrl === 'function') ? obMaskProxyUrl(rawUrl) : rawUrl;
+  }
   if (obEls.httpInsecure) obEls.httpInsecure.checked = !!o.insecure;
   if (obEls.directMode) obEls.directMode.value = o.mode || 'auto';
   if (obEls.formTitle) obEls.formTitle.textContent = '✏️ 编辑出站：' + o.name;
@@ -2124,8 +2139,9 @@ function obFillForm(o) {
 // 每次切换都要重启服务（2026-11-13 修）：请求期间两个按钮都禁用，点当前模式不发请求；全局模式下
 // 所有网站都走列表里的第一个出站，它不通时所有人断网，切过去前先确认。
 let obModeBusy = false;
+let obMutating = false;
 async function setOutboundMode(mode) {
-  if (obModeBusy) return;
+  if (obModeBusy || (typeof obMutating !== 'undefined' && obMutating)) return;
   const label = mode === 'global' ? '全局出口' : '按域名分流';
   const target = mode === 'global' ? obEls.btnGlobal : obEls.btnRules;
   if (target && target.classList.contains('active')) {
@@ -2142,8 +2158,10 @@ async function setOutboundMode(mode) {
       isDanger: true
     });
     if (!confirmed || obModeBusy) return;
+    if (typeof obMutating !== 'undefined' && obMutating) return;
   }
   obModeBusy = true;
+  if (typeof obMutating !== 'undefined') obMutating = true;
   [obEls.btnGlobal, obEls.btnRules].forEach(b => { if (b) b.disabled = true; });
   try {
     obMsg('切换中，正在重启服务...', '');
@@ -2156,6 +2174,7 @@ async function setOutboundMode(mode) {
     obMsg('切换失败：' + (e.message || e), 'err');
   } finally {
     obModeBusy = false;
+    if (typeof obMutating !== 'undefined') obMutating = false;
     [obEls.btnGlobal, obEls.btnRules].forEach(b => { if (b) b.disabled = false; });
   }
 }
@@ -2167,6 +2186,8 @@ if (obEls.btnCancel) obEls.btnCancel.addEventListener('click', () => obResetForm
 if (obEls.btnSave) {
   obEls.btnSave.addEventListener('click', async () => {
     if (obEls.btnSave.disabled) return;
+    if (typeof obMutating !== 'undefined' && obMutating) return;
+    if (typeof obMutating !== 'undefined') obMutating = true;
     obMsg('保存中，正在重启服务生效...', '');
     obEls.btnSave.disabled = true;
     try {
@@ -2189,6 +2210,7 @@ if (obEls.btnSave) {
       obMsg('保存失败：' + (e.message || e), 'err');
     } finally {
       obEls.btnSave.disabled = false;
+      if (typeof obMutating !== 'undefined') obMutating = false;
     }
   });
 }
@@ -2200,16 +2222,25 @@ if (obEls.list) {
     const test = e.target.closest('[data-ob-test]');
     if (del) {
       e.preventDefault();
-      if (del.disabled) return;
+      const delDs = del.dataset || (del.dataset = {});
+      if (del.disabled || delDs.confirming === '1' || (typeof obMutating !== 'undefined' && obMutating)) return;
       const name = del.getAttribute('data-ob-del');
-      const confirmed = await showConfirm({
-        title: '删除出站',
-        text: '确认删除出站「' + name + '」？\n引用它的分流规则也会一并移除。',
-        icon: '🗑️',
-        confirmText: '删除',
-        isDanger: true
-      });
+      delDs.confirming = '1';
+      let confirmed = false;
+      try {
+        confirmed = await showConfirm({
+          title: '删除出站',
+          text: '确认删除出站「' + name + '」？\n引用它的分流规则也会一并移除。',
+          icon: '🗑️',
+          confirmText: '删除',
+          isDanger: true
+        });
+      } finally {
+        delete delDs.confirming;
+      }
       if (!confirmed || del.disabled) return;
+      if (typeof obMutating !== 'undefined' && obMutating) return;
+      if (typeof obMutating !== 'undefined') obMutating = true;
       del.disabled = true;
       try {
         await obApi('delete', { name: name });
@@ -2219,6 +2250,7 @@ if (obEls.list) {
         obMsg('删除失败：' + (err.message || err), 'err');
       } finally {
         del.disabled = false;
+        if (typeof obMutating !== 'undefined') obMutating = false;
       }
     } else if (edit) {
       e.preventDefault();
@@ -2274,9 +2306,10 @@ if (obEls.list) {
 if (obEls.rulesList) {
   obEls.rulesList.addEventListener('click', async (e) => {
     const del = e.target.closest('[data-rule-del]');
-    if (!del || del.disabled) return;
+    if (!del || del.disabled || (typeof obMutating !== 'undefined' && obMutating)) return;
     e.preventDefault();
     const dom = del.getAttribute('data-rule-del');
+    if (typeof obMutating !== 'undefined') obMutating = true;
     del.disabled = true;
     try {
       await obApi('rule-del', { domain: dom });
@@ -2285,16 +2318,18 @@ if (obEls.rulesList) {
       obMsg('删除规则失败：' + (err.message || err), 'err');
     } finally {
       del.disabled = false;
+      if (typeof obMutating !== 'undefined') obMutating = false;
     }
   });
 }
 
 if (obEls.btnRuleAdd) {
   obEls.btnRuleAdd.addEventListener('click', async () => {
-    if (obEls.btnRuleAdd.disabled) return;
+    if (obEls.btnRuleAdd.disabled || (typeof obMutating !== 'undefined' && obMutating)) return;
     const dom = obEls.ruleDomain ? obEls.ruleDomain.value.trim() : '';
     const tgt = obEls.ruleOutbound ? obEls.ruleOutbound.value : 'warp_socks';
     if (!dom) { obMsg('请填写域名', 'err'); return; }
+    if (typeof obMutating !== 'undefined') obMutating = true;
     obEls.btnRuleAdd.disabled = true;
     try {
       await obApi('rule-add', { domain: dom, outbound: tgt });
@@ -2305,6 +2340,7 @@ if (obEls.btnRuleAdd) {
       obMsg('添加规则失败：' + (e.message || e), 'err');
     } finally {
       obEls.btnRuleAdd.disabled = false;
+      if (typeof obMutating !== 'undefined') obMutating = false;
     }
   });
 }
