@@ -787,8 +787,10 @@ class Batch70SecurityAndReliabilityGuardsTests(unittest.TestCase):
             'a.com"x', "a.com'x", 'a.com<x>', 'a.com>x',
         ):
             self.assertEqual(portal._clean_host_scalar(bad), '', f'脏主机标量未被拦截: {bad!r}')
-        for good in ('node-1.example.com', '203.0.113.9', '2001:db8::1', '[2001:db8::1]'):
+        for good in ('node-1.example.com', '203.0.113.9', '2001:db8::1'):
             self.assertEqual(portal._clean_host_scalar(good), good)
+        # 带合法外层方括号的 IPv6 地址应剥离方括号规范为纯 IPv6 字面量（第 76 批订阅规范化）
+        self.assertEqual(portal._clean_host_scalar('[2001:db8::1]'), '2001:db8::1')
 
         # 2) reality_uri_for_user 使用 urlencode 且保持键序、防止参数注入
         rcfg = {

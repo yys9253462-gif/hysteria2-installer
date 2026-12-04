@@ -521,7 +521,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.88'
+PORTAL_VERSION = '2.89'
 
 # 记录模块初始标准库引用，用于区分真实系统运行态与单测替换桩
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -5496,24 +5496,46 @@ def _config_acme_cert_path(config_path):
     return base / 'certificates' / issuer / domain / (domain + '.crt')
 
 
+_CERT_HOST_LABEL_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$', re.ASCII)
+
+
 def certificate_covers_domain(domain, sans, common_name=''):
-    """Match exact DNS SANs or a single leftmost wildcard label."""
+    """按现代证书规则校验证书是否覆盖目标域名：有 SAN 时仅匹配 DNS SAN，禁回落 CommonName，并拦截无效单标签通配符。"""
     if not isinstance(domain, str) or not domain:
         return False
-    host = domain.rstrip('.').lower()
-    names = sans if isinstance(sans, (list, tuple, set)) else []
-    if common_name:
-        names = list(names) + [common_name]
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in domain):
+        return False
+    host = domain.strip().rstrip('.').lower()
+    if not host or any(ch.isspace() for ch in host):
+        return False
+    raw_sans = sans if isinstance(sans, (list, tuple, set)) else []
+    clean_sans = [s.strip() for s in raw_sans if isinstance(s, str) and s.strip()]
+    if clean_sans:
+        names = clean_sans
+    elif isinstance(common_name, str) and common_name.strip():
+        names = [common_name.strip()]
+    else:
+        names = []
     for raw in names:
-        if not isinstance(raw, str):
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw):
             continue
         name = raw.rstrip('.').lower()
-        if name == host:
+        if not name:
+            continue
+        if '*' not in name and name == host:
             return True
-        if name.startswith('*.') and host.endswith(name[1:]):
-            prefix = host[:-len(name[1:])]
-            if prefix and '.' not in prefix:
-                return True
+        if name.startswith('*.'):
+            suffix = name[2:]
+            if '.' not in suffix:
+                continue
+            suffix_labels = suffix.split('.')
+            if not all(_CERT_HOST_LABEL_RE.fullmatch(lbl) for lbl in suffix_labels):
+                continue
+            tail = '.' + suffix
+            if host.endswith(tail):
+                prefix = host[:-len(tail)]
+                if prefix and '.' not in prefix and _CERT_HOST_LABEL_RE.fullmatch(prefix):
+                    return True
     return False
 
 
@@ -7389,11 +7411,8 @@ def vmess_uri_for_user(vcfg, user_id, public_ip, label=None):
     raw_path = vcfg.get('ws_path')
     if raw_path in (None, ''):
         path = '/'
-    elif (isinstance(raw_path, str)
-          and not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw_path)):
-        path = raw_path
     else:
-        path = ''
+        path = _clean_ws_path(raw_path)
     if not (host and port and path):
         return ''
     raw_tag = label if isinstance(label, str) and label else ('VMess-WS-' + user_id)
@@ -7835,10 +7854,10 @@ def tuic_uri_for_user(tcfg, user_id, label=None):
     return f"tuic://{u}:{pwd}@{_host_for_url(host)}:{int(port)}?{params}#{quote(tag)}"
 
 
-def pick_tuic_port(preferred, blocked, listening=None, own_port_active=False):
+def pick_tuic_port(preferred, blocked, listening=None, own_port_active=False, hop_range=None):
     """挑一个 UDP 端口：可用的 preferred 优先，否则从 TUIC_PORT_RANGE 找空闲端口。
 
-    返回 0 表示找不到。20000-40000 是 Hy2 端口跳跃区间，任何情况都不能用。
+    返回 0 表示找不到。20000-40000 与自定义 hop_range 是 Hy2 端口跳跃区间，任何情况都不能用。
     只有 TUIC 自己正在监听旧端口时，才允许该端口出现在监听表中。
     """
     listening = _listening_ports() if listening is None else listening
@@ -7847,10 +7866,19 @@ def pick_tuic_port(preferred, blocked, listening=None, own_port_active=False):
         vp = _valid_port(p)
         if vp:
             bad.add(vp)
+    _hop = None
+    if isinstance(hop_range, (tuple, list)) and len(hop_range) == 2:
+        _hlo, _hhi = _valid_port(hop_range[0]), _valid_port(hop_range[1])
+        if _hlo and _hhi and _hlo <= _hhi:
+            _hop = (_hlo, _hhi)
+    elif isinstance(hop_range, str):
+        _hop = clean_hop_range(hop_range)
 
     def usable(p, own=False):
         vp = _valid_port(p)
         if not vp or not 1024 <= vp <= 65535 or 20000 <= vp <= 40000 or vp in bad:
+            return False
+        if _hop is not None and _hop[0] <= vp <= _hop[1]:
             return False
         # 自己的旧端口：重新启用前 sing-box 已停，监听表里残留也不算冲突。
         return own or vp not in listening
@@ -9543,52 +9571,73 @@ def _apply_xray_access_snapshot_locked(root, xj, snapshot, blocked, cfg_path, me
 
 
 
-def managed_reserved_ports(meta, data, config=None, exclude_key=None, keep_disabled=False):
-    """汇总「本机其它协议正在用 / 配置里已占」的端口，供 _pick_reality_port 避让。
+def _port_in_hop_range(port, meta):
+    """判断端口是否落入配置中的 Hysteria2 端口跳跃区间（不展开区间集合）。"""
+    vp = _valid_port(port)
+    if not vp:
+        return False
+    raw_range = meta.get('hop_port_range') if isinstance(meta, dict) else meta
+    rng = clean_hop_range(raw_range)
+    if rng is None:
+        return False
+    return rng[0] <= vp <= rng[1]
 
-    2026-10-24 修：三个启用流程各自只避开 hy2 与订阅端口，彼此之间不避让 ——
-    实测 VMess 选中 2087 而 VLESS Encryption 正监听 2087，两个入站撞车。
-    这里统一从 data 与现有 xray.json 的 inbounds 收集，避免每处各写一遍再漏。
+
+def managed_reserved_ports(meta, data, config=None, exclude_key=None, keep_disabled=False, awg_meta_path=None):
+    """汇总「本机其它协议正在用 / 配置里已占」的端口，供各协议与代理选口避让。
+
+    统一收口至 _valid_port 防非有限浮点与溢出崩溃，并覆盖门户监听端口、TUIC、WARP、
+    入站代理、Xray 入站及可读且存在的 AmneziaWG 元信息端口。
     """
-    # meta / data 都来自磁盘上的 JSON，可能被截断成 list/str；`.get` 抛异常
-    # 会让端口选择整条失败 —— 协议启停直接报错，而界面只说「启用失败」。
     meta = meta if isinstance(meta, dict) else {}
     data = data if isinstance(data, dict) else {}
     ports = set()
 
     def _add_port(value):
-        if isinstance(value, bool):
-            return
-        try:
-            port = int(value)
-        except (TypeError, ValueError):
-            return
-        if 1 <= port <= 65535:
+        port = _valid_port(value)
+        if port:
             ports.add(port)
 
-    for value in (meta.get('listen_port'), meta.get('subscription_port')):
+    for value in (meta.get('listen_port'), meta.get('subscription_port'), data.get('port')):
         _add_port(value)
-    for key in ('reality_config', 'vmess_config', 'vlessenc_config', 'anytls_config'):
-        # AnyTLS / Reality / VMess / VLESS Encryption 停用后都会保留端口、再启用要沿用：
-        # 选新端口的调用方传 keep_disabled=True 时全部都要避开；只问「此刻谁占着」时停用段不算。
+    for key in ('reality_config', 'vmess_config', 'vlessenc_config', 'anytls_config', 'tuic_config'):
+        # 托管协议停用后保留端口、再启用沿用：选新端口传 keep_disabled=True 时全部避让；
+        # 只问「此刻谁占着」时停用段不算。
         section = data.get(key)
-        if key == 'anytls_config' and not keep_disabled and not (isinstance(section, dict) and section.get('enabled')):
+        if key in ('anytls_config', 'tuic_config') and not keep_disabled and not (isinstance(section, dict) and section.get('enabled')):
             continue
         if isinstance(section, dict) and section.get('enabled') is False and not keep_disabled:
             continue
         if key == exclude_key:
-            # 协议**自己**的端口不是冲突：重新启用时应当沿用它。
-            # 不排除的话，重新生成配置会把自己的端口也当成「被占用」，
-            # 于是一次无关的启停就把 Reality 从 443 换到 2053
-            # （2026-10-25 实测踩到）。
             continue
         if isinstance(section, dict):
             _add_port(section.get('port'))
+    if exclude_key != 'warp_config':
+        _warp_sec = data.get('warp_config')
+        if isinstance(_warp_sec, dict) and (keep_disabled or _warp_sec.get('enabled') is not False):
+            for _wk in ('port', 'socks_port', 'listen_port'):
+                _add_port(_warp_sec.get(_wk))
+            _w_addr = _warp_sec.get('addr') or _warp_sec.get('socks_addr')
+            if isinstance(_w_addr, str) and ':' in _w_addr:
+                _add_port(_w_addr.rsplit(':', 1)[1])
     # gost 代理服务的端口（2026-11-04 补）：gost 停着时这些端口不在监听表里，新启用的
-    # TCP 协议可能选中它，gost 一恢复就和那条代理抢端口。
+    # 协议可能选中它，gost 一恢复就和那条代理抢端口。
     for item in proxy_services(data):
         if isinstance(item, dict):
             _add_port(item.get('port'))
+    # AmneziaWG 服务端端口（仅在元信息文件真实存在、非符号链接且可读时纳入避让）。
+    _awg_p = awg_meta_path if awg_meta_path is not None else globals().get(
+        'AWG_META_PATH', Path('/etc/amnezia/amneziawg/awg_meta.json'))
+    if _awg_p is not None and exclude_key != 'awg_config':
+        try:
+            _awg_path = Path(_awg_p)
+            if _awg_path.exists() and not _awg_path.is_symlink():
+                _raw_awg = _read_regular_file_bytes(_awg_path, max_bytes=1024 * 1024, follow_symlinks=False)
+                _awg_obj = json.loads(_raw_awg.decode('utf-8', errors='replace'))
+                if isinstance(_awg_obj, dict):
+                    _add_port(_awg_obj.get('port') or _awg_obj.get('listen_port'))
+        except (OSError, ValueError):
+            pass
     own_tags = {REALITY_INBOUND_TAG: 'reality_config',
                 VMESS_INBOUND_TAG: 'vmess_config',
                 VLESSENC_INBOUND_TAG: 'vlessenc_config'}
@@ -10005,19 +10054,40 @@ def reality_client_params(rcfg):
     return port, sni.strip(), pbk, sid
 
 
-_HOST_FORBIDDEN_CHARS = frozenset('@/?#&=%\\\'"<>')
+_HOST_FORBIDDEN_CHARS = frozenset('@/?#&=%\\\'"<>[],;!')
 _WS_PATH_FORBIDDEN_CHARS = frozenset('?#\\\'"')
+_RESERVED_SUB_NODE_NAMES = frozenset({'proxy', 'direct', 'reject', 'dns-out', 'block'})
 
 
 def _clean_host_scalar(value):
-    """清洗主机名或地址标量：拒绝非字符串、含控制字符、内部空白或链接保留定界符的脏值。"""
+    """清洗主机名或地址标量：剥离合法外层 IPv6 方括号，校验含冒号输入须为纯 IPv6，拒绝定界符与非法字符。"""
     if not isinstance(value, str):
         return ''
     if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value):
         return ''
     text = value.strip()
-    if not text or any(ch.isspace() or ch in _HOST_FORBIDDEN_CHARS for ch in text):
+    if not text:
         return ''
+    if text.startswith('[') and text.endswith(']'):
+        inner = text[1:-1]
+        if not inner or any(ch.isspace() or ch in _HOST_FORBIDDEN_CHARS for ch in inner):
+            return ''
+        try:
+            ip_obj = ipaddress.ip_address(inner)
+        except ValueError:
+            return ''
+        if not isinstance(ip_obj, ipaddress.IPv6Address):
+            return ''
+        return inner
+    if any(ch.isspace() or ch in _HOST_FORBIDDEN_CHARS for ch in text):
+        return ''
+    if ':' in text:
+        try:
+            ip_obj = ipaddress.ip_address(text)
+        except ValueError:
+            return ''
+        if not isinstance(ip_obj, ipaddress.IPv6Address):
+            return ''
     return text
 
 
@@ -10098,8 +10168,10 @@ def _host_for_url(host):
     或将来支持 IPv6 时会（2026-10-29 加）。
     """
     host = str(host or '')
-    if ':' in host and not host.startswith('['):
-        return '[' + host + ']'
+    if ':' in host:
+        if host.startswith('[') and host.endswith(']'):
+            return host
+        return '[' + host.strip('[]') + ']'
     return host
 
 
@@ -10162,6 +10234,8 @@ def artifacts(m, auth_override=None, name_override=None, reality=None, user_id=N
     _strip_ctrl = lambda s: ''.join(c for c in s if ord(c) >= 32 and ord(c) != 127)
     _clean_name = _strip_ctrl(name_override).strip() if isinstance(name_override, str) else ''
     name = _clean_name if _clean_name else ('Hy2-' + str(host))
+    if name.lower() in _RESERVED_SUB_NODE_NAMES:
+        name = name + '-node'
     # 🔴 只有「没有覆盖」才回落节点主密码（auth_override is None）。
     # 旧写法 `auth_override or ...` 把用户密码的空串/0/None 也当成「未指定」，
     # 于是密码被清空或改坏的用户，分享链接里会直接出现**机主密码**。
@@ -10272,11 +10346,8 @@ def artifacts(m, auth_override=None, name_override=None, reality=None, user_id=N
         raw_v_path = vmess.get('ws_path')
         if raw_v_path in (None, ''):
             v_path = '/'
-        elif (isinstance(raw_v_path, str)
-              and not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw_v_path)):
-            v_path = raw_v_path
         else:
-            v_path = ''
+            v_path = _clean_ws_path(raw_v_path)
         if v_host and v_port and v_path:
             v_name = name + '-VMess'
             v_uuid = vmess_uuid_for_user(clean_uid)
@@ -14965,6 +15036,7 @@ if __name__ == '__main__':
                     durability_uncertain = False
                     password_changed = False
                     status_disabled = False
+                    access_revoked = False
                     result = None
                     previous = None
                     with data_lock:
@@ -14980,6 +15052,40 @@ if __name__ == '__main__':
                             u.update(changes)
                             password_changed = previous.get('password') != u.get('password')
                             status_disabled = u.get('status') == 'disabled'
+                            now_ts = int(time.time())
+                            _uaa = globals().get('user_access_allowed')
+                            if callable(_uaa):
+                                access_revoked = not _uaa(u, now=now_ts)
+                            else:
+                                _st_val = u.get('status', 'active')
+                                _exp_val = u.get('expires_at')
+                                _lim_val = u.get('limit_bytes', 0)
+                                _used_val = u.get('used_bytes', 0)
+                                _exp_bad = False
+                                if _exp_val is not None:
+                                    if isinstance(_exp_val, bool):
+                                        _exp_bad = True
+                                    else:
+                                        try:
+                                            _exp_f = float(_exp_val)
+                                            _exp_bad = (not (float('-inf') < _exp_f < float('inf'))) or (_exp_f <= now_ts)
+                                        except (TypeError, ValueError, OverflowError):
+                                            _exp_bad = True
+                                _quota_bad = False
+                                if isinstance(_lim_val, bool) or isinstance(_used_val, bool):
+                                    _quota_bad = True
+                                else:
+                                    try:
+                                        if ((isinstance(_lim_val, float) and (not (float('-inf') < _lim_val < float('inf')) or not _lim_val.is_integer()))
+                                                or (isinstance(_used_val, float) and (not (float('-inf') < _used_val < float('inf')) or not _used_val.is_integer()))):
+                                            _quota_bad = True
+                                        else:
+                                            _lim_i = int(_lim_val)
+                                            _used_i = int(_used_val)
+                                            _quota_bad = (_lim_i < 0 or _used_i < 0 or (_lim_i > 0 and _used_i >= _lim_i))
+                                    except (TypeError, ValueError, OverflowError):
+                                        _quota_bad = True
+                                access_revoked = (_st_val != 'active') or _exp_bad or _quota_bad
                             rotate_user_view_key_on_change(previous, u)
                             result = {k: copy.deepcopy(v) for k, v in u.items() if k not in ('password', 'view_nonce')}
                             # 与 users/list 对齐：同时给 traffic_* 与原始名，任一套都能读到。
@@ -15000,9 +15106,9 @@ if __name__ == '__main__':
                         return self.reply_json(503, {'ok': False, 'error': 'User update save failed; disk state may require verification'})
                     if not durability_uncertain:
                         regenerate_page()
-                    # 新密码/停用态已落盘：先踢断 Hy2 在线会话，不被备用协议同步失败阻断，
-                    # 避免 503 重试时密码不再变化而永久漏踢泄露凭据会话。
-                    if (password_changed or status_disabled) and hasattr(self, '_kick_old_password_sessions'):
+                    # 新密码/停用态/到期超额停权已落盘：先踢断 Hy2 在线会话，不被备用协议同步失败阻断，
+                    # 避免 503 重试时差分归零而永久漏踢既有会话；踢断失败入队待撤权队列重试。
+                    if (password_changed or status_disabled or access_revoked) and hasattr(self, '_kick_old_password_sessions'):
                         if self._kick_old_password_sessions(user_id) is False:
                             try:
                                 _need_pending_kick = False
@@ -16103,18 +16209,24 @@ if __name__ == '__main__':
                         _data_now = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
                     _avoid = managed_reserved_ports(_meta_now, _data_now, _cfg_now, keep_disabled=True)
                     _avoid |= _listening_ports()
+                    _in_hop = globals().get('_port_in_hop_range')
+                    _hop_blocked = (lambda _p: _in_hop(_p, _meta_now)) if callable(_in_hop) else (lambda _p: False)
                     if port and port in _avoid:
                         # 显式端口也要检查：否则 gost 起不来 → 回滚 →
                         # 用户只看到「应用失败」（2026-10-30 修）。
                         return 400, {'ok': False, 'error':
                             '端口 %d 已被本机占用（Hy2 / 订阅 / 其它服务），请换一个' % port}
+                    if port and _hop_blocked(port):
+                        return 400, {'ok': False, 'error':
+                            '端口 %d 落在 Hysteria2 端口跳跃区间内，请换一个端口' % port}
                     candidates = [port] if port else [random.randint(12000, 58000) for _ in range(100)]
                     selected = 0
                     for candidate in candidates:
                         # 不再用 socket.bind 探测：本文件别处（gost 段）明确记着
                         # 「bind 探测在某些环境会卡住」。_avoid 已经包含 `ss`
                         # 读到的监听端口，判断它即可（2026-10-30 修）。
-                        if candidate in existing or candidate in _avoid                                 or (not port and 20000 <= candidate <= 40000):
+                        if (candidate in existing or candidate in _avoid
+                                or (not port and (20000 <= candidate <= 40000 or _hop_blocked(candidate)))):
                             continue
                         selected = candidate
                         break
@@ -17495,7 +17607,8 @@ if __name__ == '__main__':
                 raise RuntimeError('无法解析证书生效时间，%s 不能启用' % protocol)
             if not_before > time.time():
                 raise RuntimeError('证书尚未生效，%s 不能启用' % protocol)
-            names = {n for n in (sans or []) if isinstance(n, str) and n} | ({cn} if isinstance(cn, str) and cn else set())
+            _clean_sans_set = {n.strip() for n in (sans or []) if isinstance(n, str) and n.strip()}
+            names = _clean_sans_set if _clean_sans_set else ({cn.strip()} if isinstance(cn, str) and cn.strip() else set())
             if not certificate_covers_domain(domain, sans, cn):
                 raise RuntimeError('证书不包含域名 %s（现有: %s）' % (
                     domain, ', '.join(sorted(names)) or '无'))
@@ -17507,14 +17620,41 @@ if __name__ == '__main__':
             # 证书链必须完整（至少叶证书 + 中间证书）。Go 系客户端
             # （Xray / v2rayN / hysteria）不会通过 AIA 补齐中间证书，
             # 只给叶证书时握手会报 x509: certificate signed by unknown authority。
-            # 安装器 _accept_cert_pair 有同样的判据，门户这边此前漏了。
+            # 以非阻塞方式打开并经 fstat 严格核验常规文件（允许证书续签软链，杜绝 FIFO 阻塞与句柄泄漏），
+            # 体积上限收敛至 256 KiB（不超过 4 MiB 全局上界）。
+            _cert_max_bytes = min(256 * 1024, 4 * 1024 * 1024)
+            _cf_fd = None
             try:
-                _cf_obj = Path(cert_file)
-                if _cf_obj.stat().st_size > 4 * 1024 * 1024:
-                    raise RuntimeError('证书 %s 体积超过 4 MiB 上限，%s 不能启用' % (cert_file, protocol))
-                pem_text = _cf_obj.read_bytes().decode('utf-8', errors='ignore')
+                _cf_fd = os.open(cert_path_str, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0))
+                _cf_st = os.fstat(_cf_fd)
+                _stat_mod = globals().get('stat')
+                _cf_is_reg = (
+                    _stat_mod.S_ISREG(_cf_st.st_mode)
+                    if _stat_mod is not None else ((_cf_st.st_mode & 0o170000) == 0o100000)
+                )
+                if not _cf_is_reg:
+                    raise RuntimeError('证书 %s 不是常规文件，%s 不能启用' % (cert_file, protocol))
+                if _cf_st.st_size > _cert_max_bytes:
+                    raise RuntimeError('证书 %s 体积超过 256 KiB 上限，%s 不能启用' % (cert_file, protocol))
+                _chunks = []
+                _total = 0
+                while True:
+                    _chunk = os.read(_cf_fd, min(65536, _cert_max_bytes - _total + 1))
+                    if not _chunk:
+                        break
+                    _total += len(_chunk)
+                    if _total > _cert_max_bytes:
+                        raise RuntimeError('证书 %s 体积超过 256 KiB 上限，%s 不能启用' % (cert_file, protocol))
+                    _chunks.append(_chunk)
+                pem_text = b''.join(_chunks).decode('utf-8', errors='ignore')
             except OSError:
                 pem_text = ''
+            finally:
+                if _cf_fd is not None:
+                    try:
+                        os.close(_cf_fd)
+                    except OSError:
+                        pass
             _cert_blocks = sum(1 for _ln in pem_text.splitlines() if _ln.strip() == '-----BEGIN CERTIFICATE-----')
             if _cert_blocks < 2:
                 raise RuntimeError(
@@ -18345,10 +18485,11 @@ if __name__ == '__main__':
                 return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(exc).__name__, str(exc)))[:160]})
 
         def _apply_anytls_enable(self):
-            """启用 AnyTLS：装 sing-box → 选端口 → 写配置并重启 → 落 data。
+            """启用 AnyTLS：锁内读取旧配置与选口 → 提前发布启用态 → 写配置并重启 → 落盘。
 
-            与 Xray 系协议一样「配置先落地、数据后写入」，事务失败时 data
-            不会留下「显示已启用、实际没有」的状态。secret 只在首次生成。
+            读取旧配置、避让端口集合、选口及密钥复用全部在 anytls_apply_lock 内执行，
+            并在启动前于 data_lock 内先发布启用态再取用户表，确保并发删号/停权立即看到启用态
+            并在协议锁上排队补同步；若后续任一步失败则完整回滚内存、配置、单元与服务状态。
             """
             m = read_meta_file(meta_path)
             raw_sn = m.get('server_name')
@@ -18361,30 +18502,6 @@ if __name__ == '__main__':
                 raise RuntimeError('sing-box 核心未安装或版本低于 1.12，请先在「核心管理」中安装')
             _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
                                'anytls_config', 'tuic_config', 'warp_config', 'port')
-            with data_lock:
-                old = dict(config_section(data, 'anytls_config'))
-                _data_now = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
-            try:
-                _xp_cfg = Path('/etc/hysteria/xray.json')
-                if _xp_cfg.exists() and not _xp_cfg.is_symlink() and _xp_cfg.is_file() and _xp_cfg.lstat().st_size <= 4 * 1024 * 1024:
-                    _parsed_xcfg = json.loads(_xp_cfg.read_bytes().decode('utf-8', errors='replace'))
-                    _cfg_now = _parsed_xcfg if isinstance(_parsed_xcfg, dict) else None
-                else:
-                    _cfg_now = None
-            except (OSError, ValueError):
-                _cfg_now = None
-            blocked = managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='anytls_config', keep_disabled=True)
-            listen_port, reason = _pick_reality_port(
-                preferred=old.get('port'), default=2096, extra_blocked=blocked,
-                own_active=_systemd_state(ANYTLS_SERVICE) == 'active')
-            if not listen_port:
-                raise RuntimeError(reason)
-            _old_secret = old.get('secret') if (
-                isinstance(old.get('secret'), str) and old.get('secret').strip()
-                and not any(ord(c) < 32 or ord(c) == 127 for c in old.get('secret'))
-            ) else ''
-            new_cfg = {'enabled': True, 'port': listen_port, 'domain': domain, 'sni': sni,
-                       'secret': _old_secret or secrets.token_hex(32)}
             unit_path = Path('/etc/systemd/system/%s.service' % ANYTLS_SERVICE)
             with anytls_apply_lock:
                 # 临界区内复查整机停用态，阻断获取锁期间与并发停服交错导致的越权拉起。
@@ -18394,38 +18511,62 @@ if __name__ == '__main__':
                     _anytls_susp = False
                 if _anytls_susp:
                     raise RuntimeError('节点因流量超额停用中，请在控制台恢复节点后再启用 AnyTLS')
-                # 用户表在协议锁内取（2026-11-04 修）：旧实现在锁外取，期间撤销流程同步完
-                # anytls.json，本次再用旧名单覆盖，刚被停用 / 到期的用户又能连上直到下次同步。
+                # 在协议锁内读取旧配置与端口避让快照，杜绝锁外旧值污染选口与回滚。
                 with data_lock:
                     previous_cfg = copy.deepcopy(config_section(data, 'anytls_config'))
-                    preview = dict(data)
-                    preview['anytls_config'] = new_cfg
-                    users = anytls_users(preview)
-                _stat = globals().get('stat')
-                if unit_path.is_symlink():
-                    raise RuntimeError('AnyTLS 服务单元不允许为符号链接')
-                previous_unit = None
-                unit_mode = 0o644
-                if unit_path.exists():
-                    _au_st = unit_path.lstat()
-                    _au_is_reg = _stat.S_ISREG(_au_st.st_mode) if _stat is not None else ((_au_st.st_mode & 0o170000) == 0o100000)
-                    if not _au_is_reg or _au_st.st_size > 1024 * 1024:
-                        raise RuntimeError('AnyTLS 服务单元不是常规文件或超过 1 MiB 上限')
-                    previous_unit = unit_path.read_bytes()
-                    unit_mode = _au_st.st_mode & 0o777
-                unit_changed = previous_unit != ANYTLS_UNIT_CONTENT.encode('utf-8')
-                cfg_path = portal_path.parent / ANYTLS_CONFIG_NAME
-                if cfg_path.is_symlink():
-                    raise RuntimeError('anytls.json 不允许为符号链接')
-                previous_file = None
-                if cfg_path.exists():
-                    _ac_st = cfg_path.lstat()
-                    _ac_is_reg = _stat.S_ISREG(_ac_st.st_mode) if _stat is not None else ((_ac_st.st_mode & 0o170000) == 0o100000)
-                    if not _ac_is_reg or _ac_st.st_size > 4 * 1024 * 1024:
-                        raise RuntimeError('anytls.json 不是常规文件或超过 4 MiB 上限')
-                    previous_file = cfg_path.read_bytes()
-                service_state = _systemd_service_snapshot(ANYTLS_SERVICE)
+                    old = previous_cfg
+                    _data_now = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
                 try:
+                    _xp_cfg = Path('/etc/hysteria/xray.json')
+                    if _xp_cfg.exists() and not _xp_cfg.is_symlink() and _xp_cfg.is_file() and _xp_cfg.lstat().st_size <= 4 * 1024 * 1024:
+                        _parsed_xcfg = json.loads(_xp_cfg.read_bytes().decode('utf-8', errors='replace'))
+                        _cfg_now = _parsed_xcfg if isinstance(_parsed_xcfg, dict) else None
+                    else:
+                        _cfg_now = None
+                except (OSError, ValueError):
+                    _cfg_now = None
+                blocked = managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='anytls_config', keep_disabled=True)
+                listen_port, reason = _pick_reality_port(
+                    preferred=old.get('port'), default=2096, extra_blocked=blocked,
+                    own_active=_systemd_state(ANYTLS_SERVICE) == 'active')
+                if not listen_port:
+                    raise RuntimeError(reason)
+                _old_secret = old.get('secret') if (
+                    isinstance(old.get('secret'), str) and old.get('secret').strip()
+                    and not any(ord(c) < 32 or ord(c) == 127 for c in old.get('secret'))
+                ) else ''
+                new_cfg = {'enabled': True, 'port': listen_port, 'domain': domain, 'sni': sni,
+                           'secret': _old_secret or secrets.token_hex(32)}
+                # 先在 data_lock 内发布启用态再计算用户名单，确保并发撤权线程拍到的快照可见 enabled=True
+                # 并排队等待 anytls_apply_lock 补同步，彻底消除撤权逃逸窗口。
+                with data_lock:
+                    data['anytls_config'] = new_cfg
+                    users = anytls_users(data)
+                try:
+                    _stat = globals().get('stat')
+                    if unit_path.is_symlink():
+                        raise RuntimeError('AnyTLS 服务单元不允许为符号链接')
+                    previous_unit = None
+                    unit_mode = 0o644
+                    if unit_path.exists():
+                        _au_st = unit_path.lstat()
+                        _au_is_reg = _stat.S_ISREG(_au_st.st_mode) if _stat is not None else ((_au_st.st_mode & 0o170000) == 0o100000)
+                        if not _au_is_reg or _au_st.st_size > 1024 * 1024:
+                            raise RuntimeError('AnyTLS 服务单元不是常规文件或超过 1 MiB 上限')
+                        previous_unit = unit_path.read_bytes()
+                        unit_mode = _au_st.st_mode & 0o777
+                    unit_changed = previous_unit != ANYTLS_UNIT_CONTENT.encode('utf-8')
+                    cfg_path = portal_path.parent / ANYTLS_CONFIG_NAME
+                    if cfg_path.is_symlink():
+                        raise RuntimeError('anytls.json 不允许为符号链接')
+                    previous_file = None
+                    if cfg_path.exists():
+                        _ac_st = cfg_path.lstat()
+                        _ac_is_reg = _stat.S_ISREG(_ac_st.st_mode) if _stat is not None else ((_ac_st.st_mode & 0o170000) == 0o100000)
+                        if not _ac_is_reg or _ac_st.st_size > 4 * 1024 * 1024:
+                            raise RuntimeError('anytls.json 不是常规文件或超过 4 MiB 上限')
+                        previous_file = cfg_path.read_bytes()
+                    service_state = _systemd_service_snapshot(ANYTLS_SERVICE)
                     if previous_unit != ANYTLS_UNIT_CONTENT.encode('utf-8'):
                         _restore_systemd_unit_file(unit_path, ANYTLS_UNIT_CONTENT.encode('utf-8'), 0o644)
                         unit_changed = True
@@ -18434,12 +18575,9 @@ if __name__ == '__main__':
                                         cfg_path, restart=True)
                     subprocess.run(['systemctl', 'enable', ANYTLS_SERVICE],
                                    capture_output=True, timeout=30, check=True)
-                    with data_lock:
-                        data['anytls_config'] = new_cfg
                     save_data()
                 except AtomicWriteDurabilityError:
-                    # The new portal data replaced the old file; durability is
-                    # uncertain, so keep the matching live service/config state.
+                    # 磁盘文件已替换但目录刷盘状态不确定，保持内存与在跑服务配置一致。
                     raise
                 except Exception:
                     with data_lock:
@@ -18447,38 +18585,38 @@ if __name__ == '__main__':
                             data['anytls_config'] = previous_cfg
                         else:
                             data.pop('anytls_config', None)
-                    rollback_failed = False
-                    try:
-                        if previous_file is None:
-                            cfg_path.unlink(missing_ok=True)
-                        else:
-                            _restore_config_atomically(cfg_path, previous_file)
-                    except OSError as rb_exc:
-                        rollback_failed = True
-                        _log_ignored('anytls_enable_rollback_cfg', rb_exc)
-                    if unit_changed:
+                    if 'service_state' in locals():
+                        rollback_failed = False
                         try:
-                            _restore_systemd_unit_file(unit_path, previous_unit, unit_mode)
+                            if previous_file is None:
+                                cfg_path.unlink(missing_ok=True)
+                            else:
+                                _restore_config_atomically(cfg_path, previous_file)
                         except OSError as rb_exc:
                             rollback_failed = True
-                            _log_ignored('anytls_enable_rollback_unit', rb_exc)
-                        try:
-                            subprocess.run(['systemctl', 'daemon-reload'], capture_output=True,
-                                           timeout=30, check=True)
-                        except Exception as rb_exc:
-                            rollback_failed = True
-                            _log_ignored('anytls_enable_rollback_reload', rb_exc)
-                    if not _restore_systemd_service_state(ANYTLS_SERVICE, service_state) or rollback_failed:
-                        raise RuntimeError('AnyTLS 启用失败，且原服务状态未能完整恢复')
+                            _log_ignored('anytls_enable_rollback_cfg', rb_exc)
+                        if unit_changed:
+                            try:
+                                _restore_systemd_unit_file(unit_path, previous_unit, unit_mode)
+                            except OSError as rb_exc:
+                                rollback_failed = True
+                                _log_ignored('anytls_enable_rollback_unit', rb_exc)
+                            try:
+                                subprocess.run(['systemctl', 'daemon-reload'], capture_output=True,
+                                               timeout=30, check=True)
+                            except Exception as rb_exc:
+                                rollback_failed = True
+                                _log_ignored('anytls_enable_rollback_reload', rb_exc)
+                        if not _restore_systemd_service_state(ANYTLS_SERVICE, service_state) or rollback_failed:
+                            raise RuntimeError('AnyTLS 启用失败，且原服务状态未能完整恢复')
                     raise
             # 启用后重建页面：连接页的 Clash/sing-box 文本与二维码要立刻
             # 包含新协议，否则要手动刷新页面才看得到（2026-10-29 修）。
             regenerate_page()
             if not firewall_port(listen_port, 'tcp', open_=True):
                 raise RuntimeError('AnyTLS 配置已保存，但防火墙放行端口失败')
-            # 换了端口要收回旧端口的放行规则，与 Reality 一致（2026-11-03 修）：旧实现只放行
-            # 新端口，旧端口的入站规则一直留着，之后别的服务监听在那里就直接暴露在公网。
-            _old_port = _valid_port(old.get('port'))
+            # 换了端口要收回旧端口的放行规则，严格按锁内快照 previous_cfg 判定旧端口。
+            _old_port = _valid_port(previous_cfg.get('port'))
             if _old_port and _old_port != listen_port:
                 close_protocol_port(_old_port, 'tcp', 'anytls_config')
             return new_cfg
@@ -18666,10 +18804,7 @@ if __name__ == '__main__':
             })
 
         def _apply_tuic_enable(self):
-            """启用 TUIC：检查 sing-box → 选 UDP 端口 → 写配置并重启 → 落 data。
-
-            规则同 _apply_anytls_enable：配置先落地、数据后写入；secret 只在首次生成。
-            """
+            """启用 TUIC：锁内深拷贝旧配置、汇总保留端口与自定义跳跃区间选口 → 提前发布启用态 → 写配置并重启 → 落盘。"""
             m = read_meta_file(meta_path)
             raw_sn = m.get('server_name')
             domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
@@ -18679,14 +18814,8 @@ if __name__ == '__main__':
             version = _singbox_version()
             if not version or version < ANYTLS_MIN_SINGBOX:
                 raise RuntimeError('sing-box 核心未安装或版本低于 1.12，请先在「核心管理」中安装')
-            with data_lock:
-                old = dict(config_section(data, 'tuic_config'))
-            # UDP 端口只会和其它 UDP 服务撞：Hy2 监听端口与跳跃区间、AWG（监听表里能看到）。
-            blocked = set()
-            for value in (m.get('listen_port'),):
-                _vp = _valid_port(value)
-                if _vp is not None:
-                    blocked.add(_vp)
+            _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
+                               'anytls_config', 'tuic_config', 'warp_config', 'port')
             with tuic_apply_lock:
                 # 临界区内复查整机停用态，阻断获取锁期间与并发停服交错导致的越权拉起。
                 try:
@@ -18695,11 +18824,32 @@ if __name__ == '__main__':
                     _tuic_susp = False
                 if _tuic_susp:
                     raise RuntimeError('节点因流量超额停用中，请在控制台恢复节点后再启用 TUIC')
-                # 在服务锁内读取最新用户并完成启用提交。撤销线程要么先完成并反映在
-                # 此快照中，要么随后取得锁并从新启用的配置中移除该用户。
-                listen_port = pick_tuic_port(
-                    old.get('port'), blocked,
-                    own_port_active=_systemd_state(TUIC_SERVICE) == 'active')
+                # 在协议锁内深拷贝旧配置与保留端口快照，防止锁外读旧值污染选口与回滚。
+                with data_lock:
+                    previous_cfg = copy.deepcopy(config_section(data, 'tuic_config'))
+                    old = previous_cfg
+                    _data_now = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
+                _mrp = globals().get('managed_reserved_ports')
+                if callable(_mrp):
+                    blocked = _mrp(m, _data_now, exclude_key='tuic_config', keep_disabled=True)
+                else:
+                    blocked = set()
+                    _vp = _valid_port(m.get('listen_port'))
+                    if _vp:
+                        blocked.add(_vp)
+                _chr = globals().get('clean_hop_range')
+                _hop_range = _chr(m.get('hop_port_range')) if callable(_chr) else None
+                # 在服务锁内选口、发布启用状态并读取最新用户表：并发撤销线程要么已反映于此快照，
+                # 要么看到 enabled=True 并在 tuic_apply_lock 上排队补同步。
+                if _hop_range is not None:
+                    listen_port = pick_tuic_port(
+                        old.get('port'), blocked,
+                        own_port_active=_systemd_state(TUIC_SERVICE) == 'active',
+                        hop_range=_hop_range)
+                else:
+                    listen_port = pick_tuic_port(
+                        old.get('port'), blocked,
+                        own_port_active=_systemd_state(TUIC_SERVICE) == 'active')
                 if not listen_port:
                     raise RuntimeError('在 %d-%d 内找不到空闲的 UDP 端口' % TUIC_PORT_RANGE)
                 _old_tuic_secret = old.get('secret') if (
@@ -18709,8 +18859,6 @@ if __name__ == '__main__':
                 new_cfg = {'enabled': True, 'port': listen_port, 'domain': domain, 'sni': sni,
                            'secret': _old_tuic_secret or secrets.token_hex(32)}
                 with data_lock:
-                    # 先发布启用状态，再写配置/启动服务。撤销线程若此时拍快照，
-                    # 会看到 enabled 并等待 tuic_apply_lock，而不会把这次同步误判成无事可做。
                     data['tuic_config'] = new_cfg
                     users = tuic_users(data)
                 try:
@@ -18755,13 +18903,12 @@ if __name__ == '__main__':
                                    capture_output=True, timeout=30, check=True)
                     save_data()
                 except AtomicWriteDurabilityError:
-                    # State file replacement already occurred; keep memory and
-                    # the running TUIC config aligned while reporting uncertainty.
+                    # 磁盘文件已替换但目录刷盘状态不确定，保持内存与在跑 TUIC 配置一致。
                     raise
                 except Exception:
                     with data_lock:
-                        if old:
-                            data['tuic_config'] = old
+                        if previous_cfg:
+                            data['tuic_config'] = previous_cfg
                         else:
                             data.pop('tuic_config', None)
                     if 'cfg_path' in locals():
@@ -18794,9 +18941,8 @@ if __name__ == '__main__':
             regenerate_page()
             if not firewall_port(listen_port, 'udp', open_=True):
                 raise RuntimeError('TUIC 配置已保存，但防火墙放行端口失败')
-            # 换了端口要收回旧端口的放行规则，与 Reality 一致（2026-11-03 修）：旧实现只放行
-            # 新端口，旧端口的入站规则一直留着，之后别的服务监听在那里就直接暴露在公网。
-            _old_port = _valid_port(old.get('port'))
+            # 换了端口要收回旧端口的放行规则，严格按锁内快照 previous_cfg 判定旧端口。
+            _old_port = _valid_port(previous_cfg.get('port'))
             if _old_port and _old_port != listen_port:
                 close_protocol_port(_old_port, 'udp', 'tuic_config')
             return new_cfg
