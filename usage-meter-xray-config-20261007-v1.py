@@ -21,11 +21,12 @@ def _read_regular_config_bytes(path):
     if st0.st_size > _MAX_XRAY_CONFIG_BYTES:
         raise ValueError('xray config too large')
     nofollow = getattr(os, 'O_NOFOLLOW', 0)
+    nonblock = getattr(os, 'O_NONBLOCK', 0)
     if nofollow:
         fd = None
         try:
             try:
-                fd = os.open(str(path), os.O_RDONLY | nofollow)
+                fd = os.open(str(path), os.O_RDONLY | nofollow | nonblock)
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     raise ValueError('xray config must be a regular file') from None

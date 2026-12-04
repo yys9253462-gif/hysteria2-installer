@@ -43,7 +43,7 @@ cert_of () {   # 从 config.yaml 取出 tls.cert 路径
     # install.sh 写的是 `cert: "/path"`（带引号）：引号与行尾注释都要去掉，
     # 否则拿 "\"/path\"" 去找文件，必然报「证书文件不存在」（2026-11-03 修）。
     # 顶格 `tls:` 允许带行尾注释（如 `tls: # 自定义证书`）。
-    awk '/^tls:[[:space:]]*(#.*)?$/{f=1;next} /^[^[:space:]]/{f=0}
+    awk '/^tls:[[:space:]]*(#.*)?$/{f=1;next} /^[^[:space:]#]/{f=0}
          f && /^[[:space:]]+cert:/{
              sub(/^[[:space:]]+cert:[[:space:]]*/,"")
              if ($0 ~ /^"/) { sub(/^"/,""); sub(/".*$/,"") }
@@ -80,7 +80,7 @@ set_tls_cert () {   # $1=config $2=new path
     tmp="$(umask 077 && mktemp "${1}.XXXXXX")" || return 1
     NEW_CERT="$2" awk '
         /^tls:[[:space:]]*(#.*)?$/ {f=1; print; next}
-        /^[^[:space:]]/ {f=0}
+        /^[^[:space:]#]/ {f=0}
         f && !done && /^[[:space:]]+cert:/ {
             match($0, /^[[:space:]]+cert:/); print substr($0, 1, RLENGTH) " \"" ENVIRON["NEW_CERT"] "\""
             done=1; next
@@ -124,7 +124,7 @@ restart_hysteria () {
 masq_https_port () {   # $1=config
     awk '
         /^masquerade:[[:space:]]*(#.*)?$/ { f=1; next }
-        /^[^[:space:]]/ { f=0 }
+        /^[^[:space:]#]/ { f=0 }
         f && /^[[:space:]]+listenHTTPS:/ {
             v = $0
             sub(/^[[:space:]]+listenHTTPS:[[:space:]]*/, "", v)
@@ -155,6 +155,14 @@ cert_sni () {   # $1=cert
 }
 
 [[ ! -L "$CONFIG" && -f "$CONFIG" ]] || { err "找不到有效的常规配置文件（不允许符号链接）：$CONFIG"; exit 1; }
+# 校验常规配置文件后立即绝对化，避免以相对路径调用 --config 时写出带工作目录前缀的错位证书路径。
+_cfg_dir="$(cd -- "$(dirname -- "$CONFIG")" && pwd)" || { err "无法解析配置文件所在目录：$CONFIG"; exit 1; }
+_cfg_base="$(basename -- "$CONFIG")"
+if [[ "$_cfg_dir" == "/" ]]; then
+    CONFIG="/${_cfg_base}"
+else
+    CONFIG="${_cfg_dir}/${_cfg_base}"
+fi
 if [[ "$DRY_RUN" != "1" && "${EUID:-$(id -u)}" -ne 0 ]]; then
     err "需要 root 运行（要改 $CONFIG 并重启服务）；只检查请加 --dry-run。"; exit 1
 fi
@@ -208,6 +216,16 @@ else
         err "未找到可用的 fullchain 文件。请重新签发包含中间证书的证书链，"
         err "或改用 hysteria 内置 ACME（把 config.yaml 的 tls: 段换成 acme: 段）。"
         exit 1
+    fi
+    # 仅规范化完整链父目录的绝对路径并保留原文件名，消除上级目录段且不解开自动续签软链接。
+    if [[ ! "$FULL" =~ ^[A-Za-z]:[/\\] || "$FULL" == *"/.."* || "$FULL" == *"\\.."* ]]; then
+        _full_dir="$(cd -- "$(dirname -- "$FULL")" && pwd)" || { err "无法解析完整链证书目录：$FULL"; exit 1; }
+        _full_base="$(basename -- "$FULL")"
+        if [[ "$_full_dir" == "/" ]]; then
+            FULL="/${_full_base}"
+        else
+            FULL="${_full_dir}/${_full_base}"
+        fi
     fi
     ok "找到完整链文件：$FULL"
 

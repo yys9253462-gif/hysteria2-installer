@@ -107,8 +107,9 @@ def service_running(service):
 
 
 def _validate_loopback_http_base(url, secret):
-    if (not isinstance(url, str) or not url
-            or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in url)):
+    if (not isinstance(url, str) or not url or not url.isascii()
+            or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in url)
+            or any(ch in '?#;\\' for ch in url)):
         raise ValueError('stats endpoint must be loopback HTTP base URL')
     if (not isinstance(secret, str) or not secret.isascii()
             or any(ord(ch) < 32 or ord(ch) == 127 for ch in secret)):
@@ -119,6 +120,7 @@ def _validate_loopback_http_base(url, secret):
     except ValueError:
         raise ValueError('stats endpoint must be loopback HTTP base URL') from None
     if (p.scheme != 'http' or p.hostname not in ('127.0.0.1', '::1')
+            or p.netloc.endswith(':')
             or p.path not in ('', '/') or p.params or p.query or p.fragment
             or p.username is not None or p.password is not None
             or (port is not None and not (1 <= port <= 65535))):
@@ -246,10 +248,12 @@ def read_hysteria_online(url, secret):
 import re,ipaddress,time,pathlib,urllib.error
 
 def _norm_ip(value):
-    """规范化单个 IP：IPv4 映射地址还原成 IPv4（与 /auth、拦截名单同一写法）。"""
-    if not isinstance(value, str):
+    """规范化单个地址：拒绝控制字符与 IPv6 区域标识，将 IPv4 映射地址还原成 IPv4（与 /auth、拦截名单同一写法）。"""
+    if not isinstance(value, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise ValueError('invalid_ip')
     ip=ipaddress.ip_address(value.strip())
+    if getattr(ip, 'scope_id', None) is not None:
+        raise ValueError('invalid_ip')
     if ip.version==6 and ip.ipv4_mapped:
         ip=ip.ipv4_mapped
     return str(ip)
@@ -260,7 +264,7 @@ def _addr_ip(addr):
     旧写法 `rsplit(':',1)[0]` 把不带端口的 IPv6 截成 '2001:db8:'，ip_address 抛错，
     一条这样的日志让整台节点的在线 IP 快照失败。
     """
-    if not isinstance(addr, str):
+    if not isinstance(addr, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in addr):
         raise ValueError('invalid_addr')
     text=addr.strip()
     if text.startswith('['):
@@ -291,6 +295,8 @@ def _addr_ip(addr):
                     or not (1 <= int(port_text) <= 65535)):
                 raise ValueError('invalid_addr_port')
             ip=ipaddress.ip_address(host_part)
+    if getattr(ip, 'scope_id', None) is not None:
+        raise ValueError('invalid_ip')
     # 双栈监听时 IPv4 客户端报成 ::ffff:a.b.c.d：还原成 IPv4（2026-11-06 修），否则控制台的
     # 跨节点在线 IP 与拦截名单（纯 IPv4）对不上，同一设备在不同节点上像是两个。
     if ip.version==6 and ip.ipv4_mapped:

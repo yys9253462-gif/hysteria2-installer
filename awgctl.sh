@@ -39,6 +39,40 @@ AWG_PEERS_FILE="${AWG_DIR}/awg_peers.json"
 AWG_VERSION_FILE="${AWG_DIR}/binaries.VERSION"
 AWG_CTL_INSTALLED="/usr/local/bin/hy2-awgctl"
 AWG_TRANSACTION_DIR=""
+AWG_TEMP_PATHS=()
+
+awg_register_temp() {
+    local p
+    for p in "$@"; do
+        [[ -n "$p" ]] || continue
+        AWG_TEMP_PATHS+=("$p")
+    done
+}
+
+awg_unregister_temp() {
+    local target p drop
+    local -a kept=()
+    for p in ${AWG_TEMP_PATHS[@]+"${AWG_TEMP_PATHS[@]}"}; do
+        drop=0
+        for target in "$@"; do
+            if [[ "$p" == "$target" ]]; then
+                drop=1
+                break
+            fi
+        done
+        (( drop == 0 )) && kept+=("$p")
+    done
+    AWG_TEMP_PATHS=(${kept[@]+"${kept[@]}"})
+}
+
+awg_cleanup_temp_paths() {
+    local p
+    for p in ${AWG_TEMP_PATHS[@]+"${AWG_TEMP_PATHS[@]}"}; do
+        [[ -n "$p" ]] || continue
+        rm -rf -- "$p" 2>/dev/null || true
+    done
+    AWG_TEMP_PATHS=()
+}
 
 AWG_REPO="${AWG_REPO:-yys9253462-gif/hysteria2-installer}"
 AWG_RELEASE_TAG="${AWG_RELEASE_TAG:-awg-binaries}"
@@ -308,6 +342,8 @@ awg_transaction_finish() {
 
 awg_transaction_on_exit() {
     local rc=$?
+    # 先清理全部已登记的临时/备份明文密钥文件与临时目录，再决定事务回滚（防止目录内残留临时目录阻塞 rmdir）。
+    awg_cleanup_temp_paths
     if [[ $rc -ne 0 && -n "${AWG_TRANSACTION_DIR:-}" ]]; then
         if ! awg_transaction_restore; then
             log_err "事务失败且原状态恢复不完整，请立即检查 ${AWG_DIR} 与 ${AWG_SERVICE_NAME}"
@@ -315,6 +351,20 @@ awg_transaction_on_exit() {
     fi
     return "$rc"
 }
+
+awg_on_signal_int() {
+    awg_cleanup_temp_paths
+    exit 130
+}
+
+awg_on_signal_term() {
+    awg_cleanup_temp_paths
+    exit 143
+}
+
+trap awg_transaction_on_exit EXIT
+trap awg_on_signal_int INT
+trap awg_on_signal_term TERM
 
 # 协议线：2 = AWG 2.x，3 = AWG 3.x
 version_line() {
@@ -474,7 +524,8 @@ download_binaries() {
     log_step "下载 AmneziaWG 二进制 (协议线 AWG ${line}.x / 架构 ${arch})"
     log_info "来源: ${url}"
 
-    tmpd="$(umask 077 && mktemp -d)"
+    tmpd="$(umask 077 && mktemp -d)" || return 1
+    if declare -F awg_register_temp >/dev/null 2>&1; then awg_register_temp "$tmpd"; fi
     local _dl_trap='trap - RETURN; rm -rf "${tmpd:-}" "${bakd:-}" 2>/dev/null || true'
     trap "$_dl_trap" RETURN
     # --max-time 与 `9>&-`（2026-11-03 修）：门户 420 秒超时只杀 bash，不杀 curl；
@@ -588,9 +639,24 @@ download_binaries() {
     mkdir -p "$AWG_DIR"
     # 覆盖现役二进制前先备份，并使用同目录临时文件原子替换，避免覆写运行中程序触发 ETXTBSY。
     local f
-    bakd="$(umask 077; mktemp -d "${AWG_DIR}/.binbak.XXXXXX")"
+    bakd="$(umask 077; mktemp -d "${AWG_DIR}/.binbak.XXXXXX")" || {
+        rm -rf -- "$tmpd"
+        if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "$tmpd"; fi
+        tmpd=""
+        log_err "创建二进制备份临时目录失败，现有版本未改动"
+        return 1
+    }
+    if declare -F awg_register_temp >/dev/null 2>&1; then awg_register_temp "$bakd"; fi
     for f in "$AWG_GO_BIN" "$AWG_BIN" "$AWG_QUICK_BIN"; do
-        [[ -e "$f" ]] && cp -a -- "$f" "$bakd/$(basename "$f")"
+        if [[ -e "$f" ]]; then
+            if ! cp -a -- "$f" "$bakd/$(basename "$f")"; then
+                rm -rf -- "$bakd" "$tmpd"
+                if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "$bakd" "$tmpd"; fi
+                bakd=""; tmpd=""
+                log_err "备份现有二进制失败，现有版本未改动"
+                return 1
+            fi
+        fi
     done
     _restore_bins() {
         for f in "$AWG_GO_BIN" "$AWG_BIN" "$AWG_QUICK_BIN"; do
@@ -614,15 +680,33 @@ download_binaries() {
         trap "$_dl_trap" RETURN
         unset -f _restore_bins
         rm -rf -- "$tmpd"
+        if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "$bakd" "$tmpd"; fi
+        bakd=""; tmpd=""
         log_err "写入二进制失败，已恢复原有版本"
         return 1
     fi
     if [[ -f "${tmpd}/VERSION" && ! -L "${tmpd}/VERSION" ]]; then
-        awg_atomic_copy_file "${tmpd}/VERSION" "$AWG_VERSION_FILE"
+        if ! awg_atomic_copy_file "${tmpd}/VERSION" "$AWG_VERSION_FILE"; then
+            trap "$_dl_trap" RETURN
+            rm -rf -- "$bakd" "$tmpd"
+            if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "$bakd" "$tmpd"; fi
+            bakd=""; tmpd=""
+            unset -f _restore_bins
+            log_err "写入版本记录文件失败"
+            return 1
+        fi
         trap "$_dl_trap" RETURN
-        chmod 600 "$AWG_VERSION_FILE"
+        if ! chmod 600 -- "$AWG_VERSION_FILE"; then
+            rm -rf -- "$bakd" "$tmpd"
+            if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "$bakd" "$tmpd"; fi
+            bakd=""; tmpd=""
+            unset -f _restore_bins
+            log_err "设置版本记录文件权限失败"
+            return 1
+        fi
     fi
     rm -rf -- "$bakd" "$tmpd"
+    if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "$bakd" "$tmpd"; fi
     bakd=""; tmpd=""
     unset -f _restore_bins
     log_info "已安装: ${AWG_GO_BIN} / ${AWG_BIN} / ${AWG_QUICK_BIN}"
@@ -1094,13 +1178,20 @@ peer_apply_live_add() {
     trap 'trap - RETURN; rm -f "${pskf:-}"' RETURN
     if [[ -n "$pub" && "$pub" != -* && ! "$pub" =~ [[:space:][:cntrl:]] && -n "$addr" && ! "$addr" =~ [[:space:][:cntrl:]] ]]; then
         if [[ -n "$psk" ]]; then
-            pskf="$(umask 077 && mktemp)"
-            chmod 600 "$pskf"
-            printf '%s\n' "$psk" > "$pskf"
+            pskf="$(umask 077 && mktemp)" || { log_err "创建预共享密钥临时文件失败"; return 1; }
+            if declare -F awg_register_temp >/dev/null 2>&1; then awg_register_temp "$pskf"; fi
+            if ! chmod 600 -- "$pskf" || ! printf '%s\n' "$psk" > "$pskf"; then
+                rm -f -- "$pskf"
+                if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "$pskf"; fi
+                pskf=""
+                die "写入预共享密钥临时文件失败"
+            fi
             if "$AWG_BIN" set "$AWG_LINK" peer "$pub" preshared-key "$pskf" allowed-ips "${addr}/32" 2>/dev/null; then
                 live_ok=1
             fi
-            rm -f "$pskf"
+            rm -f -- "$pskf"
+            if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "$pskf"; fi
+            pskf=""
         else
             if "$AWG_BIN" set "$AWG_LINK" peer "$pub" allowed-ips "${addr}/32" 2>/dev/null; then
                 live_ok=1
@@ -1181,14 +1272,21 @@ cmd_peer_add() {
     [[ -n "$priv" && -n "$pub" && -n "$psk" ]] || die "生成客户端密钥失败"
     addr="$(next_peer_address)" || die "隧道地址池已满（10.66.66.0/24 上限 253 个客户端）"
     peers_backup="$(umask 077 && mktemp "${AWG_DIR}/.peers-backup.XXXXXX")" || die "无法创建客户端列表备份临时文件"
-    config_backup="$(umask 077 && mktemp "${AWG_DIR}/.conf-backup.XXXXXX")" || { rm -f -- "${tmp:-}" "${peers_backup:-}"; die "无法创建服务端配置备份临时文件"; }
+    if declare -F awg_register_temp >/dev/null 2>&1; then awg_register_temp "$peers_backup"; fi
+    config_backup="$(umask 077 && mktemp "${AWG_DIR}/.conf-backup.XXXXXX")" || { rm -f -- "${tmp:-}" "${peers_backup:-}"; if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}"; fi; die "无法创建服务端配置备份临时文件"; }
+    if declare -F awg_register_temp >/dev/null 2>&1; then awg_register_temp "$config_backup"; fi
     (umask 077; cp -- "$AWG_PEERS_FILE" "$peers_backup" && chmod 600 -- "$peers_backup") || { rm -f "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; die "无法备份客户端列表"; }
     if [[ -f "$AWG_CONFIG" ]]; then
         (umask 077; cp -- "$AWG_CONFIG" "$config_backup" && chmod 600 -- "$config_backup") || { rm -f "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; die "无法备份服务端配置"; }
         had_config=1
     fi
 
-    tmp="$(umask 077 && mktemp "${AWG_DIR}/.peers.XXXXXX")"
+    tmp="$(umask 077 && mktemp "${AWG_DIR}/.peers.XXXXXX")" || {
+        rm -f -- "${peers_backup:-}" "${config_backup:-}"
+        if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
+        die "无法创建客户端列表临时文件"
+    }
+    if declare -F awg_register_temp >/dev/null 2>&1; then awg_register_temp "$tmp"; fi
     # 同 peer-del：jq 失败时空输出不能盖掉原有客户端（2026-11-04 修）；
     # 若 .peers 顶层非数组则报错保持原文件完整，若为数组则过滤其中非对象脏项。
     if ! jq --arg n "$name" --arg ip "$addr" --arg priv "$priv" \
@@ -1198,20 +1296,35 @@ cmd_peer_add() {
                     preshared_key:$psk, endpoint:$ep, created_at:$ts, enabled:true}]) else error("peers not array") end' \
        "$AWG_PEERS_FILE" > "$tmp" || [[ ! -s "$tmp" ]]; then
         rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+        if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; fi
         die "客户端列表无法解析，未做任何修改：${AWG_PEERS_FILE}"
     fi
-    chmod 600 -- "$tmp"
-    mv -f -- "$tmp" "$AWG_PEERS_FILE"
+    chmod 600 -- "$tmp" || {
+        rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+        if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; fi
+        die "设置客户端列表临时文件权限失败"
+    }
+    mv -f -- "$tmp" "$AWG_PEERS_FILE" || {
+        rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+        if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; fi
+        die "原子替换客户端列表失败"
+    }
+    if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "$tmp"; fi
+    tmp=""
 
     if ! (render_server_config); then
         if ! restore_peer_files "$peers_backup" "$config_backup" "$had_config"; then
             rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+            if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
             die "客户端创建失败，且无法恢复原客户端与服务端配置，请立即检查 ${AWG_DIR}"
         fi
         rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+        if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
         die "服务端配置渲染失败，客户端创建已回滚"
     fi
     rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+    if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
+    peers_backup=""; config_backup=""
     peer_apply_live_add "$pub" "$psk" "$addr"
 
     log_info "客户端已创建: ${name}  (隧道地址 ${addr})"
@@ -1238,32 +1351,54 @@ cmd_peer_del() {
     trap 'rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; trap - RETURN' RETURN
     pub="$(jq -r --arg n "$name" 'first((.peers // []) | if type=="array" then .[] else empty end | select(type=="object" and .name==$n) | (.public_key | if type=="string" then . else empty end)) // empty' "$AWG_PEERS_FILE")"
     peers_backup="$(umask 077 && mktemp "${AWG_DIR}/.peers-backup.XXXXXX")" || die "无法创建客户端列表备份临时文件"
-    config_backup="$(umask 077 && mktemp "${AWG_DIR}/.conf-backup.XXXXXX")" || { rm -f -- "${tmp:-}" "${peers_backup:-}"; die "无法创建服务端配置备份临时文件"; }
+    if declare -F awg_register_temp >/dev/null 2>&1; then awg_register_temp "$peers_backup"; fi
+    config_backup="$(umask 077 && mktemp "${AWG_DIR}/.conf-backup.XXXXXX")" || { rm -f -- "${tmp:-}" "${peers_backup:-}"; if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}"; fi; die "无法创建服务端配置备份临时文件"; }
+    if declare -F awg_register_temp >/dev/null 2>&1; then awg_register_temp "$config_backup"; fi
     (umask 077; cp -- "$AWG_PEERS_FILE" "$peers_backup" && chmod 600 -- "$peers_backup") || { rm -f "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; die "无法备份客户端列表"; }
     if [[ -f "$AWG_CONFIG" ]]; then
         (umask 077; cp -- "$AWG_CONFIG" "$config_backup" && chmod 600 -- "$config_backup") || { rm -f "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; die "无法备份服务端配置"; }
         had_config=1
     fi
 
-    tmp="$(umask 077 && mktemp "${AWG_DIR}/.peers.XXXXXX")"
+    tmp="$(umask 077 && mktemp "${AWG_DIR}/.peers.XXXXXX")" || {
+        rm -f -- "${peers_backup:-}" "${config_backup:-}"
+        if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
+        die "无法创建客户端列表临时文件"
+    }
+    if declare -F awg_register_temp >/dev/null 2>&1; then awg_register_temp "$tmp"; fi
     # jq 失败（peers.json 结构被改坏）时不能拿空输出覆盖原文件（2026-11-04 修）：
     # 那会一次删光全部客户端；.peers 顶层非数组时报失败保原文件，为数组时过滤非对象脏项。
     if ! jq --arg n "$name" 'if (.peers | type) == "array" then .peers |= map(select(type=="object" and .name != $n)) else error("peers not array") end' "$AWG_PEERS_FILE" > "$tmp" || [[ ! -s "$tmp" ]]; then
         rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+        if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; fi
         die "客户端列表无法解析，未做任何修改：${AWG_PEERS_FILE}"
     fi
-    chmod 600 -- "$tmp"
-    mv -f -- "$tmp" "$AWG_PEERS_FILE"
+    chmod 600 -- "$tmp" || {
+        rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+        if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; fi
+        die "设置客户端列表临时文件权限失败"
+    }
+    mv -f -- "$tmp" "$AWG_PEERS_FILE" || {
+        rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+        if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; fi
+        die "原子替换客户端列表失败"
+    }
+    if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "$tmp"; fi
+    tmp=""
 
     if ! (render_server_config); then
         if ! restore_peer_files "$peers_backup" "$config_backup" "$had_config"; then
             rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+            if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
             die "客户端删除失败，且无法恢复原客户端与服务端配置，请立即检查 ${AWG_DIR}"
         fi
         rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+        if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
         die "服务端配置渲染失败，客户端删除已回滚"
     fi
     rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
+    if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
+    peers_backup=""; config_backup=""
     peer_apply_live_del "$pub"
     log_info "客户端已删除: ${name}"
 }
@@ -1553,9 +1688,9 @@ cmd_install() {
         revoke_firewall "$old_port"
     fi
 
-    # 服务与端口已确认就绪，事务提交后首个客户端输出失败不再回滚服务器安装。
+    # 服务与端口已确认就绪，事务提交后保留统一 EXIT 临时文件清理钩子（AWG_TRANSACTION_DIR 已清空不会回滚）。
     awg_transaction_finish
-    trap - EXIT
+    trap awg_transaction_on_exit EXIT
 
     # 首个客户端
     local ep
@@ -1578,7 +1713,7 @@ cmd_install() {
     fi
 
     awg_transaction_finish
-    trap - EXIT
+    trap awg_transaction_on_exit EXIT
     log_info "AmneziaWG 安装完成。"
     log_info "别忘了在云厂商安全组放行 UDP ${port}。"
     echo ""
@@ -1833,7 +1968,7 @@ cmd_update() {
     sleep 2
     if service_active; then
         awg_transaction_finish
-        trap - EXIT
+        trap awg_transaction_on_exit EXIT
         log_info "更新完成，服务运行正常。"
     else
         log_err "更新后服务启动失败："
@@ -1857,7 +1992,7 @@ cmd_resync() {
     sleep 2
     service_active || die "重载后服务异常，已恢复原配置"
     awg_transaction_finish
-    trap - EXIT
+    trap awg_transaction_on_exit EXIT
     log_info "配置已重新同步，服务正常。"
 }
 

@@ -110,7 +110,7 @@ EOF
         self.assertIn('! -L "$acme_cert"', fn_src)
         self.assertIn('拒绝清理非法目录', fn_src)
         # 确保 AWG_DIR 清理前也有目录安全守卫
-        awg_rm_pos = fn_src.index('rm -rf "$AWG_DIR"')
+        awg_rm_pos = fn_src.index('rm -rf -- "$AWG_DIR"')
         self.assertIn('拒绝清理非法', fn_src[awg_rm_pos - 400:awg_rm_pos + 120])
 
 

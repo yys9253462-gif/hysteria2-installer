@@ -79,11 +79,15 @@ MIRROR="${MIRROR:-http://deb.debian.org/debian/}"
 RELEASE="${RELEASE:-13}"
 SWAP_MB="${SWAP_MB:-512}"
 NET_MODE="${NET_MODE:-static}"
+_LOG_EXPLICIT=0
+[ -n "${LOG:-}" ] && _LOG_EXPLICIT=1
 LOG="${LOG:-/root/reinstall-debian13.log}"
 
 ASSUME_YES=0
-CHECK_ONLY=0
-DRY_RUN=0
+CHECK_ONLY="${CHECK_ONLY:-0}"
+[ "$CHECK_ONLY" = "1" ] || CHECK_ONLY=0
+DRY_RUN="${DRY_RUN:-0}"
+[ "$DRY_RUN" = "1" ] || DRY_RUN=0
 FORCE_RESCUE="${FORCE_RESCUE_DISK:-0}"
 [ "$FORCE_RESCUE" = "1" ] || FORCE_RESCUE=0
 
@@ -273,7 +277,7 @@ print_help() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --yes|-y)         ASSUME_YES=1; shift ;;
-        --check|--dry-run) CHECK_ONLY=1; shift ;;
+        --check|--dry-run) CHECK_ONLY=1; DRY_RUN=1; shift ;;
         --port)           [ $# -ge 2 ] || die "--port 缺少取值"; PORT="$2"; shift 2 ;;
         --pwd|--password) [ $# -ge 2 ] || die "$1 缺少取值"; PASSWORD="$2"; shift 2 ;;
         --disk)           [ $# -ge 2 ] || die "--disk 缺少取值"; DISK="$2"; shift 2 ;;
@@ -321,6 +325,13 @@ if [ -n "$PASSWORD" ] && ! password_ok "$PASSWORD"; then
     die "${PASSWORD_RULE}：InstallNET 不加引号地使用密码，特殊字符会让装好的系统用这个密码登不上"
 fi
 
+# 只读体检模式下不截断覆写生产默认重装日志（未显式指定或指向默认路径时禁用写盘）
+if [ "$CHECK_ONLY" = "1" ] || [ "$DRY_RUN" = "1" ]; then
+    if [ "$_LOG_EXPLICIT" != "1" ] || [ "$LOG" = "/root/reinstall-debian13.log" ]; then
+        LOG=""
+    fi
+fi
+
 # 初始化日志（失败会降级为不打日志，不会让脚本挂掉）
 init_log
 log_line "=== reinstall-debian13 开始 ==="
@@ -340,7 +351,7 @@ if [ -f /etc/alpine-release ]; then
 else
     warn "当前系统不是 Alpine（/etc/alpine-release 不存在）"
     warn "本脚本为 Alpine 救援环境设计，其他系统上行为可能不同"
-    if [ "$ASSUME_YES" != "1" ] && [ "$CHECK_ONLY" != "1" ]; then
+    if [ "$ASSUME_YES" != "1" ] && [ "$CHECK_ONLY" != "1" ] && [ "$DRY_RUN" != "1" ]; then
         _c="$(ask '仍要继续？（输入 yes 回车）：' 'no')"
         [ "$_c" = "yes" ] || die "已取消"
     fi
@@ -357,22 +368,26 @@ info "第 2/6 步：检查网络与 DNS"
 # Alpine 救援模式网卡默认 DOWN，必须先启起来再 DHCP。
 # ★ 实测踩坑：直接 udhcpc 会报 `udhcpc: sendto: Network is down`。
 if [ -z "$(ip route show default 2>/dev/null)" ]; then
-    warn "没有默认路由，尝试启用网卡并获取地址"
+    if [ "$CHECK_ONLY" = "1" ] || [ "$DRY_RUN" = "1" ]; then
+        warn "没有默认路由（只读体检模式，不自动安装联网工具、不启用网卡或获取动态地址）"
+    else
+        warn "没有默认路由，尝试启用网卡并获取地址"
 
-    # 确保必要工具在（救援模式可能只有 busybox）
-    if ! command -v udhcpc >/dev/null 2>&1; then
-        apk update >/dev/null 2>&1 || true
-        apk add --no-cache busybox iproute2 >/dev/null 2>&1 || true
+        # 确保必要工具在（救援模式可能只有 busybox）
+        if ! command -v udhcpc >/dev/null 2>&1; then
+            apk update >/dev/null 2>&1 || true
+            apk add --no-cache busybox iproute2 >/dev/null 2>&1 || true
+        fi
+
+        for _ifc in /sys/class/net/*; do
+            _ifc=${_ifc##*/}
+            { [ "$_ifc" = "lo" ] || [ "$_ifc" = "*" ]; } && continue
+            info "启用 $_ifc 并尝试 DHCP"
+            ip link set "$_ifc" up 2>/dev/null || true
+            udhcpc -i "$_ifc" -q -n -t 10 >/dev/null 2>&1 || true
+            [ -n "$(ip route show default 2>/dev/null)" ] && break
+        done
     fi
-
-    for _ifc in /sys/class/net/*; do
-        _ifc=${_ifc##*/}
-        { [ "$_ifc" = "lo" ] || [ "$_ifc" = "*" ]; } && continue
-        info "启用 $_ifc 并尝试 DHCP"
-        ip link set "$_ifc" up 2>/dev/null || true
-        udhcpc -i "$_ifc" -q -n -t 10 >/dev/null 2>&1 || true
-        [ -n "$(ip route show default 2>/dev/null)" ] && break
-    done
 fi
 
 if [ -z "$(ip route show default 2>/dev/null)" ]; then
@@ -387,19 +402,23 @@ ok "默认路由已就绪"
 # DNS：必须先能解析，否则下载全失败。
 # ★ 实测踩坑：VNC 粘贴长命令容易被截断，会把 nameserver 写进错的文件名。
 #   所以这里一行一个 echo，短命令，不会截断。
-if ! nslookup github.com >/dev/null 2>&1; then
-    warn "DNS 解析失败，写入公共 DNS"
-    [ ! -L /etc/resolv.conf ] || rm -f /etc/resolv.conf
-    echo "nameserver 223.5.5.5"   > /etc/resolv.conf
-    echo "nameserver 100.100.2.136" >> /etc/resolv.conf
-    echo "nameserver 8.8.8.8"    >> /etc/resolv.conf
-    sleep 1
+if ! nslookup github.com >/dev/null 2>&1 && ! getent hosts github.com >/dev/null 2>&1; then
+    if [ "$CHECK_ONLY" = "1" ] || [ "$DRY_RUN" = "1" ]; then
+        warn "域名解析探测失败（只读体检模式，不修改 /etc/resolv.conf）"
+    else
+        warn "DNS 解析失败，写入公共 DNS"
+        [ ! -L /etc/resolv.conf ] || rm -f /etc/resolv.conf
+        echo "nameserver 223.5.5.5"   > /etc/resolv.conf
+        echo "nameserver 100.100.2.136" >> /etc/resolv.conf
+        echo "nameserver 8.8.8.8"    >> /etc/resolv.conf
+        sleep 1
+    fi
 fi
 
-if nslookup github.com >/dev/null 2>&1; then
+if nslookup github.com >/dev/null 2>&1 || getent hosts github.com >/dev/null 2>&1; then
     ok "DNS 解析正常"
 else
-    warn "DNS 仍解析不了，但继续尝试（有些环境 nslookup 不可用）"
+    warn "DNS 仍解析不了，但继续尝试（有些环境 nslookup/getent 不可用）"
 fi
 
 # 连通性：能下到 InstallNET 才算真的通（主源不通时再试镜像）
@@ -634,10 +653,10 @@ printf '   SSH 端口  %s\n' "$PORT"
 printf '   root 密码 %s\n' "$PASSWORD"
 printf '   swap      %s MB\n' "$SWAP_MB"
 printf '   网络模式  %s\n' "$NET_MODE"
-printf '   日志      %s\n' "$LOG"
+printf '   日志      %s\n' "${LOG:-（只读体检模式，未写盘）}"
 printf '\n'
 
-if [ "$CHECK_ONLY" = "1" ]; then
+if [ "$CHECK_ONLY" = "1" ] || [ "$DRY_RUN" = "1" ]; then
     ok "全部检查通过（--check 模式，未做任何改动）"
     printf '\n下一步：去掉 --check 重新运行即可真正开始重装。\n\n'
     exit 0

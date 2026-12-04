@@ -385,27 +385,42 @@ hy2_acme_fetch_verified() {
 # ⚠️ 不关闭 cron 本身：证书续期仍由 `--cron` 完成。
 hy2_acme_disable_auto_upgrade() {
     local conf="${1:-}" conf_dir tmp=""
+    trap 'trap - RETURN; rm -f -- "${tmp:-}" 2>/dev/null || true' RETURN
     [[ -n "$conf" ]] || return 1
-    conf_dir="$(dirname "$conf")"
-    mkdir -p "$conf_dir" || return 1
+    conf_dir="$(dirname -- "$conf")"
+    if [[ -L "$conf_dir" || -L "$conf" || -L "${conf}.hy2-bak" ]]; then
+        return 1
+    fi
+    mkdir -p -- "$conf_dir" || return 1
+    if [[ -L "$conf_dir" || -L "$conf" || -L "${conf}.hy2-bak" ]]; then
+        return 1
+    fi
     tmp="$(umask 077 && mktemp "${conf_dir}/.account.conf.XXXXXX")" || return 1
     if [[ ! -f "$conf" ]]; then
-        printf "AUTO_UPGRADE='0'\n" > "$tmp" || { rm -f "$tmp"; return 1; }
-        chmod 600 "$tmp" 2>/dev/null || true
-        mv -f "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
+        printf "AUTO_UPGRADE='0'\n" > "$tmp" || { rm -f -- "$tmp"; tmp=""; return 1; }
+        chmod 600 -- "$tmp" || { rm -f -- "$tmp"; tmp=""; return 1; }
+        mv -f "$tmp" "$conf" || { rm -f -- "$tmp"; tmp=""; return 1; }
+        tmp=""
         return 0
     fi
-    cp -a "$conf" "${conf}.hy2-bak" || { rm -f "$tmp"; return 1; }
-    if grep -qE '^AUTO_UPGRADE=' "$conf"; then
-        sed "s|^AUTO_UPGRADE=.*|AUTO_UPGRADE='0'|" "$conf" > "$tmp" || { rm -f "$tmp"; return 1; }
-    elif grep -qE '^#AUTO_UPGRADE=' "$conf"; then
-        sed "s|^#AUTO_UPGRADE=.*|AUTO_UPGRADE='0'|" "$conf" > "$tmp" || { rm -f "$tmp"; return 1; }
-    else
-        cat "$conf" > "$tmp" || { rm -f "$tmp"; return 1; }
-        printf "\nAUTO_UPGRADE='0'\n" >> "$tmp" || { rm -f "$tmp"; return 1; }
+    # 严禁以 cp -a 继承原 0644 权限导致明文 DNS 凭据全局可读；先删旧备份再以私有掩码落盘并收紧 0600。
+    if [[ -L "${conf}.hy2-bak" ]] || ! rm -f -- "${conf}.hy2-bak" \
+            || ! (umask 077 && cat -- "$conf" > "${conf}.hy2-bak" && chmod 600 -- "${conf}.hy2-bak"); then
+        rm -f -- "$tmp"
+        tmp=""
+        return 1
     fi
-    chmod 600 "$tmp" 2>/dev/null || true
-    mv -f "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
+    if grep -qE '^AUTO_UPGRADE=' "$conf"; then
+        sed "s|^AUTO_UPGRADE=.*|AUTO_UPGRADE='0'|" "$conf" > "$tmp" || { rm -f -- "$tmp"; tmp=""; return 1; }
+    elif grep -qE '^#AUTO_UPGRADE=' "$conf"; then
+        sed "s|^#AUTO_UPGRADE=.*|AUTO_UPGRADE='0'|" "$conf" > "$tmp" || { rm -f -- "$tmp"; tmp=""; return 1; }
+    else
+        cat -- "$conf" > "$tmp" || { rm -f -- "$tmp"; tmp=""; return 1; }
+        printf "\nAUTO_UPGRADE='0'\n" >> "$tmp" || { rm -f -- "$tmp"; tmp=""; return 1; }
+    fi
+    chmod 600 -- "$tmp" || { rm -f -- "$tmp"; tmp=""; return 1; }
+    mv -f "$tmp" "$conf" || { rm -f -- "$tmp"; tmp=""; return 1; }
+    tmp=""
     grep -qE "^AUTO_UPGRADE='0'$" "$conf" || return 1
     return 0
 }
@@ -432,6 +447,11 @@ hy2_acme_install_verified() {
     esac
     local commit tree_json work path blob dest had_home=0
     local acct="${home}/acme.sh"
+
+    if [[ -L "$home" || -L "$acct" ]]; then
+        log_err "acme.sh 目标目录或主程序不允许为符号链接（${home}），已放弃安装。"
+        return 1
+    fi
 
     if ! command -v jq >/dev/null 2>&1; then
         log_err "缺少 jq，无法校验 acme.sh 的官方元数据，已放弃安装。"
@@ -1321,40 +1341,143 @@ setup_certificates() {
 }
 
 select_local_certificate() {
-    local certs=() cert key i choice dir
+    local cert_files=() key_files=() search_roots=(/etc/letsencrypt/live /root/.acme.sh)
+    local cert key i choice dir base dom_prefix cand_key _home_acme
+    local cur_uid="${EUID:-$(id -u)}"
+    local _cp _st _uid _mode _safe
+    # 仅扫描系统受控路径与属主/权限合规且最多三层深度的 /home/*/.acme.sh，绝不无限制全盘扫描 /home。
+    for _home_acme in /home/*/.acme.sh; do
+        if [[ -d "$_home_acme" && ! -L "$_home_acme" ]]; then
+            _st="$(stat -L -c '%u %a' -- "$_home_acme" 2>/dev/null || stat -L -f '%u %Lp' -- "$_home_acme" 2>/dev/null || true)"
+            _uid="${_st%% *}"
+            _mode="${_st##* }"
+            if [[ -n "$_st" && "$_uid" =~ ^[0-9]+$ && "$_mode" =~ ^[0-7]{3,4}$ \
+                    && "$_uid" == "$cur_uid" && $(( 8#$_mode & 8#022 )) -eq 0 ]]; then
+                search_roots+=("$_home_acme")
+            fi
+        fi
+    done
     # 只接受【完整证书链】文件：fullchain.pem (certbot) / fullchain.cer (acme.sh)。
-    # 不能收 <domain>.cer —— 那是仅含叶证书的文件；Go 系客户端 (v2rayNG/Xray/hysteria)
-    # 不会通过 AIA 补齐中间证书，缺链会直接报 `x509: certificate signed by unknown authority`。
-    # 旧实现扫 `*.cer` 会把叶证书收进来，且给 fullchain.cer 配错 key(fullchain.key) 后丢弃，
-    # 结果只剩叶证书 —— 这正是节点"能连上握手、却验证失败"的根因。
-    while IFS= read -r cert; do
-        dir="$(dirname "$cert")"
-        case "$(basename "$cert")" in
+    # 废弃 `|` 字符串拼接改用平行数组与空字节分隔读取，防止路径含 `|` 或换行截断；
+    # 同时严格校验证书目录、证书与私钥属主等于当前有效用户且不含组写/他人可写位（022）。
+    while IFS= read -r -d '' cert; do
+        dir="$(dirname -- "$cert")"
+        base="$(basename -- "$cert")"
+        [[ ! -L "$dir" ]] || continue
+        _safe=1
+        for _cp in "$dir" "$cert"; do
+            if [[ -L "$_cp" ]]; then
+                _uid="$(stat -c '%u' -- "$_cp" 2>/dev/null || stat -f '%u' -- "$_cp" 2>/dev/null || true)"
+                if [[ ! "$_uid" =~ ^[0-9]+$ || "$_uid" != "$cur_uid" ]]; then
+                    _safe=0; break
+                fi
+            fi
+            _st="$(stat -L -c '%u %a' -- "$_cp" 2>/dev/null || stat -L -f '%u %Lp' -- "$_cp" 2>/dev/null || true)"
+            _uid="${_st%% *}"
+            _mode="${_st##* }"
+            if [[ -z "$_st" || ! "$_uid" =~ ^[0-9]+$ || ! "$_mode" =~ ^[0-7]{3,4}$ \
+                    || "$_uid" != "$cur_uid" || $(( 8#$_mode & 8#022 )) -ne 0 ]]; then
+                _safe=0; break
+            fi
+        done
+        (( _safe == 1 )) || continue
+        if declare -F pem_cert_count >/dev/null 2>&1; then
+            [[ "$(pem_cert_count "$cert")" -ge 2 ]] || continue
+        fi
+        key=""
+        case "$base" in
             fullchain.pem) key="$dir/privkey.pem" ;;
-            fullchain.cer) key="$(find "$dir" -maxdepth 1 -name '*.key' -type f 2>/dev/null | head -1)" ;;
+            fullchain.cer)
+                # 优先匹配同域名前缀私钥（如 example.com_ecc -> example.com.key），先核验安全属主与无 022 写位再交由 openssl 校验配对，
+                # 不安全或不配对时安全回退扫描目录内其余受信任 .key。
+                dom_prefix="$(basename -- "$dir")"
+                dom_prefix="${dom_prefix%_ecc}"
+                if [[ -n "$dom_prefix" && -f "$dir/${dom_prefix}.key" ]]; then
+                    cand_key="$dir/${dom_prefix}.key"
+                    _safe=1
+                    if [[ -L "$cand_key" ]]; then
+                        _uid="$(stat -c '%u' -- "$cand_key" 2>/dev/null || stat -f '%u' -- "$cand_key" 2>/dev/null || true)"
+                        [[ "$_uid" =~ ^[0-9]+$ && "$_uid" == "$cur_uid" ]] || _safe=0
+                    fi
+                    if (( _safe == 1 )); then
+                        _st="$(stat -L -c '%u %a' -- "$cand_key" 2>/dev/null || stat -L -f '%u %Lp' -- "$cand_key" 2>/dev/null || true)"
+                        _uid="${_st%% *}"
+                        _mode="${_st##* }"
+                        if [[ -z "$_st" || ! "$_uid" =~ ^[0-9]+$ || ! "$_mode" =~ ^[0-7]{3,4}$ \
+                                || "$_uid" != "$cur_uid" || $(( 8#$_mode & 8#022 )) -ne 0 ]]; then
+                            _safe=0
+                        fi
+                    fi
+                    if (( _safe == 1 )) && _cert_key_usable "$cert" "$cand_key"; then
+                        key="$cand_key"
+                    fi
+                fi
+                if [[ -z "$key" ]]; then
+                    while IFS= read -r -d '' cand_key; do
+                        _safe=1
+                        if [[ -L "$cand_key" ]]; then
+                            _uid="$(stat -c '%u' -- "$cand_key" 2>/dev/null || stat -f '%u' -- "$cand_key" 2>/dev/null || true)"
+                            [[ "$_uid" =~ ^[0-9]+$ && "$_uid" == "$cur_uid" ]] || _safe=0
+                        fi
+                        if (( _safe == 1 )); then
+                            _st="$(stat -L -c '%u %a' -- "$cand_key" 2>/dev/null || stat -L -f '%u %Lp' -- "$cand_key" 2>/dev/null || true)"
+                            _uid="${_st%% *}"
+                            _mode="${_st##* }"
+                            if [[ -z "$_st" || ! "$_uid" =~ ^[0-9]+$ || ! "$_mode" =~ ^[0-7]{3,4}$ \
+                                    || "$_uid" != "$cur_uid" || $(( 8#$_mode & 8#022 )) -ne 0 ]]; then
+                                _safe=0
+                            fi
+                        fi
+                        (( _safe == 1 )) || continue
+                        if _cert_key_usable "$cert" "$cand_key"; then
+                            key="$cand_key"
+                            break
+                        fi
+                    done < <(find -L "$dir" -maxdepth 1 -type f -name '*.key' -print0 2>/dev/null)
+                fi
+                ;;
             *) continue ;;
         esac
+        [[ -n "$key" && -f "$key" ]] || continue
+        _safe=1
+        if [[ -L "$key" ]]; then
+            _uid="$(stat -c '%u' -- "$key" 2>/dev/null || stat -f '%u' -- "$key" 2>/dev/null || true)"
+            [[ "$_uid" =~ ^[0-9]+$ && "$_uid" == "$cur_uid" ]] || _safe=0
+        fi
+        if (( _safe == 1 )); then
+            _st="$(stat -L -c '%u %a' -- "$key" 2>/dev/null || stat -L -f '%u %Lp' -- "$key" 2>/dev/null || true)"
+            _uid="${_st%% *}"
+            _mode="${_st##* }"
+            if [[ -z "$_st" || ! "$_uid" =~ ^[0-9]+$ || ! "$_mode" =~ ^[0-7]{3,4}$ \
+                    || "$_uid" != "$cur_uid" || $(( 8#$_mode & 8#022 )) -ne 0 ]]; then
+                _safe=0
+            fi
+        fi
+        (( _safe == 1 )) || continue
         # 过期或私钥不配对的候选直接跳过（2026-11-04 修）：只有一个候选时会被
         # 无人值守自动选中，废弃域名留下的旧证书因此成了节点的「可信证书」。
-        [[ -f "$key" ]] && _cert_key_usable "$cert" "$key" && certs+=("$cert|$key")
-    done < <(find -L /etc/letsencrypt/live /root/.acme.sh /home -type f \( -name fullchain.pem -o -name fullchain.cer \) 2>/dev/null)
-    if [[ ${#certs[@]} -eq 0 ]]; then
+        if _cert_key_usable "$cert" "$key"; then
+            cert_files+=("$cert")
+            key_files+=("$key")
+        fi
+    done < <(find -L "${search_roots[@]}" -maxdepth 3 -type f \( -name fullchain.pem -o -name fullchain.cer \) -print0 2>/dev/null)
+    if [[ ${#cert_files[@]} -eq 0 ]]; then
         log_err "未发现含完整证书链的证书 (fullchain.pem / fullchain.cer)。"
-        log_err "仅含叶证书的 <domain>.cer 已被跳过，请选择其他证书方式。"
+        log_err "仅含叶证书的 <domain>.cer 或权限属主不受信任的证书已被跳过，请选择其他证书方式。"
         return 1
     fi
     echo -e "${GREEN}发现以下本机证书：${PLAIN}"
-    for i in "${!certs[@]}"; do echo -e "  ${YELLOW}$((i+1)).${PLAIN} ${certs[$i]%%|*}"; done
+    for i in "${!cert_files[@]}"; do echo -e "  ${YELLOW}$((i+1)).${PLAIN} ${cert_files[$i]}"; done
     # 只有一张证书时无需询问 —— README 把 type 4 列为可用于免交互部署，
     # 但旧实现在无终端时会卡在两次 read 上（第二处还没有容错，
     # set -e 下会直接终止整个脚本）。
-    if [[ ${#certs[@]} -eq 1 ]]; then
+    if [[ ${#cert_files[@]} -eq 1 ]]; then
         choice=1
     else
         read -rp "请选择证书编号: " choice || true   # EOF 时走下面的无效选择分支
     fi
-    [[ "$choice" =~ ^[1-9][0-9]{0,5}$ ]] && (( 10#$choice >= 1 && 10#$choice <= ${#certs[@]} )) || { log_err "无效选择。"; return 1; }
-    cert="${certs[$((10#$choice-1))]%%|*}"; key="${certs[$((10#$choice-1))]#*|}"
+    [[ "$choice" =~ ^[1-9][0-9]{0,5}$ ]] && (( 10#$choice >= 1 && 10#$choice <= ${#cert_files[@]} )) || { log_err "无效选择。"; return 1; }
+    cert="${cert_files[$((10#$choice-1))]}"; key="${key_files[$((10#$choice-1))]}"
     CERT_TYPE="custom"; CERT_FILE="$cert"; KEY_FILE="$key"; IS_INSECURE="false"
     # SNI 能直接从证书 SAN/CN 推出来时不必再问（无人值守路径的关键）。
     if [[ -z "${SERVER_NAME:-}" ]]; then
@@ -1595,36 +1718,64 @@ DEOF
 }
 
 # 把老装机遗留的 `respond "hy2 cert holder" 200` 换成占位页。
-# 备份 → 替换 → caddy validate → reload；任何一步失败都回滚，绝不留下坏配置。
+# 拒绝符号链接 → 备份 → 同目录私有候选文件校验 → 校验通过后再原子替换 → reload；绝不先截断生产配置。
 scrub_caddy_identity() {
-    local cf="/etc/caddy/Caddyfile" bak tmp domain
-    [[ -f "$cf" ]] || return 0
-    grep -q 'respond "hy2 cert holder"' "$cf" 2>/dev/null || return 0
-    command -v caddy >/dev/null 2>&1 || return 0
-    bak="${cf}.bak-scrub-$(date +%Y%m%d-%H%M%S)"
-    cp -a "$cf" "$bak" || return 1
-    tmp="$(mktemp)"
-    # 逐行处理：遇到自报身份的 respond 行，用它所在站点块的域名生成占位页。
-    domain=""
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        if [[ "$line" =~ ^([A-Za-z0-9.-]+)[[:space:]]*\{[[:space:]]*$ ]]; then
-            domain="${BASH_REMATCH[1]}"
-        fi
-        if [[ "$line" == *'respond "hy2 cert holder"'* ]]; then
-            caddy_decoy_directives "${domain:-localhost}" >>"$tmp"
-            continue
-        fi
-        if [[ "$line" == "# Hysteria 2 节点证书专用站点（由 install.sh 自动追加）" ]]; then
-            line="# 证书签发站点（由 install.sh 自动追加）"
-        fi
-        printf '%s\n' "$line" >>"$tmp"
-    done <"$cf"
-    cat "$tmp" >"$cf"; rm -f "$tmp"
-    if ! caddy validate --config "$cf" --adapter caddyfile >/dev/null 2>&1; then
-        cp -a "$bak" "$cf"
-        log_warn "Caddy 占位页替换后校验不通过，已回滚（备份 ${bak}）"
+    local cf="/etc/caddy/Caddyfile" bak="" cand="" domain="" line
+    trap 'trap - RETURN; rm -f -- "${cand:-}" 2>/dev/null || true' RETURN
+    if [[ -L "$cf" ]]; then
+        log_err "${cf} 为符号链接，已拒绝修改。"
         return 1
     fi
+    [[ ! -L "$cf" && -f "$cf" ]] || return 0
+    grep -q 'respond "hy2 cert holder"' "$cf" 2>/dev/null || return 0
+    command -v caddy >/dev/null 2>&1 || return 0
+    bak="${cf}.bak-scrub-$(date +%Y%m%d-%H%M%S).$$"
+    if [[ -L "$bak" ]] || ! (umask 077 && cat -- "$cf" > "$bak" && chmod 600 -- "$bak"); then
+        log_err "备份 Caddyfile 失败，生产配置未改动。"
+        return 1
+    fi
+    cand="$(umask 077 && mktemp "${cf}.scrub-tmp.XXXXXX")" || {
+        log_err "创建 Caddyfile 候选临时文件失败，生产配置未改动。"
+        return 1
+    }
+    # 逐行处理：遇到自报身份的 respond 行，用它所在站点块的域名生成占位页，仅写入候选临时文件。
+    domain=""
+    if ! {
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            if [[ "$line" =~ ^([A-Za-z0-9.-]+)[[:space:]]*\{[[:space:]]*$ ]]; then
+                domain="${BASH_REMATCH[1]}"
+            fi
+            if [[ "$line" == *'respond "hy2 cert holder"'* ]]; then
+                caddy_decoy_directives "${domain:-localhost}"
+                continue
+            fi
+            if [[ "$line" == "# Hysteria 2 节点证书专用站点（由 install.sh 自动追加）" ]]; then
+                line="# 证书签发站点（由 install.sh 自动追加）"
+            fi
+            printf '%s\n' "$line"
+        done <"$cf"
+    } >"$cand"; then
+        rm -f -- "$cand"
+        cand=""
+        log_err "生成 Caddyfile 候选配置失败，生产配置未改动。"
+        return 1
+    fi
+    # 必须先对候选文件执行 caddy validate，通过后再原子 mv -f 替换生产配置，绝不先截断生产 Caddyfile。
+    if ! caddy validate --config "$cand" --adapter caddyfile >/dev/null 2>&1; then
+        rm -f -- "$cand"
+        cand=""
+        log_warn "Caddy 占位页替换后校验不通过，生产配置未改动（备份 ${bak}）"
+        return 1
+    fi
+    chmod --reference="$cf" "$cand" 2>/dev/null || chmod 644 -- "$cand" 2>/dev/null || true
+    chown --reference="$cf" "$cand" 2>/dev/null || true
+    if ! mv -f -- "$cand" "$cf"; then
+        rm -f -- "$cand"
+        cand=""
+        log_err "原子替换 Caddyfile 失败，生产配置未改动。"
+        return 1
+    fi
+    cand=""
     systemctl reload caddy 2>/dev/null || systemctl restart caddy 2>/dev/null || true
     log_info "已把 Caddy 上自报身份的证书站点换成普通占位页（备份 ${bak}）"
 }
@@ -4324,6 +4475,13 @@ EOF
     fi
 
     systemctl daemon-reload
+    # 重启核心前再次复核流量停用态，防止安装/重配窗口期内触发停用或熔断被绕过拉起。
+    if declare -F traffic_suspended >/dev/null 2>&1 && traffic_suspended; then
+        if declare -F log_warn >/dev/null 2>&1; then
+            log_warn "检测到节点处于流量超额停用状态，已完成服务单元写盘与重载，已跳过重启 hysteria-server。"
+        fi
+        return 0
+    fi
     systemctl enable hysteria-server >/dev/null 2>&1
     systemctl reset-failed hysteria-server >/dev/null 2>&1 || true
     # 必须 || true：restart 失败时若被 set -e 直接终止，下面那段
@@ -5249,6 +5407,13 @@ refresh_portal() {
         log_err "门户目录或核心文件不允许为符号链接，已拒绝刷新。"
         return 1
     fi
+    local _rp_meta="$HY2_DIR/client_meta.json" _rp_cfg="$HY2_DIR/config.yaml"
+    [[ -n "${HY2_META_FILE+x}" && -n "$HY2_META_FILE" ]] && _rp_meta="$HY2_META_FILE"
+    [[ -n "${HY2_CONFIG+x}" && -n "$HY2_CONFIG" ]] && _rp_cfg="$HY2_CONFIG"
+    if [[ -L "$HY2_DIR/portal-access.json" || -L "$_rp_meta" || -L "$_rp_cfg" ]]; then
+        log_err "门户凭据、元数据或主配置文件不允许为符号链接，已拒绝刷新。"
+        return 1
+    fi
     [[ -f "$HY2_DIR/portal.json" ]] || { log_err "未找到已有网页配置，请先安装。"; return 1; }
     if ! portal_ensure_py; then
         log_err "门户文件更新或完整性验证失败，保留现有门户服务。"
@@ -5289,6 +5454,16 @@ setup_portal() {
         log_err "HY2_DIR 路径不安全（符号链接或含非法控制/占位字符），拒绝初始化门户。"
         return 1
     fi
+    local _pf _sp_meta="$HY2_DIR/client_meta.json" _sp_cfg="$HY2_DIR/config.yaml"
+    [[ -n "${HY2_META_FILE+x}" && -n "$HY2_META_FILE" ]] && _sp_meta="$HY2_META_FILE"
+    [[ -n "${HY2_CONFIG+x}" && -n "$HY2_CONFIG" ]] && _sp_cfg="$HY2_CONFIG"
+    # 前置校验全部 5 个关键路径非符号链接，杜绝在调用 portal.py 前或 adopt 分支遇链接静默跌入 prepare 清空全量用户。
+    for _pf in "$HY2_DIR/portal.py" "$HY2_DIR/portal.json" "$HY2_DIR/portal-access.json" "$_sp_meta" "$_sp_cfg"; do
+        if [[ -L "$_pf" ]]; then
+            log_err "关键门户配置文件不允许为符号链接: ${_pf}"
+            return 1
+        fi
+    done
     # generate_server_config 已在写 config.yaml 之前取好整包；这里只补计量配置
     # （它要读刚写好的 trafficStats.secret），不再取第二次 —— 两次取包可能落到不同提交。
     if [[ "${PORTAL_BUNDLE_PLACED:-0}" == "1" ]]; then
@@ -5321,7 +5496,6 @@ setup_portal() {
         log_err "/etc/systemd/system/hysteria-portal.service 不允许为符号链接，拒绝写入。"
         return 1
     fi
-    local _pf
     for _pf in "$HY2_DIR/portal.py" "$HY2_DIR/portal.json" "$HY2_DIR/portal-access.json" "$HY2_META_FILE" "$HY2_CONFIG"; do
         if [[ ! -L "$_pf" ]]; then
             :
@@ -5534,6 +5708,12 @@ warp_migrate_legacy_outbound() {
         rm -f -- "$_wm_tmp"
         return 1
     }
+    if declare -F traffic_suspended >/dev/null 2>&1 && traffic_suspended; then
+        if declare -F log_warn >/dev/null 2>&1; then
+            log_warn "检测到节点处于流量超额停用状态，已完成旧 WARP 出站迁移写盘，已跳过重启 hysteria-server。"
+        fi
+        return 0
+    fi
     systemctl reset-failed hysteria-server 2>/dev/null || true
     systemctl restart hysteria-server 2>/dev/null || true
 }
@@ -5543,6 +5723,9 @@ install_warp_local_proxy() {
     # apt keyring 解析 bug 永远装不上，且失败会残留无效 apt 源。改为直接从 GitHub release
     # 拉 wgcf + wireproxy 二进制，匿名注册 Warp 设备，wireproxy 起 socks5 监听，配置
     # hysteria outbound 复用。整个流程无需 apt / 任何用户交互，失败时清理临时文件。
+    local TMP_DIR="" TMP_EXTRACT="" _wgcf_stage="" _wp_stage="" _wgcf_log=""
+    local _wp_unit_tmp="" _wd_sh_tmp="" _wd_svc_tmp="" _wd_tmr_tmp=""
+    trap 'trap - RETURN; rm -f -- "${_wgcf_stage:-}" "${_wp_stage:-}" "${_wgcf_log:-}" "${_wp_unit_tmp:-}" "${_wd_sh_tmp:-}" "${_wd_svc_tmp:-}" "${_wd_tmr_tmp:-}" 2>/dev/null || true; [[ -n "${TMP_DIR:-}" ]] && rm -rf -- "$TMP_DIR" 2>/dev/null || true; [[ -n "${TMP_EXTRACT:-}" ]] && rm -rf -- "$TMP_EXTRACT" 2>/dev/null || true' RETURN
     log_step "准备安装 Cloudflare WARP Local Proxy (wgcf + wireproxy · socks5 端口 19898)..."
 
     if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
@@ -5563,8 +5746,15 @@ install_warp_local_proxy() {
     WGCF_ACCT="${WGCF_DIR}/wgcf-account.toml"
     WP_BIN="/usr/local/bin/wireproxy"
     HY2_WARP_OWNED_MARKER="${HY2_DIR}/.hy2-warp-owned"
+    HY2_WGCF_OWNED_MARKER="${HY2_DIR}/.hy2-wgcf-owned"
     local _wpath
     for _wpath in "$WGCF_BIN" "$WP_BIN" "$HY2_WARP_OWNED_MARKER" "$WGCF_DIR" "$WGCF_ACCT" "$WGCF_CONF" /etc/wireguard/wp.conf /etc/systemd/system/wireproxy.service /usr/local/bin/hy2-warp-watchdog.sh /etc/systemd/system/hy2-warp-watchdog.service /etc/systemd/system/hy2-warp-watchdog.timer; do
+        if [[ -L "$_wpath" ]]; then
+            log_err "检测到 WARP 相关路径为符号链接，已拒绝安装以防覆写宿主文件: ${_wpath}"
+            return 1
+        fi
+    done
+    for _wpath in /root/wgcf-profile.conf "${WGCF_DIR}/wgcf-profile.conf" "$HY2_WGCF_OWNED_MARKER"; do
         if [[ -L "$_wpath" ]]; then
             log_err "检测到 WARP 相关路径为符号链接，已拒绝安装以防覆写宿主文件: ${_wpath}"
             return 1
@@ -5576,12 +5766,19 @@ install_warp_local_proxy() {
                     /etc/wireguard/wp.conf \
                 && grep -qF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' \
                     /etc/systemd/system/wireproxy.service; then
-            # Adopt only an unmistakably older installer-managed WARP deployment.
+            # 仅认领可明确识别为本安装器旧版部署的 WARP 资产。
             (umask 077; : > "$HY2_WARP_OWNED_MARKER" && chmod 600 "$HY2_WARP_OWNED_MARKER")
-        elif [[ -e "$WP_BIN" || -e /etc/systemd/system/wireproxy.service || -e /etc/wireguard/wp.conf ]]; then
-            log_err "wireproxy 资产已存在但归属无法确认；为避免覆盖宿主服务，已停止 WARP 安装。"
+            if [[ -e "$WGCF_BIN" && ! -e "$HY2_WGCF_OWNED_MARKER" ]]; then
+                (umask 077; : > "$HY2_WGCF_OWNED_MARKER" && chmod 600 "$HY2_WGCF_OWNED_MARKER")
+            fi
+        elif [[ ( -e "$WGCF_BIN" && ! -f "$HY2_WGCF_OWNED_MARKER" ) || -e "$WP_BIN" || -e /etc/systemd/system/wireproxy.service || -e /etc/wireguard/wp.conf ]]; then
+            log_err "wireproxy 或 wgcf 资产已存在但归属无法确认；为避免覆盖宿主文件或服务，已停止 WARP 安装。"
             return 1
         fi
+    fi
+    if [[ -e "$WGCF_BIN" && ! -f "$HY2_WGCF_OWNED_MARKER" && ! -f "$HY2_WARP_OWNED_MARKER" ]]; then
+        log_err "检测到现有 ${WGCF_BIN} 但归属无法确认；为避免覆盖或误删宿主资产，已停止 WARP 安装。"
+        return 1
     fi
     WARP_SOCKS_PORT=19898
     WARP_SOCKS_ADDR="127.0.0.1:${WARP_SOCKS_PORT}"
@@ -5622,22 +5819,25 @@ install_warp_local_proxy() {
             log_err "wgcf 校验失败：SHA256 与官方 checksums.txt 不一致，已放弃安装。"
             return 1
         fi
-        local _wgcf_stage=""
         _wgcf_stage="$(umask 022; mktemp "${WGCF_BIN}.new.XXXXXX")" || {
-            rm -rf "$TMP_DIR"
+            rm -rf "$TMP_DIR"; TMP_DIR=""
             log_err "创建 wgcf 暂存文件失败，现有文件未改动。"
             return 1
         }
         if ! install -m 755 "${TMP_DIR}/${WGCF_DL}" "$_wgcf_stage"; then
-            rm -rf "$TMP_DIR" "$_wgcf_stage"
+            rm -rf "$TMP_DIR" "$_wgcf_stage"; TMP_DIR=""; _wgcf_stage=""
             log_err "安装 wgcf 失败，现有文件未改动。"
             return 1
         fi
-        rm -rf "$TMP_DIR"
+        rm -rf "$TMP_DIR"; TMP_DIR=""
         if ! mv -f "$_wgcf_stage" "$WGCF_BIN"; then
-            rm -f "$_wgcf_stage"
+            rm -f "$_wgcf_stage"; _wgcf_stage=""
             log_err "替换 wgcf 失败，现有文件未改动。"
             return 1
+        fi
+        _wgcf_stage=""
+        if [[ ! -e "$HY2_WGCF_OWNED_MARKER" ]]; then
+            (umask 077; : > "$HY2_WGCF_OWNED_MARKER" && chmod 600 "$HY2_WGCF_OWNED_MARKER")
         fi
     fi
 
@@ -5707,23 +5907,23 @@ install_warp_local_proxy() {
             log_err "wireproxy 解压成员不是常规文件或为符号链接，已放弃安装。"
             return 1
         fi
-        local _wp_stage=""
         _wp_stage="$(umask 077; mktemp "${WP_BIN}.new.XXXXXX")" || {
-            rm -rf "$TMP_DIR" "$TMP_EXTRACT"
+            rm -rf "$TMP_DIR" "$TMP_EXTRACT"; TMP_DIR=""; TMP_EXTRACT=""
             log_err "创建 wireproxy 暂存文件失败，现有文件未改动。"
             return 1
         }
         if ! install -m 755 "${TMP_EXTRACT}/${WP_MEMBER}" "$_wp_stage"; then
-            rm -rf "$TMP_DIR" "$TMP_EXTRACT" "$_wp_stage"
+            rm -rf "$TMP_DIR" "$TMP_EXTRACT" "$_wp_stage"; TMP_DIR=""; TMP_EXTRACT=""; _wp_stage=""
             log_err "安装 wireproxy 失败，现有文件未改动。"
             return 1
         fi
-        rm -rf "$TMP_DIR" "$TMP_EXTRACT"
+        rm -rf "$TMP_DIR" "$TMP_EXTRACT"; TMP_DIR=""; TMP_EXTRACT=""
         if ! mv -f "$_wp_stage" "$WP_BIN"; then
-            rm -f "$_wp_stage"
+            rm -f "$_wp_stage"; _wp_stage=""
             log_err "替换 wireproxy 失败，现有文件未改动。"
             return 1
         fi
+        _wp_stage=""
     fi
     # 只有可信 wireproxy 二进制已成功安装，才登记本项目所有权。
     if [[ ! -e "$HY2_WARP_OWNED_MARKER" ]]; then
@@ -5735,17 +5935,16 @@ install_warp_local_proxy() {
     chmod 700 "$WGCF_DIR" 2>/dev/null || true
     # BUGFIX: wgcf generate 输出的 wgcf-profile.conf 总是写到 $HOME 不受 --config 控制,
     # 必须先 cd 到目标目录再用相对路径生成
-    local _wgcf_log=""
     if [[ ! -f "$WGCF_ACCT" ]]; then
         log_step "匿名注册 Cloudflare WARP 设备 (无邮件/验证码)..."
         _wgcf_log=$(umask 077; mktemp)
         if ! (umask 077; "$WGCF_BIN" --config "$WGCF_ACCT" register --accept-tos >"$_wgcf_log" 2>&1); then
             tail -n 20 "$_wgcf_log" >&2 || true
-            rm -f "$_wgcf_log"
+            rm -f "$_wgcf_log"; _wgcf_log=""
             log_err "WARP 匿名注册失败"
             return 1
         fi
-        rm -f "$_wgcf_log"
+        rm -f "$_wgcf_log"; _wgcf_log=""
     fi
     chmod 600 "$WGCF_ACCT" 2>/dev/null || true
     if [[ ! -f "$WGCF_CONF" ]]; then
@@ -5753,19 +5952,28 @@ install_warp_local_proxy() {
         _wgcf_log=$(umask 077; mktemp)
         if ! (umask 077; cd "$WGCF_DIR" && "$WGCF_BIN" --config "$WGCF_ACCT" generate >"$_wgcf_log" 2>&1); then
             tail -n 20 "$_wgcf_log" >&2 || true
-            rm -f "$_wgcf_log"
+            rm -f "$_wgcf_log"; _wgcf_log=""
             log_err "WARP 配置生成失败"
             return 1
         fi
-        rm -f "$_wgcf_log"
+        rm -f "$_wgcf_log"; _wgcf_log=""
+    fi
+    # 移动与改权前复检非符号链接，彻底阻断通过 wgcf-profile.conf 软链篡改宿主文件权限为 0600。
+    if [[ -L "/root/wgcf-profile.conf" || -L "${WGCF_DIR}/wgcf-profile.conf" || -L "$WGCF_CONF" ]]; then
+        log_err "检测到 wgcf 配置文件路径为符号链接，已中止以防篡改宿主文件权限。"
+        return 1
     fi
     # 把 $HOME 残留的 wgcf-profile.conf 移过来 (兼容老版本 wgcf 行为)
-    if [[ ! -f "$WGCF_CONF" && -f "/root/wgcf-profile.conf" ]]; then
-        mv /root/wgcf-profile.conf "$WGCF_CONF"
+    if [[ ! -f "$WGCF_CONF" && ! -L "/root/wgcf-profile.conf" && -f "/root/wgcf-profile.conf" ]]; then
+        mv -- /root/wgcf-profile.conf "$WGCF_CONF" || return 1
     fi
     # 兜底: generate 输出文件名是 wgcf-profile.conf, 重命名为 wgcf.conf 便于脚本后续解析
-    if [[ -f "${WGCF_DIR}/wgcf-profile.conf" && ! -f "$WGCF_CONF" ]]; then
-        mv "${WGCF_DIR}/wgcf-profile.conf" "$WGCF_CONF"
+    if [[ ! -L "${WGCF_DIR}/wgcf-profile.conf" && -f "${WGCF_DIR}/wgcf-profile.conf" && ! -f "$WGCF_CONF" ]]; then
+        mv -- "${WGCF_DIR}/wgcf-profile.conf" "$WGCF_CONF" || return 1
+    fi
+    if [[ -L "$WGCF_CONF" || ! -f "$WGCF_CONF" ]]; then
+        log_err "WARP 配置文件缺失或为符号链接，已中止。"
+        return 1
     fi
     chmod 600 "$WGCF_CONF" 2>/dev/null || true
 
@@ -5814,7 +6022,6 @@ EOF
     )
 
     # 5. wireproxy systemd 守护（同目录临时文件原子替换）
-    local _wp_unit_tmp=""
     _wp_unit_tmp="$(umask 077; mktemp "/etc/systemd/system/wireproxy.service.XXXXXX")" || {
         log_err "无法创建 wireproxy.service 临时文件。"
         return 1
@@ -5836,19 +6043,37 @@ LimitNOFILE=65535
 WantedBy=multi-user.target
 EOF
     then
-        rm -f "$_wp_unit_tmp"
+        rm -f "$_wp_unit_tmp"; _wp_unit_tmp=""
         log_err "写入 wireproxy.service 失败。"
         return 1
     fi
     if ! chmod 644 "$_wp_unit_tmp" || ! mv -f "$_wp_unit_tmp" /etc/systemd/system/wireproxy.service; then
-        rm -f "$_wp_unit_tmp"
+        rm -f "$_wp_unit_tmp"; _wp_unit_tmp=""
         log_err "落盘 wireproxy.service 失败。"
         return 1
     fi
-    systemctl daemon-reload
+    _wp_unit_tmp=""
+    if ! systemctl daemon-reload; then
+        log_err "重载 systemd 守护配置失败。"
+        return 1
+    fi
     systemctl reset-failed wireproxy >/dev/null 2>&1 || true
-    systemctl enable --now wireproxy >/dev/null 2>&1 || true
-    sleep 3
+    # 重装时必须执行 enable + restart 才能加载新 wp.conf，并核验 is-active 绝不吞错谎报成功。
+    if ! systemctl enable wireproxy >/dev/null 2>&1; then
+        log_err "启用 wireproxy 开机自启失败。"
+        return 1
+    fi
+    if ! systemctl restart wireproxy >/dev/null 2>&1; then
+        log_err "启动或重启 wireproxy 服务失败，最近日志："
+        journalctl -u wireproxy -n 15 --no-pager >&2 2>/dev/null || true
+        return 1
+    fi
+    sleep 2
+    if ! systemctl is-active --quiet wireproxy; then
+        log_err "wireproxy 服务未能保持运行状态（非 active），最近日志："
+        journalctl -u wireproxy -n 15 --no-pager >&2 2>/dev/null || true
+        return 1
+    fi
 
     # 6. 探活 wireproxy socks5
     if curl --proxy socks5h://"$WARP_SOCKS_ADDR" --silent --fail --max-time 8 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
@@ -5861,7 +6086,6 @@ EOF
     warp_migrate_legacy_outbound "$WARP_SOCKS_ADDR"
 
     # 8. Watchdog (走 WARP socks5 探活, 失败则重启 wireproxy，原子落盘)
-    local _wd_sh_tmp=""
     _wd_sh_tmp="$(umask 022; mktemp "/usr/local/bin/hy2-warp-watchdog.sh.XXXXXX")" || {
         log_err "无法创建 hy2-warp-watchdog.sh 临时文件。"
         return 1
@@ -5878,17 +6102,17 @@ if ! probe https://api4.ipify.org && ! probe https://www.cloudflare.com/cdn-cgi/
 fi
 EOWD
     then
-        rm -f "$_wd_sh_tmp"
+        rm -f "$_wd_sh_tmp"; _wd_sh_tmp=""
         log_err "写入 hy2-warp-watchdog.sh 失败。"
         return 1
     fi
     if ! chmod 755 "$_wd_sh_tmp" || ! mv -f "$_wd_sh_tmp" /usr/local/bin/hy2-warp-watchdog.sh; then
-        rm -f "$_wd_sh_tmp"
+        rm -f "$_wd_sh_tmp"; _wd_sh_tmp=""
         log_err "落盘 hy2-warp-watchdog.sh 失败。"
         return 1
     fi
+    _wd_sh_tmp=""
 
-    local _wd_svc_tmp="" _wd_tmr_tmp=""
     _wd_svc_tmp="$(umask 077; mktemp "/etc/systemd/system/hy2-warp-watchdog.service.XXXXXX")" || {
         log_err "无法创建 hy2-warp-watchdog.service 临时文件。"
         return 1
@@ -5903,15 +6127,16 @@ Type=oneshot
 ExecStart=/usr/local/bin/hy2-warp-watchdog.sh
 EOF
     then
-        rm -f "$_wd_svc_tmp"
+        rm -f "$_wd_svc_tmp"; _wd_svc_tmp=""
         log_err "写入 hy2-warp-watchdog.service 失败。"
         return 1
     fi
     if ! chmod 644 "$_wd_svc_tmp" || ! mv -f "$_wd_svc_tmp" /etc/systemd/system/hy2-warp-watchdog.service; then
-        rm -f "$_wd_svc_tmp"
+        rm -f "$_wd_svc_tmp"; _wd_svc_tmp=""
         log_err "落盘 hy2-warp-watchdog.service 失败。"
         return 1
     fi
+    _wd_svc_tmp=""
 
     _wd_tmr_tmp="$(umask 077; mktemp "/etc/systemd/system/hy2-warp-watchdog.timer.XXXXXX")" || {
         log_err "无法创建 hy2-warp-watchdog.timer 临时文件。"
@@ -5930,15 +6155,16 @@ Unit=hy2-warp-watchdog.service
 WantedBy=timers.target
 EOF
     then
-        rm -f "$_wd_tmr_tmp"
+        rm -f "$_wd_tmr_tmp"; _wd_tmr_tmp=""
         log_err "写入 hy2-warp-watchdog.timer 失败。"
         return 1
     fi
     if ! chmod 644 "$_wd_tmr_tmp" || ! mv -f "$_wd_tmr_tmp" /etc/systemd/system/hy2-warp-watchdog.timer; then
-        rm -f "$_wd_tmr_tmp"
+        rm -f "$_wd_tmr_tmp"; _wd_tmr_tmp=""
         log_err "落盘 hy2-warp-watchdog.timer 失败。"
         return 1
     fi
+    _wd_tmr_tmp=""
     systemctl daemon-reload
     systemctl enable --now hy2-warp-watchdog.timer >/dev/null 2>&1 || true
 
@@ -7249,39 +7475,62 @@ uninstall_all() {
         # 只有 systemd unit 确认为本安装器生成，才停用/删除 WARP 资产。
         # wireproxy 是共享二进制路径；不能把管理员原有服务误当成 Hy2 资产。
         local managed_wireproxy=0
-        if [[ -f "$HY2_DIR/.hy2-warp-owned" && -f /etc/systemd/system/wireproxy.service ]] \
+        if [[ -f "$HY2_DIR/.hy2-warp-owned" && ! -L /etc/systemd/system/wireproxy.service && -f /etc/systemd/system/wireproxy.service ]] \
                 && grep -qF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' \
                     /etc/systemd/system/wireproxy.service; then
             managed_wireproxy=1
             systemctl disable --now wireproxy 2>/dev/null || true
-            rm -f /etc/systemd/system/wireproxy.service /etc/wireguard/wp.conf
-            rm -f /usr/local/bin/wireproxy /usr/local/bin/wgcf /usr/local/bin/hy2-warp-watchdog.sh
+            rm -f -- /etc/systemd/system/wireproxy.service /etc/wireguard/wp.conf
+            rm -f -- /usr/local/bin/wireproxy /usr/local/bin/hy2-warp-watchdog.sh
+            if [[ ! -L /usr/local/bin/wgcf && ( -f "$HY2_DIR/.hy2-wgcf-owned" || -f "$HY2_DIR/.hy2-warp-owned" ) ]]; then
+                rm -f -- /usr/local/bin/wgcf
+            fi
         elif [[ -f "$HY2_DIR/.hy2-warp-owned" && ! -e /etc/systemd/system/wireproxy.service ]]; then
             # WARP 安装中途失败（wgcf 注册被限流等）：所有权标记已写、服务单元还没写。
             # 二进制是本工具下载的（标记只在装好可信 wireproxy 后才写），一并清掉，
             # 否则卸载后永久残留（2026-11-04 修）。
-            rm -f /usr/local/bin/wireproxy /usr/local/bin/wgcf
+            rm -f -- /usr/local/bin/wireproxy
+            if [[ ! -L /usr/local/bin/wgcf ]]; then
+                rm -f -- /usr/local/bin/wgcf
+            fi
             managed_wireproxy=1
+        elif [[ -f "$HY2_DIR/.hy2-wgcf-owned" && ! -L /usr/local/bin/wgcf ]]; then
+            rm -f -- /usr/local/bin/wgcf
         fi
         if [[ "$managed_wireproxy" == 1 ]]; then
             systemctl disable --now hy2-warp-watchdog.timer 2>/dev/null || true
             systemctl disable --now hy2-warp-watchdog.service 2>/dev/null || true
         fi
-        # 证书自愈单元必须匹配本安装器模板，不能因同名删除管理员服务。
-        local selfheal_unit
-        if [[ -f /etc/systemd/system/hy2-cert-selfheal.service ]] \
-                && grep -qF 'ExecStart=/usr/local/bin/hy2-cert-selfheal.sh' \
-                    /etc/systemd/system/hy2-cert-selfheal.service \
-                && [[ -f /etc/systemd/system/hy2-cert-selfheal.timer ]] \
-                && grep -qF 'OnUnitActiveSec=30min' /etc/systemd/system/hy2-cert-selfheal.timer \
-                && [[ -f /etc/systemd/system/hy2-cert-selfheal.path ]] \
-                && grep -qF 'Unit=hy2-cert-selfheal.service' \
-                    /etc/systemd/system/hy2-cert-selfheal.path; then
-            for selfheal_unit in timer path service; do
+        # 证书自愈单元必须匹配本安装器模板，不能因同名删除管理员服务；逐一核验非符号链接并独立清理，杜绝缺任一单元时定时任务与脚本永久残留。
+        local selfheal_unit selfheal_removed=0 _sh_unit_path="" _sh_owned=0
+        for selfheal_unit in timer path service; do
+            _sh_unit_path="/etc/systemd/system/hy2-cert-selfheal.${selfheal_unit}"
+            _sh_owned=0
+            if [[ ! -L "$_sh_unit_path" && -f "$_sh_unit_path" ]]; then
+                case "$selfheal_unit" in
+                    timer)
+                        grep -qF 'Unit=hy2-cert-selfheal.service' "$_sh_unit_path" \
+                            && grep -qF 'OnUnitActiveSec=30min' "$_sh_unit_path" && _sh_owned=1
+                        ;;
+                    path)
+                        grep -qF 'Unit=hy2-cert-selfheal.service' "$_sh_unit_path" \
+                            && grep -qF 'PathChanged=' "$_sh_unit_path" && _sh_owned=1
+                        ;;
+                    service)
+                        grep -qF 'ExecStart=/usr/local/bin/hy2-cert-selfheal.sh' "$_sh_unit_path" && _sh_owned=1
+                        ;;
+                esac
+            fi
+            if [[ "$_sh_owned" == 1 ]]; then
                 systemctl disable --now "hy2-cert-selfheal.${selfheal_unit}" 2>/dev/null || true
                 rm -f "/etc/systemd/system/hy2-cert-selfheal.${selfheal_unit}"
-            done
-            rm -f /usr/local/bin/hy2-cert-selfheal.sh
+                selfheal_removed=1
+            fi
+        done
+        if [[ ! -L /usr/local/bin/hy2-cert-selfheal.sh && -f /usr/local/bin/hy2-cert-selfheal.sh ]] \
+                && { [[ "$selfheal_removed" == 1 ]] \
+                     || grep -qF 'portal.py" selfheal ' /usr/local/bin/hy2-cert-selfheal.sh; }; then
+            rm -f -- /usr/local/bin/hy2-cert-selfheal.sh
         fi
         rm -f /etc/systemd/system/hysteria-portal.service
         if [[ "$managed_wireproxy" == 1 ]]; then
@@ -7318,8 +7567,8 @@ uninstall_all() {
         # 卸载后照样续期：Nginx 验证站点已删就每次报错，DNS API 方式则续期成功、又把
         # /etc/hysteria/cert 建回来。只处理 HY2_CERT_DIR 里有对应证书的域名；
         # acme.sh 自己的证书与账户不动（--remove 只是不再续期）。
-        local acme_cert acme_domain acme_bin="$HOME/.acme.sh/acme.sh"
-        if [[ -x "$acme_bin" ]]; then
+        local acme_cert acme_domain acme_home="$HOME/.acme.sh" acme_bin="$HOME/.acme.sh/acme.sh"
+        if [[ ! -L "$acme_home" && -d "$acme_home" && ! -L "$acme_bin" && -f "$acme_bin" && -x "$acme_bin" ]]; then
             for acme_cert in "$HY2_CERT_DIR"/acme-*.crt; do
                 [[ -f "$acme_cert" && ! -L "$acme_cert" ]] || continue
                 acme_domain="${acme_cert##*/acme-}"
@@ -7418,18 +7667,35 @@ uninstall_all() {
                     rm -f "$AWG_CTL_BIN"
                 fi
             else
-                # 控制工具不可用时的兜底清理，保证不留下半截状态
-                systemctl disable --now amneziawg-server 2>/dev/null || true
-                rm -f "$AWG_SERVICE"
-                local _awg_clean="${AWG_DIR:-}"
-                while [[ "$_awg_clean" == */ && "$_awg_clean" != "/" ]]; do _awg_clean="${_awg_clean%/}"; done
-                if [[ ! -L "$AWG_DIR" && -n "$_awg_clean" && "$_awg_clean" != "/" && "$_awg_clean" != */.. && "$_awg_clean" != */../* \
-                        && ( "$_awg_clean" =~ ^/[^/]+/[^/]+ || "$_awg_clean" =~ ^[A-Za-z]:[/\\][^/\\]+[/\\].+ ) ]]; then
-                    rm -rf "$AWG_DIR"
-                else
-                    log_err "拒绝清理非法目录 AWG_DIR='${AWG_DIR:-}'。"
+                # 控制工具不可用时的兜底清理：停服或禁自启失败时保留服务单元与配置资产，路径守卫拦截反斜杠穿越并加 --。
+                local _awg_was_active=0 _awg_enabled_state="" _awg_unit_absent=0
+                systemctl is-active --quiet amneziawg-server 2>/dev/null && _awg_was_active=1 || true
+                _awg_enabled_state="$(systemctl is-enabled amneziawg-server 2>/dev/null || true)"
+                if [[ "$_awg_was_active" == 0 && ! -e "$AWG_SERVICE" && ( "$_awg_enabled_state" == "not-found" || -z "$_awg_enabled_state" ) ]]; then
+                    _awg_unit_absent=1
                 fi
-                systemctl daemon-reload 2>/dev/null || true
+                if [[ "$_awg_unit_absent" == 0 ]]; then
+                    if ! awg_uninstall_log="$(systemctl disable --now amneziawg-server 2>&1)"; then
+                        awg_uninstall_failed=1
+                    fi
+                fi
+                if [[ "$awg_uninstall_failed" != 1 ]]; then
+                    [[ ! -L "$AWG_SERVICE" ]] && rm -f -- "$AWG_SERVICE"
+                    local _awg_bs='\'
+                    local _awg_clean="${AWG_DIR:-}"
+                    while [[ "$_awg_clean" == */ && "$_awg_clean" != "/" ]]; do _awg_clean="${_awg_clean%/}"; done
+                    while [[ "$_awg_clean" == *"$_awg_bs" && ${#_awg_clean} -gt 1 ]]; do _awg_clean="${_awg_clean%"$_awg_bs"}"; done
+                    local _awg_norm="${_awg_clean//"$_awg_bs"//}"
+                    if [[ ! -L "$AWG_DIR" && -n "$_awg_clean" && "$_awg_clean" != "/" \
+                            && "$_awg_norm" != ".." && "$_awg_norm" != ../* \
+                            && "$_awg_norm" != */.. && "$_awg_norm" != */../* \
+                            && ( "$_awg_clean" =~ ^/[^/]+/[^/]+ || "$_awg_clean" =~ ^[A-Za-z]:[/\\][^/\\]+[/\\].+ ) ]]; then
+                        rm -rf -- "$AWG_DIR"
+                    else
+                        log_err "拒绝清理非法目录 AWG_DIR='${AWG_DIR:-}'。"
+                    fi
+                    systemctl daemon-reload 2>/dev/null || true
+                fi
             fi
             if [[ "$awg_uninstall_failed" == 1 ]]; then
                 log_err "AmneziaWG 卸载失败，服务与客户端配置已保留，控制工具 ${AWG_CTL_BIN} 未删除："
@@ -8071,8 +8337,13 @@ if [[ $# -gt 0 ]]; then
                 _cli_old_hop="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
             fi
             # 免交互重装时默认沿用现有门户（凭据、API Key、订阅地址、用户），
-            # 要彻底重建请显式传 HY2_PRESERVE_PORTAL=0。
-            if [[ -f "$HY2_DIR/portal.json" ]]; then
+            # 要彻底重建请显式传 HY2_PRESERVE_PORTAL=0；遇符号链接直接中止保护门户数据。
+            if [[ -L "$HY2_DIR/portal.json" ]]; then
+                log_err "${HY2_DIR}/portal.json 不允许为符号链接，已拒绝重装以保护现有门户数据。"
+                release_installer_core_lock
+                exit 1
+            fi
+            if [[ ! -L "$HY2_DIR/portal.json" && -f "$HY2_DIR/portal.json" ]]; then
                 PRESERVE_PORTAL="${HY2_PRESERVE_PORTAL:-1}"
             fi
             require_systemd_247 || exit 1
