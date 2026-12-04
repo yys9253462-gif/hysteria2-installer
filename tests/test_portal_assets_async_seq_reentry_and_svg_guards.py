@@ -155,11 +155,10 @@ function showConfirm() {{ return new Promise(r => confirmResolvers.push(r)); }}
 (async () => {{
   const btn = {{ disabled: false, textContent: '安装' }};
   const core = {{ id: 'xray', name: 'Xray', installed: false }};
-  // 模拟确认弹窗期间二次触发
+  // 模拟确认弹窗期间二次触发（确认期 _confirming 守卫与确认后 disabled 复核共同保障仅发一次请求）
   const c1 = installCore(core, btn);
   const c2 = installCore(core, btn);
-  confirmResolvers[0](true);
-  confirmResolvers[1](true);
+  confirmResolvers.forEach(r => r(true));
   await Promise.all([c1, c2]);
   const instCount = fetchCount;
 
@@ -168,8 +167,7 @@ function showConfirm() {{ return new Promise(r => confirmResolvers.push(r)); }}
   const btn2 = {{ disabled: false, textContent: '卸载' }};
   const u1 = uninstallCore(core, btn2);
   const u2 = uninstallCore(core, btn2);
-  confirmResolvers[0](true);
-  confirmResolvers[1](true);
+  confirmResolvers.forEach(r => r(true));
   await Promise.all([u1, u2]);
   console.log(JSON.stringify({{ instCount, uninstCount: fetchCount }}));
 }})();

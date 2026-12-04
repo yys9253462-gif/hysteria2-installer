@@ -1047,43 +1047,59 @@ document.querySelectorAll('[data-gen]').forEach(btn => {
 
 document.querySelectorAll('[data-copy]').forEach(button => {
   button.addEventListener('click', async () => {
+    if (button.dataset && button.dataset.copyBusy === '1') return;
     const field = document.getElementById(button.dataset.copy);
     const status = document.getElementById('copy-status');
     if (!field) return;
+    if (button.dataset) {
+      if (!button.dataset.orig) button.dataset.orig = button.textContent;
+      button.dataset.copyBusy = '1';
+    }
     const val = field.value || field.textContent || '';
     // http 下没有 navigator.clipboard、或权限被拒时走 execCommand 兜底（2026-11-06 修）：
     // 旧实现对 <div> 类的字段（API Key、pin）什么都没选中，却提示「已选中，请按 Ctrl+C」。
     let copied = false;
     try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(val);
-        copied = true;
-      }
-    } catch (_) { copied = false; }
-    if (!copied) {
-      const ta = document.createElement('textarea');
-      ta.value = val;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
       try {
-        ta.select();
-        copied = document.execCommand('copy');
-      } catch (_) {
-        copied = false;
-      } finally {
-        ta.remove();
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(val);
+          copied = true;
+        }
+      } catch (_) { copied = false; }
+      if (!copied) {
+        const ta = document.createElement('textarea');
+        ta.value = val;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        try {
+          ta.select();
+          copied = document.execCommand('copy');
+        } catch (_) {
+          copied = false;
+        } finally {
+          ta.remove();
+        }
       }
-    }
-    if (copied) {
-      if (status) status.textContent = '已复制到剪贴板 ✓';
-      button.textContent = '已复制 ✓';
-      setTimeout(() => { button.textContent = button.dataset.orig || '复制'; }, 1800);
-    } else if (field.select) {
-      field.focus(); field.select();
-      if (status) status.textContent = '已选中，请按 Ctrl+C 复制';
-    } else {
-      if (status) status.textContent = '浏览器不允许自动复制，请手动选中内容后复制';
+      if (copied) {
+        if (status) status.textContent = '已复制到剪贴板 ✓';
+        button.textContent = '已复制 ✓';
+        if (button._restoreTimer) {
+          clearTimeout(button._restoreTimer);
+          button._restoreTimer = null;
+        }
+        button._restoreTimer = setTimeout(() => {
+          button._restoreTimer = null;
+          button.textContent = (button.dataset && button.dataset.orig) || '复制';
+        }, 1800);
+      } else if (field.select) {
+        field.focus(); field.select();
+        if (status) status.textContent = '已选中，请按 Ctrl+C 复制';
+      } else {
+        if (status) status.textContent = '浏览器不允许自动复制，请手动选中内容后复制';
+      }
+    } finally {
+      if (button.dataset) delete button.dataset.copyBusy;
     }
   });
 });
@@ -1360,9 +1376,13 @@ if (btnToggleWarp) {
     } catch (e) {
       alert('操作失败: ' + e.message);
     } finally {
-      btnToggleWarp.disabled = false;
-      await checkWarpStatus();
-      if (btnToggleWarp.textContent === '切换中...') btnToggleWarp.textContent = prevText;
+      try {
+        await checkWarpStatus();
+      } catch (_) {
+      } finally {
+        if (btnToggleWarp.textContent === '切换中...') btnToggleWarp.textContent = prevText;
+        btnToggleWarp.disabled = false;
+      }
     }
   });
 }
@@ -1370,12 +1390,19 @@ if (btnToggleWarp) {
 if (btnInstallWarp) {
   btnInstallWarp.addEventListener('click', async () => {
     if (btnInstallWarp.disabled) return;
-    const confirmed = await showConfirm({
-      title: '部署 Cloudflare WARP',
-      text: '确定要在服务器上一键部署 Cloudflare WARP 本地出口吗？将自动安装 wgcf + wireproxy，并启用 127.0.0.1:19898 的 socks5 出口。',
-      icon: '☁️',
-      confirmText: '开始部署'
-    });
+    if (btnInstallWarp._confirming) return;
+    btnInstallWarp._confirming = true;
+    let confirmed = false;
+    try {
+      confirmed = await showConfirm({
+        title: '部署 Cloudflare WARP',
+        text: '确定要在服务器上一键部署 Cloudflare WARP 本地出口吗？将自动安装 wgcf + wireproxy，并启用 127.0.0.1:19898 的 socks5 出口。',
+        icon: '☁️',
+        confirmText: '开始部署'
+      });
+    } finally {
+      btnInstallWarp._confirming = false;
+    }
     if (!confirmed || btnInstallWarp.disabled) return;
     btnInstallWarp.disabled = true;
     const origText = btnInstallWarp.textContent;
@@ -3071,20 +3098,21 @@ function markBbrFailed(detail) {
 }
 
 async function checkBbrStatus() {
-  if (!bbrBadge) return;
+  if (!bbrBadge) return false;
   const seq = (checkBbrStatus._seq = (checkBbrStatus._seq || 0) + 1);
   try {
     const res = await fetch(location.pathname + 'bbr-status', { credentials: 'same-origin' });
-    if (seq !== checkBbrStatus._seq) return;
-    if (res.status === 401) { portalSessionExpired = true; markBbrFailed('登录已过期'); return; }
-    if (!res.ok) { markBbrFailed(); return; }
+    if (seq !== checkBbrStatus._seq) return false;
+    if (res.status === 401) { portalSessionExpired = true; markBbrFailed('登录已过期'); return false; }
+    if (!res.ok) { markBbrFailed(); return false; }
     let json = null;
     try { json = await res.json(); } catch (_) { json = null; }
-    if (seq !== checkBbrStatus._seq) return;
-    if (!json || typeof json !== 'object' || !json.ok) { markBbrFailed(json && json.error); return; }
+    if (seq !== checkBbrStatus._seq) return false;
+    if (!json || typeof json !== 'object' || !json.ok) { markBbrFailed(json && json.error); return false; }
 
     const bbrAlgoMap = {v1:'bbr',v2:'bbr2',v3:'bbr3'};
-    if (Array.isArray(json.available)) document.querySelectorAll('.btn-apply-bbr').forEach(btn => {
+    const hasAvail = Array.isArray(json.available);
+    if (hasAvail) document.querySelectorAll('.btn-apply-bbr').forEach(btn => {
       const ver = btn.dataset ? btn.dataset.version : '';
       const algo = Object.prototype.hasOwnProperty.call(bbrAlgoMap, ver) ? bbrAlgoMap[ver] : '';
       btn.disabled = !algo || !json.available.includes(algo);
@@ -3125,7 +3153,8 @@ async function checkBbrStatus() {
         btnRebootServer.style.display = 'none';
       }
     }
-  } catch (_) { if (seq === checkBbrStatus._seq) markBbrFailed(); }
+    return hasAvail;
+  } catch (_) { if (seq === checkBbrStatus._seq) markBbrFailed(); return false; }
 }
 
 // ---------------------------------------------------------------------------
@@ -3287,23 +3316,37 @@ async function checkCertStatus() {
   }
 }
 
+let bbrApplyBusy = false;
+let bbrConfirming = false;
 document.querySelectorAll('.btn-apply-bbr').forEach(btn => {
   btn.addEventListener('click', async () => {
     if (btn.disabled) return;
+    if (bbrApplyBusy || bbrConfirming) return;
     const ver = btn.getAttribute('data-version') || 'v1';
     const bbrLabels = { v1: 'BBR V1 (经典官方)', v2: 'BBR V2 (低丢包)', v3: 'BBR V3 (极限吞吐)' };
     const label = Object.prototype.hasOwnProperty.call(bbrLabels, ver) ? bbrLabels[ver] : 'BBR';
-    const confirmed = await showConfirm({
-      title: '开启 ' + label + ' 加速引擎',
-      text: '系统将自动将拥塞控制与排队规则写入 Linux 内核持久化配置（/etc/sysctl.d/99-bbr.conf）。配置后可能需要安全重启服务器以完成生效。',
-      icon: '🚀',
-      confirmText: '立即开启 ' + ver.toUpperCase()
-    });
+    bbrConfirming = true;
+    let confirmed = false;
+    try {
+      confirmed = await showConfirm({
+        title: '开启 ' + label + ' 加速引擎',
+        text: '系统将自动将拥塞控制与排队规则写入 Linux 内核持久化配置（/etc/sysctl.d/99-bbr.conf）。配置后可能需要安全重启服务器以完成生效。',
+        icon: '🚀',
+        confirmText: '立即开启 ' + ver.toUpperCase()
+      });
+    } finally {
+      bbrConfirming = false;
+    }
     if (!confirmed || btn.disabled) return;
+    if (bbrApplyBusy) return;
 
-    btn.disabled = true;
+    bbrApplyBusy = true;
+    const allBbrBtns = Array.from(document.querySelectorAll('.btn-apply-bbr'));
+    const prevDisabled = new Map(allBbrBtns.map(b => [b, Boolean(b.disabled)]));
+    allBbrBtns.forEach(b => { b.disabled = true; });
     const orig = btn.textContent;
     btn.textContent = '正在配置...';
+    let refreshed = false;
     try {
       const res = await fetch(location.pathname + 'set-bbr', {
         method: 'POST',
@@ -3320,15 +3363,21 @@ document.querySelectorAll('.btn-apply-bbr').forEach(btn => {
       try { json = await res.json(); } catch (_) { json = null; }
       if (res.ok !== false && json && json.ok) {
         showToast(json.message || '配置成功！', 'success');
-        await checkBbrStatus();
+        refreshed = (await checkBbrStatus()) !== false;
       } else {
         showToast((json && json.error) || ('配置失败（HTTP ' + res.status + '）'), 'error');
+        if (res.status === 409) {
+          refreshed = (await checkBbrStatus()) !== false;
+        }
       }
     } catch (e) {
       alert('请求异常: ' + e.message);
     } finally {
-      btn.disabled = false;
       btn.textContent = orig;
+      if (!refreshed) {
+        allBbrBtns.forEach(b => { b.disabled = Boolean(prevDisabled.get(b)); });
+      }
+      bbrApplyBusy = false;
     }
   });
 });
@@ -3595,12 +3644,19 @@ async function loadCores() {
 
 async function installCore(core, btn) {
   if (!core || !btn || btn.disabled) return;
-  const confirmed = await showConfirm({
-    title: (core.installed ? '重新安装 ' : '安装 ') + core.name,
-    text: '将从官方 Release 下载并校验 SHA256 后安装，只安装核心程序，不会自动开启任何协议。可能需要一两分钟。',
-    icon: '🧱',
-    confirmText: '开始安装'
-  });
+  if (btn._confirming) return;
+  btn._confirming = true;
+  let confirmed = false;
+  try {
+    confirmed = await showConfirm({
+      title: (core.installed ? '重新安装 ' : '安装 ') + core.name,
+      text: '将从官方 Release 下载并校验 SHA256 后安装，只安装核心程序，不会自动开启任何协议。可能需要一两分钟。',
+      icon: '🧱',
+      confirmText: '开始安装'
+    });
+  } finally {
+    btn._confirming = false;
+  }
   if (!confirmed || btn.disabled) return;
   btn.disabled = true;
   const orig = btn.textContent;
@@ -3632,13 +3688,20 @@ async function installCore(core, btn) {
 
 async function uninstallCore(core, btn) {
   if (!core || !btn || btn.disabled) return;
-  const confirmed = await showConfirm({
-    title: '卸载 ' + core.name,
-    text: '将停止并删除 ' + core.name + ' 程序与 systemd 服务。若还有协议在使用它会被拒绝，请先到协议页关闭。协议的配置会保留，重新安装后再开启即可沿用。',
-    icon: '🗑️',
-    confirmText: '确定卸载',
-    isDanger: true
-  });
+  if (btn._confirming) return;
+  btn._confirming = true;
+  let confirmed = false;
+  try {
+    confirmed = await showConfirm({
+      title: '卸载 ' + core.name,
+      text: '将停止并删除 ' + core.name + ' 程序与 systemd 服务。若还有协议在使用它会被拒绝，请先到协议页关闭。协议的配置会保留，重新安装后再开启即可沿用。',
+      icon: '🗑️',
+      confirmText: '确定卸载',
+      isDanger: true
+    });
+  } finally {
+    btn._confirming = false;
+  }
   if (!confirmed || btn.disabled) return;
   btn.disabled = true;
   const orig = btn.textContent;
@@ -4135,12 +4198,19 @@ document.querySelectorAll('.btn-quick-proxy').forEach(btn => {
 if (btnInstallGost) {
   btnInstallGost.addEventListener('click', async () => {
     if (btnInstallGost.disabled) return;
-    const confirmed = await showConfirm({
-      title: '安装 GOST 代理服务',
-      text: '确定要一键安装或更新 GOST 代理服务吗？系统将自动匹配架构并配置自启。',
-      icon: '🧱',
-      confirmText: '开始安装'
-    });
+    if (btnInstallGost._confirming) return;
+    btnInstallGost._confirming = true;
+    let confirmed = false;
+    try {
+      confirmed = await showConfirm({
+        title: '安装 GOST 代理服务',
+        text: '确定要一键安装或更新 GOST 代理服务吗？系统将自动匹配架构并配置自启。',
+        icon: '🧱',
+        confirmText: '开始安装'
+      });
+    } finally {
+      btnInstallGost._confirming = false;
+    }
     if (!confirmed || btnInstallGost.disabled) return;
     btnInstallGost.disabled = true;
     const origText = btnInstallGost.textContent;
@@ -4691,15 +4761,22 @@ if (btnInstallAwg) {
 if (btnDoInstallAwg) {
   btnDoInstallAwg.addEventListener('click', async () => {
     if (btnDoInstallAwg.disabled) return;
+    if (btnDoInstallAwg._confirming) return;
     const line = awgLineSelect ? awgLineSelect.value : '3';
     const endpoint = awgEndpointInput ? awgEndpointInput.value.trim() : '';
     if (!endpoint) { alert('请填写客户端连接地址（域名或公网 IP）'); return; }
-    const confirmed = await showConfirm({
-      title: '安装 AmneziaWG',
-      text: '确认安装 AmneziaWG（协议线 AWG ' + line + '.x）？\n\n会下载自建静态二进制并启动独立服务，不影响现有的 Hysteria 2。',
-      icon: '🧱',
-      confirmText: '开始安装'
-    });
+    btnDoInstallAwg._confirming = true;
+    let confirmed = false;
+    try {
+      confirmed = await showConfirm({
+        title: '安装 AmneziaWG',
+        text: '确认安装 AmneziaWG（协议线 AWG ' + line + '.x）？\n\n会下载自建静态二进制并启动独立服务，不影响现有的 Hysteria 2。',
+        icon: '🧱',
+        confirmText: '开始安装'
+      });
+    } finally {
+      btnDoInstallAwg._confirming = false;
+    }
     if (!confirmed || btnDoInstallAwg.disabled) return;
     btnDoInstallAwg.disabled = true;
     const orig = btnDoInstallAwg.textContent;
