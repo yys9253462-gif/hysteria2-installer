@@ -1155,6 +1155,13 @@ async function addWarpRule(domain) {
     if (res.ok !== false && json && json.ok) {
       if (inputWarpDomain) inputWarpDomain.value = '';
       if (Array.isArray(json.rules)) renderWarpRules(json.rules);
+      if (json.applying && typeof waitForEgressApply === 'function') {
+        try {
+          await waitForEgressApply();
+        } catch (waitErr) {
+          alert('配置应用未成功：' + ((waitErr && waitErr.message) || waitErr));
+        }
+      }
       // 与删除路径一致：新增后也要刷新状态，「N 个生效中」与徽章才会更新。
       await checkWarpStatus();
     } else {
@@ -1193,6 +1200,13 @@ async function delWarpRule(domain) {
     try { json = await res.json(); } catch (_) { json = null; }
     if (res.ok === false || !json || !json.ok) throw new Error((json && json.error) || ('分流规则应用失败（HTTP ' + res.status + '）'));
     if (Array.isArray(json.rules)) renderWarpRules(json.rules);
+    if (json.applying && typeof waitForEgressApply === 'function') {
+      try {
+        await waitForEgressApply();
+      } catch (waitErr) {
+        alert('配置应用未成功：' + ((waitErr && waitErr.message) || waitErr));
+      }
+    }
     await checkWarpStatus();
   } catch (e) {
     alert('请求异常: ' + (e && e.message ? e.message : e));
@@ -1318,6 +1332,7 @@ if (btnToggleWarp) {
     // 按卡片显示的状态发送明确的 enable / disable（2026-11-13 修，同协议开关）；开关要等状态查询
     // 成功才显示，旧页面一加载就显示「切换中...」且可点，查询失败时点下去是盲翻。
     const action = btnToggleWarp.classList.contains('on') ? 'disable' : 'enable';
+    const prevText = btnToggleWarp.textContent;
     btnToggleWarp.disabled = true;
     btnToggleWarp.textContent = '切换中...';
     try {
@@ -1347,6 +1362,7 @@ if (btnToggleWarp) {
     } finally {
       btnToggleWarp.disabled = false;
       await checkWarpStatus();
+      if (btnToggleWarp.textContent === '切换中...') btnToggleWarp.textContent = prevText;
     }
   });
 }
@@ -1444,6 +1460,13 @@ if (btnResetWarpRules) {
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json || !json.ok) throw new Error((json && json.error) || ('HTTP ' + res.status));
       if (Array.isArray(json.rules)) renderWarpRules(json.rules);
+      if (json.applying && typeof waitForEgressApply === 'function') {
+        try {
+          await waitForEgressApply();
+        } catch (waitErr) {
+          alert('配置应用未成功：' + ((waitErr && waitErr.message) || waitErr));
+        }
+      }
       await checkWarpStatus();
     } catch (e) {
       alert('重置失败: ' + e.message);

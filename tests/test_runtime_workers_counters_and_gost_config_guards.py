@@ -119,8 +119,8 @@ class RuntimeWorkersCountersAndGostConfigGuardsTests(unittest.TestCase):
         self.assertIn('except (OSError, ValueError):', body, '损坏的 usage-meter-config.json 应原地容错而非炸出整轮循环')
         self.assertIn('if spec is None or spec.loader is None:', body, '缺失限流配置脚本时应显式报错而非 AttributeError')
 
-    def test_write_gost_config_rejects_float_port_and_coerces_non_string_credentials(self):
-        """write_gost_config 必须拒绝小数端口并把非字符串账号密码净化为空串。"""
+    def test_write_gost_config_rejects_float_port_and_skips_corrupt_credentials(self):
+        """write_gost_config 必须拒绝小数端口并跳过损坏凭据条目，绝不写出无认证开放代理。"""
         written = {}
 
         def fake_atomic_write(path, payload):
@@ -146,14 +146,15 @@ class RuntimeWorkersCountersAndGostConfigGuardsTests(unittest.TestCase):
                 'gost_written_ports': gost_ports,
                 'atomic_write_private': fake_atomic_write,
                 'gost_tls_paths': portal.gost_tls_paths,
+                'sys': sys,
             })
             fn()
 
-        self.assertEqual(gost_ports, [1081, 8080], '小数端口 1080.9 必须被拒绝')
+        self.assertEqual(gost_ports, [8080], '小数端口 1080.9 与损坏凭据条目 1081 均必须被跳过')
         services = written['cfg']['services']
-        self.assertEqual(len(services), 2)
-        self.assertEqual(services[0]['handler']['auth'], {'username': '', 'password': ''})
-        self.assertEqual(services[1]['handler']['auth'], {'username': 'alice', 'password': 'secret'})
+        self.assertEqual(len(services), 1)
+        self.assertEqual(services[0]['addr'], ':8080')
+        self.assertEqual(services[0]['handler']['auth'], {'username': 'alice', 'password': 'secret'})
 
 
 if __name__ == '__main__':

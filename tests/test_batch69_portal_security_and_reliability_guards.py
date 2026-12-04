@@ -595,8 +595,8 @@ class Batch69PortalSecurityAndReliabilityGuardsTests(unittest.TestCase):
 
             fake_nft_run.closing = False
             self.assertTrue(portal.firewall_port(2087, 'tcp', open_=True))
-            self.assertIn(['nft', 'add', 'rule', 'ip', 'filter', 'input', 'tcp', 'dport', '2087', 'accept'], nft_cmds)
-            self.assertIn(['nft', 'add', 'rule', 'ip6', 'filter', 'input', 'tcp', 'dport', '2087', 'accept'], nft_cmds)
+            self.assertIn(['nft', 'insert', 'rule', 'ip', 'filter', 'input', 'tcp', 'dport', '2087', 'accept'], nft_cmds)
+            self.assertIn(['nft', 'insert', 'rule', 'ip6', 'filter', 'input', 'tcp', 'dport', '2087', 'accept'], nft_cmds)
 
             nft_cmds.clear()
             fake_nft_run.closing = True
