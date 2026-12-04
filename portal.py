@@ -297,11 +297,23 @@ USER_ID_RE = re.compile(r'^[a-zA-Z0-9_\-\.]{1,64}$')
 QUOTA_RANGE_ERROR = '有效期须为 1-36500 天，同时在线网络数 0-1000，流量限额 0-1000000 GB'.encode('utf-8')
 # 二维码生成不出来时（qrencode 是可选依赖，RHEL 系未开 EPEL 时装不上）各页面统一的说明。
 QR_UNAVAILABLE_TEXT = '二维码生成失败（服务器可能未安装 qrencode），请复制节点直链导入'
+QR_BUSY_TEXT = '当前二维码生成繁忙，请稍后刷新或直接复制节点直链导入'
 QR_UNAVAILABLE_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" width="260" height="260" viewBox="0 0 260 260">'
                       '<rect width="260" height="260" rx="12" fill="#f4f8f7"/>'
                       '<text x="130" y="118" text-anchor="middle" font-size="16" fill="#5f5e5a">二维码生成失败</text>'
                       '<text x="130" y="146" text-anchor="middle" font-size="12" fill="#5f5e5a">请复制节点直链导入</text>'
                       '</svg>')
+
+
+class _UnitSuspendedError(RuntimeError):
+    """整机流量超额停用期间在操作锁内复核命中停用态时抛出的受控拒绝异常（映射 HTTP 409）。"""
+
+
+# 分享页与门户二维码有界内存缓存（按直链摘要键控，容量上限 256）及独立低容量并发信号量（与 quick_slots 严格隔离）。
+_QR_SVG_CACHE_MAX = 256
+_qr_svg_cache = collections.OrderedDict()
+_qr_svg_cache_lock = threading.Lock()
+_share_qr_sem = threading.BoundedSemaphore(4)
 _SVG_EVENT_HANDLER_RE = re.compile(r'[\s/<]on[a-z]+\s*=', re.IGNORECASE)
 _SVG_DOCTYPE_OR_ENTITY_RE = re.compile(r'<!\s*(?:doctype|entity|\[cdata\[)', re.IGNORECASE)
 _SVG_XML_DECL_ONLY_RE = re.compile(r'^<\?xml\s+[^?]*\?>\s*', re.IGNORECASE)
@@ -508,7 +520,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.83'
+PORTAL_VERSION = '2.84'
 
 # ---------------------------------------------------------------------------
 # 流媒体 / AI 解锁检测（2.8，GET /api/v1/unlock-check）
@@ -539,14 +551,25 @@ def _unlock_read(resp, limit):
 
 
 class _UnlockHttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """仅允许重定向至 http/https 的安全重定向处理器，拦截 ftp/file 等非 HTTP 协议跳转。"""
+    """仅允许重定向至公网 http/https 的安全重定向处理器，拦截内网/回环/元数据、协议降级与非 HTTP 协议跳转。"""
     max_redirections = 5
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        parsed = urlsplit(str(newurl))
-        if (parsed.scheme not in ('http', 'https') or not parsed.hostname
-                or any(ord(c) < 32 or ord(c) == 127 for c in str(newurl))):
+        new_str = str(newurl)
+        if not new_str or any(ord(c) < 32 or ord(c) == 127 for c in new_str):
             raise urllib.error.HTTPError(newurl, code, 'blocked non-http redirect', headers, fp)
+        redirect_dict = getattr(req, 'redirect_dict', None)
+        if isinstance(redirect_dict, dict) and sum(redirect_dict.values()) >= self.max_redirections:
+            raise urllib.error.HTTPError(newurl, code, 'too many redirections', headers, fp)
+        parsed = urlsplit(new_str)
+        new_scheme = (parsed.scheme or '').lower()
+        if new_scheme not in ('http', 'https') or not parsed.hostname:
+            raise urllib.error.HTTPError(newurl, code, 'blocked non-http redirect', headers, fp)
+        orig_scheme = (urlsplit(req.full_url).scheme or '').lower()
+        if orig_scheme == 'https' and new_scheme == 'http':
+            raise urllib.error.HTTPError(newurl, code, 'blocked https downgrade redirect', headers, fp)
+        if _is_forbidden_redirect_host(parsed.hostname):
+            raise urllib.error.HTTPError(newurl, code, 'blocked redirect to forbidden host', headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -559,8 +582,10 @@ def _unlock_fetch(url, timeout=8, limit=400000):
     if (not isinstance(url, str) or any(ord(c) < 32 or ord(c) == 127 for c in url)):
         raise ValueError('unsupported unlock url scheme')
     parsed = urlsplit(url)
-    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+    if (parsed.scheme or '').lower() not in ('http', 'https') or not parsed.hostname:
         raise ValueError('unsupported unlock url scheme')
+    if _is_forbidden_redirect_host(parsed.hostname):
+        raise ValueError('forbidden unlock target host')
     if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
             or not math.isfinite(timeout) or timeout <= 0):
         raise ValueError('invalid unlock timeout')
@@ -573,7 +598,10 @@ def _unlock_fetch(url, timeout=8, limit=400000):
     except urllib.error.HTTPError as e:
         try:
             try:
-                body = _unlock_read(e, 200000)
+                err_limit = (min(limit, 200000)
+                             if (isinstance(limit, int) and not isinstance(limit, bool) and limit > 0)
+                             else 0)
+                body = _unlock_read(e, err_limit)
             except Exception:
                 body = ''
             return e.code, e.geturl() or url, body
@@ -5023,7 +5051,7 @@ def _extra_link_boxes(extra_links):
 
 
 def user_page_html(server_name, host, listen_port, obfs_badge, uid, uinfo, uri, clash, sing, qr_svg, token, user_key, sub_port=None,
-                   extra_links=()):
+                   extra_links=(), qr_busy=False):
     # 数据被改坏时（非字典或字符串用量、非法到期时间）不能让客户页面 500：
     # 这几个值直接来自 portal.json（2026-10-30 修）。
     uinfo = uinfo if isinstance(uinfo, dict) else {}
@@ -5073,8 +5101,9 @@ def user_page_html(server_name, host, listen_port, obfs_badge, uid, uinfo, uri, 
     # 生成不出二维码或含危险脚本/事件属性时说清楚：统一剥离前导声明与生成器注释后再内嵌，
     # 避免二维码工具默认注释触发开头校验误判，同时严禁内联不受信任的脚本与事件属性。
     qr_clean = _normalize_qr_svg(qr_svg) if isinstance(qr_svg, str) else ''
+    qr_fallback_text = QR_BUSY_TEXT if qr_busy else QR_UNAVAILABLE_TEXT
     qr_block = (qr_clean if qr_clean
-                else '<p class="hint">%s</p>' % html.escape(QR_UNAVAILABLE_TEXT))
+                else '<p class="hint">%s</p>' % html.escape(qr_fallback_text))
 
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>个人专属连接 · {html.escape(uid)}</title><style>{STYLE}</style></head><body><main style="max-width:860px">
 <nav class="topbar"><div class="brand"><span class="logo">H₂</span> HYSTERIA <span> / 个人连接中心</span></div><div>{status_html}</div></nav>
@@ -6748,6 +6777,9 @@ def advance_node_traffic_quota(q, counters, users_map, now_ts, *, allow_auto_res
     did_reset = False
     changed = False
     baseline_initialized = False
+    iface_rebased = False
+    prev_ifaces = list(st['last_interfaces'])
+    iface_set_changed = bool(prev_ifaces and ifaces and set(prev_ifaces) != set(ifaces))
 
     if ifaces and ifaces != st['last_interfaces']:
         st['last_interfaces'] = list(ifaces)
@@ -6793,6 +6825,15 @@ def advance_node_traffic_quota(q, counters, users_map, now_ts, *, allow_auto_res
                 st['last_raw_rx'] = rx_raw
                 st['iface_baseline_ready'] = True
                 baseline_initialized = True
+                changed = True
+            elif iface_set_changed:
+                # 默认出口网卡集合发生漂移：保留既有累计，以新网卡集合当前读数无损重建基线（本轮增量=0），
+                # 严禁将异构网卡差值相加或误判回绕触发整机误熔断。
+                st['last_boot_id'] = boot_id
+                st['last_raw_tx'] = tx_raw
+                st['last_raw_rx'] = rx_raw
+                st['iface_baseline_ready'] = True
+                iface_rebased = True
                 changed = True
             else:
                 rebooted = bool(boot_id and st['last_boot_id'] and boot_id != st['last_boot_id'])
@@ -6845,6 +6886,7 @@ def advance_node_traffic_quota(q, counters, users_map, now_ts, *, allow_auto_res
         'did_reset': did_reset,
         'changed': changed,
         'baseline_initialized': baseline_initialized,
+        'iface_rebased': iface_rebased,
         'over_limit': over_limit,
     }
 
@@ -10292,22 +10334,66 @@ def prepare(meta_path, port, node_api_key=None):
         atomic_write_private(path, json.dumps(value, ensure_ascii=False, allow_nan=False).encode('utf-8'))
 
 
-def qr_svg_for(uri, timeout=20):
-    """生成二维码 SVG；失败返回 None（调用方据此保留旧图）。
+def _render_qr_svg_cached(payload, timeout=10, acquire_timeout=0.2, log_tag='qr_svg', run_fn=None):
+    """统一二维码生成入口：线程安全有界 LRU 内存缓存 + 独立低容量并发信号量 + 白名单 SVG 清洗。
 
-    抽出来是为了能在**数据锁外**先算好：qrencode 是子进程，最长 20 秒，
-    在锁内跑会阻塞 /auth（2026-10-29 修）。分享页一次要出好几张时传更短的 timeout。
+    返回 (cleaned_svg_str, status)，其中 status 为：
+      - 'hit'   命中内存缓存（零子进程开销）
+      - 'ok'    调用 qrencode 成功并通过白名单清洗（已写入有界缓存）
+      - 'busy'  未命中缓存且并发信号量在超时内繁忙，调用方应快速降级或返回 429
+      - 'error' 子进程失败或输出未通过 SVG 白名单校验（绝不写入缓存）
     """
+    text = str(payload) if payload is not None else ''
+    if not text:
+        return '', 'error'
+    cache_key = hashlib.sha256(text.encode('utf-8', errors='replace')).hexdigest()
+    with _qr_svg_cache_lock:
+        cached = _qr_svg_cache.get(cache_key)
+        if cached:
+            _qr_svg_cache.move_to_end(cache_key)
+            return cached, 'hit'
+
+    sem = _share_qr_sem
+    acquired = False
     try:
-        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
-                            input=str(uri).encode(), capture_output=True, timeout=timeout)
+        acquired = sem.acquire(timeout=acquire_timeout)
+    except Exception:
+        acquired = False
+    if not acquired:
+        return '', 'busy'
+    try:
+        # 拿到信号量后二次查缓存：同直链并发突发时首个请求完成后其余直接命中，免重复派生子进程。
+        with _qr_svg_cache_lock:
+            cached = _qr_svg_cache.get(cache_key)
+            if cached:
+                _qr_svg_cache.move_to_end(cache_key)
+                return cached, 'hit'
+        _run = run_fn if callable(run_fn) else subprocess.run
+        qr = _run(['qrencode', '-t', 'SVG', '-o', '-'],
+                  input=text.encode('utf-8'), capture_output=True, timeout=timeout)
         if qr.returncode == 0 and qr.stdout and _is_safe_svg_payload(qr.stdout):
             cleaned = _normalize_qr_svg(qr.stdout)
             if cleaned:
-                return cleaned
+                with _qr_svg_cache_lock:
+                    _qr_svg_cache[cache_key] = cleaned
+                    _qr_svg_cache.move_to_end(cache_key)
+                    while len(_qr_svg_cache) > _QR_SVG_CACHE_MAX:
+                        _qr_svg_cache.popitem(last=False)
+                return cleaned, 'ok'
     except Exception as exc:
-        _log_ignored('qr_refresh', exc)  # 保留旧图，别把框清空
-    return None
+        _log_ignored(log_tag, exc)
+    finally:
+        sem.release()
+    return '', 'error'
+
+
+def qr_svg_for(uri, timeout=20):
+    """生成二维码 SVG；失败或信号量繁忙返回 None（调用方据此保留旧图或无图降级）。
+
+    统一复用有界内存缓存与低容量并发信号量，且始终在数据锁外执行，避免子进程阻塞 /auth。
+    """
+    cleaned, status = _render_qr_svg_cached(uri, timeout=timeout, acquire_timeout=0.2, log_tag='qr_refresh')
+    return cleaned if status in ('hit', 'ok') and cleaned else None
 
 
 _QR_UNSET = object()
@@ -11399,6 +11485,18 @@ def serve(path):
                 for line in fh:
                     parts = line.split()
                     if len(parts) > 2 and parts[1] == '00000000':
+                        if len(parts) > 3:
+                            raw_flags = parts[3]
+                            if not (raw_flags.isascii() and len(raw_flags) <= 16):
+                                continue
+                            try:
+                                flags = int(raw_flags, 16)
+                            except ValueError:
+                                continue
+                            if not (flags & 0x1):
+                                continue
+                        if len(parts) > 7 and parts[7] != '00000000':
+                            continue
                         ifaces.add(parts[0])
         except OSError:
             pass
@@ -11407,6 +11505,16 @@ def serve(path):
                 for line in fh:
                     parts = line.split()
                     if len(parts) >= 10 and parts[0] == '0' * 32 and parts[1] == '00':
+                        raw_flags = parts[8]
+                        if not (raw_flags.isascii() and len(raw_flags) <= 16):
+                            continue
+                        try:
+                            flags = int(raw_flags, 16)
+                        except ValueError:
+                            continue
+                        # 仅采信已启用（RTF_UP=0x1）且非拒绝（RTF_REJECT=0x200）的 IPv6 默认路由
+                        if not (flags & 0x1) or (flags & 0x200):
+                            continue
                         ifaces.add(parts[9])
         except OSError:
             pass
@@ -12725,11 +12833,12 @@ if __name__ == '__main__':
         except Exception:
             return False
 
-    def awg_run(args, timeout=420):
+    def awg_run(args, timeout=420, refuse_if_suspended=False):
         """调用 hy2-awgctl。返回 (returncode, stdout, stderr)。
 
         所有调用都用同一把锁串行化：awgctl 的 peer 增删与协议线切换都是
         读-改-写配置，并发执行会丢客户端或撞地址。
+        refuse_if_suspended=True 时，在持锁后复查整机流量超额停用态，命中即抛出 _UnitSuspendedError 拒绝拉起服务。
         """
         if Path(AWG_CTL).is_symlink():
             return 1, '', 'AWG 控制脚本路径不得为符号链接'
@@ -12737,6 +12846,8 @@ if __name__ == '__main__':
                 or timeout != timeout or timeout in (float('inf'), float('-inf')) or timeout <= 0):
             timeout = 420
         with awg_operation_lock:
+            if refuse_if_suspended and unit_suspended(AWG_SVC_NAME):
+                raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
             proc = subprocess.run([AWG_CTL] + list(args), capture_output=True, text=True,
                                   encoding='utf-8', errors='replace', timeout=timeout)
         return proc.returncode, proc.stdout, proc.stderr
@@ -13188,7 +13299,7 @@ if __name__ == '__main__':
             except Exception:
                 return True  # 续期本身失败不该阻断业务（保持旧行为）
 
-        def _generate_and_apply_reality(self, restart=True, force=False):
+        def _generate_and_apply_reality(self, restart=True, force=False, refuse_if_suspended=False):
             """生成（或刷新）Reality 的服务端配置。
 
             ⚠️ 2026-10-03 关键修正：**密钥对与 clients 都必须稳定**。
@@ -13334,6 +13445,8 @@ if __name__ == '__main__':
             # 后拿到锁的那次会用**较早读到的旧快照**覆盖磁盘，把先写入的
             # 另一个协议静默丢掉（两个请求都返回成功，用户下次重启才发现）。
             with reality_apply_lock:
+                if refuse_if_suspended and unit_suspended('xray'):
+                    raise _UnitSuspendedError('节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动')
                 # clients 也要在锁内重新取（2026-11-04 修，与 VMess / VLESS-Enc 一致）：上面
                 # 那份是锁外拍的快照，等锁期间 apply_access 可能已撤掉某个刚删 / 到期的用户
                 # 并清掉待撤销记录，再写旧快照就把他加回 Reality，且不会再被撤销。
@@ -13534,6 +13647,58 @@ if __name__ == '__main__':
             except Exception:
                 return False
 
+        def _has_valid_web_credential(self, prefix, allow_share_key=False):
+            """无副作用轻量凭据预判：仅用于区分受保护网页速率桶与匿名网页速率桶。
+
+            严禁在此处调用带失败计数与登录锁副作用的鉴权方法，避免错基础认证凭据重复累记失败。
+            """
+            if not isinstance(prefix, str) or not prefix or not self.path.startswith(prefix):
+                return False
+            headers = getattr(self, 'headers', None)
+            if headers is None:
+                return False
+            auth = headers.get('Authorization') or ''
+            if isinstance(auth, str) and auth.startswith('Basic '):
+                if not (hasattr(self, 'login_rate_limited') and self.login_rate_limited()) and len(auth) <= 1024:
+                    with data_lock:
+                        stored_hash = data.get('auth_hash')
+                    if isinstance(stored_hash, str) and stored_hash and stored_hash.isascii():
+                        digest = hashlib.sha256(auth.removeprefix('Basic ').encode()).hexdigest()
+                        if hmac.compare_digest(digest, stored_hash):
+                            return True
+            elif isinstance(auth, str) and len(auth) <= 1024:
+                if verify_session(headers.get('Cookie', '')):
+                    return True
+            if allow_share_key:
+                subpath = self.path[len(prefix):].split('?', 1)[0]
+                if subpath.startswith('u/') and '?' in self.path:
+                    target_uid = subpath[2:].split('/', 1)[0]
+                    if VALID_USER_ID_RE.match(target_uid):
+                        query = parse_qs(self.path.split('?', 1)[1])
+                        k_val = query.get('k', [''])[0]
+                        if isinstance(k_val, str) and k_val and k_val.isascii():
+                            with data_lock:
+                                u = user_table(data).get(target_uid)
+                                u_nonce = u.get('view_nonce', '') if isinstance(u, dict) else None
+                            if u_nonce is not None:
+                                try:
+                                    _sec = current_session_secret()
+                                except NameError:
+                                    with data_lock:
+                                        _raw_sec = data.get('session_secret')
+                                        if (isinstance(_raw_sec, str) and _raw_sec.strip()
+                                                and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in _raw_sec)):
+                                            _sec = _raw_sec
+                                        else:
+                                            _fb_sec = data.get('auth_hash')
+                                            _sec = (_fb_sec if isinstance(_fb_sec, str) and _fb_sec
+                                                    else str(globals().get('session_secret') or ''))
+                                expected_k = user_view_key(_sec, target_uid, u_nonce)
+                                if (isinstance(expected_k, str) and expected_k
+                                        and expected_k.isascii() and hmac.compare_digest(k_val, expected_k)):
+                                    return True
+            return False
+
         def check_rate_limit(self, bucket='web'):
             now = time.monotonic()
             with data_lock:
@@ -13550,6 +13715,20 @@ if __name__ == '__main__':
                         anon = self.server.api_anon_requests = []
                     anon[:] = [t for t in anon if 0 <= now - t < 1]
                     if len(anon) >= 50:
+                        return False
+                    anon.append(now)
+                    return True
+                elif bucket == 'web_anon':
+                    # 未命中秘密前缀或未携带合法网页凭据/分享密钥的匿名请求独立计数，
+                    # 匿名 404 洪泛打满此桶也绝不挤占已认证管理会话与合法客户订阅/分享页。
+                    anon = getattr(self.server, 'web_anon_requests', None)
+                    if anon is None:
+                        anon = self.server.web_anon_requests = []
+                    anon[:] = [t for t in anon if 0 <= now - t < 1]
+                    if len(anon) >= 50:
+                        return False
+                    limiter = getattr(self.server, 'web_failure_limiter', None)
+                    if limiter is not None and limiter.limited(self._web_source_key(), now):
                         return False
                     anon.append(now)
                     return True
@@ -14886,10 +15065,6 @@ if __name__ == '__main__':
 
                 return self.reply_json(404, {'ok': False, 'error': 'API endpoint not found'})
 
-            # 普通 Web 请求限流
-            if not self.check_rate_limit(bucket='web'):
-                return self.reply(429, b'Too many requests')
-
             # 3. Web 网页版管理通道 (用户管理 / WARP 开关 / 触发升级)
             with data_lock:
                 _portal_tok = data.get('token')
@@ -14897,6 +15072,12 @@ if __name__ == '__main__':
                     or any(ord(c) < 32 or ord(c) == 127 or c in '/\\' for c in _portal_tok)):
                 return self.reply(503, b'Portal token unavailable')
             prefix = '/' + _portal_tok + '/'
+            # 按无副作用轻量凭据预判拆分匿名与已认证网页速率桶，防零凭据 404 洪泛打垮全站管理。
+            _web_cred_fn = getattr(self, '_has_valid_web_credential', None)
+            _web_bucket = ('web' if (callable(_web_cred_fn) and _web_cred_fn(prefix, allow_share_key=False))
+                           else 'web_anon')
+            if not self.check_rate_limit(bucket=_web_bucket):
+                return self.reply(429, b'Too many requests')
             if self.path == prefix + 'do-upgrade':
                 return self._h_post_do_upgrade(prefix)
 
@@ -15089,6 +15270,8 @@ if __name__ == '__main__':
                     module = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(module)
                     with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                        if unit_suspended('xray'):
+                            raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再开启')
                         outcome = module.enable_reality_online(str(portal_path.parent / 'xray.json'), cfg['binary'], cfg['address'])
                     return self.reply_json(200, {'ok': True, 'reality_online': outcome})
 
@@ -15344,7 +15527,12 @@ if __name__ == '__main__':
                     if not ensure_awgctl(force=True):
                         return self.reply_json(500, {'ok': False,
                             'error': 'AmneziaWG 管理脚本刷新失败，已中止更新，请检查网络或查看门户日志'})
-                    rc, out, err = awg_run(['update'], timeout=420)
+                    try:
+                        rc, out, err = awg_run(['update'], timeout=420, refuse_if_suspended=True)
+                    except TypeError:
+                        if unit_suspended(AWG_SVC_NAME):
+                            raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
+                        rc, out, err = awg_run(['update'], timeout=420)
                     if rc != 0:
                         return self.reply_json(500, {'ok': False,
                             'error': 'AWG 更新失败：' + awg_err_tail(rc, out, err)})
@@ -15417,6 +15605,8 @@ if __name__ == '__main__':
                             print('[portal] core upgrade thread start failure not saved: %s'
                                   % type(save_exc).__name__, file=sys.stderr, flush=True)
                 return
+            except (globals().get('_UnitSuspendedError') or ()) as e:
+                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
             except Exception as e:
                 return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
             finally:
@@ -15616,20 +15806,24 @@ if __name__ == '__main__':
                 host_part = '[' + host + ']' if ':' in host and not host.startswith('[') else host
                 uri = '%s://%s:%s@%s:%s' % (ptype, quote(username, safe=''), quote(password, safe=''), host_part, port)
                 qr_svg = ''
-                try:
-                    qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(),
-                                        capture_output=True, timeout=3)
-                    if qr.returncode == 0:
-                        qr_svg = qr.stdout.decode('utf-8', errors='replace')
-                        _svg_ok = globals().get('_is_safe_svg_payload')
-                        if _svg_ok is None or not _svg_ok(qr_svg):
-                            qr_svg = ''
-                        if qr_svg:
-                            _norm_svg = globals().get('_normalize_qr_svg')
-                            if _norm_svg is not None:
-                                qr_svg = _norm_svg(qr_svg)
-                except Exception as exc:
-                    _log_ignored('qr_svg', exc)
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    qr_svg, _ = _qr_helper(uri, timeout=3, acquire_timeout=0.2, log_tag='qr_svg', run_fn=subprocess.run)
+                else:
+                    try:
+                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(),
+                                            capture_output=True, timeout=3)
+                        if qr.returncode == 0:
+                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
+                            _svg_ok = globals().get('_is_safe_svg_payload')
+                            if _svg_ok is None or not _svg_ok(qr_svg):
+                                qr_svg = ''
+                            if qr_svg:
+                                _norm_svg = globals().get('_normalize_qr_svg')
+                                if _norm_svg is not None:
+                                    qr_svg = _norm_svg(qr_svg)
+                    except Exception as exc:
+                        _log_ignored('qr_svg', exc)
                 return 200, dict(entry, ok=True, applied=True, host=host, url=uri, qr=qr_svg,
                                  format='%s:%s:%s:%s' % (host, port, username, password), gost_active=True)
 
@@ -16167,10 +16361,17 @@ if __name__ == '__main__':
                 args = ['install', '--line', line, '--endpoint', endpoint]
                 if port_num is not None:
                     args += ['--port', str(port_num)]
-                rc, out, err = awg_run(args, timeout=420)
+                try:
+                    rc, out, err = awg_run(args, timeout=420, refuse_if_suspended=True)
+                except TypeError:
+                    if unit_suspended(AWG_SVC_NAME):
+                        raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
+                    rc, out, err = awg_run(args, timeout=420)
                 if rc != 0:
                     return self.reply_json(500, {'ok': False, 'error': '安装失败：' + awg_err_tail(rc, out, err)})
                 return self.reply_json(200, {'ok': True, 'message': f'AmneziaWG（协议线 AWG {line}.x）安装成功，服务已启动。'})
+            except (globals().get('_UnitSuspendedError') or ()) as e:
+                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
             except subprocess.TimeoutExpired:
                 return self.reply_json(500, {'ok': False, 'error': '安装超时（超过 420 秒），请查看服务器上的 journalctl -u amneziawg-server'})
             except Exception as e:
@@ -16258,6 +16459,8 @@ if __name__ == '__main__':
                     # 与 peer 增删 / 更新串行（2026-11-04 修）：在它们中途停掉接口，热添加会
                     # 落在正在关闭的接口上，更新自己的重启也会和这里打架。
                     with awg_operation_lock:
+                        if action != 'stop' and unit_suspended(AWG_SVC_NAME):
+                            raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
                         if action != 'stop':
                             # 先清失败计数（2026-11-13 修，同终端菜单与 awgctl）：单元是 StartLimitBurst=5 /
                             # 300 秒，连续加客户端（热加入失败会兜底重启）再点几次重启就撞上限，之后 5 分钟内
@@ -16301,7 +16504,12 @@ if __name__ == '__main__':
                 if action == 'set_line':
                     if target == awg_state()['line']:
                         return self.reply_json(200, {'ok': True, 'message': f'已经是 AWG {target}.x，无需切换。'})
-                    rc, out, err = awg_run(['update', '--line', target], timeout=420)
+                    try:
+                        rc, out, err = awg_run(['update', '--line', target], timeout=420, refuse_if_suspended=True)
+                    except TypeError:
+                        if unit_suspended(AWG_SVC_NAME):
+                            raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
+                        rc, out, err = awg_run(['update', '--line', target], timeout=420)
                     if rc != 0:
                         return self.reply_json(500, {'ok': False, 'error': '切换失败：' + awg_err_tail(rc, out, err)})
                     return self.reply_json(200, {'ok': True, 'message': f'已切换到 AWG {target}.x。⚠️ 所有客户端必须重新导入配置。'})
@@ -16310,10 +16518,17 @@ if __name__ == '__main__':
                     # 先把控制工具自身刷新到最新，刷新失败则明确中止而非静默继续跑旧版本。
                     if not ensure_awgctl(force=True):
                         return self.reply_json(500, {'ok': False, 'error': '刷新最新 hy2-awgctl 失败，已中止更新，请检查网络后重试'})
-                    rc, out, err = awg_run(['update'], timeout=420)
+                    try:
+                        rc, out, err = awg_run(['update'], timeout=420, refuse_if_suspended=True)
+                    except TypeError:
+                        if unit_suspended(AWG_SVC_NAME):
+                            raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
+                        rc, out, err = awg_run(['update'], timeout=420)
                     if rc != 0:
                         return self.reply_json(500, {'ok': False, 'error': '更新失败：' + awg_err_tail(rc, out, err)})
                     return self.reply_json(200, {'ok': True, 'message': '二进制已更新，协议线与参数保持不变，客户端无需重新导入。'})
+            except (globals().get('_UnitSuspendedError') or ()) as e:
+                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
             except subprocess.TimeoutExpired:
                 return self.reply_json(500, {'ok': False, 'error': '操作超时，请查看服务器日志'})
             except Exception as e:
@@ -16531,6 +16746,8 @@ if __name__ == '__main__':
                             return self.reply_json(409, {'ok': False, 'error': '另一个核心操作正在进行，请稍后再试'})
                         raise
                     try:
+                        if unit_suspended('xray'):
+                            raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再安装并启用 Reality')
                         if xray_unit_foreign():
                             return self.reply_json(409, {'ok': False, 'error': XRAY_FOREIGN_ERROR})
                         ok, msg = install_xray_binary()
@@ -16538,6 +16755,9 @@ if __name__ == '__main__':
                             return self.reply_json(500, {'ok': False, 'error': msg})
                         binary_replaced = True
 
+                        # 下载二进制耗时较长，写入服务单元与配置前必须在锁内再次复核停用态。
+                        if unit_suspended('xray'):
+                            raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再安装并启用 Reality')
                         write_xray_unit()
                         enable_result = subprocess.run(
                             ['systemctl', 'enable', 'xray'], capture_output=True,
@@ -16547,7 +16767,7 @@ if __name__ == '__main__':
                                 'Xray 已安装，但开机自启设置失败：%s' %
                                 ((enable_result.stderr or '').strip()[-300:] or
                                  'systemctl enable xray exited with %d' % enable_result.returncode)})
-                        self._generate_and_apply_reality(True)
+                        self._generate_and_apply_reality(True, refuse_if_suspended=True)
                         if not self._sync_reality_clients(core_lock_fd=core_lock_fd):
                             return self.reply_json(503, {'ok': False,
                                 'error': 'Reality client synchronization failed; retry required'})
@@ -16571,6 +16791,8 @@ if __name__ == '__main__':
                 with data_lock:
                     reality_port = config_section(data, 'reality_config').get('port', '')
                 return self.reply_json(200, {'ok': True, 'message': 'Xray-core 安装成功，VLESS-Reality 已在 TCP %s 端口就绪！' % reality_port})
+            except (globals().get('_UnitSuspendedError') or ()) as e:
+                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
             except Exception as e:
                 # 二进制已经换成新版后，后续配置一步失败（例如找不到空闲端口）时要说清楚：
                 # 旧回复只有「安装执行异常」，管理员不知道正在跑的协议下次重启就会用新核心。
@@ -16693,7 +16915,9 @@ if __name__ == '__main__':
                         if unit_suspended('xray'):
                             return self.reply_json(409, {'ok': False, 'error': '节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动'})
                         with core_operation_lock, core_operation_file_lock():
-                            self._generate_and_apply_reality(True)
+                            if unit_suspended('xray'):
+                                raise _UnitSuspendedError('节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动')
+                            self._generate_and_apply_reality(True, refuse_if_suspended=True)
                         if not Path('/usr/local/bin/xray').exists():
                             return self.reply_json(500, {'ok': False, 'error': 'Xray 未安装'})
                         try:
@@ -16727,6 +16951,8 @@ if __name__ == '__main__':
                     return self.reply_json(200, {'ok': True, 'message': '已重置密钥并重启生效'})
 
                 return self.reply_json(400, {'ok': False, 'error': '未知的 Reality 操作类型，请刷新页面后重试'})
+            except (globals().get('_UnitSuspendedError') or ()) as e:
+                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
             except AtomicWriteDurabilityError as e:
                 return self.reply_json(503, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
             except Exception as e:
@@ -16873,6 +17099,12 @@ if __name__ == '__main__':
             # 核心锁必须先于协议锁，避免与撤销路径形成反向锁序；
             # 将 data['vmess_config'] 更新、save_data() 与异常回滚整体纳入三锁作用域（严守 data_lock 不包 save_data()）。
             with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                try:
+                    _vmess_susp = unit_suspended('xray')
+                except NameError:
+                    _vmess_susp = False
+                if _vmess_susp:
+                    raise _UnitSuspendedError('节点因流量超额停用中，VMess 将在控制台恢复节点时一并恢复')
                 was_active = _systemd_state('xray') == 'active'
                 previous_service_state = _systemd_service_snapshot('xray')
                 with data_lock:
@@ -17023,6 +17255,12 @@ if __name__ == '__main__':
                 raise RuntimeError('Xray 核心未安装')
             # 读-改-写与 data['vlessenc_config'] / save_data() / 回滚统一纳入三锁作用域，防止并发卸载与快照污染。
             with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                try:
+                    _vle_susp = unit_suspended('xray')
+                except NameError:
+                    _vle_susp = False
+                if _vle_susp:
+                    raise _UnitSuspendedError('节点因流量超额停用中，VLESS Encryption 将在控制台恢复节点时一并恢复')
                 was_active = _systemd_state('xray') == 'active'
                 previous_service_state = _systemd_service_snapshot('xray')
                 with data_lock:
@@ -17219,6 +17457,8 @@ if __name__ == '__main__':
                     return self.reply_json(500, {'ok': False, 'active': False,
                         'error': 'VMess 已停用，但端口防火墙规则未能回收'})
                 return self.reply_json(200, {'ok': True, 'active': False})
+            except (globals().get('_UnitSuspendedError') or ()) as exc:
+                return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
             except AtomicWriteDurabilityError as exc:
                 return self.reply_json(503, {'ok': False, 'error': str(exc)})
             except Exception as exc:
@@ -17250,21 +17490,25 @@ if __name__ == '__main__':
             qr_svg = ''
             _uri = _clean_text(vcfg.get('uri'))
             if active and _uri:
-                try:
-                    qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
-                                        input=_uri.encode('utf-8'),
-                                        capture_output=True, timeout=3)
-                    if qr.returncode == 0:
-                        qr_svg = qr.stdout.decode('utf-8', errors='replace')
-                        _svg_ok = globals().get('_is_safe_svg_payload')
-                        if _svg_ok is None or not _svg_ok(qr_svg):
-                            qr_svg = ''
-                        if qr_svg:
-                            _norm_svg = globals().get('_normalize_qr_svg')
-                            if _norm_svg is not None:
-                                qr_svg = _norm_svg(qr_svg)
-                except Exception as exc:
-                    _log_ignored('vmess_qr', exc)
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    qr_svg, _ = _qr_helper(_uri, timeout=3, acquire_timeout=0.2, log_tag='vmess_qr', run_fn=subprocess.run)
+                else:
+                    try:
+                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
+                                            input=_uri.encode('utf-8'),
+                                            capture_output=True, timeout=3)
+                        if qr.returncode == 0:
+                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
+                            _svg_ok = globals().get('_is_safe_svg_payload')
+                            if _svg_ok is None or not _svg_ok(qr_svg):
+                                qr_svg = ''
+                            if qr_svg:
+                                _norm_svg = globals().get('_normalize_qr_svg')
+                                if _norm_svg is not None:
+                                    qr_svg = _norm_svg(qr_svg)
+                    except Exception as exc:
+                        _log_ignored('vmess_qr', exc)
             return self.reply_json(200, {
                 'ok': True, 'installed': installed, 'active': active,
                 'config': {
@@ -17864,20 +18108,24 @@ if __name__ == '__main__':
                 uri = ''
             qr_svg = ''
             if running and uri:
-                try:
-                    qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode('utf-8'),
-                                        capture_output=True, timeout=3)
-                    if qr.returncode == 0:
-                        qr_svg = qr.stdout.decode('utf-8', errors='replace')
-                        _svg_ok = globals().get('_is_safe_svg_payload')
-                        if _svg_ok is None or not _svg_ok(qr_svg):
-                            qr_svg = ''
-                        if qr_svg:
-                            _norm_svg = globals().get('_normalize_qr_svg')
-                            if _norm_svg is not None:
-                                qr_svg = _norm_svg(qr_svg)
-                except Exception as exc:
-                    _log_ignored('anytls_qr', exc)
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    qr_svg, _ = _qr_helper(uri, timeout=3, acquire_timeout=0.2, log_tag='anytls_qr', run_fn=subprocess.run)
+                else:
+                    try:
+                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode('utf-8'),
+                                            capture_output=True, timeout=3)
+                        if qr.returncode == 0:
+                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
+                            _svg_ok = globals().get('_is_safe_svg_payload')
+                            if _svg_ok is None or not _svg_ok(qr_svg):
+                                qr_svg = ''
+                            if qr_svg:
+                                _norm_svg = globals().get('_normalize_qr_svg')
+                                if _norm_svg is not None:
+                                    qr_svg = _norm_svg(qr_svg)
+                    except Exception as exc:
+                        _log_ignored('anytls_qr', exc)
             return self.reply_json(200, {
                 'ok': True,
                 'installed': bool(version),
@@ -18177,20 +18425,24 @@ if __name__ == '__main__':
                 uri = ''
             qr_svg = ''
             if running and uri:
-                try:
-                    qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode('utf-8'),
-                                        capture_output=True, timeout=3)
-                    if qr.returncode == 0:
-                        qr_svg = qr.stdout.decode('utf-8', errors='replace')
-                        _svg_ok = globals().get('_is_safe_svg_payload')
-                        if _svg_ok is None or not _svg_ok(qr_svg):
-                            qr_svg = ''
-                        if qr_svg:
-                            _norm_svg = globals().get('_normalize_qr_svg')
-                            if _norm_svg is not None:
-                                qr_svg = _norm_svg(qr_svg)
-                except Exception as exc:
-                    _log_ignored('tuic_qr', exc)
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    qr_svg, _ = _qr_helper(uri, timeout=3, acquire_timeout=0.2, log_tag='tuic_qr', run_fn=subprocess.run)
+                else:
+                    try:
+                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode('utf-8'),
+                                            capture_output=True, timeout=3)
+                        if qr.returncode == 0:
+                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
+                            _svg_ok = globals().get('_is_safe_svg_payload')
+                            if _svg_ok is None or not _svg_ok(qr_svg):
+                                qr_svg = ''
+                            if qr_svg:
+                                _norm_svg = globals().get('_normalize_qr_svg')
+                                if _norm_svg is not None:
+                                    qr_svg = _norm_svg(qr_svg)
+                    except Exception as exc:
+                        _log_ignored('tuic_qr', exc)
             return self.reply_json(200, {
                 'ok': True,
                 'installed': bool(version),
@@ -18319,6 +18571,8 @@ if __name__ == '__main__':
                     return self.reply_json(500, {'ok': False, 'active': False,
                         'error': 'VLESS Encryption 已停用，但端口防火墙规则未能回收'})
                 return self.reply_json(200, {'ok': True, 'active': False})
+            except (globals().get('_UnitSuspendedError') or ()) as exc:
+                return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
             except AtomicWriteDurabilityError as exc:
                 return self.reply_json(503, {'ok': False, 'error': str(exc)})
             except Exception as exc:
@@ -18349,21 +18603,25 @@ if __name__ == '__main__':
             qr_svg = ''
             _euri = _clean_text(ecfg.get('uri'))
             if active and _euri:
-                try:
-                    qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
-                                        input=_euri.encode('utf-8'),
-                                        capture_output=True, timeout=3)
-                    if qr.returncode == 0:
-                        qr_svg = qr.stdout.decode('utf-8', errors='replace')
-                        _svg_ok = globals().get('_is_safe_svg_payload')
-                        if _svg_ok is None or not _svg_ok(qr_svg):
-                            qr_svg = ''
-                        if qr_svg:
-                            _norm_svg = globals().get('_normalize_qr_svg')
-                            if _norm_svg is not None:
-                                qr_svg = _norm_svg(qr_svg)
-                except Exception as exc:
-                    _log_ignored('vlessenc_qr', exc)
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    qr_svg, _ = _qr_helper(_euri, timeout=3, acquire_timeout=0.2, log_tag='vlessenc_qr', run_fn=subprocess.run)
+                else:
+                    try:
+                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
+                                            input=_euri.encode('utf-8'),
+                                            capture_output=True, timeout=3)
+                        if qr.returncode == 0:
+                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
+                            _svg_ok = globals().get('_is_safe_svg_payload')
+                            if _svg_ok is None or not _svg_ok(qr_svg):
+                                qr_svg = ''
+                            if qr_svg:
+                                _norm_svg = globals().get('_normalize_qr_svg')
+                                if _norm_svg is not None:
+                                    qr_svg = _norm_svg(qr_svg)
+                    except Exception as exc:
+                        _log_ignored('vlessenc_qr', exc)
             return self.reply_json(200, {
                 'ok': True, 'installed': installed, 'active': active,
                 'config': {
@@ -19119,7 +19377,7 @@ tar_member() {
 if [ ! -x "$WGCF_BIN" ]; then
     [ -L "$WGCF_BIN" ] && { echo "${WGCF_BIN} 不允许为符号链接" >&2; exit 1; }
     log "下载 wgcf 二进制..."
-    RAW=$(curl -fsSL --max-time 20 --max-filesize 2097152 https://api.github.com/repos/ViRb3/wgcf/releases/latest 2>/dev/null || true)
+    RAW=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 20 --max-filesize 2097152 https://api.github.com/repos/ViRb3/wgcf/releases/latest 2>/dev/null || true)
     if command -v jq >/dev/null 2>&1; then
         TAG=$(printf '%s' "$RAW" | jq -r '.tag_name // empty' 2>/dev/null || true)
     else
@@ -19133,7 +19391,7 @@ if [ ! -x "$WGCF_BIN" ]; then
     TD=$(umask 077; mktemp -d)
     trap 'rm -rf "$TD"' EXIT
     # 先取该版本官方 checksums.txt，取不到就放弃（不做无校验下载）。
-    if ! curl -fsSL --max-time 30 --max-filesize 2097152 --retry 2 -o "${TD}/checksums.txt" \
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --max-filesize 2097152 --retry 2 -o "${TD}/checksums.txt" \
             "https://github.com/ViRb3/wgcf/releases/download/v${VER}/checksums.txt" 2>/dev/null; then
         rm -rf "$TD"; echo "取不到 wgcf v${VER} 的官方 checksums.txt，已放弃安装" >&2; exit 1
     fi
@@ -19141,7 +19399,7 @@ if [ ! -x "$WGCF_BIN" ]; then
     if [ -z "$WANT" ]; then
         rm -rf "$TD"; echo "checksums.txt 中 ${WG_DL} 的摘要缺失或不唯一，已放弃安装" >&2; exit 1
     fi
-    if ! curl -fsSL --max-time 90 --max-filesize 167772160 -o "${TD}/${WG_DL}" "https://github.com/ViRb3/wgcf/releases/download/v${VER}/${WG_DL}"; then
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 90 --max-filesize 167772160 -o "${TD}/${WG_DL}" "https://github.com/ViRb3/wgcf/releases/download/v${VER}/${WG_DL}"; then
         rm -rf "$TD"; echo "wgcf 下载失败 (v${VER}/${WG_A})" >&2; exit 1
     fi
     if ! verify_sha "${TD}/${WG_DL}" "$WANT"; then
@@ -19156,7 +19414,7 @@ fi
 if [ ! -x "$WP_BIN" ]; then
     [ -L "$WP_BIN" ] && { echo "${WP_BIN} 不允许为符号链接" >&2; exit 1; }
     log "下载 wireproxy 二进制..."
-    RAW=$(curl -fsSL --max-time 20 --max-filesize 2097152 https://api.github.com/repos/whyvl/wireproxy/releases/latest 2>/dev/null || true)
+    RAW=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 20 --max-filesize 2097152 https://api.github.com/repos/whyvl/wireproxy/releases/latest 2>/dev/null || true)
     if command -v jq >/dev/null 2>&1; then
         TAG=$(printf '%s' "$RAW" | jq -r '.tag_name // empty' 2>/dev/null || true)
     else
@@ -19172,7 +19430,7 @@ if [ ! -x "$WP_BIN" ]; then
     rm -rf "$TD"
     TD=$(umask 077; mktemp -d)
     trap 'rm -rf "$TD"' EXIT
-    if ! curl -fsSL --max-time 30 --max-filesize 2097152 --retry 2 -o "${TD}/checksums.txt" \
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --max-filesize 2097152 --retry 2 -o "${TD}/checksums.txt" \
             "https://github.com/whyvl/wireproxy/releases/download/${TAG}/checksums.txt" 2>/dev/null; then
         rm -rf "$TD"; echo "取不到 wireproxy ${TAG} 的官方 checksums.txt，已放弃安装" >&2; exit 1
     fi
@@ -19180,7 +19438,7 @@ if [ ! -x "$WP_BIN" ]; then
     if [ -z "$WANT" ]; then
         rm -rf "$TD"; echo "checksums.txt 中 ${WP_DL} 的摘要缺失或不唯一，已放弃安装" >&2; exit 1
     fi
-    if ! curl -fsSL --max-time 90 --max-filesize 167772160 -o "${TD}/${WP_DL}" "https://github.com/whyvl/wireproxy/releases/download/${TAG}/${WP_DL}"; then
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 90 --max-filesize 167772160 -o "${TD}/${WP_DL}" "https://github.com/whyvl/wireproxy/releases/download/${TAG}/${WP_DL}"; then
         rm -rf "$TD"; echo "wireproxy 下载失败 (${TAG}/${WP_A})" >&2; exit 1
     fi
     if ! verify_sha "${TD}/${WP_DL}" "$WANT"; then
@@ -19299,7 +19557,7 @@ systemctl reset-failed wireproxy >/dev/null 2>&1 || true
 systemctl restart wireproxy >/dev/null 2>&1 || true
 sleep 3
 
-if ! curl --proxy "socks5h://${WARP_SOCKS_ADDR}" --silent --fail --max-time 10 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
+if ! curl --proto '=https' --proxy "socks5h://${WARP_SOCKS_ADDR}" --silent --fail --max-time 10 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
     echo "wireproxy 已启动但 WARP socks5 探活失败（上游可能受限或被封禁）" >&2
     exit 1
 fi
@@ -19318,7 +19576,7 @@ atomic_write_mode /usr/local/bin/hy2-warp-watchdog.sh 755 <<'WDE'
 #!/usr/bin/env bash
 set -u
 # 两个探测点都不通才重启：只看 ipify 的话，ipify 自己故障会让 wireproxy 每 3 分钟被白白重启一次。
-probe() { curl --proxy socks5h://127.0.0.1:19898 --silent --fail --max-time 6 --max-filesize 65536 "$1" >/dev/null 2>&1; }
+probe() { curl --proto '=https' --proxy socks5h://127.0.0.1:19898 --silent --fail --max-time 6 --max-filesize 65536 "$1" >/dev/null 2>&1; }
 if ! probe https://api4.ipify.org && ! probe https://www.cloudflare.com/cdn-cgi/trace; then
     logger -t hy2-warp-watchdog "WARP local proxy failed. Restarting wireproxy..."
     systemctl reset-failed wireproxy >/dev/null 2>&1 || true
@@ -19801,15 +20059,18 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     })
                 return self.reply_json(404, {'ok': False, 'error': 'API endpoint not found'})
 
-            if not self.check_rate_limit(bucket='web'):
-                return self.reply(429, b'Too many requests')
-
             with data_lock:
                 _portal_tok = data.get('token')
             if (not isinstance(_portal_tok, str) or not _portal_tok
                     or any(ord(c) < 32 or ord(c) == 127 or c in '/\\' for c in _portal_tok)):
                 return self.reply(503, b'Portal token unavailable')
             prefix = '/' + _portal_tok + '/'
+            # 按无副作用轻量凭据预判拆分匿名与已认证网页速率桶，防零凭据 404 洪泛打垮全站管理与客户订阅。
+            _web_cred_fn = getattr(self, '_has_valid_web_credential', None)
+            _web_bucket = ('web' if (callable(_web_cred_fn) and _web_cred_fn(prefix, allow_share_key=True))
+                           else 'web_anon')
+            if not self.check_rate_limit(bucket=_web_bucket):
+                return self.reply(429, b'Too many requests')
             if not self.path.startswith(prefix):
                 return self.reply(404, b'Not found')
 
@@ -19919,34 +20180,52 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     return self.reply(200, sing_json.encode('utf-8'), 'application/json',
                                       extra_headers=userinfo + subscription_profile_headers(m, target_uid, 'json'))
                 elif action_file == 'qr.svg':
-                    try:
-                        qr_bytes = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout
-                    except Exception:
-                        qr_bytes = b''
-                    if not _is_safe_svg_payload(qr_bytes):
-                        qr_bytes = QR_UNAVAILABLE_SVG.encode('utf-8')
+                    _qr_helper = globals().get('_render_qr_svg_cached')
+                    if _qr_helper is not None:
+                        _qr_text, _qr_status = _qr_helper(uri, timeout=10, acquire_timeout=0.2, log_tag='share_qr_svg', run_fn=subprocess.run)
+                        if _qr_status == 'busy':
+                            return self.reply(429, '二维码生成繁忙，请稍后重试'.encode('utf-8'),
+                                              'text/plain; charset=utf-8',
+                                              extra_headers=(('Retry-After', '2'),))
+                        qr_bytes = (_qr_text or QR_UNAVAILABLE_SVG).encode('utf-8')
                     else:
-                        _norm_svg = globals().get('_normalize_qr_svg')
-                        if _norm_svg is not None:
-                            _norm_qr = _norm_svg(qr_bytes)
-                            qr_bytes = (_norm_qr or QR_UNAVAILABLE_SVG).encode('utf-8')
+                        try:
+                            qr_bytes = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout
+                        except Exception:
+                            qr_bytes = b''
+                        if not _is_safe_svg_payload(qr_bytes):
+                            qr_bytes = QR_UNAVAILABLE_SVG.encode('utf-8')
+                        else:
+                            _norm_svg = globals().get('_normalize_qr_svg')
+                            if _norm_svg is not None:
+                                _norm_qr = _norm_svg(qr_bytes)
+                                qr_bytes = (_norm_qr or QR_UNAVAILABLE_SVG).encode('utf-8')
                     return self.reply(200, qr_bytes, 'image/svg+xml')
                 elif action_file == '':
-                    try:
-                        qr_svg = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout.decode('utf-8', errors='replace')
-                    except Exception:
-                        qr_svg = ''
-                    if not _is_safe_svg_payload(qr_svg):
-                        qr_svg = ''
-                    elif globals().get('_normalize_qr_svg') is not None:
-                        qr_svg = globals()['_normalize_qr_svg'](qr_svg)
+                    _qr_busy = False
+                    _qr_helper = globals().get('_render_qr_svg_cached')
+                    if _qr_helper is not None:
+                        qr_svg, _qr_status = _qr_helper(uri, timeout=10, acquire_timeout=0.2, log_tag='share_page_qr', run_fn=subprocess.run)
+                        if _qr_status == 'busy':
+                            _qr_busy = True
+                            qr_svg = ''
+                    else:
+                        try:
+                            qr_svg = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout.decode('utf-8', errors='replace')
+                        except Exception:
+                            qr_svg = ''
+                        if not _is_safe_svg_payload(qr_svg):
+                            qr_svg = ''
+                        elif globals().get('_normalize_qr_svg') is not None:
+                            qr_svg = globals()['_normalize_qr_svg'](qr_svg)
                     # 与管理页 / 订阅同一套清洗（2026-11-06 修）：server_name 为数字、public_ip 为 null
                     # 时旧实现在 html.escape 处抛异常，每个客户的分享页都 500。
                     _insecure, server_name, _pub_clean, host = clean_node_identity(m)
                     listen_port = _valid_port(m.get('listen_port')) or 19984
                     obfs_badge = "Salamander" if m.get('obfs_password') else "QUIC"
                     page = user_page_html(server_name, host, listen_port, obfs_badge, target_uid, u_copy, uri, clash_yaml, sing_json, qr_svg, _portal_tok, expected_k, resolve_subscription_port(m)[0],
-                                          extra_links=self._user_extra_links(target_uid, _pub_clean, with_qr=True))
+                                          extra_links=self._user_extra_links(target_uid, _pub_clean, with_qr=True),
+                                          qr_busy=_qr_busy)
                     return self.reply(200, page.encode('utf-8'), 'text/html; charset=utf-8')
                 else:
                     return self.reply(404, b'Not found')
@@ -20048,19 +20327,23 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     anytls=_served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE),
                     tuic=_served_singbox_config(_active_tuic_config(), TUIC_SERVICE))
                 qr_svg = ""
-                try:
-                    qr_svg = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout.decode('utf-8', errors='replace')
-                except Exception as exc:
-                    _log_ignored('qr_svg', exc)
-                _svg_ok = globals().get('_is_safe_svg_payload')
-                if '<svg' not in qr_svg:
-                    qr_svg = ""
-                elif _svg_ok is None or not _svg_ok(qr_svg):
-                    qr_svg = ""
-                if qr_svg:
-                    _norm_svg = globals().get('_normalize_qr_svg')
-                    if _norm_svg is not None:
-                        qr_svg = _norm_svg(qr_svg)
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    qr_svg, _ = _qr_helper(uri, timeout=10, acquire_timeout=0.2, log_tag='qr_svg', run_fn=subprocess.run)
+                else:
+                    try:
+                        qr_svg = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout.decode('utf-8', errors='replace')
+                    except Exception as exc:
+                        _log_ignored('qr_svg', exc)
+                    _svg_ok = globals().get('_is_safe_svg_payload')
+                    if '<svg' not in qr_svg:
+                        qr_svg = ""
+                    elif _svg_ok is None or not _svg_ok(qr_svg):
+                        qr_svg = ""
+                    if qr_svg:
+                        _norm_svg = globals().get('_normalize_qr_svg')
+                        if _norm_svg is not None:
+                            qr_svg = _norm_svg(qr_svg)
 
                 denial = user_access_denial(u_copy)
                 _raw_note = u_copy.get('note')
@@ -20186,22 +20469,34 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                         pass
                     return
 
-                # 二维码走与门户其它二维码相同的实现（qrencode 直接输出 SVG）
-                try:
-                    qr_bytes = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
-                                              input=out.encode('utf-8'),
-                                              capture_output=True, check=True, timeout=20).stdout
-                except Exception:
-                    return self.reply(500, '二维码生成失败（服务器可能未安装 qrencode），请改用「下载配置」导入'
-                                      .encode('utf-8'))
-                if not _is_safe_svg_payload(qr_bytes):
-                    return self.reply(500, '二维码内容异常，请改用「下载配置」导入'.encode('utf-8'))
-                _norm_svg = globals().get('_normalize_qr_svg')
-                if _norm_svg is not None:
-                    _norm_qr = _norm_svg(qr_bytes)
-                    if not _norm_qr:
+                # 二维码走与门户其它二维码相同的缓存与信号量实现（qrencode 直接输出 SVG）
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    _qr_text, _qr_status = _qr_helper(out, timeout=20, acquire_timeout=0.2, log_tag='awg_qr', run_fn=subprocess.run)
+                    if _qr_status == 'busy':
+                        return self.reply(429, '二维码生成繁忙，请稍后重试'.encode('utf-8'),
+                                          'text/plain; charset=utf-8',
+                                          extra_headers=(('Retry-After', '2'),))
+                    if not _qr_text:
+                        return self.reply(500, '二维码生成失败（服务器可能未安装 qrencode），请改用「下载配置」导入'
+                                          .encode('utf-8'))
+                    qr_bytes = _qr_text.encode('utf-8')
+                else:
+                    try:
+                        qr_bytes = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
+                                                  input=out.encode('utf-8'),
+                                                  capture_output=True, check=True, timeout=20).stdout
+                    except Exception:
+                        return self.reply(500, '二维码生成失败（服务器可能未安装 qrencode），请改用「下载配置」导入'
+                                          .encode('utf-8'))
+                    if not _is_safe_svg_payload(qr_bytes):
                         return self.reply(500, '二维码内容异常，请改用「下载配置」导入'.encode('utf-8'))
-                    qr_bytes = _norm_qr.encode('utf-8')
+                    _norm_svg = globals().get('_normalize_qr_svg')
+                    if _norm_svg is not None:
+                        _norm_qr = _norm_svg(qr_bytes)
+                        if not _norm_qr:
+                            return self.reply(500, '二维码内容异常，请改用「下载配置」导入'.encode('utf-8'))
+                        qr_bytes = _norm_qr.encode('utf-8')
                 return self.reply(200, qr_bytes, 'image/svg+xml')
 
             if not self.is_authenticated():
@@ -20664,13 +20959,18 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                         if new_q['cycle_start_ts'] <= 0:
                             new_q['cycle_start_ts'] = now_ts
 
-                    # 从关闭转为开启时刷新网卡基线（增量=0），防止把停用期间或开机历史流量直接算进本周期自锁
+                    # 从关闭转为开启时刷新网卡基线（增量=0），防止把停用期间或开机历史流量直接算进本周期自锁；
+                    # 若此刻短暂采不到有效网卡采样，必须重置 iface_baseline_ready=False，绝不残留停用前过期旧基线。
                     if enabled and not old_q['enabled']:
                         if has_iface_sample:
                             new_q['last_boot_id'] = boot_id
                             new_q['last_raw_tx'] = tx_raw
                             new_q['last_raw_rx'] = rx_raw
                             new_q['iface_baseline_ready'] = True
+                            if ifaces:
+                                new_q['last_interfaces'] = list(ifaces)
+                        else:
+                            new_q['iface_baseline_ready'] = False
                         if not new_q['users_baseline_ready']:
                             if new_q['users_accum'] == 0 and new_q['last_reset_at'] == 0:
                                 new_q['users_accum'] = sum(users_map.values())
@@ -20685,6 +20985,8 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                             new_q['last_raw_tx'] = tx_raw
                             new_q['last_raw_rx'] = rx_raw
                             new_q['iface_baseline_ready'] = True
+                            if ifaces:
+                                new_q['last_interfaces'] = list(ifaces)
                         if not new_q['users_baseline_ready']:
                             if new_q['users_accum'] == 0 and new_q['last_reset_at'] == 0:
                                 new_q['users_accum'] = sum(users_map.values())
@@ -20705,6 +21007,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                                 new_q['last_raw_tx'] = tx_raw
                                 new_q['last_raw_rx'] = rx_raw
                                 new_q['iface_baseline_ready'] = True
+                                if ifaces:
+                                    new_q['last_interfaces'] = list(ifaces)
+                            else:
+                                new_q['iface_baseline_ready'] = False
                         else:
                             # 仅出站口径手动校准时同步清零入站累计，避免后续切回双向总计时凭空叠加历史入站残留
                             new_q['iface_tx_accum'] = cal_bytes
@@ -20714,6 +21020,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                                 new_q['last_raw_tx'] = tx_raw
                                 new_q['last_raw_rx'] = rx_raw
                                 new_q['iface_baseline_ready'] = True
+                                if ifaces:
+                                    new_q['last_interfaces'] = list(ifaces)
+                            else:
+                                new_q['iface_baseline_ready'] = False
 
                     new_q['used_bytes'] = quota_current_used_bytes(new_q)
                     new_q['last_sample_at'] = now_ts
@@ -21001,20 +21311,24 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             qr_svg = ''
             _ruri = _clean_text(rcfg.get('uri'))
             if is_active and _ruri:
-                try:
-                    qr_res = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
-                                            input=_ruri.encode('utf-8'), capture_output=True, timeout=3)
-                    if qr_res.returncode == 0:
-                        qr_svg = qr_res.stdout.decode('utf-8', errors='replace')
-                        _svg_ok = globals().get('_is_safe_svg_payload')
-                        if _svg_ok is None or not _svg_ok(qr_svg):
-                            qr_svg = ''
-                        if qr_svg:
-                            _norm_svg = globals().get('_normalize_qr_svg')
-                            if _norm_svg is not None:
-                                qr_svg = _norm_svg(qr_svg)
-                except Exception:
-                    qr_svg = ''
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    qr_svg, _ = _qr_helper(_ruri, timeout=3, acquire_timeout=0.2, log_tag='reality_qr', run_fn=subprocess.run)
+                else:
+                    try:
+                        qr_res = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
+                                                input=_ruri.encode('utf-8'), capture_output=True, timeout=3)
+                        if qr_res.returncode == 0:
+                            qr_svg = qr_res.stdout.decode('utf-8', errors='replace')
+                            _svg_ok = globals().get('_is_safe_svg_payload')
+                            if _svg_ok is None or not _svg_ok(qr_svg):
+                                qr_svg = ''
+                            if qr_svg:
+                                _norm_svg = globals().get('_normalize_qr_svg')
+                                if _norm_svg is not None:
+                                    qr_svg = _norm_svg(qr_svg)
+                    except Exception:
+                        qr_svg = ''
 
             return self.reply_json(200, {
                 'ok': True,
@@ -21722,10 +22036,15 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             safe_mime = ''.join(ch for ch in str(mime) if ord(ch) >= 32 and ord(ch) != 127) or 'text/plain; charset=utf-8'
             self.send_header('Content-Type', safe_mime)
             self.send_header('Content-Length', str(len(body)))
+            _has_retry_after = False
             for _name, _value in extra_headers:
                 if not isinstance(_name, str) or not _name or any(ord(ch) <= 32 or ord(ch) == 127 or ch == ':' for ch in _name):
                     continue
                 _safe_val = ''.join(ch for ch in str(_value) if ord(ch) >= 32 and ord(ch) != 127)
+                if _name.lower() == 'retry-after':
+                    if not _safe_val:
+                        continue
+                    _has_retry_after = True
                 self.send_header(_name, _safe_val)
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
@@ -21740,7 +22059,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             self.send_header('Connection', 'close')
             if www_auth:
                 self.send_header('WWW-Authenticate', 'Basic realm="Private", charset="UTF-8"')
-            if code == 429:
+            if code == 429 and not _has_retry_after:
                 self.send_header('Retry-After', '60')
             self.end_headers()
             self.wfile.write(body)
@@ -21886,6 +22205,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
     server = ThreadingHTTPServer(('127.0.0.1', _bind_port), Handler)
     server.requests, server.failures, server.api_requests = [], [], []
     server.api_anon_requests = []
+    server.web_anon_requests = []
     # 集群接口按来源鉴权失败滑窗限流（每来源 60 秒 30 次失败锁定返回 429，不影响其他合法来源）
     server.api_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
                                              failure_window=60, global_rate=10**6)
