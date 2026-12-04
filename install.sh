@@ -1039,7 +1039,7 @@ install_binary() {
         # 二进制文件，即使发 HEAD，curl 仍会拿响应头 Content-Length 与 --max-filesize
         # 比对并触发退出码 63（第 76 号议题根因），导致回退恒失败。
         local resolved
-        resolved="$(curl -fsSI --max-time 20 --max-filesize 2097152 "https://download.hysteria.network/app/latest/${asset}" 2>/dev/null |
+        resolved="$(curl -fsSI --proto '=https' --proto-redir '=https' --max-time 20 --max-filesize 2097152 "https://download.hysteria.network/app/latest/${asset}" 2>/dev/null |
             awk 'tolower($1)=="location:"{print $2}' | tr -d '\r' | tail -n1)" || resolved=""
         if [[ "$resolved" =~ /app/(v[0-9][^/]*)/${asset}$ ]]; then
             # 下载站只给出裸版本号（v2.13.0），而 GitHub 的 release tag 是
@@ -3469,7 +3469,7 @@ outbounds:
     socks5:
       addr: 127.0.0.1:19898
 
-# 安全：禁止代理用户访问节点本机/内网/云元数据
+# 安全：禁止代理用户访问节点本机/内网/云元数据（与 portal.py 的 PRIVATE_REJECT_RULES 保持 20 条全量一致）
 acl:
   inline:
     - reject(127.0.0.0/8)
@@ -3482,6 +3482,16 @@ acl:
     - reject(::1/128)
     - reject(fc00::/7)
     - reject(fe80::/10)
+    - reject(198.18.0.0/15)
+    - reject(::/128)
+    - reject(64:ff9b::/96)
+    - reject(::ffff:127.0.0.0/104)
+    - reject(::ffff:10.0.0.0/104)
+    - reject(::ffff:172.16.0.0/108)
+    - reject(::ffff:192.168.0.0/112)
+    - reject(::ffff:169.254.0.0/112)
+    - reject(::ffff:100.64.0.0/106)
+    - reject(::ffff:0.0.0.0/104)
     - direct_ipv4(all)
 EOF
 
@@ -3525,7 +3535,7 @@ awk 'BEGIN{d=0} /^acl:/{d=1;next} d && /^[^ \t#]/{d=0} !d' "$CONFIG" > "$TMP_CFG
 
 if [[ "$ACTION" == "1" ]]; then
     # 统一走 wgcf + wireproxy 出口（不再依赖官方 warp-cli）：探活失败则拉起 wireproxy
-    if ! curl --proxy "socks5h://127.0.0.1:19898" --silent --fail --max-time 6 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
+    if ! curl --proto '=https' --proto-redir '=https' --proxy "socks5h://127.0.0.1:19898" --silent --fail --max-time 6 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
         systemctl reset-failed wireproxy >/dev/null 2>&1 || true
         systemctl restart wireproxy >/dev/null 2>&1 || true
         sleep 2
@@ -3543,6 +3553,16 @@ acl:
     - reject(::1/128)
     - reject(fc00::/7)
     - reject(fe80::/10)
+    - reject(198.18.0.0/15)
+    - reject(::/128)
+    - reject(64:ff9b::/96)
+    - reject(::ffff:127.0.0.0/104)
+    - reject(::ffff:10.0.0.0/104)
+    - reject(::ffff:172.16.0.0/108)
+    - reject(::ffff:192.168.0.0/112)
+    - reject(::ffff:169.254.0.0/112)
+    - reject(::ffff:100.64.0.0/106)
+    - reject(::ffff:0.0.0.0/104)
     - warp_socks(suffix:ipify.org)
     - warp_socks(suffix:cloudflare.com)
     - warp_socks(suffix:openai.com)
@@ -3561,7 +3581,7 @@ EOF
 fi
 
 if ! grep -q '^acl:' "$TMP_CFG"; then
-    # 关闭 WARP 时也保留内网拦截
+    # 关闭 WARP 时也保留完整 20 条内网与映射私网拦截
     cat >> "$TMP_CFG" <<'EOF'
 acl:
   inline:
@@ -3575,6 +3595,16 @@ acl:
     - reject(::1/128)
     - reject(fc00::/7)
     - reject(fe80::/10)
+    - reject(198.18.0.0/15)
+    - reject(::/128)
+    - reject(64:ff9b::/96)
+    - reject(::ffff:127.0.0.0/104)
+    - reject(::ffff:10.0.0.0/104)
+    - reject(::ffff:172.16.0.0/108)
+    - reject(::ffff:192.168.0.0/112)
+    - reject(::ffff:169.254.0.0/112)
+    - reject(::ffff:100.64.0.0/106)
+    - reject(::ffff:0.0.0.0/104)
     - direct_ipv4(all)
 EOF
 fi
@@ -3654,7 +3684,7 @@ if [[ "$TARGET" == "core" ]]; then
           | jq -r '.tag_name // empty' 2>/dev/null) || TAG=""
     if [[ -z "$TAG" || "$TAG" == "null" ]]; then
         # 官方下载站仅做单跳 HEAD 探测（不带 -L），避免跟到 25 MB 最终二进制触发 --max-filesize 退出码 63。
-        _loc=$(curl -fsSI --max-time 20 --max-filesize 2097152 "https://download.hysteria.network/app/latest/${ASSET}" 2>/dev/null \
+        _loc=$(curl -fsSI --proto '=https' --proto-redir '=https' --max-time 20 --max-filesize 2097152 "https://download.hysteria.network/app/latest/${ASSET}" 2>/dev/null \
                | awk 'tolower($1)=="location:"{print $2}' | tr -d '\r' | tail -n1) || _loc=""
         if [[ "$_loc" =~ /app/(v[0-9][^/]*)/${ASSET}$ ]]; then
             # 下载站给的是裸版本号，GitHub 的 tag 是 `app/vX.Y.Z`；不补前缀会 404。
@@ -6267,7 +6297,7 @@ EOF
     fi
 
     # 6. 探活 wireproxy socks5
-    if curl --proxy socks5h://"$WARP_SOCKS_ADDR" --silent --fail --max-time 8 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
+    if curl --proto '=https' --proto-redir '=https' --proxy socks5h://"$WARP_SOCKS_ADDR" --silent --fail --max-time 8 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
         log_info "WARP socks5 探活成功 (上游出口 IP 已切换)"
     else
         log_warn "WARP socks5 探活失败 (可能上游封禁或 NAT 类型受限), 服务已启动但需手动验证"
@@ -6285,7 +6315,7 @@ EOF
 #!/usr/bin/env bash
 set -u
 # 两个探测点都不通才重启：只看 ipify 的话，ipify 自己故障会让 wireproxy 每 3 分钟被白白重启一次。
-probe() { curl --proxy socks5h://${WARP_SOCKS_ADDR} --silent --fail --max-time 6 --max-filesize 65536 "\$1" >/dev/null 2>&1; }
+probe() { curl --proto '=https' --proto-redir '=https' --proxy socks5h://${WARP_SOCKS_ADDR} --silent --fail --max-time 6 --max-filesize 65536 "\$1" >/dev/null 2>&1; }
 if ! probe https://api4.ipify.org && ! probe https://www.cloudflare.com/cdn-cgi/trace; then
     logger -t hy2-warp-watchdog "WARP local proxy failed. Restarting wireproxy..."
     systemctl reset-failed wireproxy >/dev/null 2>&1 || true

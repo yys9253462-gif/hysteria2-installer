@@ -333,7 +333,7 @@ class InstallBinaryAndUpgradeIssue76Tests(unittest.TestCase):
         body = _extract_do_upgrade(self.src)
         self.assertNotIn('apernet/hysteria', body)
         self.assertIn('https://api.github.com/repos/HyNetworks/hysteria/releases/latest', body)
-        self.assertIn('curl -fsSI --max-time 20 --max-filesize 2097152 "https://download.hysteria.network/app/latest/${ASSET}"', body)
+        self.assertIn("curl -fsSI --proto '=https' --proto-redir '=https' --max-time 20 --max-filesize 2097152 \"https://download.hysteria.network/app/latest/${ASSET}\"", body)
 
         def run_case(env_cfg: dict[str, str]):
             case_dir = Path(tempfile.mkdtemp(dir=self.tmp))

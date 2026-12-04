@@ -521,7 +521,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.87'
+PORTAL_VERSION = '2.88'
 
 # 记录模块初始标准库引用，用于区分真实系统运行态与单测替换桩
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -1655,6 +1655,8 @@ def detect_outbound_ip(kind='auto', addr='', timeout=6, proxy_insecure=False):
         # urllib's ProxyHandler speaks HTTP CONNECT, not the SOCKS5 protocol.
         # Explicitly override no_proxy: '*' would silently bypass this proxy.
         args = ['curl', '--disable', '--silent', '--show-error', '--fail',
+                '--proto', '=https', '--proto-redir', '=https',
+                '--max-filesize', '65536',
                 '--connect-timeout', str(min(3, seconds)), '--max-time', str(seconds)]
         stdin_cfg = None
         if proxy_url:
@@ -7966,6 +7968,71 @@ def xray_unit_foreign(unit_path=XRAY_UNIT_PATH):
     return XRAY_OWNED_EXECSTART not in text
 
 
+SINGBOX_UNIT_PATH = '/etc/systemd/system/sing-box.service'
+SINGBOX_ANYTLS_UNIT_PATH = '/etc/systemd/system/hy2-anytls.service'
+SINGBOX_TUIC_UNIT_PATH = '/etc/systemd/system/hy2-tuic.service'
+SINGBOX_ANYTLS_OWNED_EXECSTART = 'ExecStart=/usr/local/bin/sing-box run -c /etc/hysteria/anytls.json'
+SINGBOX_TUIC_OWNED_EXECSTART = 'ExecStart=/usr/local/bin/sing-box run -c /etc/hysteria/tuic.json'
+SINGBOX_FOREIGN_ERROR = (
+    '本机已有不归本工具管理的 sing-box 服务单元（例如第三方安装的 sing-box.service '
+    '或被修改的 hy2-anytls/hy2-tuic 单元），为免覆盖或误删其配置与二进制，已拒绝操作'
+)
+
+
+def singbox_unit_foreign(
+    anytls_unit_path=SINGBOX_ANYTLS_UNIT_PATH,
+    tuic_unit_path=SINGBOX_TUIC_UNIT_PATH,
+    upstream_unit_path=SINGBOX_UNIT_PATH,
+):
+    """检测宿主机是否存在不归本门户管理的 sing-box 服务单元。
+
+    仅当以下任一情况成立时返回 True：
+      1) hy2-anytls.service 或 hy2-tuic.service 存在且为符号链接、非常规文件、超 1 MiB、
+         不可读取或不含对应自有 ExecStart 行；
+      2) 第三方 sing-box.service 存在且为符号链接、非常规文件、超 1 MiB、不可读取，
+         或单元内容引用了 /usr/local/bin/sing-box。
+    所有单元文件均不存在时返回 False。
+    """
+    for unit_path, expected_exec in (
+        (anytls_unit_path, SINGBOX_ANYTLS_OWNED_EXECSTART),
+        (tuic_unit_path, SINGBOX_TUIC_OWNED_EXECSTART),
+    ):
+        try:
+            unit = Path(unit_path)
+            if unit.is_symlink():
+                return True
+            st = unit.lstat()
+            raw_mode = getattr(st, 'st_mode', 0)
+            if raw_mode and stat.S_IFMT(raw_mode) and not stat.S_ISREG(raw_mode):
+                return True
+            if st.st_size > 1024 * 1024:
+                return True
+            text = unit.read_bytes().decode('utf-8', errors='replace')
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeDecodeError):
+            return True
+        if expected_exec not in text:
+            return True
+
+    try:
+        upstream = Path(upstream_unit_path)
+        if upstream.is_symlink():
+            return True
+        st = upstream.lstat()
+        raw_mode = getattr(st, 'st_mode', 0)
+        if raw_mode and stat.S_IFMT(raw_mode) and not stat.S_ISREG(raw_mode):
+            return True
+        if st.st_size > 1024 * 1024:
+            return True
+        text = upstream.read_bytes().decode('utf-8', errors='replace')
+    except FileNotFoundError:
+        return False
+    except (OSError, UnicodeDecodeError):
+        return True
+    return ANYTLS_BINARY in text
+
+
 def write_xray_unit():
     """写 xray.service 并 daemon-reload；不 enable —— 没有任何协议配置时
     开机自启只会让它每 3 秒失败重启一次。由首次成功应用配置时再 enable。"""
@@ -10053,6 +10120,17 @@ def clean_node_identity(m):
     return is_insecure, server_name, public_ip, (public_ip if is_insecure else server_name)
 
 
+def _resolve_node_public_host(m, default='127.0.0.1'):
+    """解析多协议直链对外连接主机：优先合法 public_ip，缺失时回落合法 server_name，均空时兜底 default。"""
+    if not isinstance(m, dict):
+        return default
+    raw_ip = _clean_host_scalar(m.get('public_ip'))
+    raw_sn = _clean_host_scalar(m.get('server_name'))
+    if not (raw_ip or raw_sn):
+        return default
+    return clean_node_identity(m)[2]
+
+
 def clean_hop_range(value):
     """端口跳跃区间规范成 (起, 止)；格式不对、带前导零或越界返回 None（按未开启处理）。"""
     if not isinstance(value, str):
@@ -11337,8 +11415,8 @@ def serve(path):
     # 跨节点统一设备上限：控制台下发的 {uid: {ip: 过期时间}}，只在内存里（见 parse_ip_deny）。
     global_ip_deny = {}
     VALID_USER_ID_RE = USER_ID_RE
-    # AmneziaWG 客户端名称：与 awgctl.sh 中的校验保持一致
-    VALID_AWG_NAME_RE = re.compile(r'^[A-Za-z0-9_.\-]{1,32}$')
+    # AmneziaWG 客户端名称：与 awgctl.sh 及安装脚本保持一致，须以字母或数字开头
+    VALID_AWG_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,31}$')
     # AmneziaWG 连接地址（endpoint）：域名或 IP 字面量，可带可选端口。
     # 🔴 必须禁掉换行/空白：endpoint 会被渲染进客户端 .conf 文件
     # （render_client_config 的 `Endpoint = ${endpoint}:${port}`），
@@ -13627,7 +13705,24 @@ if __name__ == '__main__':
                 print('[portal] Reality 端口变更: %s' % port_reason,
                       file=sys.stderr)
 
-            public_ip = m.get('public_ip', '127.0.0.1')
+            _resolve_host = globals().get('_resolve_node_public_host')
+            if callable(_resolve_host):
+                public_ip = _resolve_host(m)
+            else:
+                _cni = globals().get('clean_node_identity')
+                _chs = globals().get('_clean_host_scalar')
+                _has_ident = bool(
+                    (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
+                    or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
+                ) if isinstance(m, dict) else False
+                if _has_ident and callable(_cni):
+                    public_ip = _cni(m)[2]
+                elif isinstance(m, dict):
+                    _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
+                    _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
+                    public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
+                else:
+                    public_ip = '127.0.0.1'
 
             new_rcfg = {
                 'private_key': priv_key, 'public_key': pub_key, 'short_id': short_id,
@@ -14764,7 +14859,24 @@ if __name__ == '__main__':
                         m, auth_override=pwd, name_override=f"Teyir-Hy2-{user_id}",
                         reality=rcfg, user_id=user_id, vmess=vcfg_active,
                         vlessenc=ecfg_active, anytls=acfg_active, tuic=tcfg_active)
-                    public_ip = m.get('public_ip', '127.0.0.1')
+                    _resolve_host = globals().get('_resolve_node_public_host')
+                    if callable(_resolve_host):
+                        public_ip = _resolve_host(m)
+                    else:
+                        _cni = globals().get('clean_node_identity')
+                        _chs = globals().get('_clean_host_scalar')
+                        _has_ident = bool(
+                            (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
+                            or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
+                        ) if isinstance(m, dict) else False
+                        if _has_ident and callable(_cni):
+                            public_ip = _cni(m)[2]
+                        elif isinstance(m, dict):
+                            _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
+                            _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
+                            public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
+                        else:
+                            public_ip = '127.0.0.1'
                     reality_uri = reality_uri_for_user(
                         rcfg, user_id, public_ip, label=f"Teyir-Reality-{user_id}")
                     vmess_uri = vmess_uri_for_user(
@@ -16777,8 +16889,8 @@ if __name__ == '__main__':
                 if action == 'peer_add':
                     name = (form.get('name', [''])[0] or '').strip()
                     endpoint = (form.get('endpoint', [''])[0] or '').strip()
-                    if not VALID_AWG_NAME_RE.match(name):
-                        return self.reply_json(400, {'ok': False, 'error': '客户端名称只允许字母、数字、点、下划线、连字符，长度 1-32'})
+                    if name.startswith('-') or name in ('.', '..') or not VALID_AWG_NAME_RE.match(name):
+                        return self.reply_json(400, {'ok': False, 'error': '客户端名称须以字母或数字开头，只允许字母、数字、点、下划线、连字符，长度 1-32'})
                     if not endpoint:
                         return self.reply_json(400, {'ok': False, 'error': '必须提供连接地址'})
                     endpoint_error = awg_endpoint_error(endpoint)
@@ -16786,8 +16898,8 @@ if __name__ == '__main__':
                         return self.reply_json(400, {'ok': False, 'error': endpoint_error})
                 elif action == 'peer_del':
                     name = (form.get('name', [''])[0] or '').strip()
-                    if not VALID_AWG_NAME_RE.match(name):
-                        return self.reply_json(400, {'ok': False, 'error': '客户端名称非法'})
+                    if name.startswith('-') or name in ('.', '..') or not VALID_AWG_NAME_RE.match(name):
+                        return self.reply_json(400, {'ok': False, 'error': '客户端名称非法：须以字母或数字开头，只允许字母、数字、点、下划线、连字符，长度 1-32'})
                 elif action == 'set_line':
                     target = (form.get('line', [''])[0] or '').strip()
                     if target not in ('2', '3'):
@@ -17218,9 +17330,8 @@ if __name__ == '__main__':
                         return self.reply_json(200, {'ok': True, 'active': False, 'message': 'Reality 本来就没有启用'})
                     if action == 'enable' and reality_on:
                         return self.reply_json(200, {'ok': True, 'active': True, 'message': 'Reality 已经开启'})
-                    with data_lock:
-                        old_reality_port = _valid_port(config_section(data, 'reality_config').get('port')) or 0
                     if action == 'disable':
+                        old_reality_port = 0
                         # 将配置移除、更新 data['reality_config']、save_data() 及异常回滚整体纳入三把锁作用域，
                         # 严守 data_lock 绝不包住 save_data()，且回滚仅按最新准入名单恢复本协议入站。
                         with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
@@ -17232,6 +17343,9 @@ if __name__ == '__main__':
                             prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
                             with data_lock:
                                 old_state = copy.deepcopy(data.get('reality_config'))
+                                _cfg_port = _valid_port(config_section(data, 'reality_config').get('port')) or 0
+                            _inbound_port = _valid_port(prev_inbound.get('port')) if isinstance(prev_inbound, dict) else 0
+                            old_reality_port = _inbound_port or _cfg_port or 0
                             remove_managed_inbound(current, REALITY_INBOUND_TAG)
                             apply_xray_config_transaction(
                                 current, config_path=str(xray_path),
@@ -17303,8 +17417,28 @@ if __name__ == '__main__':
                             'Reality 当前未开启；请先开启 Reality，再重置密钥'})
                     # force=True：只有「重置密钥」按钮才真的换密钥对。
                     # 用户的 UUID 是 uuid5 派生的，不受密钥轮换影响。
+                    # 入锁后严格复核 xray.json 防止与并发 disable 交错复活已停用入站（严禁在锁内发响应）。
+                    _reset_still_active = False
+                    _reset_read_err = ''
                     with core_operation_lock, core_operation_file_lock():
-                        self._generate_and_apply_reality(True, force=True)
+                        try:
+                            cfg_locked = _read_xray_json(xray_path, strict=True)
+                        except (OSError, ValueError) as _xerr:
+                            _reset_read_err = (
+                                str(_xerr) if '未做任何修改' in str(_xerr) else 'xray.json 不是合法 JSON，未做任何修改'
+                            )
+                            cfg_locked = None
+                        if not _reset_read_err:
+                            if cfg_locked is not None and not isinstance(cfg_locked, dict):
+                                _reset_read_err = 'xray.json 不是合法 JSON 对象，未做任何修改'
+                            elif isinstance(cfg_locked, dict) and has_managed_inbound(cfg_locked, REALITY_INBOUND_TAG):
+                                _reset_still_active = True
+                                self._generate_and_apply_reality(True, force=True)
+                    if _reset_read_err:
+                        return self.reply_json(500, {'ok': False, 'error': _reset_read_err})
+                    if not _reset_still_active:
+                        return self.reply_json(409, {'ok': False, 'error':
+                            'Reality 当前未开启；请先开启 Reality，再重置密钥'})
                     # 密钥重置成功后重建管理页摘要与订阅缓存，避免页面内嵌公钥滞后。
                     regenerate_page()
                     # 整机超额停用时 _generate_and_apply_reality 只写配置不重启（2026-11-03 修）：
@@ -17404,64 +17538,35 @@ if __name__ == '__main__':
             data 里就留下一个「显示已启用、实际没有」的状态。
             """
             m = read_meta_file(meta_path)
-            public_ip = m.get('public_ip', '127.0.0.1')
+            _resolve_host = globals().get('_resolve_node_public_host')
+            if callable(_resolve_host):
+                public_ip = _resolve_host(m)
+            else:
+                _cni = globals().get('clean_node_identity')
+                _chs = globals().get('_clean_host_scalar')
+                _has_ident = bool(
+                    (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
+                    or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
+                ) if isinstance(m, dict) else False
+                if _has_ident and callable(_cni):
+                    public_ip = _cni(m)[2]
+                elif isinstance(m, dict):
+                    _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
+                    _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
+                    public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
+                else:
+                    public_ip = '127.0.0.1'
             raw_sn = m.get('server_name')
             domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
             if not domain or not _is_dns_name(domain):
                 raise RuntimeError('VMess 需要先绑定域名（当前无可用 server_name）')
             cert_file, key_file, sni = self._vmess_certificate(domain)
-            with data_lock:
-                old = dict(config_section(data, 'vmess_config'))
-                reality_port = config_section(data, 'reality_config').get('port')
-            # 必须显式避开 Reality 的端口：它可能刚写进配置、尚未重启，
-            # 监听表里还看不到，只靠 ss 探测会让两者撞同一个端口。
-            try:
-                _xp_cfg = Path('/etc/hysteria/xray.json')
-                if _xp_cfg.exists() and not _xp_cfg.is_symlink() and _xp_cfg.is_file() and _xp_cfg.lstat().st_size <= 4 * 1024 * 1024:
-                    _parsed_xcfg = json.loads(_xp_cfg.read_bytes().decode('utf-8', errors='replace'))
-                    _cfg_now = _parsed_xcfg if isinstance(_parsed_xcfg, dict) else None
-                else:
-                    _cfg_now = None
-            except (OSError, ValueError):
-                _cfg_now = None
-            with data_lock:
-                _data_now = dict(data)
-            blocked = managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='vmess_config', keep_disabled=True)
-            _rp_valid = _valid_port(reality_port)
-            if _rp_valid:
-                blocked.add(_rp_valid)
-            listen_port, reason = _pick_reality_port(
-                preferred=old.get('port'), default=2087,
-                extra_blocked=blocked,
-                own_active=has_managed_inbound(_cfg_now or {}, VMESS_INBOUND_TAG))
-            if not listen_port:
-                raise RuntimeError(reason)
-            ws_path = self._vmess_ws_path()
-            with data_lock:
-                clients = vmess_clients(data)
-            inbound = {
-                'tag': VMESS_INBOUND_TAG,
-                'port': listen_port,
-                'protocol': 'vmess',
-                'settings': {'clients': clients},
-                'streamSettings': {
-                    'network': 'ws',
-                    'security': 'tls',
-                    'tlsSettings': {
-                        'serverName': sni,
-                        'certificates': [{'certificateFile': cert_file,
-                                          'keyFile': key_file}],
-                    },
-                    'wsSettings': {'path': ws_path},
-                },
-                'sniffing': {'enabled': True,
-                             'destOverride': ['http', 'tls', 'quic']},
-            }
             xray_path = Path('/etc/hysteria/xray.json')
             if not Path('/usr/local/bin/xray').exists():
                 raise RuntimeError('Xray 核心未安装')
             # 核心锁必须先于协议锁，避免与撤销路径形成反向锁序；
-            # 将 data['vmess_config'] 更新、save_data() 与异常回滚整体纳入三锁作用域（严守 data_lock 不包 save_data()）。
+            # 将读 old / 读 xray.json / 选口 / 生成或复用 ws_path / 写配置 / save_data() 与异常回滚
+            # 整体纳入三锁作用域（严守 data_lock 仅短暂包裹内存读写，绝不包磁盘或子进程）。
             with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
                 try:
                     _vmess_susp = unit_suspended('xray')
@@ -17469,10 +17574,6 @@ if __name__ == '__main__':
                     _vmess_susp = False
                 if _vmess_susp:
                     raise _UnitSuspendedError('节点因流量超额停用中，VMess 将在控制台恢复节点时一并恢复')
-                was_active = _systemd_state('xray') == 'active'
-                previous_service_state = _systemd_service_snapshot('xray')
-                with data_lock:
-                    inbound['settings']['clients'] = vmess_clients(data)
                 if xray_path.is_symlink():
                     raise RuntimeError('xray.json 不允许为符号链接')
                 if xray_path.exists():
@@ -17483,6 +17584,46 @@ if __name__ == '__main__':
                         raise ValueError('xray.json 顶层必须为 JSON 对象')
                 else:
                     original_config = None
+                _cfg_now = original_config
+                with data_lock:
+                    old = dict(config_section(data, 'vmess_config'))
+                    reality_port = config_section(data, 'reality_config').get('port')
+                    _data_now = dict(data)
+                # 必须显式避开 Reality 的端口：它可能刚写进配置、尚未重启，
+                # 监听表里还看不到，只靠 ss 探测会让两者撞同一个端口。
+                blocked = managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='vmess_config', keep_disabled=True)
+                _rp_valid = _valid_port(reality_port)
+                if _rp_valid:
+                    blocked.add(_rp_valid)
+                listen_port, reason = _pick_reality_port(
+                    preferred=old.get('port'), default=2087,
+                    extra_blocked=blocked,
+                    own_active=has_managed_inbound(_cfg_now or {}, VMESS_INBOUND_TAG))
+                if not listen_port:
+                    raise RuntimeError(reason)
+                ws_path = self._vmess_ws_path()
+                was_active = _systemd_state('xray') == 'active'
+                previous_service_state = _systemd_service_snapshot('xray')
+                inbound = {
+                    'tag': VMESS_INBOUND_TAG,
+                    'port': listen_port,
+                    'protocol': 'vmess',
+                    'settings': {'clients': []},
+                    'streamSettings': {
+                        'network': 'ws',
+                        'security': 'tls',
+                        'tlsSettings': {
+                            'serverName': sni,
+                            'certificates': [{'certificateFile': cert_file,
+                                              'keyFile': key_file}],
+                        },
+                        'wsSettings': {'path': ws_path},
+                    },
+                    'sniffing': {'enabled': True,
+                                 'destOverride': ['http', 'tls', 'quic']},
+                }
+                with data_lock:
+                    inbound['settings']['clients'] = vmess_clients(data)
                 _, _prev_in = managed_inbound_index(original_config, VMESS_INBOUND_TAG) if original_config is not None else (-1, None)
                 prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
                 config = (copy.deepcopy(original_config) if original_config is not None else
@@ -17556,68 +17697,34 @@ if __name__ == '__main__':
             encryption 立刻失效，等于把在用的用户全部踢下线。
             """
             m = read_meta_file(meta_path)
-            public_ip = m.get('public_ip', '127.0.0.1')
+            _resolve_host = globals().get('_resolve_node_public_host')
+            if callable(_resolve_host):
+                public_ip = _resolve_host(m)
+            else:
+                _cni = globals().get('clean_node_identity')
+                _chs = globals().get('_clean_host_scalar')
+                _has_ident = bool(
+                    (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
+                    or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
+                ) if isinstance(m, dict) else False
+                if _has_ident and callable(_cni):
+                    public_ip = _cni(m)[2]
+                elif isinstance(m, dict):
+                    _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
+                    _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
+                    public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
+                else:
+                    public_ip = '127.0.0.1'
             raw_sn = m.get('server_name')
             domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
             if not domain or not _is_dns_name(domain):
                 raise RuntimeError('VLESS Encryption 需要先绑定域名（当前无可用 server_name）')
             cert_file, key_file, sni = self._vmess_certificate(domain, 'VLESS Encryption')
-            with data_lock:
-                old = dict(config_section(data, 'vlessenc_config'))
-                blocked_ports = {
-                    _valid_port(_cand_p) or None
-                    for _cand_p in (
-                        m.get('listen_port'),
-                        m.get('subscription_port'),
-                        config_section(data, 'reality_config').get('port'),
-                        config_section(data, 'vmess_config').get('port'),
-                    )
-                }
-            try:
-                _xp_cfg = Path('/etc/hysteria/xray.json')
-                if _xp_cfg.exists() and not _xp_cfg.is_symlink() and _xp_cfg.is_file() and _xp_cfg.lstat().st_size <= 4 * 1024 * 1024:
-                    _parsed_xcfg = json.loads(_xp_cfg.read_bytes().decode('utf-8', errors='replace'))
-                    _cfg_now = _parsed_xcfg if isinstance(_parsed_xcfg, dict) else None
-                else:
-                    _cfg_now = None
-            except (OSError, ValueError):
-                _cfg_now = None
-            with data_lock:
-                _data_now = dict(data)
-            blocked_ports |= managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='vlessenc_config', keep_disabled=True)
-            listen_port, reason = _pick_reality_port(
-                preferred=old.get('port'), default=2088, extra_blocked=blocked_ports,
-                own_active=has_managed_inbound(_cfg_now or {}, VLESSENC_INBOUND_TAG))
-            if not listen_port:
-                raise RuntimeError(reason)
-            decryption = old.get('decryption', '')
-            encryption = old.get('encryption', '')
-            if not (isinstance(decryption, str) and decryption and not any(ord(c) < 32 or ord(c) == 127 for c in decryption)
-                    and isinstance(encryption, str) and encryption and not any(ord(c) < 32 or ord(c) == 127 for c in encryption)):
-                decryption, encryption = generate_vless_encryption_pair()
-            with data_lock:
-                clients = vlessenc_clients(data)
-            inbound = {
-                'tag': VLESSENC_INBOUND_TAG,
-                'port': listen_port,
-                'protocol': 'vless',
-                'settings': {'clients': clients, 'decryption': decryption},
-                'streamSettings': {
-                    'network': 'tcp',
-                    'security': 'tls',
-                    'tlsSettings': {
-                        'serverName': sni,
-                        'certificates': [{'certificateFile': cert_file,
-                                          'keyFile': key_file}],
-                    },
-                },
-                'sniffing': {'enabled': True,
-                             'destOverride': ['http', 'tls', 'quic']},
-            }
             xray_path = Path('/etc/hysteria/xray.json')
             if not Path('/usr/local/bin/xray').exists():
                 raise RuntimeError('Xray 核心未安装')
-            # 读-改-写与 data['vlessenc_config'] / save_data() / 回滚统一纳入三锁作用域，防止并发卸载与快照污染。
+            # 读 old / 读 xray.json / 选口 / 生成或复用后量子密钥对 / 读-改-写与 save_data() / 回滚
+            # 统一纳入三锁作用域，防止并发启用撞口或互相覆写已下发密钥。
             with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
                 try:
                     _vle_susp = unit_suspended('xray')
@@ -17625,10 +17732,6 @@ if __name__ == '__main__':
                     _vle_susp = False
                 if _vle_susp:
                     raise _UnitSuspendedError('节点因流量超额停用中，VLESS Encryption 将在控制台恢复节点时一并恢复')
-                was_active = _systemd_state('xray') == 'active'
-                previous_service_state = _systemd_service_snapshot('xray')
-                with data_lock:
-                    inbound['settings']['clients'] = vlessenc_clients(data)
                 if xray_path.is_symlink():
                     raise RuntimeError('xray.json 不允许为符号链接')
                 if xray_path.exists():
@@ -17639,6 +17742,51 @@ if __name__ == '__main__':
                         raise ValueError('xray.json 顶层必须为 JSON 对象')
                 else:
                     original_config = None
+                _cfg_now = original_config
+                with data_lock:
+                    old = dict(config_section(data, 'vlessenc_config'))
+                    blocked_ports = {
+                        _valid_port(_cand_p) or None
+                        for _cand_p in (
+                            m.get('listen_port'),
+                            m.get('subscription_port'),
+                            config_section(data, 'reality_config').get('port'),
+                            config_section(data, 'vmess_config').get('port'),
+                        )
+                    }
+                    _data_now = dict(data)
+                blocked_ports |= managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='vlessenc_config', keep_disabled=True)
+                listen_port, reason = _pick_reality_port(
+                    preferred=old.get('port'), default=2088, extra_blocked=blocked_ports,
+                    own_active=has_managed_inbound(_cfg_now or {}, VLESSENC_INBOUND_TAG))
+                if not listen_port:
+                    raise RuntimeError(reason)
+                decryption = old.get('decryption', '')
+                encryption = old.get('encryption', '')
+                if not (isinstance(decryption, str) and decryption and not any(ord(c) < 32 or ord(c) == 127 for c in decryption)
+                        and isinstance(encryption, str) and encryption and not any(ord(c) < 32 or ord(c) == 127 for c in encryption)):
+                    decryption, encryption = generate_vless_encryption_pair()
+                was_active = _systemd_state('xray') == 'active'
+                previous_service_state = _systemd_service_snapshot('xray')
+                inbound = {
+                    'tag': VLESSENC_INBOUND_TAG,
+                    'port': listen_port,
+                    'protocol': 'vless',
+                    'settings': {'clients': [], 'decryption': decryption},
+                    'streamSettings': {
+                        'network': 'tcp',
+                        'security': 'tls',
+                        'tlsSettings': {
+                            'serverName': sni,
+                            'certificates': [{'certificateFile': cert_file,
+                                              'keyFile': key_file}],
+                        },
+                    },
+                    'sniffing': {'enabled': True,
+                                 'destOverride': ['http', 'tls', 'quic']},
+                }
+                with data_lock:
+                    inbound['settings']['clients'] = vlessenc_clients(data)
                 _, _prev_in = managed_inbound_index(original_config, VLESSENC_INBOUND_TAG) if original_config is not None else (-1, None)
                 prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
                 config = (copy.deepcopy(original_config) if original_config is not None else
@@ -18004,6 +18152,12 @@ if __name__ == '__main__':
                     try:
                         if name == 'xray' and xray_unit_foreign():
                             return self.reply_json(409, {'ok': False, 'error': XRAY_FOREIGN_ERROR})
+                        _sb_foreign_fn = globals().get('singbox_unit_foreign')
+                        if name == 'sing-box' and callable(_sb_foreign_fn) and _sb_foreign_fn():
+                            return self.reply_json(409, {'ok': False, 'error': globals().get(
+                                'SINGBOX_FOREIGN_ERROR',
+                                '本机已有不归本工具管理的 sing-box 服务单元，为免覆盖其配置与二进制，已拒绝安装',
+                            )})
                         if name == 'xray':
                             ok, msg = install_xray_binary()
                             if ok:
@@ -18101,6 +18255,12 @@ if __name__ == '__main__':
                     try:
                         if name == 'xray' and xray_unit_foreign():
                             return self.reply_json(409, {'ok': False, 'error': XRAY_FOREIGN_ERROR})
+                        _sb_foreign_fn = globals().get('singbox_unit_foreign')
+                        if name == 'sing-box' and callable(_sb_foreign_fn) and _sb_foreign_fn():
+                            return self.reply_json(409, {'ok': False, 'error': globals().get(
+                                'SINGBOX_FOREIGN_ERROR',
+                                '本机已有不归本工具管理的 sing-box 服务单元，为免误删其配置与二进制，已拒绝卸载',
+                            )})
                         # 在跨进程核心锁内检查在用协议，防止并发启用与删除二进制竞态
                         in_use = self._core_users(name)
                         if in_use:
@@ -20747,9 +20907,9 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     'user_id': target_uid,
                     'note': _clean_note,
                     'uri': uri,
-                    # 其它已启用协议的直链，与客户分享页一致（2026-11-13 加）
+                    # 其它已启用协议的直链，与客户分享页一致（2026-11-13 加；缺公网地址时回落域名）
                     'extra_links': [{'label': label, 'uri': link} for label, link
-                                    in self._user_extra_links(target_uid, _raw_ip)],
+                                    in self._user_extra_links(target_uid, _raw_ip or _raw_sn)],
                     'clash': clash_yaml,
                     'sing_box': sing_json,
                     'qr_svg': qr_svg,
@@ -20790,8 +20950,8 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 name = (query.get('name', [''])[0] or '').strip()
                 # 这两个地址由「下载配置」「二维码」在新标签页里直接打开，报错原样显示给管理员，
                 # 所以写中文并说明怎么办（2026-11-13 修）；状态码不变，控制台按状态码判断。
-                if not VALID_AWG_NAME_RE.match(name):
-                    return self.reply(400, '客户端名称不合法：只允许字母、数字、点、下划线、连字符，最长 32 个字符'
+                if name.startswith('-') or name in ('.', '..') or not VALID_AWG_NAME_RE.match(name):
+                    return self.reply(400, '客户端名称不合法：须以字母或数字开头，只允许字母、数字、点、下划线、连字符，最长 32 个字符'
                                       .encode('utf-8'))
                 if not awg_installed():
                     return self.reply(404, 'AmneziaWG 未安装'.encode('utf-8'))
