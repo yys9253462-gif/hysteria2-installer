@@ -240,24 +240,25 @@ globalThis.fetch = async () => ({json: async () => ({ok: true, message: '已重�
 
     @unittest.skipUnless(NODE, 'requires node')
     def test_outbound_list_test_button_carries_socks_credentials(self):
-        """列表里的「测出口」要带上 SOCKS5 账号密码（2026-11-03 修）。"""
+        """列表里的「测出口」绝不把代理明文密码写入页面文档属性，改带出站名与脱敏展示地址由服务端按名探测。"""
         script = portal.SCRIPT
         start = script.index('function renderOutboundList(outs) {')
         end = script.index('\n}\n', start) + 3
-        helpers = script[script.index('function obEsc('):script.index('\n}\n', script.index('function obEsc(')) + 3]
+        helpers = script[script.index('function obMaskProxyUrl('):script.index('\n}\n', script.index('function obEsc(')) + 3]
         harness = r"""
 const assert = require('assert');
 const obEls = {list: {innerHTML: ''}, count: null};
-const OB_TYPE_LABEL = {socks5: {label: 'SOCKS5', cls: ''}};
-const obMetaOf = o => o.addr;
+const OB_TYPE_LABEL = {socks5: {label: 'SOCKS5', cls: ''}, http: {label: 'HTTP', cls: ''}};
 """
         checks = r"""
 renderOutboundList([{name: 'p1', type: 'socks5', addr: 'proxy.example:1080', username: 'u@x', password: 'p:w'}]);
-const m = obEls.list.innerHTML.match(/data-ob-addr="([^"]*)"/);
-assert(m, obEls.list.innerHTML);
-assert.strictEqual(m[1], 'u%40x:p%3Aw@proxy.example:1080');
-renderOutboundList([{name: 'p2', type: 'socks5', addr: 'proxy.example:1080'}]);
-assert.strictEqual(obEls.list.innerHTML.match(/data-ob-addr="([^"]*)"/)[1], 'proxy.example:1080');
+assert(!obEls.list.innerHTML.includes('data-ob-addr='), '不得在 DOM 属性写入 data-ob-addr 暴露密码');
+assert(!obEls.list.innerHTML.includes('p:w') && !obEls.list.innerHTML.includes('p%3Aw'), 'DOM 不得包含明文或编码后的代理密码');
+assert(obEls.list.innerHTML.includes('data-ob-test="p1"'), obEls.list.innerHTML);
+assert.strictEqual(obEls.list.innerHTML.match(/data-ob-display="([^"]*)"/)[1], 'proxy.example:1080');
+renderOutboundList([{name: 'h1', type: 'http', url: 'http://alice:TopSecret99@proxy.example:8080', insecure: true}]);
+assert(!obEls.list.innerHTML.includes('TopSecret99'), 'HTTP 出站密码不得泄露到列表 DOM');
+assert(obEls.list.innerHTML.includes('alice:******@proxy.example:8080'), obEls.list.innerHTML);
 """
         result = subprocess.run([NODE, '-e', harness + helpers + script[start:end] + checks],
                                 capture_output=True, text=True, encoding='utf-8')

@@ -159,34 +159,30 @@ class ServeStartupSuspendDeadlineAndSignalGuardsTests(unittest.TestCase):
         )
 
     def test_flush_and_exit_guards_reentry_and_registers_sigint(self):
-        """退出信号处理器必须防重入并同时注册 SIGTERM 与 SIGINT。"""
+        """退出信号处理器必须异步信号安全、防重入、仅通过关闭信号在主线程退出后落盘，并同时注册 SIGTERM 与 SIGINT。"""
         start = PORTAL_SRC.index("    _exiting = {'flag': False}")
-        end = PORTAL_SRC.index('    server.serve_forever()', start)
+        end = PORTAL_SRC.index("if __name__ == '__main__':", start)
         block = PORTAL_SRC[start:end]
         self.assertIn('signal.SIGTERM', block)
         self.assertIn('signal.SIGINT', block, '主线程退出保存也应捕获 SIGINT，避免前台中断丢失计量')
-        # 验证重入不会二次调用 save_data
+        self.assertIn('server.shutdown()', block, '收到退出信号须通过异步关闭唤醒 server.shutdown()')
+        self.assertIn('save_data()', block, '主线程平稳退出 serve_forever() 后须执行 save_data() 落盘')
+        # 验证 _flush_and_exit 本体防重入且绝不在异步信号帧内调用 save_data 或抛 SystemExit
         dedented_lines = [line[4:] if line.startswith('    ') else line for line in block.splitlines()]
-        # 仅取到注册前即可测试 _flush_and_exit 本体
-        sig_idx = next(i for i, ln in enumerate(dedented_lines) if 'threading.current_thread()' in ln)
-        fn_src = 'def _make_handler(save_data, sys):\n' + '\n'.join(
+        sig_idx = next(i for i, ln in enumerate(dedented_lines) if 'def _shutdown_watcher():' in ln)
+        fn_src = 'def _make_handler(os):\n' + '\n'.join(
             ('    ' + ln) if ln else '' for ln in dedented_lines[:sig_idx]
-        ) + '\n    return _flush_and_exit\n'
+        ) + '\n    return _flush_and_exit, _exiting, _wakeup_fds\n'
         ns = {}
         exec(fn_src, ns)
-        calls = {'n': 0}
-
-        def reentrant_save():
-            calls['n'] += 1
-            if calls['n'] == 1:
-                handler(15, None)
-
-        import io
-        handler = ns['_make_handler'](reentrant_save, mock.Mock(stderr=io.StringIO()))
-        with self.assertRaises(SystemExit) as ctx:
-            handler(15, None)
-        self.assertEqual(ctx.exception.code, 0)
-        self.assertEqual(calls['n'], 1, '信号重入时不得重复并发执行 save_data()')
+        writes = []
+        fake_os = mock.Mock(write=lambda fd, b: writes.append((fd, b)))
+        handler, exiting, wakeup_fds = ns['_make_handler'](fake_os)
+        wakeup_fds[1] = 42
+        handler(15, None)
+        handler(15, None)
+        self.assertTrue(exiting['flag'])
+        self.assertEqual(writes, [(42, b'1')], '信号重入时不得重复触发退出写入，且不得抛 SystemExit')
 
 
 if __name__ == '__main__':

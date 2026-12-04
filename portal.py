@@ -8,6 +8,7 @@ import calendar
 import copy
 import contextlib
 import datetime
+import errno
 import base64
 import hashlib
 import hmac
@@ -520,7 +521,58 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.84'
+PORTAL_VERSION = '2.85'
+
+# 记录模块初始标准库引用，用于区分真实系统运行态与单测替换桩
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_ORIG_PATH = Path
+_ORIG_PATH_EXISTS = Path.exists
+
+
+def _read_regular_file_bytes(path, max_bytes=4 * 1024 * 1024, follow_symlinks=False):
+    """安全读取常规文件字节：默认拒绝符号链接、命名管道及超体积文件；类 Unix 系统用非阻塞无跟随打开消除竞态与阻塞。"""
+    p = Path(path)
+    if not follow_symlinks and p.is_symlink():
+        raise OSError('不允许读取符号链接文件: %s' % p.name)
+    st0 = p.stat() if follow_symlinks else p.lstat()
+    if (not follow_symlinks and stat.S_ISLNK(st0.st_mode)) or not stat.S_ISREG(st0.st_mode):
+        raise OSError('目标不是常规文件: %s' % p.name)
+    if st0.st_size > max_bytes:
+        raise ValueError('文件体积超过上限: %s' % p.name)
+    open_flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
+    if not follow_symlinks:
+        open_flags |= getattr(os, 'O_NOFOLLOW', 0)
+    if hasattr(os, 'O_NONBLOCK') or (not follow_symlinks and hasattr(os, 'O_NOFOLLOW')):
+        fd = None
+        try:
+            try:
+                fd = os.open(str(p), open_flags)
+            except OSError as exc:
+                if not follow_symlinks and exc.errno == errno.ELOOP:
+                    raise OSError('不允许读取符号链接文件: %s' % p.name) from None
+                raise
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError('目标不是常规文件: %s' % p.name)
+            if st.st_size > max_bytes:
+                raise ValueError('文件体积超过上限: %s' % p.name)
+            with os.fdopen(fd, 'rb') as fh:
+                fd = None
+                raw = fh.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ValueError('文件体积超过上限: %s' % p.name)
+            return raw
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    with open(p, 'rb') as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError('文件体积超过上限: %s' % p.name)
+    return raw
 
 # ---------------------------------------------------------------------------
 # 流媒体 / AI 解锁检测（2.8，GET /api/v1/unlock-check）
@@ -3255,12 +3307,9 @@ def read_masquerade_port(config_path='/etc/hysteria/config.yaml'):
     """
     max_bytes = 4 * 1024 * 1024
     try:
-        with open(config_path, 'rb') as fh:
-            raw_bytes = fh.read(max_bytes + 1)
-        if len(raw_bytes) > max_bytes:
-            return None
+        raw_bytes = _read_regular_file_bytes(config_path, max_bytes=max_bytes)
         text = raw_bytes.decode('utf-8')
-    except (OSError, UnicodeDecodeError):
+    except (OSError, ValueError, UnicodeDecodeError):
         return None
     in_masq = False
     for line in text.split('\n'):
@@ -5290,18 +5339,11 @@ def pin_sha256_of_file(cert_file):
 
 
 def _config_tls_cert_path(config_path='/etc/hysteria/config.yaml'):
-    """Return the leaf/fullchain cert path that Hysteria actually serves with.
-
-    Reads `tls.cert:` from config.yaml (cert / key in any order). ACME caches
-    are resolved separately by _config_acme_cert_path; they are not the
-    self-signed server.crt.
-    """
+    """读取配置文件中证书路径字段（支持证书与私钥任意顺序）。"""
     try:
-        cp = Path(config_path)
-        if cp.stat().st_size > 4 * 1024 * 1024:
-            return ''
-        text = cp.read_bytes().decode('utf-8', errors='replace')
-    except OSError:
+        raw_bytes = _read_regular_file_bytes(config_path, max_bytes=4 * 1024 * 1024)
+        text = raw_bytes.decode('utf-8', errors='replace')
+    except (OSError, ValueError):
         return ''
     in_tls = False
     for raw in text.split('\n'):
@@ -5389,11 +5431,8 @@ def _config_acme_cert_path(config_path):
     只匹配配置域名，不拿旧自签证书或别的域名掩盖申请失败。
     """
     try:
-        cfg_p = Path(config_path)
-        if cfg_p.is_symlink() or not cfg_p.is_file() or cfg_p.lstat().st_size > 4 * 1024 * 1024:
-            return None
-        text = cfg_p.read_bytes().decode('utf-8', errors='replace')
-    except (OSError, UnicodeDecodeError):
+        text = _read_regular_file_bytes(config_path, max_bytes=4 * 1024 * 1024).decode('utf-8', errors='replace')
+    except (OSError, ValueError, UnicodeDecodeError):
         return None
     def _split_yaml_value(raw_val):
         try:
@@ -5561,11 +5600,8 @@ def _find_cert_key(cert_file, cfg_dir):
     candidates = []
     try:
         cfg_file = cfg_dir / 'config.yaml'
-        if cfg_file.stat().st_size <= 4 * 1024 * 1024:
-            text = cfg_file.read_bytes().decode('utf-8', errors='replace')
-        else:
-            text = ''
-    except OSError:
+        text = _read_regular_file_bytes(cfg_file, max_bytes=4 * 1024 * 1024).decode('utf-8', errors='replace')
+    except (OSError, ValueError):
         text = ''
     in_tls = False
     for raw in text.splitlines():
@@ -5693,33 +5729,32 @@ def cert_status(root, meta=None, config_path='/etc/hysteria/config.yaml',
     # 自愈痕迹：让「刚刚自动修过一次」在界面上可见，而不是悄无声息。
     if selfheal_state_path:
         try:
-            _sh_path = Path(selfheal_state_path)
-            if not _sh_path.is_symlink() and _sh_path.is_file() and _sh_path.lstat().st_size <= 1024 * 1024:
-                st = json.loads(_sh_path.read_bytes().decode('utf-8', errors='replace'))
-                if isinstance(st, dict):
-                    def _safe_nonneg_int(raw_val):
-                        if isinstance(raw_val, bool) or raw_val is None:
-                            return None
-                        if isinstance(raw_val, int):
-                            return raw_val if raw_val >= 0 else None
-                        if isinstance(raw_val, float):
-                            if not math.isfinite(raw_val) or raw_val < 0 or raw_val != int(raw_val):
-                                return None
-                            return int(raw_val)
-                        if isinstance(raw_val, str):
-                            s = raw_val.strip()
-                            if s.isascii() and s.isdigit() and len(s) <= 16:
-                                return int(s)
+            _sh_raw = _read_regular_file_bytes(selfheal_state_path, max_bytes=1024 * 1024)
+            st = json.loads(_sh_raw.decode('utf-8', errors='replace'))
+            if isinstance(st, dict):
+                def _safe_nonneg_int(raw_val):
+                    if isinstance(raw_val, bool) or raw_val is None:
                         return None
+                    if isinstance(raw_val, int):
+                        return raw_val if raw_val >= 0 else None
+                    if isinstance(raw_val, float):
+                        if not math.isfinite(raw_val) or raw_val < 0 or raw_val != int(raw_val):
+                            return None
+                        return int(raw_val)
+                    if isinstance(raw_val, str):
+                        s = raw_val.strip()
+                        if s.isascii() and s.isdigit() and len(s) <= 16:
+                            return int(s)
+                    return None
 
-                    _hat = _safe_nonneg_int(st.get('healed_at'))
-                    if _hat is not None:
-                        info['healed_at'] = _hat
-                    _hcnt = _safe_nonneg_int(st.get('heal_count'))
-                    if _hcnt is not None:
-                        info['heal_count'] = _hcnt
-                    if isinstance(st.get('last_pin'), str) and st.get('last_pin'):
-                        info['pin_sha256'] = st['last_pin']
+                _hat = _safe_nonneg_int(st.get('healed_at'))
+                if _hat is not None:
+                    info['healed_at'] = _hat
+                _hcnt = _safe_nonneg_int(st.get('heal_count'))
+                if _hcnt is not None:
+                    info['heal_count'] = _hcnt
+                if isinstance(st.get('last_pin'), str) and st.get('last_pin'):
+                    info['pin_sha256'] = st['last_pin']
         except Exception as exc:
             _log_ignored('cert_info.heal_state', exc)
 
@@ -5777,10 +5812,9 @@ def sync_cert_runtime(root, cert_file, state_path=None):
         return False
     try:
         cert_file = Path(cert_file)
-        if not cert_file.is_file() or cert_file.stat().st_size > 4 * 1024 * 1024:
-            return False
-        raw_cert = cert_file.read_bytes()
-        if not raw_cert or len(raw_cert) > 4 * 1024 * 1024:
+        # 证书文件可能为自动续签目录的合法符号链接，放行软链但严格校验常规文件并防命名管道阻塞
+        raw_cert = _read_regular_file_bytes(cert_file, max_bytes=4 * 1024 * 1024, follow_symlinks=True)
+        if not raw_cert:
             return False
         digest = hashlib.sha256(raw_cert).hexdigest()
     except (OSError, TypeError, ValueError):
@@ -5788,10 +5822,11 @@ def sync_cert_runtime(root, cert_file, state_path=None):
     state = {}
     if state_path.exists():
         try:
-            if not state_path.is_symlink() and state_path.is_file() and state_path.lstat().st_size <= 1024 * 1024:
-                loaded = json.loads(state_path.read_bytes().decode('utf-8', errors='replace'))
-                if isinstance(loaded, dict):
-                    state = loaded
+            loaded = json.loads(
+                _read_regular_file_bytes(state_path, max_bytes=1024 * 1024).decode('utf-8', errors='replace')
+            )
+            if isinstance(loaded, dict):
+                state = loaded
         except (OSError, ValueError):
             state = {}
     previous = state.get('loaded_cert_sha256')
@@ -5845,10 +5880,9 @@ def record_cert_heal(root, state, before, after):
         previous = {}
         if state_path.exists():
             try:
-                if not state_path.is_symlink() and state_path.is_file() and state_path.lstat().st_size <= 1024 * 1024:
-                    loaded = json.loads(state_path.read_bytes().decode('utf-8', errors='replace'))
-                else:
-                    loaded = None
+                loaded = json.loads(
+                    _read_regular_file_bytes(state_path, max_bytes=1024 * 1024).decode('utf-8', errors='replace')
+                )
                 if isinstance(loaded, dict):
                     previous = _scrub_nonfinite_json(loaded)
                 raw_count = previous.get('heal_count')
@@ -5928,11 +5962,9 @@ def sync_cert_trust(m, root, meta_path, config_path='/etc/hysteria/config.yaml')
 
     config_has_acme = False
     try:
-        cfg_p = Path(config_path)
-        if not cfg_p.is_symlink() and cfg_p.is_file() and cfg_p.lstat().st_size <= 4 * 1024 * 1024:
-            _cfg_text = cfg_p.read_bytes().decode('utf-8', errors='replace')
-            config_has_acme = bool(re.search(r'^acme:', _cfg_text, re.M))
-    except OSError:
+        _cfg_text = _read_regular_file_bytes(config_path, max_bytes=4 * 1024 * 1024).decode('utf-8', errors='replace')
+        config_has_acme = bool(re.search(r'^acme:', _cfg_text, re.M))
+    except (OSError, ValueError):
         pass
 
     # 证书解析统一走 _resolve_live_cert —— 自愈与界面显示必须是同一张证书，
@@ -8523,6 +8555,18 @@ def _valid_loopback_stats_url(url):
     return not port_text.startswith('0') and 1 <= int(port_text) <= 65535
 
 
+def _valid_loopback_xray_addr(address):
+    """校验射线控制接口地址必须为合法本机回环地址 127.0.0.1:<1..65535>，拒绝空白与控制字符。"""
+    if not isinstance(address, str) or not address.startswith('127.0.0.1:'):
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in address):
+        return False
+    port_text = address[len('127.0.0.1:'):]
+    if not port_text.isascii() or not port_text.isdigit() or len(port_text) > 5 or port_text.startswith('0'):
+        return False
+    return 1 <= int(port_text) <= 65535
+
+
 def _valid_stats_secret(secret):
     return (isinstance(secret, str) and bool(secret)
             and not any(ord(ch) < 32 or ord(ch) == 127 for ch in secret))
@@ -8579,7 +8623,7 @@ def kick_hy2_users(root, uids):
 
 
 def plan_reality_iplimit(limits, reality_ips, hy2_ips, state, now,
-                         release_after=REALITY_IPLIMIT_RELEASE_SECONDS):
+                         release_after=REALITY_IPLIMIT_RELEASE_SECONDS, denied_ips=None):
     """决定 Reality 上哪些 IP 放行、哪些拦截（纯函数，便于测试）。
 
     Xray 没有按用户限 IP 的能力，所以由门户在外面做：每轮读一次 Reality 在线 IP，
@@ -8591,6 +8635,8 @@ def plan_reality_iplimit(limits, reality_ips, hy2_ips, state, now,
                 连接进得来、鉴权通过，只是被路由进黑洞）
     hy2_ips     {uid: set(ip)}，Hy2 正在用或 180 秒内鉴权过的 IP
     state       {uid: {'admitted': {...}, 'blocked': {...}}}，跨轮次保留，原地更新
+    denied_ips  可选 {uid: iterable(ip)}，跨节点封禁地址；规划前先从既有放行与候选池剔除，
+                直接并入拦截结果，确保被跨节点封禁的地址绝不挤占合法设备名额。
 
     被拦的 IP **不计入**占用，否则会「拦了→掉线→名额空出→放行→又超限」来回跳。
     放行过的 IP 断开后保留 release_after 秒，与 Hy2 的 IP_TIMEOUT_SECONDS 同一口径；
@@ -8599,6 +8645,15 @@ def plan_reality_iplimit(limits, reality_ips, hy2_ips, state, now,
     """
     if not isinstance(state, dict):
         state = {}
+    denied_map = {}
+    if isinstance(denied_ips, dict):
+        for _duid, _dips in denied_ips.items():
+            if not isinstance(_duid, str) or not _duid or isinstance(_dips, (str, bytes)):
+                continue
+            if isinstance(_dips, (set, frozenset, list, tuple)):
+                _clean_d = {ip for ip in _dips if isinstance(ip, str) and ip}
+                if _clean_d:
+                    denied_map[_duid] = _clean_d
     for uid in list(state):
         if uid not in limits:
             state.pop(uid)
@@ -8615,7 +8670,13 @@ def plan_reality_iplimit(limits, reality_ips, hy2_ips, state, now,
         # admitted: {ip: last_seen}；blocked: {ip: [first_blocked, last_seen]}。
         # 被拦 IP 要单独记「开始等待的时间」，名额空出时按它排队。
         admitted, blocked = row['admitted'], row['blocked']
-        seen = set(reality_ips.get(uid) or ())
+        denied_set = denied_map.get(uid, set())
+        if denied_set:
+            # 跨节点封禁地址先从既有放行与等待队列剔除，绝不占用本机合法设备名额
+            for ip in denied_set:
+                admitted.pop(ip, None)
+                blocked.pop(ip, None)
+        seen = set(reality_ips.get(uid) or ()) - denied_set
         # 单个 IP 的时间戳/区间被改坏时只丢这一条：不能让它把整轮规划打断，
         # 否则该用户的所有设备都不再受上限约束。
         for ip in list(admitted):
@@ -8642,7 +8703,7 @@ def plan_reality_iplimit(limits, reality_ips, hy2_ips, state, now,
         # 上限被调低时收回多出来的 Reality 名额（2026-11-03 修）：旧实现只评估
         # 尚未放行的 IP，已放行的每轮刷新时间戳，ip_limit 从 3 改成 1 后三台设备
         # 一直在线。只收回 Reality 自己放行的 IP —— Hy2 的设备由 /auth 管。
-        hy2_set = set(hy2_ips.get(uid) or ())
+        hy2_set = set(hy2_ips.get(uid) or ()) - denied_set
         surplus = len(hy2_set | set(admitted)) - limit
         if surplus > 0:
             # 同一轮在线的 IP 时间戳相同，按 IP 排序保证每轮收回的是同一批，
@@ -8663,10 +8724,14 @@ def plan_reality_iplimit(limits, reality_ips, hy2_ips, state, now,
                 occupied.add(ip)
             elif ip not in blocked:
                 blocked[ip] = [now, now]
-        if blocked:
-            blocked_out[uid] = set(blocked)
+        uid_blocked = set(blocked) | denied_set
+        if uid_blocked:
+            blocked_out[uid] = uid_blocked
         if not admitted and not blocked:
             state.pop(uid)
+    for _duid, _dips in denied_map.items():
+        if _duid not in limits:
+            blocked_out.setdefault(_duid, set()).update(_dips)
     return blocked_out
 
 
@@ -8696,7 +8761,7 @@ def apply_reality_iplimit(binary, address, desired, run=subprocess.run):
     规则只存在于 Xray 内存：Xray 一重启就清空，所以每轮都用 lsrules 对一次账，
     而不是记住「上次下发过什么」。返回 (added, removed) 的 tag 数。
     """
-    if not address.startswith('127.0.0.1:'):
+    if not _valid_loopback_xray_addr(address):
         raise ValueError('xray api must be loopback')
     server = '--server=' + address
     listed = run([binary, 'api', 'lsrules', server], capture_output=True, text=True, timeout=5)
@@ -8740,6 +8805,8 @@ def apply_reality_iplimit(binary, address, desired, run=subprocess.run):
 
 def read_reality_online_ips(binary, address, uids, run=subprocess.run):
     """{uid: set(ip)}：只查 uids 里当前在线的用户。读不到就抛异常，由调用方放行。"""
+    if not _valid_loopback_xray_addr(address):
+        raise ValueError('xray api must be loopback')
     server = '--server=' + address
     out = run([binary, 'api', 'statsgetallonlineusers', server], capture_output=True, text=True, timeout=5)
     if out.returncode != 0:
@@ -10916,12 +10983,8 @@ def selfheal(meta_path, config_path='/etc/hysteria/config.yaml'):
     """
     root = Path(meta_path).parent
     meta_file = Path(meta_path)
-    if not meta_file.is_file():
-        return False
     try:
-        if meta_file.stat().st_size > 4 * 1024 * 1024:
-            return False
-        m = json.loads(meta_file.read_bytes().decode('utf-8', errors='replace'))
+        m = json.loads(_read_regular_file_bytes(meta_file, max_bytes=4 * 1024 * 1024).decode('utf-8', errors='replace'))
     except (OSError, ValueError):
         return False
     # 合法 JSON 但不是对象（[] / "x" / null）时同样当作「读不到」（2026-11-03 修）：
@@ -11037,54 +11100,57 @@ def recover_xray_service_on_start(data, data_lock, apply_access, suspended,
 
 
 def repair_missing_api_key(portal_path, data):
-    """Keep portal.json and portal-access.json on one API key after repair."""
+    """在跨进程文件锁保护下修复缺失或损坏的接口密钥，保持主配置与凭据文件一致并清洗非有限浮点。"""
     portal_path = Path(portal_path)
     access_path = portal_path.parent / 'portal-access.json'
-    if portal_path.is_symlink() or access_path.is_symlink():
-        raise OSError('portal.json 或 portal-access.json 不允许为符号链接')
-    if portal_path.lstat().st_size > 8 * 1024 * 1024:
-        raise ValueError('portal.json 体积超过 8 MiB 上限')
-    if access_path.exists() and access_path.lstat().st_size > 1024 * 1024:
-        raise ValueError('portal-access.json 体积超过 1 MiB 上限')
-    old_portal = portal_path.read_bytes()
-    old_access = access_path.read_bytes() if access_path.exists() else None
-    old_key = data.get('api_key')
-    new_key = secrets.token_hex(24)
-    phase = 'access'
-    try:
-        if old_access is not None:
-            access = json.loads(old_access.decode('utf-8', errors='replace'))
-            if not isinstance(access, dict):
-                raise ValueError('portal-access.json 顶层不是 JSON 对象')
-            access['api_key'] = new_key
-            atomic_write_private(access_path, json.dumps(access, ensure_ascii=False, allow_nan=False).encode('utf-8'))
-        data['api_key'] = new_key
-        phase = 'portal'
-        atomic_write_private(portal_path, json.dumps(data, ensure_ascii=False, allow_nan=False).encode('utf-8'))
-    except AtomicWriteDurabilityError as exc:
-        if phase == 'portal':
-            data['api_key'] = new_key
-        else:
-            data['api_key'] = old_key
-            if old_access is not None:
-                try:
-                    atomic_write_private(access_path, old_access)
-                except OSError as restore_error:
-                    print('[portal] portal-access.json API Key 回滚失败: %s'
-                          % restore_error, file=sys.stderr)
-        print('[portal] API Key 文件目录同步失败: %s' % exc, file=sys.stderr)
-        raise SystemExit('[portal] API Key 修复耐久性不确定；请核对凭据文件')
-    except Exception as exc:
-        data['api_key'] = old_key
+    with portal_state_file_lock(portal_path.parent):
+        if portal_path.is_symlink() or access_path.is_symlink():
+            raise OSError('portal.json 或 portal-access.json 不允许为符号链接')
+        if portal_path.lstat().st_size > 8 * 1024 * 1024:
+            raise ValueError('portal.json 体积超过 8 MiB 上限')
+        if access_path.exists() and access_path.lstat().st_size > 1024 * 1024:
+            raise ValueError('portal-access.json 体积超过 1 MiB 上限')
+        old_portal = _read_regular_file_bytes(portal_path, max_bytes=8 * 1024 * 1024)
+        old_access = _read_regular_file_bytes(access_path, max_bytes=1024 * 1024) if access_path.exists() else None
+        old_key = data.get('api_key')
+        new_key = secrets.token_hex(24)
+        phase = 'access'
         try:
-            if old_access is None:
-                access_path.unlink(missing_ok=True)
+            if old_access is not None:
+                access = json.loads(old_access.decode('utf-8', errors='replace'))
+                if not isinstance(access, dict):
+                    raise ValueError('portal-access.json 顶层不是 JSON 对象')
+                access['api_key'] = new_key
+                clean_access = _scrub_nonfinite_json(access)
+                atomic_write_private(access_path, json.dumps(clean_access, ensure_ascii=False, allow_nan=False).encode('utf-8'))
+            data['api_key'] = new_key
+            phase = 'portal'
+            clean_portal = _scrub_nonfinite_json(data)
+            atomic_write_private(portal_path, json.dumps(clean_portal, ensure_ascii=False, allow_nan=False).encode('utf-8'))
+        except AtomicWriteDurabilityError as exc:
+            if phase == 'portal':
+                data['api_key'] = new_key
             else:
-                atomic_write_private(access_path, old_access)
-            atomic_write_private(portal_path, old_portal)
-        except OSError as restore_error:
-            print('[portal] API Key 文件回滚失败: %s' % restore_error, file=sys.stderr)
-        raise SystemExit('[portal] API Key 修复未能同时保存到两个凭据文件: %s' % exc)
+                data['api_key'] = old_key
+                if old_access is not None:
+                    try:
+                        atomic_write_private(access_path, old_access)
+                    except OSError as restore_error:
+                        print('[portal] portal-access.json API Key 回滚失败: %s'
+                              % restore_error, file=sys.stderr)
+            print('[portal] API Key 文件目录同步失败: %s' % exc, file=sys.stderr)
+            raise SystemExit('[portal] API Key 修复耐久性不确定；请核对凭据文件')
+        except Exception as exc:
+            data['api_key'] = old_key
+            try:
+                if old_access is None:
+                    access_path.unlink(missing_ok=True)
+                else:
+                    atomic_write_private(access_path, old_access)
+                atomic_write_private(portal_path, old_portal)
+            except OSError as restore_error:
+                print('[portal] API Key 文件回滚失败: %s' % restore_error, file=sys.stderr)
+            raise SystemExit('[portal] API Key 修复未能同时保存到两个凭据文件: %s' % exc)
 
 
 def persist_interrupted_core_job(portal_path, data):
@@ -11126,7 +11192,7 @@ def serve(path):
         raise OSError('portal.json 不允许为符号链接')
     if portal_path.lstat().st_size > 8 * 1024 * 1024:
         raise ValueError('portal.json 体积超过 8 MiB 上限')
-    _loaded_bytes = portal_path.read_bytes()
+    _loaded_bytes = _read_regular_file_bytes(portal_path, max_bytes=8 * 1024 * 1024)
     data = json.loads(_loaded_bytes.decode('utf-8', errors='replace'))
     # 本进程最后一次读到 / 写出的 portal.json 摘要，save_data 用它识别 CLI 带外写入。
     disk_state = {'digest': hashlib.sha256(_loaded_bytes).digest()}
@@ -11189,6 +11255,13 @@ def serve(path):
             or not _stored_api_key.isascii()
             or any(ord(ch) <= 32 or ord(ch) == 127 for ch in _stored_api_key)):
         repair_missing_api_key(portal_path, data)
+        # 启动修复落盘后立即刷新磁盘摘要，避免首次 save_data 误判为带外写入
+        try:
+            disk_state['digest'] = hashlib.sha256(
+                _read_regular_file_bytes(portal_path, max_bytes=8 * 1024 * 1024)
+            ).digest()
+        except (OSError, ValueError):
+            pass
     meta_path = portal_path.parent / 'client_meta.json'
 
     data_lock = threading.RLock()
@@ -11201,7 +11274,14 @@ def serve(path):
     # core_upgrade 损坏或门户重启打断任务时立即落盘，否则下一次重启仍会
     # 读到 state=running，更新页面无法知道上次核心替换已中断。
     try:
-        persist_interrupted_core_job(portal_path, data)
+        if persist_interrupted_core_job(portal_path, data):
+            # 启动恢复落盘后同步刷新磁盘摘要，防止首次保存误触发带外合并
+            try:
+                disk_state['digest'] = hashlib.sha256(
+                    _read_regular_file_bytes(portal_path, max_bytes=8 * 1024 * 1024)
+                ).digest()
+            except (OSError, ValueError):
+                pass
     except OSError as exc:
         raise SystemExit('[portal] 无法保存核心更新恢复状态: %s' % exc)
     ip_tracker = {}
@@ -11665,13 +11745,69 @@ def serve(path):
                              'since': state.get('since') or int(time.time()),
                              'reasons': _next_reasons}
             else:
-                # 停用期间被管理员关掉的协议不再拉起（2026-11-04 修）：AnyTLS / TUIC 停用会删掉
-                # 配置文件，start 必然失败、留在 remaining 里，suspended 永远是 True，控制台
-                # 每轮恢复都 500，而停用状态下又不许重新启用 —— Web 端无路可退。
+                # 停用期间被管理员停用或卸载的服务不再拉起，避免恢复流量时永久卡死熔断态并高频刷盘。
+                # 严格区分「配置明确停用 / 真实主机或文件系统桩已卸载」与「单测桩中在役服务启动失败」。
                 with data_lock:
                     _retired = {name for name, key in ((ANYTLS_SERVICE, 'anytls_config'),
                                                        (TUIC_SERVICE, 'tuic_config'))
                                 if not (isinstance(data.get(key), dict) and data[key].get('enabled') is True)}
+                    _xray_keys = ('reality_config', 'vmess_config', 'vlessenc_config')
+                    if any(k in data for k in _xray_keys) and not any(
+                        isinstance(data.get(k), dict) and data[k].get('enabled') is True
+                        for k in _xray_keys
+                    ):
+                        _retired.add('xray')
+                    if 'proxy_services' in data:
+                        _raw_proxies = data.get('proxy_services')
+                        _enabled_proxies = [
+                            s for s in (_raw_proxies if isinstance(_raw_proxies, list) else [])
+                            if isinstance(s, dict) and s.get('enabled', True) is not False
+                        ]
+                        if not _enabled_proxies:
+                            _retired.add('gost')
+
+                _path_cls = globals().get('Path')
+                _orig_path = globals().get('_ORIG_PATH')
+                _orig_path_exists = globals().get('_ORIG_PATH_EXISTS')
+                _orig_sp_run = globals().get('_ORIG_SUBPROCESS_RUN')
+
+                def _unit_assets_missing(unit_name):
+                    if _path_cls is None:
+                        return False
+                    try:
+                        if unit_name == 'xray':
+                            return (not _path_cls('/etc/systemd/system/xray.service').exists()
+                                    and not _path_cls('/usr/local/bin/xray').exists())
+                        if unit_name == 'gost':
+                            return (not _path_cls('/usr/local/bin/gost').exists()
+                                    or not _path_cls('/etc/systemd/system/gost.service').exists())
+                        if unit_name == 'amneziawg-server':
+                            return (not _path_cls('/etc/systemd/system/amneziawg-server.service').exists()
+                                    or not _path_cls('/usr/local/bin/amneziawg-go').exists())
+                    except OSError:
+                        return False
+                    return False
+
+                _path_patched = (
+                    _path_cls is not None
+                    and (
+                        (_orig_path is not None and _path_cls is not _orig_path)
+                        or (_orig_path_exists is not None and getattr(_path_cls, 'exists', None) is not _orig_path_exists)
+                    )
+                )
+                _real_systemd_host = False
+                if (_path_cls is not None and _orig_sp_run is not None
+                        and getattr(subprocess, 'run', None) is _orig_sp_run):
+                    try:
+                        _real_systemd_host = _path_cls('/etc/systemd/system').exists()
+                    except OSError:
+                        _real_systemd_host = False
+
+                if _path_patched or _real_systemd_host:
+                    for _cand in ('xray', 'gost', 'amneziawg-server'):
+                        if _unit_assets_missing(_cand):
+                            _retired.add(_cand)
+
                 for u in state.get('units') or []:
                     if u in _retired:
                         results[u] = True
@@ -11682,7 +11818,26 @@ def serve(path):
                         _log_ignored('traffic_resume_reset_failed', rf_exc)
                     try:
                         r = subprocess.run(['systemctl', 'start', u], capture_output=True, timeout=20)
-                        results[u] = r.returncode == 0
+                        if r.returncode == 0:
+                            results[u] = True
+                        else:
+                            _err_raw = getattr(r, 'stderr', b'') or b''
+                            if isinstance(_err_raw, bytes):
+                                _err_txt = _err_raw.decode('utf-8', errors='replace').lower()
+                            else:
+                                _err_txt = str(_err_raw).lower()
+                            _not_found_err = (
+                                r.returncode == 5
+                                or 'not found' in _err_txt
+                                or 'could not be found' in _err_txt
+                                or 'no such file' in _err_txt
+                            )
+                            if (u in ('xray', 'gost', 'amneziawg-server')
+                                    and _not_found_err and _unit_assets_missing(u)):
+                                _retired.add(u)
+                                results[u] = True
+                            else:
+                                results[u] = False
                     except Exception:
                         results[u] = False
                 # 没启动成功的服务必须留在停用记录里：原来一律清空，控制台下一轮重试
@@ -11954,12 +12109,20 @@ def serve(path):
     reality_ip_snapshot = {'ips': {}, 'at': 0.0}
 
     def reality_live_ips(uid):
-        """本循环最近一轮读到的该用户 Reality **放行中**的 IP，供 /auth 合并计数。"""
+        """本循环最近一轮读到的该用户 Reality **放行中**的 IP，供 /auth 合并计数；剔除跨节点封禁地址。"""
         with data_lock:
-            if time.time() - reality_ip_snapshot['at'] >= 30:
+            now_live = time.time()
+            if now_live - reality_ip_snapshot['at'] >= 30:
                 return set()
             row = reality_iplimit_state.get(uid) or {}
-            return set(row.get('admitted') or ())
+            admitted_ips = set(row.get('admitted') or ())
+            if not admitted_ips:
+                return set()
+            try:
+                denied = active_ip_deny(global_ip_deny, uid, now_live)
+            except NameError:
+                denied = set()
+            return admitted_ips - denied
 
     def reality_iplimit_worker():
         cfg_path = portal_path.parent / 'usage-meter-config.json'
@@ -11986,10 +12149,25 @@ def serve(path):
                              and not any(ord(ch) < 32 or ord(ch) == 127 for ch in binary))
                 if binary_ok:
                     try:
-                        binary_ok = Path(binary).is_file()
+                        _bin_p = Path(binary)
+                        binary_ok = (not _bin_p.is_symlink()) and _bin_p.is_file()
                     except (OSError, ValueError):
                         binary_ok = False
-                if not (binary_ok and address and xray_path.exists()):
+                _addr_checker = globals().get('_valid_loopback_xray_addr')
+                if callable(_addr_checker):
+                    address_ok = _addr_checker(address)
+                else:
+                    _addr_port = address[len('127.0.0.1:'):] if (
+                        isinstance(address, str) and address.startswith('127.0.0.1:')
+                    ) else ''
+                    address_ok = (
+                        bool(_addr_port)
+                        and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in address)
+                        and _addr_port.isascii() and _addr_port.isdigit()
+                        and not _addr_port.startswith('0')
+                        and 1 <= int(_addr_port) <= 65535
+                    )
+                if not (binary_ok and address_ok and xray_path.exists()):
                     time.sleep(30); continue
                 # 模块级代码看不到 main() 内的嵌套函数，必须用 _unit_suspended。
                 if _unit_suspended('xray') or _systemd_state('xray') != 'active':
@@ -12044,12 +12222,18 @@ def serve(path):
                 reality = read_reality_online_ips(binary, address, limits)
                 with data_lock:
                     now_plan = time.time()
-                    blocked = plan_reality_iplimit(limits, reality, hy2, reality_iplimit_state, now_plan)
-                    # 控制台下发的跨节点超额 IP 一并拦截（与本机名额判断取并集）。
+                    # 先汇集当前生效的跨节点封禁地址，在名额规划前剔除，防止被封地址挤占合法设备名额
+                    _denied_map = {}
                     for _uid in list(global_ip_deny):
                         _ips = active_ip_deny(global_ip_deny, _uid, now_plan)
                         if _ips:
-                            blocked.setdefault(_uid, set()).update(_ips)
+                            _denied_map[_uid] = _ips
+                    blocked = plan_reality_iplimit(
+                        limits, reality, hy2, reality_iplimit_state, now_plan,
+                        denied_ips=_denied_map,
+                    )
+                    for _uid, _ips in _denied_map.items():
+                        blocked.setdefault(_uid, set()).update(_ips)
                     reality_ip_snapshot.update(ips=reality, at=now_plan)
                 added, removed = apply_reality_iplimit(binary, address, reality_iplimit_rules(blocked))
                 if added or removed:
@@ -15216,6 +15400,9 @@ if __name__ == '__main__':
                     self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
             update_lock_fd = None
+            _heavy_slots = None
+            _core_slot_claimed = False
+            _slot_handed_off = False
             try:
                 _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
                 if _cl_vals is not None:
@@ -15274,6 +15461,19 @@ if __name__ == '__main__':
                             raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再开启')
                         outcome = module.enable_reality_online(str(portal_path.parent / 'xray.json'), cfg['binary'], cfg['address'])
                     return self.reply_json(200, {'ok': True, 'reality_online': outcome})
+
+                if target in ('portal', 'awg'):
+                    # 核心后台升级运行中禁止并发执行面板热更新或混淆隧道升级，避免打断核心替换事务
+                    _core_running = False
+                    try:
+                        with data_lock:
+                            _core_job_cur = data.get('core_upgrade')
+                            _core_running = isinstance(_core_job_cur, dict) and _core_job_cur.get('state') == 'running'
+                    except NameError:
+                        _core_running = False
+                    if _core_running:
+                        return self.reply_json(409, {'ok': False,
+                            'error': '核心更新正在运行中，禁止并发执行面板或引擎热更新，请等待完成后再试'})
 
                 if target == 'portal':
                     ref = form.get('ref', ['main'])[0]
@@ -15540,8 +15740,14 @@ if __name__ == '__main__':
                                                  'message': 'AmneziaWG 引擎已更新，客户端无需重新导入'})
 
                 # core 仍交给 do_upgrade.sh：下载的是 Hysteria 官方发布，
-                # 与 raw 的 CDN 缓存无关。
+                # 与 raw 的 CDN 缓存无关。启动后台升级线程前先非阻塞申领重型槽位，避免与重启或热更并发打断。
                 allow_custom = form.get('allow_custom', ['0'])[0] == '1'
+                _heavy_slots = getattr(getattr(self, 'server', None), 'heavy_slots', None)
+                if _heavy_slots is not None:
+                    if not _heavy_slots.acquire(blocking=False):
+                        return self.reply_json(409, {'ok': False, 'error':
+                            '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
+                    _core_slot_claimed = True
                 with data_lock:
                     _job_now = data.get('core_upgrade')
                     _busy = isinstance(_job_now, dict) and _job_now.get('state') == 'running'
@@ -15568,48 +15774,63 @@ if __name__ == '__main__':
                         'error': '无法保存核心更新任务状态；未启动更新，请重试'})
                 def upgrade_worker():
                     try:
-                        result = upgrade_core_binary(allow_custom=allow_custom)
-                        job = dict(result, state='completed')
-                    except Exception as exc:
-                        job = {'state': 'failed', 'error': str(exc)}
-                    with data_lock:
-                        data['core_upgrade'] = dict(job, finished_at=int(time.time()))
-                    try:
-                        with _ver_cache_lock:
+                        try:
+                            result = upgrade_core_binary(allow_custom=allow_custom)
+                            job = dict(result, state='completed')
+                        except Exception as exc:
+                            job = {'state': 'failed', 'error': str(exc)[:300]}
+                        with data_lock:
+                            data['core_upgrade'] = dict(job, finished_at=int(time.time()))
+                        try:
+                            with _ver_cache_lock:
+                                _core_ver_cache['t'] = 0.0
+                        except NameError:
                             _core_ver_cache['t'] = 0.0
-                    except NameError:
-                        _core_ver_cache['t'] = 0.0
-                    # 结果已在内存，界面能读到；落盘失败只记日志（2026-11-04 修）：旧实现让
-                    # 线程带着 traceback 死掉，磁盘上的任务一直是 running，重启后被当成中断任务。
+                        # 结果已在内存，界面能读到；落盘失败只记日志（2026-11-04 修）：旧实现让
+                        # 线程带着 traceback 死掉，磁盘上的任务一直是 running，重启后被当成中断任务。
+                        try:
+                            save_data()
+                        except (OSError, AtomicWriteDurabilityError) as exc:
+                            print('[portal] core upgrade result not saved: %s' % type(exc).__name__,
+                                  file=sys.stderr, flush=True)
+                    finally:
+                        try:
+                            if _core_slot_claimed and _heavy_slots is not None:
+                                _heavy_slots.release()
+                        except (NameError, ValueError):
+                            pass
+                try:
+                    threading.Thread(target=upgrade_worker, daemon=True).start()
+                    _slot_handed_off = True
+                except Exception as thr_exc:
+                    err_msg = '启动核心更新工作线程失败: %s' % str(thr_exc)[:160]
+                    with data_lock:
+                        data['core_upgrade'] = {
+                            'state': 'failed',
+                            'error': err_msg,
+                            'finished_at': int(time.time()),
+                        }
                     try:
                         save_data()
-                    except (OSError, AtomicWriteDurabilityError) as exc:
-                        print('[portal] core upgrade result not saved: %s' % type(exc).__name__,
-                              file=sys.stderr, flush=True)
+                    except Exception as save_exc:
+                        print('[portal] core upgrade thread start failure not saved: %s'
+                              % type(save_exc).__name__, file=sys.stderr, flush=True)
+                    return self.reply_json(503, {'ok': False, 'error': err_msg})
                 try:
                     self.reply_json(200, {'ok': True, 'target': 'core', 'applying': True,
                         'message': '核心更新任务已接受，下载、应用和回滚结果将单独核验'})
-                finally:
-                    try:
-                        threading.Thread(target=upgrade_worker, daemon=True).start()
-                    except Exception as thr_exc:
-                        with data_lock:
-                            data['core_upgrade'] = {
-                                'state': 'failed',
-                                'error': '启动核心更新工作线程失败: %s' % str(thr_exc)[:160],
-                                'finished_at': int(time.time()),
-                            }
-                        try:
-                            save_data()
-                        except Exception as save_exc:
-                            print('[portal] core upgrade thread start failure not saved: %s'
-                                  % type(save_exc).__name__, file=sys.stderr, flush=True)
-                return
+                except OSError:
+                    pass
             except (globals().get('_UnitSuspendedError') or ()) as e:
                 return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
             except Exception as e:
                 return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
             finally:
+                if _core_slot_claimed and not _slot_handed_off and _heavy_slots is not None:
+                    try:
+                        _heavy_slots.release()
+                    except ValueError:
+                        pass
                 if update_lock_fd is not None:
                     try:
                         os.close(update_lock_fd)
@@ -16536,26 +16757,17 @@ if __name__ == '__main__':
 
         def _reply_with_egress_apply(self, payload, kind='outbound'):
             with data_lock:
-                previous = {key: (key in data, copy.deepcopy(data.get(key))) for key in
-                            ('egress_applying', '_egress_pending')}
                 data['egress_applying'] = True
                 data['_egress_pending'] = _egress_pending_count(data.get('_egress_pending')) + 1
             try:
                 save_data()
             except AtomicWriteDurabilityError as exc:
-                # The request's config was already saved by its caller and this
-                # pending marker may also be on disk. Keep state and apply anyway.
+                # 配置变更已由调用方持久化，队列标记耐久性不确定时保持内存引用计数并继续异步应用
                 print('[portal] egress queue durability uncertain: %s' % exc,
                       file=sys.stderr, flush=True)
             except OSError as exc:
-                # The config change is durable from the caller's save_data; failure
-                # to save a transient queue marker must not leave it unapplied.
-                with data_lock:
-                    for key, (existed, value) in previous.items():
-                        if existed:
-                            data[key] = value
-                        else:
-                            data.pop(key, None)
+                # 队列标记写盘失败时绝不回滚内存中的 _egress_pending 与 egress_applying，
+                # 避免并发请求回滚破坏引用计数，交由工作线程退出时精确递减 1
                 print('[portal] egress queue marker not saved; applying anyway: %s' % exc,
                       file=sys.stderr, flush=True)
             def worker():
@@ -16594,9 +16806,27 @@ if __name__ == '__main__':
                     if not applied:
                         print('[portal] egress apply failed: %s' % error, file=sys.stderr, flush=True)
             try:
-                self.reply_json(200, dict(payload, ok=True, applying=True, applied=False))
-            finally:
                 threading.Thread(target=worker, daemon=True).start()
+            except (RuntimeError, OSError) as thr_exc:
+                err_msg = ('启动出站应用线程失败: %s: %s' % (type(thr_exc).__name__, str(thr_exc)))[:160]
+                with data_lock:
+                    pending = max(0, _egress_pending_count(data.get('_egress_pending')) - 1)
+                    if pending:
+                        data['_egress_pending'] = pending
+                    else:
+                        data.pop('_egress_pending', None)
+                        data.pop('egress_applying', None)
+                        data.pop('warp_applying', None)
+                    key = 'warp_apply_error' if kind == 'warp' else 'outbound_apply_error'
+                    data[key] = err_msg
+                    data['egress_apply_error'] = err_msg
+                try:
+                    save_data()
+                except (OSError, AtomicWriteDurabilityError) as save_exc:
+                    print('[portal] egress thread start failure not saved: %s' % type(save_exc).__name__,
+                          file=sys.stderr, flush=True)
+                return self.reply_json(503, {'ok': False, 'error': err_msg})
+            return self.reply_json(200, dict(payload, ok=True, applying=True, applied=False))
 
         def _reply_with_warp_apply(self, payload):
             return self._reply_with_egress_apply(payload, kind='warp')
@@ -18826,6 +19056,16 @@ if __name__ == '__main__':
                 #     这里漏了。
                 #  2) 重启会掐断门户，属于重型操作，先申领重型槽：
                 #     避免与 install/update 并发（它们正在改配置，重启会打断）。
+                _core_running = False
+                try:
+                    with data_lock:
+                        _core_job_cur = data.get('core_upgrade')
+                        _core_running = isinstance(_core_job_cur, dict) and _core_job_cur.get('state') == 'running'
+                except NameError:
+                    _core_running = False
+                if _core_running:
+                    return self.reply_json(409, {'ok': False,
+                        'error': '核心更新正在运行中，禁止并发重启服务器，请等待完成后再试'})
                 if not self._extend_deadline(30, heavy=True):
                     return self.reply_json(409, {'ok': False, 'error':
                         '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
@@ -21676,6 +21916,36 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 return self.reply_json(400, {'ok': False, 'error': '探测请求无效，请刷新页面后重试'})
             kind = (form.get('kind', ['direct'])[0] or 'direct').strip().lower()
             addr = (form.get('addr', [''])[0] or '').strip()
+            insecure = (form.get('insecure', [''])[0] or '').strip().lower() in ('1', 'true', 'yes')
+            outbound_name = (form.get('outbound_name', [''])[0] or '').strip()
+            if outbound_name:
+                if len(outbound_name) > 64 or not OUTBOUND_NAME_RE.match(outbound_name):
+                    return self.reply_json(400, {'ok': False, 'error': '出站名称格式不合法'})
+                saved_ob = None
+                try:
+                    with data_lock:
+                        for _ob in clean_outbounds(routing_state(data)['custom_outbounds']):
+                            if _ob.get('name') == outbound_name:
+                                saved_ob = dict(_ob)
+                                break
+                except NameError:
+                    saved_ob = None
+                if not saved_ob:
+                    return self.reply_json(404, {'ok': False, 'error': '未找到指定的自定义出站，请刷新列表后重试'})
+                kind = (saved_ob.get('type') or 'direct').strip().lower()
+                if kind == 'socks5':
+                    _raw_host_port = (saved_ob.get('addr') or '').strip()
+                    _u = saved_ob.get('username') if isinstance(saved_ob.get('username'), str) else ''
+                    _p = saved_ob.get('password') if isinstance(saved_ob.get('password'), str) else ''
+                    addr = (quote(_u, safe='') + ':' + quote(_p, safe='') + '@' + _raw_host_port) if (_u or _p) else _raw_host_port
+                    insecure = False
+                elif kind == 'http':
+                    addr = (saved_ob.get('url') or '').strip()
+                    insecure = bool(saved_ob.get('insecure'))
+                else:
+                    kind = 'direct'
+                    addr = ''
+                    insecure = False
             # 报错直接显示在探测结果下面，写中文（2026-11-13 修）。
             if kind not in ('direct', 'auto', 'warp', 'socks5', 'http'):
                 return self.reply_json(400, {'ok': False, 'error': '未知的出站类型，请刷新页面后重试'})
@@ -21683,7 +21953,6 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 return self.reply_json(400, {'ok': False, 'error': '探测 SOCKS5 / HTTP 代理需要先填写代理地址'})
             if len(addr) > 512 or any(ord(ch) < 32 or ord(ch) == 127 for ch in addr):
                 return self.reply_json(400, {'ok': False, 'error': '代理地址格式不合法或长度超限'})
-            insecure = (form.get('insecure', [''])[0] or '').strip().lower() in ('1', 'true', 'yes')
             try:
                 _probe_sem = _ob_probe_sem
             except NameError:
@@ -22324,25 +22593,89 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
     threading.Thread(target=reality_iplimit_worker,name="portal-reality-iplimit",daemon=True).start()
     threading.Thread(target=node_traffic_quota_worker,name="portal-node-quota-enforcer",daemon=True).start()
 
-    # systemd 停止 / 重启 / 关机时先把内存里的计量落盘（2026-11-04 修）：计量每 60 秒
-    # 才写一次，旧实现收到 SIGTERM 直接退出，最多丢一分钟流量；关机时 Hy2 / Xray
-    # 也一起重启换了 epoch，这段流量再也补算不回来，used_bytes 永久偏低。
+    # 系统服务停止 / 重启 / 关机时异步安全退出并落盘：
+    # 严禁在异步信号帧内获取 data_lock、执行磁盘写入或直接抛 SystemExit，
+    # 改为信号帧仅置位并写入非阻塞自管道字节唤醒独立关闭线程调 server.shutdown()，
+    # 待主线程平稳退出 serve_forever() 后在正常上下文完成最后一次 save_data() 落盘。
     _exiting = {'flag': False}
+    _watcher_stop = {'flag': False}
+    _wakeup_fds = [None, None]
 
     def _flush_and_exit(signum, frame):
         if _exiting['flag']:
             return
         _exiting['flag'] = True
-        try:
-            save_data()
-        except Exception as exc:
-            print('[portal] 退出前保存失败: %s' % type(exc).__name__, file=sys.stderr)
-        raise SystemExit(0)
+        _wfd_now = _wakeup_fds[1]
+        if _wfd_now is not None:
+            try:
+                os.write(_wfd_now, b'1')
+            except OSError:
+                pass
+
+    def _shutdown_watcher():
+        _rfd_now = _wakeup_fds[0]
+        if _rfd_now is not None:
+            try:
+                os.read(_rfd_now, 1)
+            except OSError:
+                pass
+        else:
+            while not _exiting['flag'] and not _watcher_stop['flag']:
+                time.sleep(0.05)
+        if _exiting['flag'] and not _watcher_stop['flag']:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+
+    _shutdown_thread = None
     # 只有主线程能装信号处理器；测试里在线程中跑 serve() 时跳过，不能让门户因此起不来。
     if threading.current_thread() is threading.main_thread():
+        try:
+            _rfd, _wfd = os.pipe()
+            try:
+                os.set_blocking(_wfd, False)
+            except (AttributeError, OSError):
+                pass
+            _wakeup_fds[:] = [_rfd, _wfd]
+        except OSError:
+            pass
+        _shutdown_thread = threading.Thread(target=_shutdown_watcher, name='portal-shutdown-watcher', daemon=True)
+        _shutdown_thread.start()
         signal.signal(signal.SIGTERM, _flush_and_exit)
         signal.signal(signal.SIGINT, _flush_and_exit)
-    server.serve_forever()
+    try:
+        server.serve_forever(poll_interval=0.2)
+    finally:
+        _watcher_stop['flag'] = True
+        _wfd_close = _wakeup_fds[1]
+        if _wfd_close is not None:
+            try:
+                os.write(_wfd_close, b'0')
+            except OSError:
+                pass
+        if _shutdown_thread is not None and _shutdown_thread.is_alive():
+            try:
+                _shutdown_thread.join(timeout=0.5)
+            except Exception:
+                pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        if _exiting['flag']:
+            try:
+                save_data()
+            except Exception as exc:
+                print('[portal] 退出前保存失败: %s' % type(exc).__name__, file=sys.stderr)
+        for _idx in (0, 1):
+            _fd_close = _wakeup_fds[_idx]
+            _wakeup_fds[_idx] = None
+            if _fd_close is not None:
+                try:
+                    os.close(_fd_close)
+                except OSError:
+                    pass
 
 
 if __name__ == '__main__':

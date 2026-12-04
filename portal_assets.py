@@ -586,16 +586,24 @@ let portalSessionExpired = false;
   if (typeof globalThis.fetch !== 'function') return;
   const realFetch = globalThis.fetch;
   globalThis.fetch = async function (...args) {
+    let suppressExpired = false;
+    let callArgs = args;
+    if (args.length >= 2 && args[1] && typeof args[1] === 'object' && args[1]._suppressSessionExpired) {
+      suppressExpired = true;
+      const cleanedInit = Object.assign({}, args[1]);
+      delete cleanedInit._suppressSessionExpired;
+      callArgs = [args[0], cleanedInit].concat(args.slice(2));
+    }
     let res;
     try {
-      res = await realFetch.apply(this, args);
+      res = await realFetch.apply(this, callArgs);
     } catch (err) {
       // 网络层失败（断网、服务器正在重启）时浏览器只给「Failed to fetch」「Load failed」这类英文，
       // 各按钮照「请求异常: + 原文」弹出（2026-11-13 修）。只换这一类，中止请求（AbortError）原样抛出。
       if (err && err.name === 'TypeError') throw new TypeError('无法连接服务器（网络中断，或服务器正在重启）');
       throw err;
     }
-    if (res && res.status === 401 && !portalSessionExpired) {
+    if (!suppressExpired && res && res.status === 401 && !portalSessionExpired) {
       portalSessionExpired = true;
       try {
         if (typeof showToast === 'function') showToast('登录已过期，请刷新页面重新登录', 'error');
@@ -983,6 +991,7 @@ function switchTab(tabId, subId) {
 document.querySelectorAll('[data-tab]').forEach(btn => {
   btn.addEventListener('click', () => {
     switchTab(btn.dataset.tab);
+    if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
     // 备用通道页的状态可能在别处（终端、REST API、整机停用）被改过，
     // 每次切回来都重新拉一次，避免显示上次加载时的旧状态。
     if (btn.dataset.tab === 'reality') {
@@ -1003,6 +1012,8 @@ document.querySelectorAll('.subtab-btn').forEach(btn => {
     if (!pane) return;
     const paneId = pane.id.replace(/^pane-/, '');
     switchSubtab(paneId, btn.dataset.subtab);
+    history.replaceState(null, null, '#' + paneId + '/' + btn.dataset.subtab);
+    if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
     // 子页状态同样可能被终端 / REST API / 整机停用改过，切进来时重新拉一次。
     if (btn.dataset.subtab === 'vmess') checkVmessStatus();
     if (btn.dataset.subtab === 'vlessenc') checkVlessencStatus();
@@ -1010,7 +1021,6 @@ document.querySelectorAll('.subtab-btn').forEach(btn => {
     if (btn.dataset.subtab === 'tuic') checkTuicStatus();
     if (btn.dataset.subtab === 'reality-node') checkRealityStatus();
     if (btn.dataset.subtab === 'warp') checkWarpStatus();
-    history.replaceState(null, null, '#' + paneId + '/' + btn.dataset.subtab);
   });
 });
 
@@ -1226,6 +1236,7 @@ function markWarpRulesFailed() {
 }
 
 async function checkWarpStatus() {
+  if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
   if (!warpBadge) return;
   const seq = ++warpStatusSeq;
   checkWarpStatus._pending = (checkWarpStatus._pending || 0) + 1;
@@ -1486,16 +1497,48 @@ const OB_TYPE_LABEL = {
   direct: { label: '直连', cls: 'ob-type-direct', hint: '走服务器本机网络，可设置 IPv4/IPv6 地址族（一般用于分流规则里的例外）' },
 };
 
-// 🔴 密码绝不显示在列表里（门户有被截图的风险），只显示"已设置"
+// 对代理链接或地址中内嵌的认证凭据进行脱敏，确保页面文档节点与可见输入框绝不暴露明文密码
+function obMaskProxyUrl(raw) {
+  const s = String(raw == null ? '' : raw);
+  if (!s) return '';
+  const mScheme = /^(https?:\/\/)([^/?#]+)([\s\S]*)$/i.exec(s);
+  if (mScheme) {
+    const authHost = mScheme[2];
+    const at = authHost.lastIndexOf('@');
+    if (at >= 0) {
+      const userinfo = authHost.slice(0, at);
+      const hostPart = authHost.slice(at + 1);
+      const colon = userinfo.indexOf(':');
+      const maskedAuth = colon >= 0
+        ? (userinfo.slice(0, colon) ? userinfo.slice(0, colon) + ':******@' : '******@')
+        : '******@';
+      return mScheme[1] + maskedAuth + hostPart + mScheme[3];
+    }
+    return s;
+  }
+  const atPlain = s.lastIndexOf('@');
+  if (atPlain >= 0) {
+    const userinfo = s.slice(0, atPlain);
+    const hostPart = s.slice(atPlain + 1);
+    const colon = userinfo.indexOf(':');
+    const maskedAuth = colon >= 0
+      ? (userinfo.slice(0, colon) ? userinfo.slice(0, colon) + ':******@' : '******@')
+      : '******@';
+    return maskedAuth + hostPart;
+  }
+  return s;
+}
+
+// 🔴 密码绝不显示在列表里（门户有被截图的风险），只显示"已设置"或脱敏掩码
 function obMetaOf(o) {
   if (!o || typeof o !== 'object') return '';
   if (o.type === 'socks5') {
-    let s = o.addr || '';
+    let s = obMaskProxyUrl(o.addr || '');
     if (o.username) s += ' · 认证 ' + o.username + ':******';
     else if (o.password) s += ' · 密码已设置';
     return s;
   }
-  if (o.type === 'http') return (o.url || '') + (o.insecure ? ' · 跳过证书校验' : '');
+  if (o.type === 'http') return obMaskProxyUrl(o.url || '') + (o.insecure ? ' · 跳过证书校验' : '');
   return '服务器本地网络直连' + (o.mode && o.mode !== 'auto' ? ' (mode:' + o.mode + ')' : '');
 }
 
@@ -1514,13 +1557,17 @@ function renderOutboundList(outs) {
       + '点右上角「＋ 新增出站」添加一个 SOCKS5 / HTTP 代理，再切到「全局出口」即可让所有流量走它。</span>';
     return;
   }
+  const maskDisplay = (val) => {
+    if (typeof obMaskProxyUrl === 'function') return obMaskProxyUrl(val);
+    const s = String(val == null ? '' : val);
+    return s.replace(/^(https?:\/\/)[^/?#]*@/i, '$1******@').replace(/^[^/?#@]*@/, '******@');
+  };
   obEls.list.innerHTML = list.map((o, idx) => {
     const t = OB_TYPE_LABEL[o.type] || { label: o.type, cls: '' };
-    // 带认证的 SOCKS5 要把账号密码一起带上，与表单里的「测试」同一写法（2026-11-03 修）：
-    // 旧写法只发 host:port，需要认证的出站从列表里测永远「探测失败」。
-    const socksAuth = (o.username || o.password)
-      ? encodeURIComponent(o.username || '') + ':' + encodeURIComponent(o.password || '') + '@' : '';
-    const testAddr = (o.type === 'socks5') ? (o.addr ? socksAuth + o.addr : '') : (o.url || '');
+    // 绝不把含明文密码的地址写入文档属性；列表测出口改传出站名由服务端读取凭据探测
+    const displayAddr = (o.type === 'socks5')
+      ? maskDisplay(o.addr || '')
+      : (o.type === 'http' ? maskDisplay(o.url || '') : '');
     return '<div class="ob-item">'
       + '<div class="ob-item-main">'
       + '<div class="ob-item-name">' + obEsc(o.name)
@@ -1530,7 +1577,7 @@ function renderOutboundList(outs) {
       + '<div class="ob-item-meta">' + obEsc(obMetaOf(o)) + '</div></div>'
       + '<div class="ob-item-actions">'
       + '<button class="ob-mini-btn" data-ob-test="' + obEsc(o.name) + '" data-ob-kind="' + obEsc(o.type)
-      + '" data-ob-addr="' + obEsc(testAddr) + '" data-ob-insecure="' + (o.insecure ? 'true' : 'false')
+      + '" data-ob-display="' + obEsc(displayAddr) + '" data-ob-insecure="' + (o.insecure ? 'true' : 'false')
       + '">测出口</button>'
       + '<button class="ob-mini-btn" data-ob-edit="' + obEsc(o.name) + '">编辑</button>'
       + '<button class="ob-mini-btn danger" data-ob-del="' + obEsc(o.name) + '">删除</button>'
@@ -1692,6 +1739,7 @@ async function obApi(action, params) {
 let OB_STATE = { mode: 'rules', outbounds: [], rules: [], builtin: [] };
 
 async function loadOutbounds() {
+  if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
   if (!obEls.list) return;
   const seq = (loadOutbounds._seq = (loadOutbounds._seq || 0) + 1);
   let failure = '';
@@ -1712,7 +1760,7 @@ async function loadOutbounds() {
       mode: json.mode || 'rules',
       outbounds: Array.isArray(json.outbounds) ? json.outbounds.filter(o => o && typeof o === 'object') : [],
       rules: Array.isArray(json.rules) ? json.rules.filter(r => r && typeof r === 'object') : [],
-      builtin: Array.isArray(json.builtin) ? json.builtin.filter(b => b && typeof b === 'object') : [],
+      builtin: Array.isArray(json.builtin) ? json.builtin.map(b => typeof b === 'string' ? b.trim() : (b && typeof b === 'object' && typeof b.name === 'string' ? b.name.trim() : '')).filter(Boolean) : [],
     };
     obSetModeUI(OB_STATE.mode);
     renderOutboundList(OB_STATE.outbounds);
@@ -1729,10 +1777,11 @@ async function loadOutbounds() {
   }
 }
 
-async function probeOutbound(kind, addr, insecure = false) {
+async function probeOutbound(kind, addr, insecure = false, outboundName = '') {
   if (!obEls.ip) return;
-  // 代理地址没填就不发请求（2026-11-13 修）：旧实现照发，换回一行英文报错。
-  if ((kind === 'socks5' || kind === 'http') && !addr) {
+  const savedName = typeof outboundName === 'string' ? outboundName.trim() : '';
+  // 代理地址没填且未指定已保存出站名就不发请求（2026-11-13 修）：旧实现照发，换回一行英文报错。
+  if (!savedName && (kind === 'socks5' || kind === 'http') && !addr) {
     obEls.ip.textContent = '未探测';
     if (obEls.ipNote) obEls.ipNote.textContent = '请先填写要探测的代理地址';
     if (obEls.probeAddr && typeof obEls.probeAddr.focus === 'function') obEls.probeAddr.focus();
@@ -1742,8 +1791,10 @@ async function probeOutbound(kind, addr, insecure = false) {
   obEls.ip.textContent = '探测中...';
   if (obEls.ipNote) obEls.ipNote.textContent = '只检测所选出站端点的可达性，不代表已配置分流规则的实际出口';
   try {
-    const body = new URLSearchParams({ kind: kind || 'direct', addr: addr || '',
-      insecure: insecure ? 'true' : '' });
+    const params = savedName
+      ? { outbound_name: savedName, kind: kind || 'direct', insecure: insecure ? 'true' : '' }
+      : { kind: kind || 'direct', addr: addr || '', insecure: insecure ? 'true' : '' };
+    const body = new URLSearchParams(params);
     const res = await fetch(location.pathname + 'outbounds/probe', {
       method: 'POST', credentials: 'same-origin',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -2135,17 +2186,28 @@ if (obEls.list) {
     } else if (test) {
       e.preventDefault();
       if (test.disabled) return;
-      const kind = test.getAttribute('data-ob-kind');
-      const addr = test.getAttribute('data-ob-addr') || '';
+      const name = test.getAttribute('data-ob-test') || '';
+      const kind = test.getAttribute('data-ob-kind') || 'direct';
+      const displayAddr = test.getAttribute('data-ob-display') || '';
+      const legacyAddr = test.getAttribute('data-ob-addr') || '';
       const insecure = test.getAttribute('data-ob-insecure') === 'true';
+      const safeDisplay = displayAddr || (legacyAddr
+        ? (typeof obMaskProxyUrl === 'function'
+          ? obMaskProxyUrl(legacyAddr)
+          : legacyAddr.replace(/^(https?:\/\/)[^/?#]*@/i, '$1******@').replace(/^[^/?#@]*@/, '******@'))
+        : '');
       if (obEls.probeKind) obEls.probeKind.value = kind;
       if (obEls.probeAddr) {
-        obEls.probeAddr.value = addr;
+        obEls.probeAddr.value = safeDisplay;
         obEls.probeAddr.hidden = (kind !== 'socks5' && kind !== 'http');
       }
       test.disabled = true;
       try {
-        await probeOutbound(kind, addr, insecure);
+        if (name) {
+          await probeOutbound(kind, '', insecure, name);
+        } else {
+          await probeOutbound(kind, legacyAddr, insecure);
+        }
         if (obEls.ip) window.scrollTo({ top: obEls.ip.offsetTop - 200, behavior: 'smooth' });
       } finally {
         test.disabled = false;
@@ -2232,6 +2294,7 @@ const btnResetRealityKeys = document.getElementById('btn-reset-reality-keys');
 // 晚到时会把卡片刷回切换之前的状态，管理员再点一次就切反了。
 let realityStatusSeq = 0;
 async function checkRealityStatus() {
+  if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
   if (!realityBadge) return;
   const seq = ++realityStatusSeq;
   try {
@@ -2446,6 +2509,7 @@ const btnCopyVmessUri = document.getElementById('btn-copy-vmess-uri');
 // 会把新状态覆盖回旧值（实测会出现徽章闪回「已关闭」）。
 let vmessStatusSeq = 0;
 async function checkVmessStatus() {
+  if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
   if (!vmessBadge) return;
   const seq = ++vmessStatusSeq;
   try {
@@ -2560,6 +2624,7 @@ const btnCopyVlessencUri = document.getElementById('btn-copy-vlessenc-uri');
 
 let vlessencStatusSeq = 0;
 async function checkVlessencStatus() {
+  if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
   if (!vlessencBadge) return;
   const seq = ++vlessencStatusSeq;
   try {
@@ -2669,6 +2734,7 @@ function setAnytlsBadge(text, bg, color) {
 
 let anytlsStatusSeq = 0;
 async function checkAnytlsStatus() {
+  if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
   if (!anytlsBadge) return;
   const seq = ++anytlsStatusSeq;
   try {
@@ -2776,6 +2842,7 @@ function setTuicBadge(text, bg, color) {
 
 let tuicStatusSeq = 0;
 async function checkTuicStatus() {
+  if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
   if (!tuicBadge) return;
   const seq = ++tuicStatusSeq;
   try {
@@ -3156,7 +3223,7 @@ async function waitPortalBack(timeoutMs = 300000, intervalMs = 3000) {
     const ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
     const abortTimer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
     try {
-      const opts = { credentials: 'same-origin', cache: 'no-store' };
+      const opts = { credentials: 'same-origin', cache: 'no-store', _suppressSessionExpired: true };
       if (ctrl) opts.signal = ctrl.signal;
       const res = await fetch(location.pathname + 'traffic-speed', opts);
       if (res.ok || res.status === 401) return true;
@@ -3381,6 +3448,7 @@ function renderCore(core) {
 
 let coresSeq = 0;
 async function loadCores() {
+  if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
   if (!coreGrid) return;
   const seq = ++coresSeq;
   try {
@@ -3482,15 +3550,17 @@ async function uninstallCore(core, btn) {
 function gotoTarget(target) {
   const [tabId, subId] = String(target).split('/');
   switchTab(tabId, subId);
-  if (tabId === 'cores') loadCores();
-  if (tabId === 'users') pollTrafficSpeed();
-  if (panelVisible('proxies', 'warp')) checkWarpStatus();
-  if (tabId === 'reality') {
-    checkRealityStatus();
-    checkVmessStatus();
-    checkVlessencStatus();
-    checkAnytlsStatus();
-    checkTuicStatus();
+  if (!(typeof portalSessionExpired !== 'undefined' && portalSessionExpired)) {
+    if (tabId === 'cores') loadCores();
+    if (tabId === 'users') pollTrafficSpeed();
+    if (panelVisible('proxies', 'warp')) checkWarpStatus();
+    if (tabId === 'reality') {
+      checkRealityStatus();
+      checkVmessStatus();
+      checkVlessencStatus();
+      checkAnytlsStatus();
+      checkTuicStatus();
+    }
   }
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
@@ -3729,10 +3799,14 @@ function fmtSpeed(bytesPerSec) {
   return fmtUnits(bytesPerSec, ['B/s', 'KB/s', 'MB/s'], [0, 1, 2]);
 }
 
+let nqStateGen = 0;
+let nqFormDirty = false;
+let nqMutating = false;
 let trafficPollPending = false;
 async function pollTrafficSpeed() {
   if (document.hidden || trafficPollPending || portalSessionExpired) return;
   trafficPollPending = true;
+  const nqGenAtStart = (typeof nqStateGen === 'number') ? nqStateGen : 0;
   try {
     const res = await fetch(location.pathname + 'traffic-speed', { credentials: 'same-origin' });
     if (res.status === 401) { portalSessionExpired = true; return; }
@@ -3780,9 +3854,12 @@ async function pollTrafficSpeed() {
       });
     }
 
-    // 同步刷新节点总流量限额进度条、顶部徽章与红色熔断横幅（不覆写用户正在填写的表单）
+    // 同步刷新节点总流量限额进度条、顶部徽章与红色熔断横幅（严格核验代次与在途互斥锁，绝不回滚或覆写用户输入）
     if (json.node_traffic_quota && typeof renderNodeQuotaSummary === 'function') {
-      renderNodeQuotaSummary(json.node_traffic_quota);
+      if (!(typeof nqMutating !== 'undefined' && nqMutating)
+          && (typeof nqStateGen !== 'number' || nqGenAtStart === nqStateGen)) {
+        renderNodeQuotaSummary(json.node_traffic_quota, false, { gen: nqGenAtStart, fromPoll: true });
+      }
     }
   } catch (_) {} finally { trafficPollPending = false; }
 }
@@ -4670,6 +4747,13 @@ const nqEls = {
 let nqFormSynced = false;
 let nqSettingsOpen = false;
 
+[nqEls.enabled, nqEls.limitGb, nqEls.mode, nqEls.resetMode, nqEls.resetTz,
+ nqEls.resetDay, nqEls.resetHour, nqEls.resetMinute, nqEls.calibrateGb].forEach(el => {
+  if (!el || typeof el.addEventListener !== 'function') return;
+  el.addEventListener('input', () => { nqFormDirty = true; });
+  el.addEventListener('change', () => { nqFormDirty = true; });
+});
+
 function nqSetSettingsOpen(open) {
   nqSettingsOpen = !!open;
   if (nqEls.settingsPanel) {
@@ -4772,10 +4856,16 @@ function fillNodeQuotaForm(q) {
   }
   nqSyncResetDayVisibility();
   nqFormSynced = true;
+  nqFormDirty = false;
 }
 
-function renderNodeQuotaSummary(q, syncForm) {
+function renderNodeQuotaSummary(q, syncForm, opts) {
   if (!q || typeof q !== 'object') return;
+  const forceForm = !!(opts && opts.forceForm);
+  if (opts && !forceForm) {
+    if (nqMutating) return;
+    if (typeof opts.gen === 'number' && opts.gen !== nqStateGen) return;
+  }
   const enabled = q.enabled === true;
   const tripped = q.tripped === true;
   const controllerSuspended = q.controller_suspended === true;
@@ -4960,13 +5050,17 @@ function renderNodeQuotaSummary(q, syncForm) {
     }
   }
 
-  if (syncForm || !nqFormSynced) fillNodeQuotaForm(q);
+  if (forceForm || ((syncForm || !nqFormSynced) && !nqFormDirty)) fillNodeQuotaForm(q);
 }
 
 async function loadNodeQuota(syncForm) {
   if (portalSessionExpired) {
     return { ok: false, expired: true, error: '登录已过期，请刷新页面重新登录' };
   }
+  if (nqMutating) {
+    return { ok: false, busy: true, error: '配置保存或清零进行中，请稍候' };
+  }
+  const reqGen = ++nqStateGen;
   try {
     const res = await fetch(location.pathname + 'node-traffic-quota', { credentials: 'same-origin' });
     if (res.status === 401) {
@@ -4975,8 +5069,11 @@ async function loadNodeQuota(syncForm) {
     }
     let json = null;
     try { json = await res.json(); } catch (_) { json = null; }
+    if (nqMutating || reqGen !== nqStateGen) {
+      return { ok: false, stale: true, error: '已有更新的状态变更，已忽略过期数据' };
+    }
     if (res.ok !== false && json && json.ok && json.quota) {
-      renderNodeQuotaSummary(json.quota, !!syncForm);
+      renderNodeQuotaSummary(json.quota, !!syncForm, { gen: reqGen });
       return { ok: true, quota: json.quota };
     }
     return { ok: false, error: (json && json.error) || ('获取状态失败（HTTP ' + res.status + '）') };
@@ -5032,7 +5129,7 @@ if (nqEls.btnRefresh) {
 
 if (nqEls.btnSave) {
   nqEls.btnSave.addEventListener('click', async () => {
-    if (nqEls.btnSave.disabled) return;
+    if (nqEls.btnSave.disabled || nqMutating) return;
     const enabled = !!(nqEls.enabled && nqEls.enabled.checked);
     const limitVal = nqEls.limitGb ? String(nqEls.limitGb.value || '').trim() : '0';
     const modeVal = nqEls.mode ? String(nqEls.mode.value || 'iface_tx') : 'iface_tx';
@@ -5079,6 +5176,8 @@ if (nqEls.btnSave) {
       }
     }
 
+    nqMutating = true;
+    const mutateGen = ++nqStateGen;
     nqEls.btnSave.disabled = true;
     nqSetMsg('正在保存配置…', '');
     try {
@@ -5112,8 +5211,10 @@ if (nqEls.btnSave) {
       let json = null;
       try { json = await res.json(); } catch (_) { json = null; }
       if (res.ok !== false && json && json.ok) {
+        nqStateGen = Math.max(nqStateGen, mutateGen) + 1;
         if (nqEls.calibrateGb) nqEls.calibrateGb.value = '';
-        if (json.quota) renderNodeQuotaSummary(json.quota, true);
+        if (json.quota) renderNodeQuotaSummary(json.quota, true, { forceForm: true });
+        else nqFormDirty = false;
         const msg = json.message || '配置已保存';
         nqSetMsg(msg, 'ok');
         if (typeof showToast === 'function') showToast(msg, 'success');
@@ -5126,6 +5227,7 @@ if (nqEls.btnSave) {
       const err = '保存请求异常：' + (e && e.message ? e.message : e);
       nqSetMsg(err, 'err');
     } finally {
+      nqMutating = false;
       nqEls.btnSave.disabled = false;
     }
   });
@@ -5133,7 +5235,7 @@ if (nqEls.btnSave) {
 
 if (nqEls.btnReset) {
   nqEls.btnReset.addEventListener('click', async () => {
-    if (nqEls.btnReset.disabled || nqEls.btnReset._confirming) return;
+    if (nqEls.btnReset.disabled || nqEls.btnReset._confirming || nqMutating) return;
     nqEls.btnReset._confirming = true;
     let confirmed = false;
     try {
@@ -5151,7 +5253,9 @@ if (nqEls.btnReset) {
     } finally {
       nqEls.btnReset._confirming = false;
     }
-    if (!confirmed || nqEls.btnReset.disabled) return;
+    if (!confirmed || nqEls.btnReset.disabled || nqMutating) return;
+    nqMutating = true;
+    const mutateGen = ++nqStateGen;
     nqEls.btnReset.disabled = true;
     nqSetMsg('正在清零本周期计数…', '');
     try {
@@ -5170,8 +5274,10 @@ if (nqEls.btnReset) {
       let json = null;
       try { json = await res.json(); } catch (_) { json = null; }
       if (res.ok !== false && json && json.ok) {
+        nqStateGen = Math.max(nqStateGen, mutateGen) + 1;
         if (nqEls.calibrateGb) nqEls.calibrateGb.value = '';
-        if (json.quota) renderNodeQuotaSummary(json.quota, true);
+        if (json.quota) renderNodeQuotaSummary(json.quota, true, { forceForm: true });
+        else nqFormDirty = false;
         const msg = json.message || '已清零本周期已用流量';
         nqSetMsg(msg, 'ok');
         if (typeof showToast === 'function') showToast(msg, 'success');
@@ -5183,6 +5289,7 @@ if (nqEls.btnReset) {
     } catch (e) {
       nqSetMsg('清零请求异常：' + (e && e.message ? e.message : e), 'err');
     } finally {
+      nqMutating = false;
       nqEls.btnReset.disabled = false;
     }
   });
