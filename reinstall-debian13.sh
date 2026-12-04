@@ -654,26 +654,40 @@ fi
 # 用户看到参数摘要（比如盘选错了）回答 no 时，分区表和文件系统签名已经没了。
 # 只有要动这块盘时才清理（CHECK_ONLY 模式只看不动）
 if [ "$CHECK_ONLY" != "1" ] && [ "$DRY_RUN" != "1" ]; then
-    if [ "$_mounted_suspicious" = "1" ] || [ -n "$_sig" ]; then
+    if [ "$_mounted_suspicious" = "1" ] || [ -n "$_sig" ] || [ "$_iso_signature" = "1" ]; then
         _round=0
-        _clean_ok=0
+        _mounts_cleared=0
         while [ "$_round" -lt 3 ]; do
             _round=$((_round + 1))
-            info "释放磁盘占用 / 清除残留签名（第 $_round 轮）"
+            info "释放磁盘占用（第 $_round 轮）"
             release_disk "$DISK"
-            wipe_disk "$DISK" || true
             _left="$(disk_mounts "$DISK")"
-            if [ -z "$_left" ]; then _clean_ok=1; break; fi
-            warn "仍被挂载：$(printf '%s' "$_left" | tr '\n' ' ') —— 延迟卸载后重试"
-            printf '%s\n' "$_left" | sort -r | while IFS= read -r _mp; do
-                umount -l "$_mp" >/dev/null 2>&1 || true
-            done
+            if [ -z "$_left" ]; then
+                _mounts_cleared=1
+                break
+            fi
+            warn "仍被挂载：$(printf '%s' "$_left" | tr '\n' ' ')"
+            if [ "$FORCE_RESCUE" = "1" ]; then
+                warn "已指定强制救援盘参数，尝试延迟卸载后重试"
+                printf '%s\n' "$_left" | sort -r | while IFS= read -r _mp; do
+                    umount -l "$_mp" >/dev/null 2>&1 || true
+                done
+            fi
             sleep 2
         done
-        if [ "$_clean_ok" = "1" ]; then
+        if [ "$_mounts_cleared" = "1" ]; then
+            info "确认磁盘挂载已清空，开始清除残留签名"
+            wipe_disk "$DISK" || true
+            disk_devices "$DISK" | while IFS= read -r _p; do
+                if [ "$_p" != "$DISK" ] && [ -b "$_p" ]; then
+                    wipe_disk "$_p" || true
+                fi
+            done || true
             ok "磁盘已释放并清除残留签名"
+        elif [ "$FORCE_RESCUE" = "1" ]; then
+            warn "磁盘仍被占用，因已指定 --force-rescue-disk 强制继续 —— 格式化可能失败"
         else
-            warn "磁盘仍被占用 —— mkfs 可能失败，届时请手动检查"
+            die "磁盘 $DISK 仍被系统挂载占用，卸载失败已中止重装（未擦除磁盘签名，避免破坏正在运行的系统）"
         fi
     fi
 fi

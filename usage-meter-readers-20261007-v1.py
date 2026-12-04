@@ -30,7 +30,8 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 def _open_no_redirect(req, timeout=4):
     if urllib.request.urlopen is not _ORIG_URLOPEN:
         return urllib.request.urlopen(req, timeout=timeout)
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    # 显式传入空代理映射，禁用环境代理变量，防止环回明文鉴权密钥泄露与响应劫持。
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     return opener.open(req, timeout=timeout)
 
 
@@ -296,6 +297,30 @@ def _addr_ip(addr):
         ip=ip.ipv4_mapped
     return str(ip)
 
+# 仅接受行首简写或标准四列控制台日志（时间戳、日志级别、连接事件、事件负载），禁止在任意正文中搜索防日志注入。
+_CONSOLE_EVENT_RE = re.compile(
+    r'^(?:\S+\t(?:DEBUG|INFO|WARN|ERROR|DPANIC|PANIC|FATAL)\t)?'
+    r'(client connected|client disconnected)\t(.*)$',
+    re.DOTALL,
+)
+
+
+def _parse_event_timestamp(raw_ts):
+    if raw_ts is None:
+        return None
+    if isinstance(raw_ts, bool):
+        raise ValueError('invalid_connection_event')
+    if isinstance(raw_ts, str):
+        s = raw_ts.strip()
+        if (not s or len(s) > 30 or not s.isascii()
+                or not (s.isdigit() or (s.startswith('-') and s[1:].isdigit()))):
+            raise ValueError('invalid_connection_event')
+        return int(s)
+    if type(raw_ts) is not int:
+        raise ValueError('invalid_connection_event')
+    return raw_ts
+
+
 def parse_events(rows):
     """按「用户 + 客户端 IP」重放连接事件，返回 {(uid, ip): 仍在线的连接数}。
 
@@ -309,25 +334,17 @@ def parse_events(rows):
     unmatched=set()
     if not isinstance(rows, (list, tuple)) or any(not isinstance(row,dict) for row in rows):
         raise ValueError('invalid_connection_event')
-    def _event_sort_ts(row):
-        raw_ts = row.get('__MONOTONIC_TIMESTAMP')
-        if raw_ts is None:
-            raw_ts = row.get('__REALTIME_TIMESTAMP')
-        if raw_ts is None:
-            return 0
-        if isinstance(raw_ts, bool):
-            raise ValueError('invalid_connection_event')
-        if isinstance(raw_ts, str):
-            s = raw_ts.strip()
-            if (not s or len(s) > 30 or not s.isascii()
-                    or not (s.isdigit() or (s.startswith('-') and s[1:].isdigit()))):
-                raise ValueError('invalid_connection_event')
-            return int(s)
-        if type(raw_ts) is not int:
-            raise ValueError('invalid_connection_event')
-        return raw_ts
     try:
-        rows=sorted(rows,key=_event_sort_ts)
+        # 先校验单调时间戳；只要存在任一行缺失单调时钟，整批统一改按实时墙钟排序防跨时钟域乱序。
+        mono_vals=[_parse_event_timestamp(row.get('__MONOTONIC_TIMESTAMP')) for row in rows]
+        if all(val is not None for val in mono_vals):
+            sort_keys=mono_vals
+        else:
+            sort_keys=[]
+            for row in rows:
+                rt=_parse_event_timestamp(row.get('__REALTIME_TIMESTAMP'))
+                sort_keys.append(0 if rt is None else rt)
+        rows=[row for _,row in sorted(enumerate(rows),key=lambda item:sort_keys[item[0]])]
     except (TypeError,ValueError,OverflowError):
         raise ValueError('invalid_connection_event') from None
     for row in rows:
@@ -344,9 +361,9 @@ def parse_events(rows):
                 if not isinstance(fields,dict):raise ValueError('invalid_connection_event')
                 event=fields.get('msg') or fields.get('message')
             else:
-                match=re.search(r'(?:^|\t)(client connected|client disconnected)\t',clean)
+                match=_CONSOLE_EVENT_RE.match(clean)
                 if not match:continue
-                event=match.group(1);fields=json.loads(clean[match.end():])
+                event=match.group(1);fields=json.loads(match.group(2))
                 if not isinstance(fields,dict):raise ValueError('invalid_connection_event')
         except (ValueError,TypeError):raise ValueError('invalid_connection_event') from None
         if event not in ('client connected','client disconnected'):continue
@@ -444,9 +461,12 @@ def read_live_connections():
                 if len(rows)>20000:raise ValueError('journal_history_truncated')
                 connections=parse_events(rows)
                 h=cfg['hysteria']
+                # 二次读取开始前先作废首次陈旧计数，防止二次读取异常或服务换纪元时误报健康零在线。
+                core_counts=None
                 online=read_hysteria_online(h['url'],h['secret'])
                 after=cmd(['systemctl','show','hysteria-server','--property=InvocationID','--value']).strip()
                 if after!=epoch:raise ValueError('service_changed_during_sample')
+                core_counts=online
                 for uid,out in output['users'].items():
                     count=online.get(uid,0)
                     known=confirmed_ips(connections,uid,count)
@@ -460,6 +480,7 @@ def read_live_connections():
         for uid,out in output['users'].items():
             if core_counts is not None and core_counts.get(uid,0)==0:
                 out.update(ok=True,hysteria_ok=True,error='',hysteria_count=0)
+                out['ips']=[ip for ip in out['ips'] if ip['protocol']!='Hy2']
             else:
                 out.update(ok=False,hysteria_ok=False,error='Hy2在线IP采集失败：'+type(exc).__name__)
                 out['ips']=[ip for ip in out['ips'] if ip['protocol']!='Hy2']

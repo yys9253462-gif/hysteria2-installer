@@ -178,10 +178,15 @@ awg_transaction_snapshot() {
         fi
         index=$((index + 1))
     done
+    local snap_active snap_enabled
+    snap_active="$(systemctl is-active "$AWG_SERVICE_NAME" 2>/dev/null || true)"
+    snap_enabled="$(systemctl is-enabled "$AWG_SERVICE_NAME" 2>/dev/null || true)"
+    # 真实 systemd 对尚未安装的单元执行 is-enabled 往往输出空串，此处统一归一化为 not-found。
+    if [[ ! -e "$AWG_SERVICE" && -z "$snap_enabled" ]]; then
+        snap_enabled="not-found"
+    fi
     state_file="$AWG_TRANSACTION_DIR/service-state"
-    if ! printf '%s\n%s\n' \
-        "$(systemctl is-active "$AWG_SERVICE_NAME" 2>/dev/null || true)" \
-        "$(systemctl is-enabled "$AWG_SERVICE_NAME" 2>/dev/null || true)" > "$state_file"; then
+    if ! printf '%s\n%s\n' "$snap_active" "$snap_enabled" > "$state_file"; then
         rm -rf "$AWG_TRANSACTION_DIR"
         AWG_TRANSACTION_DIR=""
         return 1
@@ -222,7 +227,7 @@ awg_atomic_install_bin() {
 }
 
 awg_transaction_restore() {
-    local index=0 path state_file active enabled unit_dir dir_mode
+    local index=0 path state_file active enabled unit_dir dir_mode unit_absent=0
     local -a paths=("$AWG_META_FILE" "$AWG_CONFIG" "$AWG_PEERS_FILE" "$AWG_SERVICE")
     local -a binaries=("$AWG_VERSION_FILE" "$AWG_GO_BIN" "$AWG_BIN" "$AWG_QUICK_BIN")
     [[ -n "${AWG_TRANSACTION_DIR:-}" && -d "$AWG_TRANSACTION_DIR" ]] || return 1
@@ -230,13 +235,25 @@ awg_transaction_restore() {
     [[ -f "$state_file" ]] || return 1
     active="$(sed -n '1p' "$state_file")"
     enabled="$(sed -n '2p' "$state_file")"
-    if [[ "$enabled" == "not-found" ]]; then
+    # 原本无服务单元且快照未启用（兼容旧快照或真实 systemd 输出空串），删单元前先容错停服与取消自启。
+    if [[ ! -f "$AWG_TRANSACTION_DIR/3.present" && ( "$enabled" == "not-found" || -z "$enabled" ) ]]; then
+        unit_absent=1
         systemctl stop "$AWG_SERVICE_NAME" 2>/dev/null || true
         systemctl disable "$AWG_SERVICE_NAME" 2>/dev/null || true
     fi
     for path in "${paths[@]}"; do
         if [[ -f "$AWG_TRANSACTION_DIR/$index.present" ]]; then
             awg_atomic_copy_file "$AWG_TRANSACTION_DIR/$index" "$path" || return 1
+        else
+            rm -f -- "$path" || return 1
+        fi
+        index=$((index + 1))
+    done
+    # 二进制与目录内版本文件必须在清理配置目录前还原或删除，防止目录非空导致 rmdir 失败残留脏目录。
+    index=4
+    for path in "${binaries[@]}"; do
+        if [[ -f "$AWG_TRANSACTION_DIR/bin.$index.present" ]]; then
+            awg_atomic_copy_file "$AWG_TRANSACTION_DIR/bin.$index" "$path" || return 1
         else
             rm -f -- "$path" || return 1
         fi
@@ -251,15 +268,6 @@ awg_transaction_restore() {
     else
         [[ ! -L "$AWG_DIR" ]] && rmdir -- "$AWG_DIR" 2>/dev/null || true
     fi
-    index=4
-    for path in "${binaries[@]}"; do
-        if [[ -f "$AWG_TRANSACTION_DIR/bin.$index.present" ]]; then
-            awg_atomic_copy_file "$AWG_TRANSACTION_DIR/bin.$index" "$path" || return 1
-        else
-            rm -f -- "$path" || return 1
-        fi
-        index=$((index + 1))
-    done
     unit_dir="$(dirname -- "$AWG_SERVICE")"
     # 单元文件可能刚被删除或还原：一律重载，否则 systemd 留着过期单元
     if [[ -d "$unit_dir" ]]; then
@@ -268,22 +276,24 @@ awg_transaction_restore() {
     state_file="$AWG_TRANSACTION_DIR/service-state"
     active="$(sed -n '1p' "$state_file")"
     enabled="$(sed -n '2p' "$state_file")"
-    case "$enabled" in
-        enabled) systemctl enable "$AWG_SERVICE_NAME" || return 1 ;;
-        enabled-runtime) systemctl enable --runtime "$AWG_SERVICE_NAME" || return 1 ;;
-        disabled) systemctl disable "$AWG_SERVICE_NAME" || return 1 ;;
-        static|indirect|'') systemctl disable "$AWG_SERVICE_NAME" 2>/dev/null || return 1 ;;
-        not-found) systemctl disable "$AWG_SERVICE_NAME" 2>/dev/null || true ;;
-        masked) systemctl mask "$AWG_SERVICE_NAME" || return 1 ;;
-        *) return 1 ;;
-    esac
-    if [[ "$enabled" != "not-found" ]]; then
-        case "$active" in
-            active) awg_restart_service || return 1 ;;
-            inactive|failed) systemctl stop "$AWG_SERVICE_NAME" || return 1 ;;
-            '') ;;
+    if (( unit_absent == 0 )); then
+        case "$enabled" in
+            enabled) systemctl enable "$AWG_SERVICE_NAME" || return 1 ;;
+            enabled-runtime) systemctl enable --runtime "$AWG_SERVICE_NAME" || return 1 ;;
+            disabled) systemctl disable "$AWG_SERVICE_NAME" || return 1 ;;
+            static|indirect|'') systemctl disable "$AWG_SERVICE_NAME" 2>/dev/null || return 1 ;;
+            not-found) systemctl disable "$AWG_SERVICE_NAME" 2>/dev/null || true ;;
+            masked) systemctl mask "$AWG_SERVICE_NAME" || return 1 ;;
             *) return 1 ;;
         esac
+        if [[ "$enabled" != "not-found" ]]; then
+            case "$active" in
+                active) awg_restart_service || return 1 ;;
+                inactive|failed) systemctl stop "$AWG_SERVICE_NAME" || return 1 ;;
+                '') ;;
+                *) return 1 ;;
+            esac
+        fi
     fi
     rm -rf "$AWG_TRANSACTION_DIR"
     AWG_TRANSACTION_DIR=""
@@ -795,13 +805,16 @@ render_server_config() {
         # 握手成功却上不了网，直到有人手动 resync。SE 上在独立网络命名空间里验证过规则。
         # 客户端不能经隧道访问内网与云元数据（2026-11-03 修）：DROP 在 ACCEPT 之后
         # 用 -I 插入，所以排在它前面先命中；`! -o` 放过客户端之间的互访。
-        local guard_up="" guard_down="" cidr
+        # PostUp 幂等写入且严格保证 5 条私网/元数据 DROP 顶置在 ACCEPT 之上；
+        # PostDown 每条规则采用容错循环清理，避免在 set -e 下遇缺失规则中止清理导致防火墙规则泄漏。
+        local guard_up="" guard_down="" guard_reset="" cidr
         for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10; do
-            guard_up+="; iptables -I FORWARD -i ${AWG_LINK} ! -o ${AWG_LINK} -d ${cidr} -j DROP"
-            guard_down+="; iptables -D FORWARD -i ${AWG_LINK} ! -o ${AWG_LINK} -d ${cidr} -j DROP"
+            guard_reset+=" while iptables -D FORWARD -i ${AWG_LINK} ! -o ${AWG_LINK} -d ${cidr} -j DROP 2>/dev/null; do :; done;"
+            guard_up+="; iptables -C FORWARD -i ${AWG_LINK} ! -o ${AWG_LINK} -d ${cidr} -j DROP 2>/dev/null || iptables -I FORWARD -i ${AWG_LINK} ! -o ${AWG_LINK} -d ${cidr} -j DROP"
+            guard_down+="; while iptables -D FORWARD -i ${AWG_LINK} ! -o ${AWG_LINK} -d ${cidr} -j DROP 2>/dev/null; do :; done"
         done
-        echo "PostUp = sysctl -qw net.ipv4.ip_forward=1; iptables -I FORWARD -i ${AWG_LINK} -j ACCEPT${guard_up}; iptables -I FORWARD -o ${AWG_LINK} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -A POSTROUTING -s ${AWG_SUBNET}.0/24 ! -o ${AWG_LINK} -j MASQUERADE"
-        echo "PostDown = iptables -D FORWARD -i ${AWG_LINK} -j ACCEPT${guard_down}; iptables -D FORWARD -o ${AWG_LINK} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -D POSTROUTING -s ${AWG_SUBNET}.0/24 ! -o ${AWG_LINK} -j MASQUERADE"
+        echo "PostUp = sysctl -qw net.ipv4.ip_forward=1; iptables -C FORWARD -i ${AWG_LINK} -j ACCEPT 2>/dev/null || {${guard_reset} iptables -I FORWARD -i ${AWG_LINK} -j ACCEPT; }${guard_up}; iptables -C FORWARD -o ${AWG_LINK} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD -o ${AWG_LINK} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -C POSTROUTING -s ${AWG_SUBNET}.0/24 ! -o ${AWG_LINK} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${AWG_SUBNET}.0/24 ! -o ${AWG_LINK} -j MASQUERADE"
+        echo "PostDown = while iptables -D FORWARD -i ${AWG_LINK} -j ACCEPT 2>/dev/null; do :; done${guard_down}; while iptables -D FORWARD -o ${AWG_LINK} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done; while iptables -t nat -D POSTROUTING -s ${AWG_SUBNET}.0/24 ! -o ${AWG_LINK} -j MASQUERADE 2>/dev/null; do :; done"
 
         if [[ -s "$AWG_PEERS_FILE" ]]; then
             jq -r '

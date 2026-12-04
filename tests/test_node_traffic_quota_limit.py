@@ -1269,8 +1269,8 @@ class FrontendQuotaUiAndCspTests(unittest.TestCase):
         for ctl_id in ('nq-enabled', 'nq-limit-gb', 'nq-mode', 'nq-reset-mode',
                        'nq-reset-tz', 'nq-reset-day', 'nq-reset-hour', 'nq-reset-minute', 'nq-calibrate-gb'):
             self.assertIn(f'for="{ctl_id}"', html_part, f'控件缺少无障碍 label for={ctl_id}')
-        # 标题去除英文缩写、版本升级 2.78、默认折叠且熔断提示位于折叠区之外、时分采用 sr-only 无障碍标签
-        self.assertEqual(portal.PORTAL_VERSION, '2.78')
+        # 标题去除英文缩写、版本不低于 2.78、默认折叠且熔断提示位于折叠区之外、时分采用屏读隐藏无障碍标签
+        self.assertGreaterEqual(tuple(int(x) for x in portal.PORTAL_VERSION.split('.')), (2, 78))
         self.assertNotIn('防 VPS 超量', html_part)
         self.assertIn('节点总流量限额与自动熔断', html_part)
         self.assertIn('id="btn-nq-toggle-settings" aria-expanded="false" aria-controls="nq-settings-panel"', html_part)

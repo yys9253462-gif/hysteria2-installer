@@ -159,8 +159,17 @@ def _users_view(data):
     return users if isinstance(users,dict) else {}
 
 
+def _is_valid_uid(uid):
+    """合法用户标识判据：非空字符串且不含控制字符，与计量核心模块保持同源。"""
+    return (
+        isinstance(uid, str)
+        and bool(uid)
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in uid)
+    )
+
+
 def _measurement_total(meter, enabled, uid):
-    if not isinstance(uid, str) or not uid:
+    if not _is_valid_uid(uid):
         return None
     sources=meter.get('sources')
     if not enabled or not isinstance(sources,dict):
@@ -324,11 +333,11 @@ class PortalMeter:
                     # 注意：registered_users 只用于诊断（首次接入时记录当时的账户集合），
                     # 计量准入完全由 totals/sources 决定，没有任何代码读取它。
                     users_view=_users_view(self.data)
-                    meter.setdefault('registered_users', [u for u in users_view if isinstance(u, str) and u])
+                    meter.setdefault('registered_users', [u for u in users_view if _is_valid_uid(u)])
                     # 已存在客户在后续才第一次出现在计数器中时，core 从零累加是有效的：
                     # 当前服务为所有用户保持单调累计，且初始窗口无计数表示0。
                     active_users = ({uid for uid, user in users_view.items()
-                                     if isinstance(uid, str) and uid and isinstance(user, dict) and self.user_allowed(user)}
+                                     if _is_valid_uid(uid) and isinstance(user, dict) and self.user_allowed(user)}
                                     if self.user_allowed is not None else None)
                     outcome = core.apply_sample(meter,source,before,counters,now,
                                                 active_users=active_users)
@@ -339,12 +348,12 @@ class PortalMeter:
                     old=self.data.get('usage_meter')
                     user_changes=[]
                     # 先验证所有待写账户，后面的损坏累计不能让前面的账户半提交；
-                    # 跳过空串或非字符串脏用户键，防止单条坏键拖死全节点流量采样。
+                    # 跳过空串、非字符串或含控制字符的脏用户键，防止单条坏键拖死全节点流量采样。
                     adjusted={uid: core.adjusted_bytes(meter, uid)
                               for uid, user in users_view.items()
-                              if isinstance(uid, str) and uid and isinstance(user, dict)}
+                              if _is_valid_uid(uid) and isinstance(user, dict)}
                     for uid, user in users_view.items():
-                        if not isinstance(uid, str) or not uid or not isinstance(user, dict):
+                        if not _is_valid_uid(uid) or not isinstance(user, dict):
                             continue
                         user_before={k: user[k] for k in ('used_bytes', 'legacy_auth_value') if k in user}
                         if 'legacy_auth_value' not in user:
