@@ -622,6 +622,170 @@ function showToast(msg, type = 'info') {
   }, 2800);
 }
 
+// 统一二维码 SVG 严格白名单清洗与隔离渲染（第 69 批安全加固）：
+// 拒绝 <!DOCTYPE / <!ENTITY / <![CDATA[、闭合 </svg> 后 HTML 逃逸、非白名单标签（如 style/form/iframe/a/set/animate/foreignObject/script）、
+// on* 事件与 style 属性及非 #id 外部或伪协议引用；在真实浏览器中通过 <img src="data:image/svg+xml;charset=utf-8,..."> 彻底隔离文档上下文。
+const _QR_SVG_ALLOWED_TAGS = new Set([
+  'svg', 'g', 'defs', 'rect', 'path', 'polygon', 'polyline',
+  'line', 'circle', 'title', 'desc', 'use'
+]);
+const _QR_SVG_ALLOWED_ATTRS = new Set([
+  'xmlns', 'xmlns:xlink', 'version', 'baseprofile', 'viewbox', 'preserveaspectratio',
+  'width', 'height', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r', 'rx', 'ry',
+  'd', 'points', 'fill', 'fill-opacity', 'fill-rule', 'clip-rule',
+  'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'stroke-opacity',
+  'opacity', 'transform', 'shape-rendering',
+  'id', 'class', 'role', 'aria-label', 'aria-hidden', 'focusable',
+  'href', 'xlink:href', 'xml:space', 'xml:lang'
+]);
+
+function _decodeQrXmlEntities(val) {
+  return String(val || '')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => {
+      const cp = parseInt(h, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#([0-9]+);/g, (_, d) => {
+      const cp = parseInt(d, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&');
+}
+
+function _isSafeQrSvgAttr(tagName, attrName, attrVal) {
+  const lowAttr = String(attrName || '').toLowerCase();
+  if (!lowAttr || lowAttr.startsWith('on') || lowAttr === 'style') return false;
+  if (!_QR_SVG_ALLOWED_ATTRS.has(lowAttr)) return false;
+  const decoded = _decodeQrXmlEntities(attrVal);
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(decoded)) return false;
+  if (lowAttr === 'href' || lowAttr === 'xlink:href') {
+    return tagName === 'use' && /^#[A-Za-z0-9_.:-]{1,128}$/.test(decoded.trim());
+  }
+  if (lowAttr === 'xmlns') return decoded.trim() === 'http://www.w3.org/2000/svg';
+  if (lowAttr === 'xmlns:xlink') return decoded.trim() === 'http://www.w3.org/1999/xlink';
+  if (/(?:javascript|vbscript|data)\s*:|url\s*\(/i.test(decoded)) return false;
+  return true;
+}
+
+function sanitizeQrSvg(raw) {
+  if (typeof raw !== 'string' || !raw || raw.length > 2 * 1024 * 1024) return '';
+  let cleaned = raw.replace(/^\ufeff/, '').trim();
+  if (!cleaned || /<!\s*(?:doctype|entity|\[cdata\[)/i.test(cleaned)) return '';
+  cleaned = cleaned.replace(/^(?:(?:<\?xml\s+[^?]*\?>|<!--[\s\S]*?-->)\s*)+/i, '').trim();
+  if (!cleaned || /<\?/.test(cleaned) || !/^<svg(?:\s|>|\/)/i.test(cleaned)) return '';
+  if (typeof DOMParser === 'function') {
+    try {
+      const doc = new DOMParser().parseFromString(cleaned, 'image/svg+xml');
+      if (!doc || !doc.documentElement) return '';
+      if (doc.getElementsByTagName && doc.getElementsByTagName('parsererror').length > 0) return '';
+      const root = doc.documentElement;
+      const rootName = (root.localName || root.nodeName || '').toLowerCase();
+      if (rootName !== 'svg') return '';
+      if (root.namespaceURI && root.namespaceURI !== 'http://www.w3.org/2000/svg') return '';
+      const stack = [[root, 0]];
+      let count = 0;
+      while (stack.length) {
+        const pair = stack.pop();
+        const node = pair[0];
+        const depth = pair[1];
+        count += 1;
+        if (depth > 64 || count > 200000) return '';
+        const tname = (node.localName || node.nodeName || '').toLowerCase();
+        if (!_QR_SVG_ALLOWED_TAGS.has(tname)) return '';
+        if (node.namespaceURI && node.namespaceURI !== 'http://www.w3.org/2000/svg') return '';
+        const attrs = node.attributes || [];
+        for (let i = 0; i < attrs.length; i += 1) {
+          const a = attrs[i];
+          if (!_isSafeQrSvgAttr(tname, a.name, a.value)) return '';
+        }
+        const rawChildNodes = node.childNodes || [];
+        for (let i = 0; i < rawChildNodes.length; i += 1) {
+          const cn = rawChildNodes[i];
+          if (cn && cn.nodeType === 7) return '';
+        }
+        const children = node.children || [];
+        for (let i = 0; i < children.length; i += 1) {
+          stack.push([children[i], depth + 1]);
+        }
+      }
+      if (typeof XMLSerializer === 'function') {
+        return new XMLSerializer().serializeToString(root);
+      }
+      return cleaned;
+    } catch (_) {
+      return '';
+    }
+  }
+  // 无 DOMParser 环境（如离线单测沙箱）：使用严格标签栈与属性词法校验兜底，同样拦截闭合逃逸与实体绕过。
+  const noComments = cleaned.replace(/<!--[\s\S]*?-->/g, '').trim();
+  if (/<!--|-->|<\?|<!/.test(noComments)) return '';
+  const tagStack = [];
+  let pos = 0;
+  let rootClosed = false;
+  let nodes = 0;
+  while (pos < noComments.length) {
+    const lt = noComments.indexOf('<', pos);
+    if (lt < 0) {
+      if (rootClosed && noComments.slice(pos).trim()) return '';
+      break;
+    }
+    const between = noComments.slice(pos, lt);
+    if (rootClosed && between.trim()) return '';
+    if (!rootClosed && tagStack.length === 0 && between.trim()) return '';
+    const gt = noComments.indexOf('>', lt + 1);
+    if (gt < 0) return '';
+    if (rootClosed) return '';
+    const inner = noComments.slice(lt + 1, gt).trim();
+    if (!inner || inner.includes('<')) return '';
+    if (inner.startsWith('/')) {
+      const closeName = inner.slice(1).trim().toLowerCase();
+      if (!tagStack.length || tagStack[tagStack.length - 1] !== closeName) return '';
+      tagStack.pop();
+      if (tagStack.length === 0) rootClosed = true;
+    } else {
+      const selfClose = inner.endsWith('/');
+      const body = selfClose ? inner.slice(0, -1).trim() : inner;
+      const mName = /^([A-Za-z][A-Za-z0-9_-]*)(?:\s+([\s\S]*))?$/.exec(body);
+      if (!mName) return '';
+      const tname = mName[1].toLowerCase();
+      if (!_QR_SVG_ALLOWED_TAGS.has(tname)) return '';
+      if (tagStack.length === 0 && tname !== 'svg') return '';
+      nodes += 1;
+      if (tagStack.length > 64 || nodes > 200000) return '';
+      let attrRest = (mName[2] || '').trim();
+      while (attrRest) {
+        const mAttr = /^([A-Za-z_:][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrRest);
+        if (!mAttr) return '';
+        const aName = mAttr[1];
+        const aVal = mAttr[2] !== undefined ? mAttr[2] : (mAttr[3] || '');
+        if (!_isSafeQrSvgAttr(tname, aName, aVal)) return '';
+        attrRest = attrRest.slice(mAttr[0].length).trim();
+      }
+      if (!selfClose) {
+        tagStack.push(tname);
+      } else if (tagStack.length === 0) {
+        rootClosed = true;
+      }
+    }
+    pos = gt + 1;
+  }
+  if (!rootClosed || tagStack.length !== 0) return '';
+  return cleaned;
+}
+
+function renderSafeQrHtml(raw, fallbackHtml = '') {
+  const safe = sanitizeQrSvg(raw);
+  if (!safe) return fallbackHtml || '';
+  if (typeof DOMParser === 'function') {
+    return '<img class="qr-svg-img" alt="二维码" style="display:block;width:100%;height:auto;max-width:210px;margin:0 auto" src="data:image/svg+xml;charset=utf-8,' + encodeURIComponent(safe) + '">';
+  }
+  return safe;
+}
+
 // 所有二次确认都走这里（2026-11-13 修）：原生 confirm() 的默认按钮是「确定」，回车即执行，
 // 切换 AWG 协议线、重新生成 Reality 密钥这类操作一碰就生效；这里危险操作的焦点停在「取消」。
 let confirmOpen = false;
@@ -2116,8 +2280,10 @@ async function checkRealityStatus() {
       // 没有新二维码时清空旧的（2026-11-04 修，与 VMess 一致）：重置密钥后 qrencode 超时
       // 返回空，旧二维码留在页面上，里面还是旧 pbk，扫了连不上。同时校验只渲染合法 SVG。
       if (realityQrBox) {
-        const _qr = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
-        realityQrBox.innerHTML = _qr;
+        const _qrRaw = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
+        realityQrBox.innerHTML = (typeof renderSafeQrHtml === 'function')
+          ? renderSafeQrHtml(_qrRaw, '')
+          : ((_qrRaw && !/<\?(?!xml\s)/i.test(_qrRaw) && !/<\/svg>\s*\S/i.test(_qrRaw) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(_qrRaw) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(_qrRaw) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(_qrRaw)) ? _qrRaw : '');
       }
       if (realitySniVal) realitySniVal.textContent = (cfg.sni || 'www.apple.com') + ':' + (cfg.port || 443);
       if (realityUuidVal) realityUuidVal.textContent = cfg.uuid || '-';
@@ -2313,8 +2479,10 @@ async function checkVmessStatus() {
       if (vmessContentBox) vmessContentBox.style.display = 'block';
       if (vmessUriVal) vmessUriVal.value = cfg.uri || '';
       if (vmessQrBox) {
-        const _qr = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
-        vmessQrBox.innerHTML = _qr;
+        const _qrRaw = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
+        vmessQrBox.innerHTML = (typeof renderSafeQrHtml === 'function')
+          ? renderSafeQrHtml(_qrRaw, '')
+          : ((_qrRaw && !/<\?(?!xml\s)/i.test(_qrRaw) && !/<\/svg>\s*\S/i.test(_qrRaw) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(_qrRaw) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(_qrRaw) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(_qrRaw)) ? _qrRaw : '');
       }
       if (vmessDomainVal) vmessDomainVal.textContent = (cfg.domain || '-') + (cfg.sni && cfg.sni !== cfg.domain ? ' / ' + cfg.sni : '');
       if (vmessUuidVal) vmessUuidVal.textContent = cfg.uuid || '-';
@@ -2424,8 +2592,10 @@ async function checkVlessencStatus() {
       if (vlessencContentBox) vlessencContentBox.style.display = 'block';
       if (vlessencUriVal) vlessencUriVal.value = cfg.uri || '';
       if (vlessencQrBox) {
-        const _qr = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
-        vlessencQrBox.innerHTML = _qr;
+        const _qrRaw = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
+        vlessencQrBox.innerHTML = (typeof renderSafeQrHtml === 'function')
+          ? renderSafeQrHtml(_qrRaw, '')
+          : ((_qrRaw && !/<\?(?!xml\s)/i.test(_qrRaw) && !/<\/svg>\s*\S/i.test(_qrRaw) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(_qrRaw) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(_qrRaw) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(_qrRaw)) ? _qrRaw : '');
       }
       if (vlessencDomainVal) vlessencDomainVal.textContent = (cfg.domain || '-') + (cfg.sni && cfg.sni !== cfg.domain ? ' / ' + cfg.sni : '');
       if (vlessencUuidVal) vlessencUuidVal.textContent = cfg.uuid || '-';
@@ -2529,8 +2699,10 @@ async function checkAnytlsStatus() {
       if (anytlsUriVal) anytlsUriVal.value = cfg.uri || '';
       const qrBox = document.getElementById('anytls-qr-box');
       if (qrBox) {
-        const _qr = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
-        qrBox.innerHTML = _qr;
+        const _qrRaw = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
+        qrBox.innerHTML = (typeof renderSafeQrHtml === 'function')
+          ? renderSafeQrHtml(_qrRaw, '')
+          : ((_qrRaw && !/<\?(?!xml\s)/i.test(_qrRaw) && !/<\/svg>\s*\S/i.test(_qrRaw) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(_qrRaw) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(_qrRaw) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(_qrRaw)) ? _qrRaw : '');
       }
       const domainEl = document.getElementById('anytls-domain-val');
       if (domainEl) domainEl.textContent = (cfg.domain || '-') + (cfg.sni && cfg.sni !== cfg.domain ? ' / ' + cfg.sni : '');
@@ -2634,8 +2806,10 @@ async function checkTuicStatus() {
       if (tuicUriVal) tuicUriVal.value = cfg.uri || '';
       const qrBox = document.getElementById('tuic-qr-box');
       if (qrBox) {
-        const _qr = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
-        qrBox.innerHTML = _qr;
+        const _qrRaw = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
+        qrBox.innerHTML = (typeof renderSafeQrHtml === 'function')
+          ? renderSafeQrHtml(_qrRaw, '')
+          : ((_qrRaw && !/<\?(?!xml\s)/i.test(_qrRaw) && !/<\/svg>\s*\S/i.test(_qrRaw) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(_qrRaw) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(_qrRaw) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(_qrRaw)) ? _qrRaw : '');
       }
       const domainEl = document.getElementById('tuic-domain-val');
       if (domainEl) domainEl.textContent = (cfg.domain || '-') + (cfg.sni && cfg.sni !== cfg.domain ? ' / ' + cfg.sni : '');
@@ -3687,10 +3861,12 @@ function showProxyResult(data) {
   if (resPFmt) resPFmt.value = fmt;
 
   if (resPQr) {
-    // 没生成出二维码、非 SVG 或含 script/foreignObject/事件/javascript: 时必须覆盖掉初始「生成中...」或旧二维码，避免扫码连错代理或脚本注入。
-    resPQr.innerHTML = (typeof data.qr === 'string' && data.qr.includes('<svg') && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(data.qr.trim()) && !/<script/i.test(data.qr) && !/<foreignObject\b/i.test(data.qr) && !/\bon[a-z]+\s*=/i.test(data.qr) && !/javascript\s*:/i.test(data.qr))
-      ? data.qr
-      : '<p style="color:var(--muted);font-size:12px;margin:0;text-align:center">二维码生成失败（服务器可能未安装 qrencode），请复制右侧代理链接导入</p>';
+    // 统一经安全二维码白名单清洗与隔离渲染，拦截闭合标签逃逸、<!DOCTYPE、style/form/iframe/a/set/use 外链及脚本事件。
+    const _qrFallback = '<p style="color:var(--muted);font-size:12px;margin:0;text-align:center">二维码生成失败（服务器可能未安装 qrencode），请复制右侧代理链接导入</p>';
+    const _qrRaw = (typeof data.qr === 'string' && data.qr.includes('<svg') && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(data.qr.trim()) && !/<script/i.test(data.qr) && !/<foreignObject\b/i.test(data.qr) && !/\bon[a-z]+\s*=/i.test(data.qr) && !/javascript\s*:/i.test(data.qr)) ? data.qr : '';
+    resPQr.innerHTML = (typeof renderSafeQrHtml === 'function')
+      ? renderSafeQrHtml(_qrRaw, _qrFallback)
+      : ((_qrRaw && !/<\?(?!xml\s)/i.test(_qrRaw) && !/<\/svg>\s*\S/i.test(_qrRaw) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(_qrRaw) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(_qrRaw) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(_qrRaw)) ? _qrRaw : _qrFallback);
   }
 
   // 代理详情的复制按钮都走统一兜底（2026-11-03 修）：剪贴板接口不可用时旧写法
@@ -4038,6 +4214,12 @@ document.querySelectorAll('.btn-user-connect').forEach(btn => {
       const hasIpLimit = typeof json.ip_limit === 'number' && Number.isFinite(json.ip_limit) && json.ip_limit > 0;
       let ipText = hasIpLimit ? (json.ip_limit + ' IP') : '不限';
       
+      const _umQrFallback = '<p style="color:var(--muted)">二维码生成失败（服务器可能未安装 qrencode），请复制节点直链导入</p>';
+      const _umQrPre = (typeof json.qr_svg === 'string' && json.qr_svg.includes('<svg') && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(json.qr_svg.trim()) && !/<script/i.test(json.qr_svg) && !/<foreignObject\b/i.test(json.qr_svg) && !/\bon[a-z]+\s*=/i.test(json.qr_svg) && !/javascript\s*:/i.test(json.qr_svg)) ? json.qr_svg : '';
+      const _umQrHtml = (typeof renderSafeQrHtml === 'function')
+        ? renderSafeQrHtml(_umQrPre, _umQrFallback)
+        : ((_umQrPre && !/<\?(?!xml\s)/i.test(_umQrPre) && !/<\/svg>\s*\S/i.test(_umQrPre) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(_umQrPre) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(_umQrPre) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(_umQrPre)) ? _umQrPre : _umQrFallback);
+
       uModalBody.innerHTML = `${userStatusBanner(json.status_text)}
         <div class="user-meta-bar">
           <span>📅 到期: <b>${obEsc(expireText)}</b></span>
@@ -4057,7 +4239,7 @@ document.querySelectorAll('.btn-user-connect').forEach(btn => {
         <div class="user-connect-grid">
           <div style="text-align:center;background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px">
             <div style="font-size:12px;font-weight:700;color:var(--ink);margin-bottom:8px">专属二维码扫码导入</div>
-            <div class="qr-frame" style="margin:0 auto;max-width:210px;padding:8px">${(typeof json.qr_svg === 'string' && json.qr_svg.includes('<svg') && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(json.qr_svg.trim()) && !/<script/i.test(json.qr_svg) && !/<foreignObject\b/i.test(json.qr_svg) && !/\bon[a-z]+\s*=/i.test(json.qr_svg) && !/javascript\s*:/i.test(json.qr_svg)) ? json.qr_svg : '<p style="color:var(--muted)">二维码生成失败（服务器可能未安装 qrencode），请复制节点直链导入</p>'}</div>
+            <div class="qr-frame" style="margin:0 auto;max-width:210px;padding:8px">${_umQrHtml}</div>
             <div style="font-size:11px;color:var(--muted);margin-top:8px">Shadowrocket / v2rayNG / Nekobox</div>
           </div>
           <div style="display:flex;flex-direction:column;gap:12px">
