@@ -68,7 +68,7 @@ leaf_pub () {
 # 正则，key: "/x/a.cer.key" 这种同前缀路径会一起被改坏，hysteria 随即起不来。
 set_tls_cert () {   # $1=config $2=new path
     local tmp=""
-    trap 'trap - RETURN INT TERM; rm -f "${tmp:-}"' RETURN
+    trap 'trap - RETURN; trap - INT TERM; rm -f "${tmp:-}"' RETURN
     trap 'rm -f "${tmp:-}"; exit 130' INT
     trap 'rm -f "${tmp:-}"; exit 143' TERM
     [[ -n "${1:-}" && "$1" != -* && ! -L "$1" && -f "$1" ]] || return 1
@@ -94,7 +94,7 @@ set_tls_cert () {   # $1=config $2=new path
 # 通过同目录临时文件原子回滚配置，避免覆盖过程中断留下半截 config.yaml，并显式恢复原权限与属主属组。
 restore_config_file () {   # $1=backup $2=target [$3=orig_mode] [$4=orig_owner]
     local tmp="" orig_mode="${3:-}" orig_owner="${4:-}"
-    trap 'trap - RETURN INT TERM; rm -f "${tmp:-}"' RETURN
+    trap 'trap - RETURN; trap - INT TERM; rm -f "${tmp:-}"' RETURN
     trap 'rm -f "${tmp:-}"; exit 130' INT
     trap 'rm -f "${tmp:-}"; exit 143' TERM
     [[ -n "${1:-}" && -n "${2:-}" && "$2" != -* && ! -L "$2" ]] || return 1
