@@ -2576,8 +2576,26 @@ generate_self_signed_cert() {
     log_info "自签名证书生成成功。"
 }
 
+# 延迟端口跳跃模式的只读探测：不改写内核规则与服务单元，仅决定目标跳跃区间与校验单元归属。
+_probe_deferred_hopping() {
+    if ! command -v iptables >/dev/null 2>&1 || ! iptables -t nat -S PREROUTING >/dev/null 2>&1; then
+        log_warn "iptables 或 nat 表不可用，跳过端口跳跃（20000-40000 -> ${LISTEN_PORT:-}）。"
+        HOP_START=""; HOP_END=""; HOP_PORT_RANGE=""
+        return 0
+    fi
+    if [[ -e /etc/systemd/system/hy2-iptables.service ]] \
+            && declare -F _hy2_iptables_unit_owned >/dev/null 2>&1 \
+            && ! _hy2_iptables_unit_owned; then
+        log_err "发现同名但不属于本安装器的 hy2-iptables.service，拒绝覆盖。"
+        return 1
+    fi
+    HOP_START=20000; HOP_END=40000; HOP_PORT_RANGE="${HOP_START}-${HOP_END}"
+}
+
 # 4. 端口与网络配置 (支持端口跳跃)
 setup_ports_and_obfs() {
+    local _defer_hopping="${_DEFER_HOPPING:-0}"
+    [[ "${1:-}" == "--defer-hopping" ]] && _defer_hopping=1
     echo -e "\n${CYAN}------------------------------------------------------------${PLAIN}"
     echo -e "${GREEN}服务端口与端口跳跃配置：${PLAIN}"
     echo -e "${CYAN}------------------------------------------------------------${PLAIN}"
@@ -2702,14 +2720,7 @@ setup_ports_and_obfs() {
     esac
     unset _api_key_source
 
-    # ⚠️ 主监听端口占用检测（2026-10-09 修）：
-    # 脚本本来就有现成的 port_owner()（80/443 检测在用），但主监听端口从没查过。
-    # 撞上已占用端口时 hysteria bind 失败 → 服务反复重启，
-    # 而用户看到的报错完全指不到「你选的这个端口被别人占了」。
-    # 这里提前拦下，并报出占用者进程名。
-    # 只在「沿用正在运行的 Hysteria 自己的端口」时跳过（2026-11-03 修）：旧条件是
-    # 「服务没在跑」，重新配置 / 重装时服务总在跑，换成被 TUIC / AWG 占着的新端口
-    # 也不提示，Hysteria 绑不上、节点直接掉线。
+    # ⚠️ 主监听端口占用检测：仅在沿用运行中自身端口时跳过，答 y 可重选
     _running_port=""
     if systemctl is-active --quiet hysteria-server 2>/dev/null && [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]]; then
         _running_port="$(jq -r '.listen_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
@@ -2735,14 +2746,14 @@ setup_ports_and_obfs() {
         fi
     done
 
-    # 端口跳跃 (默认全自动开启，免询问)
-    clear_all_hopping_rules
-    HOP_START=20000
-    HOP_END=40000
-    HOP_PORT_RANGE="${HOP_START}-${HOP_END}"
-    setup_iptables_port_hopping "$LISTEN_PORT" "$HOP_START" "$HOP_END"
-    if [[ -n "$HOP_PORT_RANGE" ]]; then
-        log_info "端口跳跃已默认自动启用: UDP ${HOP_PORT_RANGE} -> ${LISTEN_PORT}"
+    # 端口跳跃 (默认全自动开启，免询问；延迟模式仅只读探测)
+    if [[ "$_defer_hopping" == "1" ]]; then
+        _probe_deferred_hopping || return $?
+    else
+        clear_all_hopping_rules
+        HOP_START=20000; HOP_END=40000; HOP_PORT_RANGE="${HOP_START}-${HOP_END}"
+        setup_iptables_port_hopping "$LISTEN_PORT" "$HOP_START" "$HOP_END"
+        [[ -n "$HOP_PORT_RANGE" ]] && log_info "端口跳跃已默认自动启用: UDP ${HOP_PORT_RANGE} -> ${LISTEN_PORT}"
     fi
 
     # Salamander 混淆 (默认全自动开启并生成高熵密钥，免询问)
@@ -8233,6 +8244,21 @@ acquire_installer_core_lock() {
     _INSTALLER_CORE_LOCK_FD="$lock_fd"
 }
 
+# 启动失败时回滚端口跳跃规则与持久化单元：存在有效旧端口与旧跳跃区间则恢复旧规则，否则清理本次新规则。
+_rollback_port_hopping() {
+    local old_listen="${1:-}" old_hop="${2:-}" old_s="" old_e=""
+    if [[ "$old_hop" =~ ^([1-9][0-9]{0,4})-([1-9][0-9]{0,4})$ ]]; then
+        old_s="${BASH_REMATCH[1]}"
+        old_e="${BASH_REMATCH[2]}"
+    fi
+    if is_valid_port "$old_listen" && is_valid_port "$old_s" && is_valid_port "$old_e" && (( 10#$old_s <= 10#$old_e )); then
+        log_warn "服务启动失败，正在回滚端口跳跃规则至旧配置 (${old_s}-${old_e} -> ${old_listen})..."
+        setup_iptables_port_hopping "$old_listen" "$old_s" "$old_e" || log_warn "回滚旧端口跳跃规则失败，请手工核查 iptables 与 hy2-iptables.service。"
+    else
+        clear_all_hopping_rules || true
+    fi
+}
+
 flow_install() {
     check_root
     check_arch
@@ -8277,7 +8303,7 @@ flow_install() {
     trap "$_lock_trap" RETURN
     [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
     _step_rc=0
-    setup_ports_and_obfs || _step_rc=$?
+    setup_ports_and_obfs --defer-hopping || _step_rc=$?
     trap "$_lock_trap" RETURN
     [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
     _step_rc=0
@@ -8285,11 +8311,28 @@ flow_install() {
     trap "$_lock_trap" RETURN
     [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
     setup_system_firewall "$LISTEN_PORT" "$HOP_START" "$HOP_END"
-    close_replaced_ports "$_old_listen" "$_old_sub" "$_old_hop"
+    local _hop_applied=0
+    if [[ -n "${HOP_PORT_RANGE:-}" && -n "${HOP_START:-}" && -n "${HOP_END:-}" ]]; then
+        _step_rc=0
+        setup_iptables_port_hopping "$LISTEN_PORT" "$HOP_START" "$HOP_END" || _step_rc=$?
+        trap "$_lock_trap" RETURN
+        [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
+        if [[ -n "${HOP_PORT_RANGE:-}" ]]; then
+            _hop_applied=1
+            log_info "端口跳跃已默认自动启用: UDP ${HOP_PORT_RANGE} -> ${LISTEN_PORT}"
+        fi
+    fi
     _step_rc=0
     setup_systemd || _step_rc=$?
     trap "$_lock_trap" RETURN
-    [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
+    if [[ "$_step_rc" -ne 0 ]]; then
+        if [[ "$_hop_applied" == "1" ]]; then
+            _rollback_port_hopping "$_old_listen" "$_old_hop"
+            trap "$_lock_trap" RETURN
+        fi
+        return "$_step_rc"
+    fi
+    close_replaced_ports "$_old_listen" "$_old_sub" "$_old_hop"
     if declare -F release_installer_core_lock >/dev/null 2>&1; then release_installer_core_lock; fi
     show_client_configs
 }
@@ -8408,7 +8451,7 @@ flow_reconfigure() {
     trap "$_lock_trap" RETURN
     [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
     _step_rc=0
-    setup_ports_and_obfs || _step_rc=$?
+    setup_ports_and_obfs --defer-hopping || _step_rc=$?
     trap "$_lock_trap" RETURN
     [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
     _step_rc=0
@@ -8416,11 +8459,28 @@ flow_reconfigure() {
     trap "$_lock_trap" RETURN
     [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
     setup_system_firewall "$LISTEN_PORT" "$HOP_START" "$HOP_END"
-    close_replaced_ports "$_old_listen" "$_old_sub" "$_old_hop"
+    local _hop_applied=0
+    if [[ -n "${HOP_PORT_RANGE:-}" && -n "${HOP_START:-}" && -n "${HOP_END:-}" ]]; then
+        _step_rc=0
+        setup_iptables_port_hopping "$LISTEN_PORT" "$HOP_START" "$HOP_END" || _step_rc=$?
+        trap "$_lock_trap" RETURN
+        [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
+        if [[ -n "${HOP_PORT_RANGE:-}" ]]; then
+            _hop_applied=1
+            log_info "端口跳跃已默认自动启用: UDP ${HOP_PORT_RANGE} -> ${LISTEN_PORT}"
+        fi
+    fi
     _step_rc=0
     setup_systemd || _step_rc=$?
     trap "$_lock_trap" RETURN
-    [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
+    if [[ "$_step_rc" -ne 0 ]]; then
+        if [[ "$_hop_applied" == "1" ]]; then
+            _rollback_port_hopping "$_old_listen" "$_old_hop"
+            trap "$_lock_trap" RETURN
+        fi
+        return "$_step_rc"
+    fi
+    close_replaced_ports "$_old_listen" "$_old_sub" "$_old_hop"
     if declare -F release_installer_core_lock >/dev/null 2>&1; then release_installer_core_lock; fi
     show_client_configs
 }
@@ -8798,11 +8858,27 @@ if [[ $# -gt 0 ]]; then
                 HY2_CERT_REUSE=1
             fi
             setup_certificates
-            setup_ports_and_obfs
+            setup_ports_and_obfs --defer-hopping
             generate_server_config
             setup_system_firewall "$LISTEN_PORT" "$HOP_START" "$HOP_END"
+            _cli_hop_applied=0
+            if [[ -n "${HOP_PORT_RANGE:-}" && -n "${HOP_START:-}" && -n "${HOP_END:-}" ]]; then
+                setup_iptables_port_hopping "$LISTEN_PORT" "$HOP_START" "$HOP_END"
+                if [[ -n "${HOP_PORT_RANGE:-}" ]]; then
+                    _cli_hop_applied=1
+                    log_info "端口跳跃已默认自动启用: UDP ${HOP_PORT_RANGE} -> ${LISTEN_PORT}"
+                fi
+            fi
+            _cli_step_rc=0
+            setup_systemd || _cli_step_rc=$?
+            if [[ "$_cli_step_rc" -ne 0 ]]; then
+                if [[ "$_cli_hop_applied" == "1" ]]; then
+                    _rollback_port_hopping "$_cli_old_listen" "$_cli_old_hop"
+                fi
+                release_installer_core_lock
+                exit "$_cli_step_rc"
+            fi
             close_replaced_ports "$_cli_old_listen" "$_cli_old_sub" "$_cli_old_hop"
-            setup_systemd
             release_installer_core_lock
             show_client_configs
             ;;

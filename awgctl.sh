@@ -262,6 +262,28 @@ awg_atomic_install_bin() {
     fi
 }
 
+awg_cleanup_link_and_rules() {
+    local _down_ok=0 _cidr _subnet="${AWG_SUBNET:-10.66.66}"
+    if command -v ip >/dev/null 2>&1 && ip link show dev "$AWG_LINK" >/dev/null 2>&1; then
+        if [[ -x "$AWG_QUICK_BIN" ]] && "$AWG_QUICK_BIN" down "$AWG_LINK" >/dev/null 2>&1; then
+            _down_ok=1
+        fi
+        if ip link show dev "$AWG_LINK" >/dev/null 2>&1; then
+            ip link delete dev "$AWG_LINK" 2>/dev/null || true
+        fi
+    fi
+    if [[ "$_down_ok" != "1" ]] && command -v iptables >/dev/null 2>&1; then
+        while iptables -D FORWARD -i "$AWG_LINK" -j ACCEPT 2>/dev/null; do :; done
+        for _cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 127.0.0.0/8 0.0.0.0/8 198.18.0.0/15; do
+            while iptables -D FORWARD -i "$AWG_LINK" ! -o "$AWG_LINK" -d "$_cidr" -j DROP 2>/dev/null; do :; done
+        done
+        while iptables -D INPUT -i "$AWG_LINK" -m conntrack --ctstate NEW -j DROP 2>/dev/null; do :; done
+        while iptables -D FORWARD -o "$AWG_LINK" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
+        while iptables -t nat -D POSTROUTING -s "${_subnet}.0/24" ! -o "$AWG_LINK" -j MASQUERADE 2>/dev/null; do :; done
+    fi
+    return 0
+}
+
 awg_transaction_restore() {
     local index=0 path state_file active enabled unit_dir dir_mode unit_absent=0
     local -a paths=("$AWG_META_FILE" "$AWG_CONFIG" "$AWG_PEERS_FILE" "$AWG_SERVICE")
@@ -271,11 +293,38 @@ awg_transaction_restore() {
     [[ -f "$state_file" ]] || return 1
     active="$(sed -n '1p' "$state_file")"
     enabled="$(sed -n '2p' "$state_file")"
-    # 原本无服务单元且快照未启用（兼容旧快照或真实 systemd 输出空串），删单元前先容错停服与取消自启。
+    # 局部自包含清理封装：整文件加载时复用 awg_cleanup_link_and_rules，单函数抽取单测下亦能独立清理接口与规则。
+    _tx_cleanup_link_and_rules() {
+        if declare -F awg_cleanup_link_and_rules >/dev/null 2>&1; then
+            awg_cleanup_link_and_rules
+            return 0
+        fi
+        local _down_ok=0 _cidr _subnet="${AWG_SUBNET:-10.66.66}"
+        if command -v ip >/dev/null 2>&1 && ip link show dev "$AWG_LINK" >/dev/null 2>&1; then
+            if [[ -x "$AWG_QUICK_BIN" ]] && "$AWG_QUICK_BIN" down "$AWG_LINK" >/dev/null 2>&1; then
+                _down_ok=1
+            fi
+            if ip link show dev "$AWG_LINK" >/dev/null 2>&1; then
+                ip link delete dev "$AWG_LINK" 2>/dev/null || true
+            fi
+        fi
+        if [[ "$_down_ok" != "1" ]] && command -v iptables >/dev/null 2>&1; then
+            while iptables -D FORWARD -i "$AWG_LINK" -j ACCEPT 2>/dev/null; do :; done
+            for _cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 127.0.0.0/8 0.0.0.0/8 198.18.0.0/15; do
+                while iptables -D FORWARD -i "$AWG_LINK" ! -o "$AWG_LINK" -d "$_cidr" -j DROP 2>/dev/null; do :; done
+            done
+            while iptables -D INPUT -i "$AWG_LINK" -m conntrack --ctstate NEW -j DROP 2>/dev/null; do :; done
+            while iptables -D FORWARD -o "$AWG_LINK" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
+            while iptables -t nat -D POSTROUTING -s "${_subnet}.0/24" ! -o "$AWG_LINK" -j MASQUERADE 2>/dev/null; do :; done
+        fi
+        return 0
+    }
+    # 原本无服务单元且快照未启用（兼容旧快照或真实 systemd 输出空串），删单元前先容错停服、取消自启并清净接口与防火墙规则。
     if [[ ! -f "$AWG_TRANSACTION_DIR/3.present" && ( "$enabled" == "not-found" || -z "$enabled" ) ]]; then
         unit_absent=1
         systemctl stop "$AWG_SERVICE_NAME" 2>/dev/null || true
         systemctl disable "$AWG_SERVICE_NAME" 2>/dev/null || true
+        _tx_cleanup_link_and_rules
     fi
     for path in "${paths[@]}"; do
         if [[ -f "$AWG_TRANSACTION_DIR/$index.present" ]]; then
@@ -324,8 +373,16 @@ awg_transaction_restore() {
         esac
         if [[ "$enabled" != "not-found" ]]; then
             case "$active" in
-                active) awg_restart_service || return 1 ;;
-                inactive|failed) systemctl stop "$AWG_SERVICE_NAME" || return 1 ;;
+                active)
+                    # 重启旧配置前先容错停服并清理可能残留的接口与防火墙规则，防止 awg-quick up 报 File exists 致永久停服。
+                    systemctl stop "$AWG_SERVICE_NAME" 2>/dev/null || true
+                    _tx_cleanup_link_and_rules
+                    awg_restart_service || return 1
+                    ;;
+                inactive|failed)
+                    systemctl stop "$AWG_SERVICE_NAME" || return 1
+                    _tx_cleanup_link_and_rules
+                    ;;
                 '') ;;
                 *) return 1 ;;
             esac
@@ -404,12 +461,18 @@ detect_wan_iface() {
 # 只读 ss 的监听表，不用 socket bind 探测（2026-11-03 修，见 AGENTS.md：某些环境
 # 下 bind 会卡住）。ss 拿不到监听表时直接失败，不猜。
 pick_port() {
-    local hy2_port="${1:-}" listening port
+    local hy2_port="${1:-}" tuic_port="${2:-}" hop_range="${3:-}" listening port
+    if [[ -z "$tuic_port" && -n "${HY2_PORTAL_FILE:-}" && ! -L "$HY2_PORTAL_FILE" && -f "$HY2_PORTAL_FILE" ]] && command -v jq >/dev/null 2>&1; then
+        tuic_port="$(jq -r 'if type=="object" and (.tuic_config | type)=="object" then (.tuic_config.port // empty | tostring) else empty end' "$HY2_PORTAL_FILE" 2>/dev/null || true)"
+    fi
+    if [[ -z "$hop_range" && -n "${HY2_CLIENT_META_FILE:-}" && ! -L "$HY2_CLIENT_META_FILE" && -f "$HY2_CLIENT_META_FILE" ]] && command -v jq >/dev/null 2>&1; then
+        hop_range="$(jq -r 'if type=="object" then (.hop_port_range // empty | tostring) else empty end' "$HY2_CLIENT_META_FILE" 2>/dev/null || true)"
+    fi
     listening="$(ss -Hlun 2>/dev/null)" || return 1
     port="$(printf '%s
 ' "$listening" | python3 -I -c '
-import secrets, sys
-raw_lo, raw_hi, hy2 = sys.argv[1], sys.argv[2], sys.argv[3]
+import re, secrets, sys
+raw_lo, raw_hi, hy2, tuic, hop_raw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 if not (raw_lo.isascii() and raw_lo.isdigit() and len(raw_lo) <= 5 and not raw_lo.startswith("0")):
     raise SystemExit("bad-port-range")
 if not (raw_hi.isascii() and raw_hi.isdigit() and len(raw_hi) <= 5 and not raw_hi.startswith("0")):
@@ -426,15 +489,25 @@ for line in sys.stdin:
             p = int(tail)
             if 1 <= p <= 65535:
                 used.add(p)
-if hy2.isascii() and hy2.isdigit() and len(hy2) <= 5 and not hy2.startswith("0"):
-    p = int(hy2)
-    if 1 <= p <= 65535:
-        used.add(p)
-free = [p for p in range(lo, hi + 1) if p not in used and not (20000 <= p <= 40000)]
+for raw_p in (hy2, tuic):
+    if raw_p.isascii() and raw_p.isdigit() and len(raw_p) <= 5 and not raw_p.startswith("0"):
+        p = int(raw_p)
+        if 1 <= p <= 65535:
+            used.add(p)
+hop_lo = hop_hi = 0
+m = re.fullmatch(r"\s*([1-9][0-9]{0,4})\s*[-:]\s*([1-9][0-9]{0,4})\s*", hop_raw or "", re.ASCII)
+if m:
+    a, b = int(m.group(1)), int(m.group(2))
+    if 1 <= a <= b <= 65535:
+        hop_lo, hop_hi = a, b
+free = [
+    p for p in range(lo, hi + 1)
+    if p not in used and not (20000 <= p <= 40000) and not (hop_lo <= p <= hop_hi)
+]
 if not free:
     raise SystemExit("no-free-udp-port")
 print(free[secrets.randbelow(len(free))])
-' "$AWG_PORT_MIN" "$AWG_PORT_MAX" "$hy2_port")" || true
+' "$AWG_PORT_MIN" "$AWG_PORT_MAX" "$hy2_port" "$tuic_port" "$hop_range")" || true
     [[ -n "$port" ]] || return 1
     echo "$port"
 }
@@ -864,8 +937,8 @@ render_server_config() {
     s1="$(meta_get S1)"; s2="$(meta_get S2)"; s3="$(meta_get S3)"
     h1="$(meta_get H1)"; h2="$(meta_get H2)"; h3="$(meta_get H3)"; h4="$(meta_get H4)"
     for _pv in "$jc" "$jmin" "$jmax" "$s1" "$s2" "$s3" "$h1" "$h2" "$h3" "$h4"; do
-        if [[ -n "$_pv" && ! "$_pv" =~ ^[0-9]{1,12}$ ]]; then
-            die "meta 中混淆参数含非法值: ${_pv}"
+        if [[ -z "$_pv" || ! "$_pv" =~ ^[0-9]{1,12}$ ]]; then
+            die "meta 中混淆参数缺失或含非法值: ${_pv:-<空>}"
         fi
     done
 
@@ -938,7 +1011,7 @@ render_server_config() {
 
         if [[ -s "$AWG_PEERS_FILE" ]]; then
             jq -r '
-                (.peers // []) | if type=="array" then .[] else empty end |
+                if (.peers == null) then empty elif (.peers | type) == "array" then .peers[] else error("peers not array") end |
                 select(type=="object"
                     and (.public_key | type=="string" and length>0 and (test("[\r\n\t\u0000-\u001f\u007f ]") | not))
                     and (.address | type=="string"
@@ -1625,8 +1698,8 @@ cmd_install() {
         validate_endpoint "$endpoint" || die "连接地址非法"
     fi
     if [[ -n "$client" ]]; then
-        if [[ "$client" == "." || "$client" == ".." ]] || ! ( export LC_ALL=C; [[ "$client" =~ ^[A-Za-z0-9_.-]{1,32}$ ]] ); then
-            die "客户端名称非法（仅允许 1-32 位字母/数字/._-，且不能为 . 或 ..）: ${client}"
+        if ! ( export LC_ALL=C; [[ "$client" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$ ]] ); then
+            die "客户端名称非法（须以字母/数字开头，仅允许字母/数字/._- 且不超过 32 字符）: ${client}"
         fi
     fi
     if [[ -n "$server_name" && "$server_name" =~ [[:cntrl:]] ]]; then
@@ -1649,27 +1722,42 @@ cmd_install() {
         log_warn "如需更换协议线，原有客户端配置会失效，必须重新导出。"
     fi
 
-    # 端口
-    local hy2_port=""
+    # 端口（同时避让 Hysteria2 主监听端口、自定义跳跃区间及 TUIC 端口）
+    local hy2_port="" hy2_hop_range="" tuic_port="" _hop_lo="" _hop_hi=""
     if [[ "$HY2_CLIENT_META_FILE" == "/etc/hysteria/client_meta.json" ]]; then
         if [[ ! -L /etc/hysteria/client_meta.json && -f /etc/hysteria/client_meta.json ]]; then
             hy2_port="$(jq -r '.listen_port // empty' /etc/hysteria/client_meta.json 2>/dev/null || true)"
+            hy2_hop_range="$(jq -r 'if type=="object" then (.hop_port_range // empty | tostring) else empty end' /etc/hysteria/client_meta.json 2>/dev/null || true)"
         fi
     elif [[ ! -L "$HY2_CLIENT_META_FILE" && -f "$HY2_CLIENT_META_FILE" ]]; then
         hy2_port="$(jq -r '.listen_port // empty' "$HY2_CLIENT_META_FILE" 2>/dev/null || true)"
+        hy2_hop_range="$(jq -r 'if type=="object" then (.hop_port_range // empty | tostring) else empty end' "$HY2_CLIENT_META_FILE" 2>/dev/null || true)"
+    fi
+    if [[ -n "${HY2_PORTAL_FILE:-}" && ! -L "$HY2_PORTAL_FILE" && -f "$HY2_PORTAL_FILE" ]]; then
+        tuic_port="$(jq -r 'if type=="object" and (.tuic_config | type)=="object" then (.tuic_config.port // empty | tostring) else empty end' "$HY2_PORTAL_FILE" 2>/dev/null || true)"
     fi
     if [[ -z "$port" ]]; then
         if [[ "$existing" == "1" ]]; then
             port="$(meta_get port)"
         fi
         if [[ -z "$port" ]]; then
-            port="$(pick_port "$hy2_port")" || die "无法找到空闲的 UDP 端口（${AWG_PORT_MIN}-${AWG_PORT_MAX}）"
+            port="$(pick_port "$hy2_port" "$tuic_port" "$hy2_hop_range")" || die "无法找到空闲的 UDP 端口（${AWG_PORT_MIN}-${AWG_PORT_MAX}）"
             log_info "自动选择监听端口: ${port}"
         fi
     fi
     validate_port "$port" || exit 1
     if [[ "$hy2_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port == 10#$hy2_port )); then
         die "端口 ${port} 已被 Hysteria2 主监听端口占用，请更换其它 UDP 端口"
+    fi
+    if [[ "$tuic_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port == 10#$tuic_port )); then
+        die "端口 ${port} 已被 TUIC 监听端口占用，请更换其它 UDP 端口"
+    fi
+    if [[ "$hy2_hop_range" =~ ^[[:space:]]*([1-9][0-9]{0,4})[[:space:]]*[-:][[:space:]]*([1-9][0-9]{0,4})[[:space:]]*$ ]]; then
+        _hop_lo="${BASH_REMATCH[1]}"
+        _hop_hi="${BASH_REMATCH[2]}"
+        if (( 10#$_hop_lo >= 1 && 10#$_hop_hi <= 65535 && 10#$_hop_lo <= 10#$_hop_hi && 10#$port >= 10#$_hop_lo && 10#$port <= 10#$_hop_hi )); then
+            die "端口 ${port} 落在 Hysteria2 自定义端口跳跃区间 ${_hop_lo}-${_hop_hi} 内，请更换其它 UDP 端口"
+        fi
     fi
 
     log_step "安装 AmneziaWG（协议线 AWG ${line}.x，架构 ${arch}，UDP ${port}）"
@@ -1763,9 +1851,9 @@ cmd_install() {
     peers_init
     render_server_config
 
-    # 落盘前做一次自检：服务端与客户端必须共享同一组混淆参数
+    # 落盘前做一次自检：服务端与客户端必须共享同一组非空数字混淆参数
     local chk
-    chk="$(grep -cE '^(S[1-4]|H[1-4]) = ' "$AWG_CONFIG" || true)"
+    chk="$(grep -cE '^(S[1-4]|H[1-4]) = [0-9]+$' "$AWG_CONFIG" || true)"
     if [[ "$chk" -ne 8 ]]; then
         die "服务端配置自检失败：期望 8 个混淆参数(S1-S4/H1-H4)，实际 ${chk} 个"
     fi
@@ -1864,23 +1952,27 @@ cmd_uninstall() {
     fi
 
     # awg-quick down 会执行 PostDown，顺带清掉 FORWARD / INPUT 与 MASQUERADE 规则；
-    # 若 awg-quick 缺失或 down 失败，必须幂等执行 iptables 兜底循环清理，防止卸载后残留隔离/放行/NAT 规则。
-    local _down_ok=0
-    if command -v ip >/dev/null 2>&1 && ip link show dev "$AWG_LINK" >/dev/null 2>&1; then
-        if [[ -x "$AWG_QUICK_BIN" ]] && "$AWG_QUICK_BIN" down "$AWG_LINK" >/dev/null 2>&1; then
-            _down_ok=1
+    # 若 awg-quick 缺失或 down 失败，由公共辅助（或单函数测试内联兜底）幂等执行接口与 iptables 循环清理。
+    if declare -F awg_cleanup_link_and_rules >/dev/null 2>&1; then
+        awg_cleanup_link_and_rules
+    else
+        local _down_ok=0
+        if command -v ip >/dev/null 2>&1 && ip link show dev "$AWG_LINK" >/dev/null 2>&1; then
+            if [[ -x "$AWG_QUICK_BIN" ]] && "$AWG_QUICK_BIN" down "$AWG_LINK" >/dev/null 2>&1; then
+                _down_ok=1
+            fi
+            ip link delete dev "$AWG_LINK" 2>/dev/null || true
         fi
-        ip link delete dev "$AWG_LINK" 2>/dev/null || true
-    fi
-    if [[ "$_down_ok" != "1" ]] && command -v iptables >/dev/null 2>&1; then
-        local _cidr _subnet="${AWG_SUBNET:-10.66.66}"
-        while iptables -D FORWARD -i "$AWG_LINK" -j ACCEPT 2>/dev/null; do :; done
-        for _cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 127.0.0.0/8 0.0.0.0/8 198.18.0.0/15; do
-            while iptables -D FORWARD -i "$AWG_LINK" ! -o "$AWG_LINK" -d "$_cidr" -j DROP 2>/dev/null; do :; done
-        done
-        while iptables -D INPUT -i "$AWG_LINK" -m conntrack --ctstate NEW -j DROP 2>/dev/null; do :; done
-        while iptables -D FORWARD -o "$AWG_LINK" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
-        while iptables -t nat -D POSTROUTING -s "${_subnet}.0/24" ! -o "$AWG_LINK" -j MASQUERADE 2>/dev/null; do :; done
+        if [[ "$_down_ok" != "1" ]] && command -v iptables >/dev/null 2>&1; then
+            local _cidr _subnet="${AWG_SUBNET:-10.66.66}"
+            while iptables -D FORWARD -i "$AWG_LINK" -j ACCEPT 2>/dev/null; do :; done
+            for _cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 127.0.0.0/8 0.0.0.0/8 198.18.0.0/15; do
+                while iptables -D FORWARD -i "$AWG_LINK" ! -o "$AWG_LINK" -d "$_cidr" -j DROP 2>/dev/null; do :; done
+            done
+            while iptables -D INPUT -i "$AWG_LINK" -m conntrack --ctstate NEW -j DROP 2>/dev/null; do :; done
+            while iptables -D FORWARD -o "$AWG_LINK" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
+            while iptables -t nat -D POSTROUTING -s "${_subnet}.0/24" ! -o "$AWG_LINK" -j MASQUERADE 2>/dev/null; do :; done
+        fi
     fi
     rm -f -- "$AWG_SERVICE"
     systemctl daemon-reload 2>/dev/null || true

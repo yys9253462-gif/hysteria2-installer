@@ -441,27 +441,39 @@ fi
 # ── 第 3 步：提取网络配置（★ 防失联关键）─────────────────────────────────
 info "第 3/6 步：提取网络配置（用于重装后恢复，防止失联）"
 
-MAIN_IFACE="$(ip route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}' | tr -d '[:space:]')"
-MAIN_IP="$(ip -4 addr show "$MAIN_IFACE" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n1 | tr -d '[:space:]')"
-MAIN_GATE="$(ip route show default 2>/dev/null | awk '/^default/{for(i=1;i<NF;i++) if($i=="via"){print $(i+1); exit}}' | tr -d '[:space:]')"
-CIDR_NUM="$(ip -4 addr show "$MAIN_IFACE" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f2 | head -n1 | tr -d '[:space:]')"
+MAIN_IFACE="$(ip route show default 2>/dev/null | awk '/^default/{v=""; d=""; for(i=1;i<NF;i++){if($i=="via") v=$(i+1); if($i=="dev") d=$(i+1)} if(v!="" && d!="" && best==""){best=d} else if(d!="" && fb==""){fb=d}} END{print(best!=""?best:fb)}' | tr -d '[:space:]')"
+MAIN_GATE="$(ip route show default 2>/dev/null | awk -v iface="$MAIN_IFACE" '/^default/{v=""; d=""; for(i=1;i<NF;i++){if($i=="via") v=$(i+1); if($i=="dev") d=$(i+1)} if(v!="" && (iface=="" || d==iface)){print v; exit}}' | tr -d '[:space:]')"
+MAIN_IP=""
+CIDR_NUM=""
+if [ -n "$MAIN_IFACE" ]; then
+    MAIN_IP="$(ip -4 addr show dev "$MAIN_IFACE" scope global 2>/dev/null | awk '/inet / && !/scope (host|link)/{a=$2; sub(/\/.*/, "", a); print a; exit}' | tr -d '[:space:]')"
+    CIDR_NUM="$(ip -4 addr show dev "$MAIN_IFACE" scope global 2>/dev/null | awk '/inet / && !/scope (host|link)/{if(index($2,"/")>0){m=$2; sub(/^.*\//, "", m); print m} else if($3=="peer" && index($4,"/")>0){m=$4; sub(/^.*\//, "", m); print m} else {print "32"}; exit}' | tr -d '[:space:]')"
+fi
 
-if [ -z "$MAIN_IFACE" ] || [ -z "$MAIN_IP" ] || [ -z "$MAIN_GATE" ] || [ -z "$CIDR_NUM" ]; then
-    die "网络配置提取失败：
+if [ "$NET_MODE" = "dhcp" ]; then
+    if [ -n "$MAIN_IFACE" ] && valid_iface "$MAIN_IFACE"; then
+        ok "当前参考网卡：$MAIN_IFACE（已选择 DHCP 模式，跳过静态地址/网关强制校验）"
+    else
+        warn "未提取到默认静态路由参数；已选择 DHCP 模式，重装后将由新系统自动获取地址。"
+    fi
+else
+    if [ -z "$MAIN_IFACE" ] || [ -z "$MAIN_IP" ] || [ -z "$MAIN_GATE" ] || [ -z "$CIDR_NUM" ]; then
+        die "网络配置提取失败：
        网卡=[$MAIN_IFACE] IP=[$MAIN_IP] 网关=[$MAIN_GATE] 掩码=[$CIDR_NUM]
        请确认已联网后再运行本脚本"
-fi
-valid_iface "$MAIN_IFACE" || die "提取到的网卡名格式异常：$MAIN_IFACE"
-valid_ipv4 "$MAIN_IP" || die "提取到的 IPv4 地址格式异常：$MAIN_IP"
-valid_ipv4 "$MAIN_GATE" || die "提取到的默认网关格式异常：$MAIN_GATE"
-valid_cidr "$CIDR_NUM" || die "提取到的子网掩码长度异常：$CIDR_NUM"
+    fi
+    valid_iface "$MAIN_IFACE" || die "提取到的网卡名格式异常：$MAIN_IFACE"
+    valid_ipv4 "$MAIN_IP" || die "提取到的 IPv4 地址格式异常：$MAIN_IP"
+    valid_ipv4 "$MAIN_GATE" || die "提取到的默认网关格式异常：$MAIN_GATE"
+    valid_cidr "$CIDR_NUM" || die "提取到的子网掩码长度异常：$CIDR_NUM"
 
-printf '\n'
-printf '   %s网卡%s    %s\n' "$c_c" "$c_0" "$MAIN_IFACE"
-printf '   %s地址%s    %s/%s\n' "$c_c" "$c_0" "$MAIN_IP" "$CIDR_NUM"
-printf '   %s网关%s    %s\n' "$c_c" "$c_0" "$MAIN_GATE"
-printf '\n'
-warn "以上三个值会写进新系统的静态网络配置。请记下来，重装后 SSH 用得上。"
+    printf '\n'
+    printf '   %s网卡%s    %s\n' "$c_c" "$c_0" "$MAIN_IFACE"
+    printf '   %s地址%s    %s/%s\n' "$c_c" "$c_0" "$MAIN_IP" "$CIDR_NUM"
+    printf '   %s网关%s    %s\n' "$c_c" "$c_0" "$MAIN_GATE"
+    printf '\n'
+    warn "以上三个值会写进新系统的静态网络配置。请记下来，重装后 SSH 用得上。"
+fi
 
 # ── 第 4 步：磁盘体检 ────────────────────────────────────────────────────
 info "第 4/6 步：检查目标磁盘"
@@ -590,6 +602,7 @@ fi
 #   mkfs 一定报 "apparently in use"。
 release_disk() {
     _d="$1"
+    _swaps_file="${PROC_SWAPS:-/proc/swaps}"
     # 1) 按精确设备名卸（仅含目标盘及其分区，避免 "${_d}"* 误伤其它磁盘）
     disk_devices "$_d" | while IFS= read -r _p; do
         [ -b "$_p" ] && { umount "$_p" >/dev/null 2>&1 || true; }
@@ -598,10 +611,65 @@ release_disk() {
     disk_mounts "$_d" | sort -r | while IFS= read -r _mp; do
         [ -n "$_mp" ] && umount "$_mp" >/dev/null 2>&1 || true
     done
-    swapoff -a >/dev/null 2>&1 || true
-    command -v vgchange >/dev/null 2>&1 && { vgchange -an >/dev/null 2>&1 || true; }
-    command -v mdadm    >/dev/null 2>&1 && { mdadm --stop --scan >/dev/null 2>&1 || true; }
-    command -v dmsetup  >/dev/null 2>&1 && { dmsetup remove_all >/dev/null 2>&1 || true; }
+    # 3) 仅关闭位于目标盘及其精确子分区上的交换区，绝不全局关闭其它磁盘交换区
+    if command -v swapoff >/dev/null 2>&1 && [ -r "$_swaps_file" ]; then
+        awk -v d="$_d" '
+            BEGIN {
+                dlen = length(d)
+                need_p = (d ~ /[0-9]$/) ? 1 : 0
+            }
+            NR == 1 { next }
+            $1 == d { print $1; next }
+            length($1) > dlen && substr($1, 1, dlen) == d {
+                rest = substr($1, dlen + 1)
+                if ((need_p && rest ~ /^p[0-9]+$/) || (!need_p && rest ~ /^[0-9]+$/)) {
+                    print $1
+                }
+            }
+        ' "$_swaps_file" 2>/dev/null | while IFS= read -r _sw; do
+            [ -n "$_sw" ] && { swapoff "$_sw" >/dev/null 2>&1 || true; }
+        done
+    fi
+    # 4) 仅停用挂在目标盘之下的子持有人（逻辑卷、加密映射、软件阵列），绝不全局操作整机磁盘栈
+    if command -v lsblk >/dev/null 2>&1; then
+        _holders="$(lsblk -nrpo NAME,TYPE "$_d" 2>/dev/null || true)"
+        if [ -n "$_holders" ]; then
+            printf '%s\n' "$_holders" | awk '$2 == "lvm" || $2 == "crypt" || $2 == "dm" || $2 == "md" || $2 ~ /^raid/ { print $1 }' | while IFS= read -r _hd; do
+                [ -n "$_hd" ] || continue
+                umount "$_hd" >/dev/null 2>&1 || true
+                if command -v swapoff >/dev/null 2>&1; then
+                    swapoff "$_hd" >/dev/null 2>&1 || true
+                fi
+            done
+            printf '%s\n' "$_holders" | awk '$2 == "crypt" || $2 == "lvm" || $2 == "dm" { lines[++n]=$0 } END { for (i=n; i>=1; i--) print lines[i] }' | while IFS=' ' read -r _hd _ht; do
+                [ -n "$_hd" ] || continue
+                case "$_ht" in
+                    crypt)
+                        if command -v cryptsetup >/dev/null 2>&1; then
+                            cryptsetup close "$_hd" >/dev/null 2>&1 || true
+                        elif command -v dmsetup >/dev/null 2>&1; then
+                            dmsetup remove "$_hd" >/dev/null 2>&1 || true
+                        fi
+                        ;;
+                    lvm)
+                        if command -v lvchange >/dev/null 2>&1; then
+                            lvchange -an "$_hd" >/dev/null 2>&1 || true
+                        elif command -v dmsetup >/dev/null 2>&1; then
+                            dmsetup remove "$_hd" >/dev/null 2>&1 || true
+                        fi
+                        ;;
+                    dm)
+                        command -v dmsetup >/dev/null 2>&1 && { dmsetup remove "$_hd" >/dev/null 2>&1 || true; }
+                        ;;
+                esac
+            done
+            if command -v mdadm >/dev/null 2>&1; then
+                printf '%s\n' "$_holders" | awk '$2 == "md" || $2 ~ /^raid/ { lines[++n]=$1 } END { for (i=n; i>=1; i--) print lines[i] }' | while IFS= read -r _md; do
+                    [ -n "$_md" ] && { mdadm --stop "$_md" >/dev/null 2>&1 || true; }
+                done
+            fi
+        fi
+    fi
     sleep 1
     return 0
 }
@@ -610,11 +678,20 @@ wipe_disk() {
     _d="$1"
     if command -v wipefs >/dev/null 2>&1; then
         wipefs -a "$_d" >/dev/null 2>&1 && return 0
-        # 逐个签名擦
-        wipefs "$_d" 2>/dev/null | awk 'NR>1 {print $1}' | while IFS= read -r _s; do
-            [ -n "$_s" ] && wipefs -o "$_s" "$_d" >/dev/null 2>&1 || true
-        done
-        return 0
+        # 逐个偏移量尝试清除；若列表为空、读取失败或任一条擦除失败，返回非零绝不吞错。
+        _offsets="$(wipefs "$_d" 2>/dev/null | awk 'NR>1 && $1 != "" {print $1}')" || return 1
+        [ -n "$_offsets" ] || return 1
+        printf '%s\n' "$_offsets" | {
+            _wipe_fail=0
+            while IFS= read -r _s; do
+                [ -n "$_s" ] || continue
+                if ! wipefs -o "$_s" "$_d" >/dev/null 2>&1; then
+                    _wipe_fail=1
+                fi
+            done
+            exit "$_wipe_fail"
+        }
+        return $?
     fi
     return 1
 }
@@ -762,8 +839,8 @@ download_installnet() {
             fi
             rm -f "$IN_FILE"
             case "$_curl_rc" in
-                1|35|47|51|58|60|63|77|83)
-                    # 协议降级、证书校验、重定向超限或体积超限等安全拒放，严禁对同源跌落至 wget 绕过防线。
+                1|35|47|51|58|60|63|77|83|53|54|59|66|80|90|91|98)
+                    # 协议降级、证书/公钥指纹/加密引擎校验、重定向超限或体积超限等安全拒放，严禁对同源跌落至 wget 绕过防线。
                     continue
                     ;;
             esac
@@ -775,9 +852,8 @@ download_installnet() {
             _wget_cmd="$(command -v wget 2>/dev/null || true)"
             case "$_wget_cmd" in
                 /*)
-                    # 外部真实 wget 二进制：优先加 --max-redirect=5、记录响应头拦截明文降级跳转，
-                    # 并用 2097153 字节管道截断上限防打满内存盘；POSIX sh 无 pipefail，
-                    # 必须经临时状态文件捕获 wget 真实退出码，杜绝中途断流半截脚本过关。
+                    # 外部真实 wget 二进制：先拒绝缺少 --server-response 的精简 BusyBox wget 防止静默降级，
+                    # 对支持响应头的 wget 拦截明文/非 HTTPS 协议及协议相对 // 跳转，并用 2097153 字节管道上限与状态文件核验退出码。
                     _wg_rc="${IN_FILE}.wgrc"
                     _wg_hdr="${IN_FILE}.wghdr"
                     [ ! -L "$_wg_rc" ] || rm -f "$_wg_rc"
@@ -790,6 +866,15 @@ download_installnet() {
                     if printf '%s\n' "$_wg_help" | grep -q -- '--max-redirect'; then _wg_has_mr=1; fi
                     if printf '%s\n' "$_wg_help" | grep -q -- '--server-response'; then _wg_has_sr=1; fi
                     if printf '%s\n' "$_wg_help" | grep -q -- '--no-verbose'; then _wg_has_nv=1; fi
+                    if [ "$_wg_has_sr" = "0" ] && printf '%s\n' "$_wg_help" | grep -qi 'busybox'; then
+                        if command -v warn >/dev/null 2>&1; then
+                            warn "检测到精简版 BusyBox wget（缺少 --server-response，无法防重定向协议降级），已拒绝静默降级下载；请安装 curl 或完整版 GNU wget。"
+                        else
+                            printf '%s\n' "检测到精简版 BusyBox wget（缺少 --server-response，无法防重定向协议降级），已拒绝静默降级下载；请安装 curl 或完整版 GNU wget。" >&2
+                        fi
+                        rm -f "$IN_FILE" "$_wg_rc" "$_wg_hdr"
+                        continue
+                    fi
                     if [ "$_wg_has_mr" = "1" ] && [ "$_wg_has_sr" = "1" ]; then
                         if [ "$_wg_has_nv" = "1" ]; then
                             ( umask 077; { wget --max-redirect=5 --server-response --no-verbose -O - -T 120 "$_u" 2>"$_wg_hdr"; printf '%s\n' "$?" > "$_wg_rc"; } | head -c 2097153 > "$IN_FILE" )
@@ -810,8 +895,14 @@ download_installnet() {
                     _rc_val="$(cat "$_wg_rc" 2>/dev/null || true)"
                     rm -f "$_wg_rc"
                     _wg_downgrade=0
-                    if [ -f "$_wg_hdr" ] && tr '\t\r' '  ' < "$_wg_hdr" 2>/dev/null | grep -Eiq '^ *location: *http://'; then
-                        _wg_downgrade=1
+                    if [ -f "$_wg_hdr" ]; then
+                        _wg_hdr_norm="$(tr '\t\r' '  ' < "$_wg_hdr" 2>/dev/null || true)"
+                        if printf '%s\n' "$_wg_hdr_norm" | grep -Eiq '^ *location: *http://'; then
+                            _wg_downgrade=1
+                        elif printf '%s\n' "$_wg_hdr_norm" | grep -Eiq '^ *location: *//' \
+                                || printf '%s\n' "$_wg_hdr_norm" | grep -Ei '^ *location: *[a-zA-Z][a-zA-Z0-9+.-]*:' | grep -Eivq '^ *location: *https://'; then
+                            _wg_downgrade=1
+                        fi
                     fi
                     rm -f "$_wg_hdr"
                     if [ "$_rc_val" = "0" ] && [ "$_wg_downgrade" = "0" ] && installnet_looks_valid; then
