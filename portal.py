@@ -20676,7 +20676,7 @@ command -v curl >/dev/null 2>&1 || { echo "缺少 curl，无法继续" >&2; exit
 # 还在跑、开机自启、watchdog 每 3 分钟拉起一次，wp.conf 里的私钥也留在盘上。
 WARP_OWNED_MARKER="/etc/hysteria/.hy2-warp-owned"
 WGCF_OWNED_MARKER="/etc/hysteria/.hy2-wgcf-owned"
-if [ -L "$WARP_OWNED_MARKER" ] || [ -L "$WGCF_OWNED_MARKER" ] || [ -L "$WGCF_BIN" ] || [ -L "$WP_BIN" ] || [ -L /etc/systemd/system/wireproxy.service ] || [ -L "$WP_CFG" ]; then
+if [ -L "$WARP_OWNED_MARKER" ] || [ -L "$WP_BIN" ] || [ -L /etc/systemd/system/wireproxy.service ] || [ -L "$WP_CFG" ] || [ -L "$WGCF_OWNED_MARKER" ] || [ -L "$WGCF_BIN" ]; then
     echo "检测到 WARP 相关路径为符号链接，已拒绝安装以防覆盖宿主文件。" >&2
     exit 1
 fi
