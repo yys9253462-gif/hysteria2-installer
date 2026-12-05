@@ -1144,15 +1144,54 @@ reuse_existing_cert_config() {
     fi
     [[ -f "$HY2_CONFIG" ]] || return 1
     local txt cert key dom email mt insecure
+    local cand_dom="" cand_email="" cand_sn="" meta_dom=""
     txt="$(cat "$HY2_CONFIG" 2>/dev/null || true)"
     [[ -n "$txt" ]] || return 1
     mt="$(jq -r '.cert_type // empty' "$HY2_META_FILE" 2>/dev/null || true)"
     insecure="$(jq -r 'if has("is_insecure") then (.is_insecure|tostring) else "" end' "$HY2_META_FILE" 2>/dev/null || true)"
 
+    _reuse_dom_ok() {
+        local _d="$1" _dl=""
+        [[ -n "$_d" && ! "$_d" =~ [[:cntrl:][:space:]] ]] || return 1
+        _dl="$(printf '%s' "$_d" | tr 'A-Z' 'a-z')"
+        if declare -F is_valid_domain >/dev/null 2>&1; then
+            is_valid_domain "$_dl"
+            return $?
+        fi
+        (( ${#_dl} >= 1 && ${#_dl} <= 253 )) || return 1
+        ( export LC_ALL=C; [[ "${_dl##*.}" =~ ^[0-9]+$ ]] ) && return 1
+        ( export LC_ALL=C; [[ "$_dl" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] )
+    }
+    _reuse_email_ok() {
+        local _e="$1" _lp="" _dm=""
+        [[ -n "$_e" && ! "$_e" =~ [[:cntrl:][:space:]] ]] || return 1
+        if declare -F is_valid_email >/dev/null 2>&1 && declare -F is_valid_domain >/dev/null 2>&1; then
+            is_valid_email "$_e"
+            return $?
+        fi
+        [[ "$_e" == *@* && "$_e" != *@*@* ]] || return 1
+        _lp="${_e%@*}"; _dm="$(printf '%s' "${_e#*@}" | tr 'A-Z' 'a-z')"
+        ( export LC_ALL=C; [[ "$_lp" =~ ^[A-Za-z0-9._%+][A-Za-z0-9._%+-]{0,63}$ ]] ) && _reuse_dom_ok "$_dm"
+    }
+
     if grep -qE '^acme:[[:space:]]*(#.*)?$' <<<"$txt"; then
         dom="$(awk '
             /^acme:[[:space:]]*(#.*)?$/ { f=1; next }
             /^[^[:space:]#]/ { f=0 }
+            f && /^[[:space:]]+domains:[[:space:]]*\[/ {
+                v = $0
+                sub(/^[[:space:]]+domains:[[:space:]]*\[/, "", v)
+                sub(/^[[:space:]]+/, "", v)
+                if (v ~ /^"/) { sub(/^"/, "", v); sub(/".*$/, "", v) }
+                else if (v ~ /^\047/) { sub(/^\047/, "", v); sub(/\047.*$/, "", v) }
+                else {
+                    sub(/\].*$/, "", v)
+                    sub(/,.*$/, "", v)
+                    sub(/[[:space:]]+#.*$/, "", v)
+                    sub(/[[:space:]]+$/, "", v)
+                }
+                print v; exit
+            }
             f && /^[[:space:]]*-[[:space:]]+/ {
                 v = $0
                 sub(/^[[:space:]]*-[[:space:]]+/, "", v)
@@ -1172,10 +1211,25 @@ reuse_existing_cert_config() {
                 else { sub(/[[:space:]]+#.*$/, "", v); sub(/[[:space:]]+$/, "", v) }
                 print v; exit
             }' <<<"$txt")"
+        cand_dom="${SERVER_NAME:-$dom}"
+        if [[ -z "$cand_dom" ]]; then
+            cand_dom="$(jq -r '.server_name // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+        fi
+        cand_email="${ACME_EMAIL:-$email}"
+        if ! _reuse_dom_ok "$cand_dom"; then
+            unset -f _reuse_dom_ok _reuse_email_ok
+            return 1
+        fi
+        if [[ -n "$cand_email" ]] && ! _reuse_email_ok "$cand_email"; then
+            unset -f _reuse_dom_ok _reuse_email_ok
+            return 1
+        fi
+        unset -f _reuse_dom_ok _reuse_email_ok
         CERT_TYPE="acme"
-        SERVER_NAME="${SERVER_NAME:-$dom}"
-        ACME_EMAIL="${ACME_EMAIL:-$email}"
+        SERVER_NAME="$(printf '%s' "$cand_dom" | tr 'A-Z' 'a-z')"
+        ACME_EMAIL="$cand_email"
         IS_INSECURE="false"
+        return 0
     else
         cert="$(awk '
             /^tls:[[:space:]]*(#.*)?$/ { f=1; next }
@@ -1199,7 +1253,18 @@ reuse_existing_cert_config() {
                 else { sub(/[[:space:]]+#.*$/, "", v); sub(/[[:space:]]+$/, "", v) }
                 print v; exit
             }' <<<"$txt")"
-        [[ -n "$cert" && -n "$key" && "$cert" != -* && "$key" != -* && ! "$cert" =~ [[:cntrl:]] && ! "$key" =~ [[:cntrl:]] && -f "$cert" && -f "$key" ]] || return 1
+        if ! [[ -n "$cert" && -n "$key" && "$cert" != -* && "$key" != -* && ! "$cert" =~ [[:cntrl:]] && ! "$key" =~ [[:cntrl:]] && -f "$cert" && -f "$key" ]]; then
+            unset -f _reuse_dom_ok _reuse_email_ok
+            return 1
+        fi
+        cand_sn="${SERVER_NAME:-}"
+        if [[ -z "$cand_sn" ]]; then
+            meta_dom="$(jq -r '.server_name // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+            if [[ -n "$meta_dom" && ! "$meta_dom" =~ [[:cntrl:][:space:]] ]]; then
+                cand_sn="$meta_dom"
+            fi
+        fi
+        unset -f _reuse_dom_ok _reuse_email_ok
         CERT_FILE="$cert"
         KEY_FILE="$key"
         if [[ "$mt" == "self_signed" || "$insecure" == "true" ]]; then
@@ -1209,11 +1274,11 @@ reuse_existing_cert_config() {
             CERT_TYPE="custom"
             IS_INSECURE="false"
         fi
+        if [[ -n "$cand_sn" ]]; then
+            SERVER_NAME="$cand_sn"
+        fi
+        return 0
     fi
-    if [[ -z "${SERVER_NAME:-}" ]]; then
-        SERVER_NAME="$(jq -r '.server_name // empty' "$HY2_META_FILE" 2>/dev/null || true)"
-    fi
-    return 0
 }
 
 setup_certificates() {
@@ -1739,11 +1804,29 @@ scrub_caddy_identity() {
         return 1
     }
     # 逐行处理：遇到自报身份的 respond 行，用它所在站点块的域名生成占位页，仅写入候选临时文件。
+    # 站点头兼容前导空白、协议前缀、端口后缀、多域名列表首项与行尾注释，并跳过不含点号的子块指令。
     domain=""
+    local _hdr="" _first="" _clean_dom="" _re_scheme='^[Hh][Tt][Tt][Pp][Ss]?://(.*)$'
+    local _re_dom='^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'
     if ! {
         while IFS= read -r line || [[ -n "$line" ]]; do
-            if [[ "$line" =~ ^([A-Za-z0-9.-]+)[[:space:]]*\{[[:space:]]*$ ]]; then
-                domain="${BASH_REMATCH[1]}"
+            _hdr="${line%%#*}"
+            _hdr="${_hdr#"${_hdr%%[![:space:]]*}"}"
+            _hdr="${_hdr%"${_hdr##*[![:space:]]}"}"
+            if [[ "$_hdr" == *'{' ]]; then
+                _hdr="${_hdr%\{}"
+                _hdr="${_hdr%"${_hdr##*[![:space:]]}"}"
+                _first="${_hdr%%,*}"
+                _first="${_first%%[[:space:]]*}"
+                if [[ "$_first" =~ $_re_scheme ]]; then
+                    _clean_dom="${BASH_REMATCH[1]}"
+                else
+                    _clean_dom="$_first"
+                fi
+                _clean_dom="${_clean_dom%%:*}"
+                if [[ -n "$_clean_dom" ]] && ( export LC_ALL=C; [[ "$_clean_dom" =~ $_re_dom ]] ); then
+                    domain="$_clean_dom"
+                fi
             fi
             if [[ "$line" == *'respond "hy2 cert holder"'* ]]; then
                 caddy_decoy_directives "${domain:-localhost}"
@@ -1821,9 +1904,26 @@ setup_cert_via_existing_caddy() {
     fi
     log_info "已备份 Caddyfile -> ${bak}"
 
-    # 幂等：已存在该域名块就不重复追加（忽略大小写匹配历史大写站点块）
+    # 幂等：非注释站点头精确查重，兼容协议前缀、端口后缀、多域名逗号/空白列表及大小写差异，避免重复追加。
     local appended=0
-    if ! grep -qiE "^[[:space:]]*${domain//./\\.}([[:space:]]|\{)" "$cf"; then
+    if ! awk -v target="$domain" '
+        {
+            line = $0
+            sub(/#.*$/, "", line)
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "" || line !~ /\173$/) next
+            sub(/[[:space:]]*\173$/, "", line)
+            n = split(line, toks, /[[:space:],]+/)
+            for (i = 1; i <= n; i++) {
+                t = tolower(toks[i])
+                sub(/^https?:\/\//, "", t)
+                sub(/:[0-9]+$/, "", t)
+                if (t == target) { found = 1; exit 0 }
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$cf"; then
         cand="$(umask 077 && mktemp "${cf}.hy2-tmp.XXXXXX")" || { log_err "创建 Caddyfile 候选临时文件失败。"; return 1; }
         if ! cp -p -- "$cf" "$cand" || ! cat >> "$cand" <<CEOF
 
@@ -1896,7 +1996,9 @@ CEOF
                 cat -- "$bak" > "$cf" 2>/dev/null || true
             fi
         fi
-        systemctl reload caddy 2>/dev/null || true
+        if ! systemctl reload caddy 2>/dev/null; then
+            systemctl restart caddy 2>/dev/null || true
+        fi
         log_warn "签发超时，已从备份回滚本次自动追加到 Caddyfile 的占位站点块。"
     fi
     log_err "等待 60 秒仍未拿到证书。请查看: journalctl -u caddy -n 50"
@@ -1966,6 +2068,140 @@ hy2_acme_ensure_renew_timer() {
     tmr_tmp=""
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl enable --now hy2-acme-renew.timer >/dev/null 2>&1
+}
+
+# 安装或原子刷新证书续期托管重载脚本 /usr/local/bin/hy2-cert-reload.sh：
+# 续期触发时先按故障关闭核验整机流量停用状态，再逐一确认各扩展服务归属本工具托管后才 try-restart，
+# 严禁在整机停用态下复活代理服务或重启宿主机第三方 xray/gost/sing-box。
+hy2_install_cert_reload_hook() {
+    local hook_path="${1:-/usr/local/bin/hy2-cert-reload.sh}"
+    local hook_dir="" hook_tmp=""
+    trap 'trap - RETURN; rm -f -- "${hook_tmp:-}" 2>/dev/null || true' RETURN
+    hook_dir="$(dirname -- "$hook_path")"
+    if [[ -L "$hook_dir" || -L "$hook_path" ]]; then
+        log_err "证书续期重载脚本目录或目标路径为符号链接，拒绝写入: ${hook_path}"
+        return 1
+    fi
+    [[ -d "$hook_dir" ]] || mkdir -p -- "$hook_dir" || {
+        log_err "无法创建证书续期重载脚本目录: ${hook_dir}"
+        return 1
+    }
+    if [[ -L "$hook_dir" || -L "$hook_path" ]]; then
+        log_err "证书续期重载脚本目录或目标路径为符号链接，拒绝写入: ${hook_path}"
+        return 1
+    fi
+    hook_tmp="$(umask 077 && mktemp "${hook_path}.XXXXXX")" || {
+        log_err "无法创建证书续期重载脚本临时文件: ${hook_path}"
+        return 1
+    }
+    if ! cat > "$hook_tmp" <<'HY2CERTRELOAD'
+#!/usr/bin/env bash
+# managed by hysteria2-installer (hy2-cert-reload)
+# 证书续期托管重载钩子：遵循整机流量停用熔断，并仅重启确认归属本工具托管的服务单元。
+set -u
+
+CFG_DIR="/etc/hysteria"
+UNIT_DIR="/etc/systemd/system"
+
+# 整机流量超额停用判定（故障关闭：文件不存在且非软链才视为未停用；软链/损坏/非法/无法解析均按停用跳过重载）。
+hy2_cert_reload_is_suspended() {
+    local pj="${CFG_DIR}/portal.json" val="" sz=""
+    if [[ ! -e "$pj" && ! -L "$pj" ]]; then
+        return 1
+    fi
+    [[ ! -L "$pj" && -f "$pj" && -r "$pj" ]] || return 0
+    if command -v python3 >/dev/null 2>&1 && python3 -I -c 'import json' >/dev/null 2>&1; then
+        if python3 -I - "$pj" 2>/dev/null <<'PYRELOADSUSP'
+import json, os, stat, sys
+p = sys.argv[1]
+if os.path.islink(p):
+    sys.exit(1)
+fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
+        sys.exit(1)
+    with os.fdopen(fd, 'rb') as fh:
+        fd = -1
+        raw = fh.read(16 * 1024 * 1024 + 1)
+finally:
+    if fd >= 0:
+        os.close(fd)
+if len(raw) > 16 * 1024 * 1024:
+    sys.exit(1)
+data = json.loads(raw.decode('utf-8'))
+if not isinstance(data, dict):
+    sys.exit(1)
+ts = data.get('traffic_suspend')
+if ts is None:
+    sys.exit(0)
+if not isinstance(ts, dict):
+    sys.exit(1)
+if 'suspended' not in ts or ts['suspended'] is False:
+    sys.exit(0)
+sys.exit(1)
+PYRELOADSUSP
+        then
+            return 1
+        fi
+        return 0
+    elif command -v jq >/dev/null 2>&1; then
+        sz="$(wc -c < "$pj" 2>/dev/null | tr -d '[:space:]')" || return 0
+        [[ "$sz" =~ ^[0-9]+$ && "$sz" -le 16777216 ]] || return 0
+        val="$(jq -r 'if type=="object" then if (.traffic_suspend == null) then "false" elif (.traffic_suspend|type)=="object" then if ((.traffic_suspend | has("suspended") | not) or (.traffic_suspend.suspended == false)) then "false" elif (.traffic_suspend.suspended == true) then "true" else "invalid" end else "invalid" end else "invalid" end' "$pj" 2>/dev/null)" || return 0
+        [[ "$val" == "false" ]] && return 1
+        return 0
+    else
+        return 0
+    fi
+}
+
+command -v systemctl >/dev/null 2>&1 || exit 0
+if hy2_cert_reload_is_suspended; then
+    exit 0
+fi
+
+# 非停用态下重载主协议服务
+systemctl try-restart hysteria-server >/dev/null 2>&1 || true
+
+# 仅在确认单元为本工具托管常规文件时才执行 try-restart，严禁触碰第三方服务
+if [[ ! -L "${UNIT_DIR}/xray.service" && -f "${UNIT_DIR}/xray.service" ]] \
+        && grep -qF 'ExecStart=/usr/local/bin/xray run -c /etc/hysteria/xray.json' "${UNIT_DIR}/xray.service" 2>/dev/null; then
+    systemctl try-restart xray >/dev/null 2>&1 || true
+fi
+
+if [[ ! -L "${UNIT_DIR}/hy2-anytls.service" && -f "${UNIT_DIR}/hy2-anytls.service" ]] \
+        && grep -qF 'ExecStart=/usr/local/bin/sing-box run -c /etc/hysteria/anytls.json' "${UNIT_DIR}/hy2-anytls.service" 2>/dev/null; then
+    systemctl try-restart hy2-anytls >/dev/null 2>&1 || true
+fi
+
+if [[ ! -L "${UNIT_DIR}/hy2-tuic.service" && -f "${UNIT_DIR}/hy2-tuic.service" ]] \
+        && grep -qF 'ExecStart=/usr/local/bin/sing-box run -c /etc/hysteria/tuic.json' "${UNIT_DIR}/hy2-tuic.service" 2>/dev/null; then
+    systemctl try-restart hy2-tuic >/dev/null 2>&1 || true
+fi
+
+if [[ ! -L "${CFG_DIR}/.hy2-gost-owned" && -f "${CFG_DIR}/.hy2-gost-owned" ]] \
+        && [[ ! -L "${UNIT_DIR}/gost.service" && -f "${UNIT_DIR}/gost.service" ]] \
+        && grep -qF 'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml' "${UNIT_DIR}/gost.service" 2>/dev/null; then
+    systemctl try-restart gost >/dev/null 2>&1 || true
+fi
+
+exit 0
+HY2CERTRELOAD
+    then
+        rm -f -- "$hook_tmp"
+        hook_tmp=""
+        log_err "写入证书续期重载脚本内容失败: ${hook_path}"
+        return 1
+    fi
+    if ! chmod 0755 "$hook_tmp" || ! mv -f -- "$hook_tmp" "$hook_path"; then
+        rm -f -- "$hook_tmp"
+        hook_tmp=""
+        log_err "原子替换证书续期重载脚本失败: ${hook_path}"
+        return 1
+    fi
+    hook_tmp=""
+    return 0
 }
 
 # 借本机 Nginx 完成 HTTP-01 签发（2026-10-29）。
@@ -2165,9 +2401,19 @@ EOF
         return 1
     fi
     mkdir -p "$HY2_CERT_DIR"
+    if declare -F hy2_install_cert_reload_hook >/dev/null 2>&1; then
+        if ! hy2_install_cert_reload_hook; then
+            if [[ "$created_owned_conf" == 1 && -n "$conf" ]]; then
+                rm -f "$conf"
+                nginx_reload_checked || true
+            fi
+            log_err "安装证书续期托管重载脚本失败。"
+            return 1
+        fi
+    fi
     if ! (umask 077; "$acct" --install-cert -d "$domain" --ecc \
             --fullchain-file "$out_cert" --key-file "$out_key" \
-            --reloadcmd "systemctl try-restart hysteria-server xray hy2-anytls hy2-tuic gost" >/dev/null) \
+            --reloadcmd "/usr/local/bin/hy2-cert-reload.sh" >/dev/null) \
             || [[ ! -s "$out_cert" || ! -s "$out_key" ]]; then
         # 与签发失败同样撤掉本次新增的验证配置（2026-11-03 修）：旧实现直接 return，
         # 留下一个没有归属标记的 server 块 —— Nginx 继续为该域名回 404，下次运行
@@ -2333,9 +2579,15 @@ setup_cert_via_dns_api() {
         return 1
     fi
     mkdir -p "$HY2_CERT_DIR"
+    if declare -F hy2_install_cert_reload_hook >/dev/null 2>&1; then
+        if ! hy2_install_cert_reload_hook; then
+            log_err "安装证书续期托管重载脚本失败。"
+            return 1
+        fi
+    fi
     if ! (umask 077; "$acct" --install-cert -d "$domain" --ecc \
             --fullchain-file "$out_cert" --key-file "$out_key" \
-            --reloadcmd "systemctl try-restart hysteria-server xray hy2-anytls hy2-tuic gost" >/dev/null); then
+            --reloadcmd "/usr/local/bin/hy2-cert-reload.sh" >/dev/null); then
         log_err "DNS API 证书已签发，但安装或续期重载钩子配置失败。"
         return 1
     fi
@@ -8137,6 +8389,12 @@ if euid is not None:
                 && grep -qF '(hysteria2-installer)' /etc/systemd/system/hy2-acme-renew.service 2>/dev/null; then
             systemctl disable --now hy2-acme-renew.service >/dev/null 2>&1 || true
             rm -f -- /etc/systemd/system/hy2-acme-renew.service
+        fi
+        # 证书续期托管重载脚本：仅在非符号链接常规文件且含本工具唯一归属标记时清理。
+        if [[ ! -L /usr/local/bin/hy2-cert-reload.sh ]] \
+                && [[ -f /usr/local/bin/hy2-cert-reload.sh ]] \
+                && grep -qF '# managed by hysteria2-installer (hy2-cert-reload)' /usr/local/bin/hy2-cert-reload.sh 2>/dev/null; then
+            rm -f -- /usr/local/bin/hy2-cert-reload.sh
         fi
         # 仅删除首次安装时存在 marker 的安装器资产；旧版没有 marker 时保留，避免误删用户文件。
         if [[ -f "$HY2_DIR/.hy2-installer-owned" \

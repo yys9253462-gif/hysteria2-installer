@@ -310,6 +310,10 @@ class _UnitSuspendedError(RuntimeError):
     """整机流量超额停用期间在操作锁内复核命中停用态时抛出的受控拒绝异常（映射 HTTP 409）。"""
 
 
+class _ForeignUnitError(RuntimeError):
+    """宿主机存在不归本工具管理的第三方服务单元时抛出的受控拒绝异常（映射 HTTP 409）。"""
+
+
 # 分享页与门户二维码有界内存缓存（按直链摘要键控，容量上限 256）及独立低容量并发信号量（与 quick_slots 严格隔离）。
 _QR_SVG_CACHE_MAX = 256
 _qr_svg_cache = collections.OrderedDict()
@@ -521,7 +525,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.91'
+PORTAL_VERSION = '2.92'
 
 # 记录模块初始标准库引用，用于区分真实系统运行态与单测替换桩
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -3050,6 +3054,14 @@ def apply_xray_config_transaction(config, config_path='/etc/hysteria/xray.json',
     path = Path(config_path)
     if path.is_symlink():
         raise RuntimeError('Xray 配置文件不得为符号链接，已拒绝更新')
+    # 触碰任何 systemd 状态查询、覆写或启停操作前，先核验 xray.service 归属，防止覆盖或控制宿主机第三方 Xray。
+    _xray_foreign = globals().get('xray_unit_foreign')
+    if callable(_xray_foreign) and _xray_foreign():
+        _foreign_cls = globals().get('_ForeignUnitError') or RuntimeError
+        raise _foreign_cls(globals().get(
+            'XRAY_FOREIGN_ERROR',
+            '本机已有不归本工具管理的 xray.service，为免覆盖或控制其服务，已拒绝操作',
+        ))
     if path.exists():
         if path.lstat().st_size > 4 * 1024 * 1024:
             raise RuntimeError('原 Xray 配置文件过大（超过 4 MiB），已拒绝覆盖')
@@ -7250,6 +7262,40 @@ def pending_revocations(data):
     return {uid for uid in raw if isinstance(uid, str) and USER_ID_RE.match(uid)}
 
 
+def pending_password_kicks(data):
+    """待补踢旧密码会话的用户集合；损坏值按空集处理，且只保留合法 user_id。
+
+    独立记录改密踢断失败的账号，防止后续借续费、改配额或启用跳过旧密码会话踢断。
+    """
+    raw = data.get('_pending_password_kicks') if isinstance(data, dict) else None
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return set()
+    return {uid for uid in raw if isinstance(uid, str) and USER_ID_RE.match(uid)}
+
+
+def _clear_restored_pending_revocation_in_lock(data, user_id, now=None):
+    """在已持有 data_lock 的前提下，若用户已恢复准入且无待补踢旧密码，则将其安全移出待撤销队列。"""
+    if not isinstance(data, dict) or not isinstance(user_id, str) or not USER_ID_RE.match(user_id):
+        return False
+    users_map = data.get('users')
+    user_obj = users_map.get(user_id) if isinstance(users_map, dict) else None
+    if not isinstance(user_obj, dict):
+        return False
+    if not user_access_allowed(user_obj, now=now):
+        return False
+    if user_id in pending_password_kicks(data):
+        return False
+    cur_pending = pending_revocations(data)
+    if user_id not in cur_pending:
+        return False
+    remaining = sorted(cur_pending - {user_id})
+    if remaining:
+        data['_pending_revocations'] = remaining
+    else:
+        data.pop('_pending_revocations', None)
+    return True
+
+
 def proxy_services(data):
     """代理服务列表；容器被改坏时返回空表，条目必须是 dict。
 
@@ -7820,12 +7866,39 @@ def apply_anytls_config(config, config_path, restart=True, run=subprocess.run,
             pass
 
 
+_SINGBOX_DEFINITE_STOPPED_STATES = frozenset({'inactive', 'failed'})
+_singbox_pending_restart_lock = threading.Lock()
+_singbox_pending_restart = set()
+
+
+def _singbox_pending_restart_key(service, path):
+    """按服务名与配置绝对路径构造待重启追踪键，隔离不同运行目录。"""
+    return (str(service), os.path.abspath(str(path)))
+
+
+def _singbox_sync_service_state(service, service_active):
+    """解析单盒服务同步运行态，返回 (是否活跃, 是否瞬态或不确定, 原始状态文案)。
+
+    若调用方显式传入 service_active 回调，完全沿用其布尔语义保障单测兼容；
+    生产默认路径未传回调时，严格区分确定未运行态（inactive/failed）与瞬态或超时空串。
+    """
+    if service_active is not None:
+        active = bool(service_active())
+        return active, False, ('active' if active else 'inactive')
+    state = _systemd_state(service)
+    if state == 'active':
+        return True, False, 'active'
+    if state in _SINGBOX_DEFINITE_STOPPED_STATES:
+        return False, False, state
+    return False, True, state
+
+
 def sync_anytls_users(root, snapshot, apply=None, service_active=None, force_ids=()):
     """把 anytls.json 的 users 对齐到当前准入名单（停用/到期/超额/删除即收回）。
 
-    名单没变就什么也不做；变了就重写并重启 —— sing-box 只有重启才会
-    断开已建立的会话，否则被收回的用户能一直用到自己断线。
-    服务没在运行（例如整机流量超额停用中）时只写文件、不拉起服务。
+    名单没变且无待补重启或强制撤权时什么也不做；盘面变更后在活跃态必须重启以踢断旧长连接。
+    服务明确处于 inactive/failed 时只写盘并记入待重启集合，不拉起服务；
+    生产默认路径遇 activating/reloading/deactivating/超时空串等非确定态且需撤权时按故障关闭抛错。
     """
     path = Path(root) / ANYTLS_CONFIG_NAME
     # snapshot 是 apply_access 的深拷贝，正常一定是 dict；但 refresh/selfheal
@@ -7836,18 +7909,21 @@ def sync_anytls_users(root, snapshot, apply=None, service_active=None, force_ids
     if not (isinstance(section, dict) and section.get('enabled')):
         return False
     apply = apply or apply_anytls_config
-    if service_active is None:
-        service_active = lambda: _systemd_state(ANYTLS_SERVICE) == 'active'  # noqa: E731
+    pending_key = _singbox_pending_restart_key(ANYTLS_SERVICE, path)
     with anytls_apply_lock:
-        # 配置文件不在、服务却在跑（2026-11-03 修，与 TUIC 对齐）：sing-box 内存里
-        # 还是旧名单，被停用/到期/删除的用户照样能连。旧实现在这里返回 False，
-        # enforce_node_access 把它当成「已同步」，待撤销记录随之清掉。
-        # 只在**确有人要收回**时才报错（与 Xray 的 xray.json 缺失判断一致）：
-        # 无条件报错会让开户/续费等所有账号操作都回 503。
+        # 配置文件不在、服务却在跑或状态不确定（无法排除仍在运行旧名单）：
+        # 只要确有人要收回就按故障关闭抛错，绝不返回 False 清空待撤销队列。
         if not path.exists():
-            if _revocation_needed(snapshot, force_ids) and service_active():
-                raise RuntimeError('AnyTLS configuration missing while service is active; '
-                                   'cannot confirm user sync')
+            is_active, indeterminate, st_name = _singbox_sync_service_state(ANYTLS_SERVICE, service_active)
+            if _revocation_needed(snapshot, force_ids) and (is_active or indeterminate):
+                if is_active:
+                    raise RuntimeError('AnyTLS configuration missing while service is active; '
+                                       'cannot confirm user sync')
+                raise RuntimeError('AnyTLS configuration missing while service state is indeterminate (%s); '
+                                   'cannot confirm user sync' % (st_name or 'unknown'))
+            if not is_active and not indeterminate:
+                with _singbox_pending_restart_lock:
+                    _singbox_pending_restart.discard(pending_key)
             return False
         # ⚠️ 2026-10-29 修：这里原来是裸 json.loads，anytls.json 被截断或手工
         # 改坏时抛 JSONDecodeError，而本函数在 enforce_node_access 顶部调用 ——
@@ -7869,10 +7945,37 @@ def sync_anytls_users(root, snapshot, apply=None, service_active=None, force_ids
         if len(matches) != 1:
             raise ValueError('missing or duplicate AnyTLS inbound; cannot confirm user sync')
         inbound = matches[0]
-        if inbound.get('users') == wanted:
+        users_changed = (inbound.get('users') != wanted)
+        with _singbox_pending_restart_lock:
+            has_pending_restart = pending_key in _singbox_pending_restart
+        has_force = bool(force_ids)
+        if not (users_changed or has_pending_restart or has_force):
+            return False
+        is_active, indeterminate, st_name = _singbox_sync_service_state(ANYTLS_SERVICE, service_active)
+        if indeterminate:
+            if _revocation_needed(snapshot, force_ids) or has_pending_restart:
+                raise RuntimeError('AnyTLS service state is indeterminate (%s); '
+                                   'cannot confirm user sync' % (st_name or 'unknown'))
+            if not users_changed:
+                return False
+            inbound['users'] = wanted
+            apply(config, path, restart=False)
+            with _singbox_pending_restart_lock:
+                _singbox_pending_restart.add(pending_key)
+            return True
+        if is_active:
+            inbound['users'] = wanted
+            apply(config, path, restart=True)
+            with _singbox_pending_restart_lock:
+                _singbox_pending_restart.discard(pending_key)
+            return True
+        # 服务确定未运行（inactive/failed 或测试显式声明未活跃）：仅在名单变化时写盘并记录待重启，绝不拉起服务。
+        if not users_changed:
             return False
         inbound['users'] = wanted
-        apply(config, path, restart=service_active())
+        apply(config, path, restart=False)
+        with _singbox_pending_restart_lock:
+            _singbox_pending_restart.add(pending_key)
         return True
 
 
@@ -8025,7 +8128,7 @@ def pick_tuic_port(preferred, blocked, listening=None, own_port_active=False, ho
 
 
 def sync_tuic_users(root, snapshot, apply=None, service_active=None, force_ids=()):
-    """把 tuic.json 的 users 对齐到当前准入名单；规则同 sync_anytls_users。"""
+    """把 tuic.json 的 users 对齐到当前准入名单；规则与瞬态/待重启追踪同 sync_anytls_users。"""
     path = Path(root) / TUIC_CONFIG_NAME
     if not isinstance(snapshot, dict):
         return False
@@ -8036,15 +8139,21 @@ def sync_tuic_users(root, snapshot, apply=None, service_active=None, force_ids=(
     if apply is None:
         def apply(cfg, cfg_path, restart=True):
             apply_anytls_config(cfg, cfg_path, restart=restart, service=TUIC_SERVICE)
-    if service_active is None:
-        service_active = lambda: _systemd_state(TUIC_SERVICE) == 'active'  # noqa: E731
+    pending_key = _singbox_pending_restart_key(TUIC_SERVICE, path)
     with tuic_apply_lock:
         if not enabled:
             return False
         if not path.exists():
-            # 同 AnyTLS：只有确有人要收回时，才算「无法确认」。
-            if _revocation_needed(snapshot, force_ids) and service_active():
-                raise RuntimeError('TUIC configuration missing while service is active; cannot confirm user sync')
+            # 同 AnyTLS：存在撤权需求且服务活跃或状态不确定时按故障关闭抛错。
+            is_active, indeterminate, st_name = _singbox_sync_service_state(TUIC_SERVICE, service_active)
+            if _revocation_needed(snapshot, force_ids) and (is_active or indeterminate):
+                if is_active:
+                    raise RuntimeError('TUIC configuration missing while service is active; cannot confirm user sync')
+                raise RuntimeError('TUIC configuration missing while service state is indeterminate (%s); '
+                                   'cannot confirm user sync' % (st_name or 'unknown'))
+            if not is_active and not indeterminate:
+                with _singbox_pending_restart_lock:
+                    _singbox_pending_restart.discard(pending_key)
             return False
         try:
             if path.is_symlink():
@@ -8062,10 +8171,36 @@ def sync_tuic_users(root, snapshot, apply=None, service_active=None, force_ids=(
         if len(matches) != 1:
             raise ValueError('missing or duplicate TUIC inbound; cannot confirm user sync')
         inbound = matches[0]
-        if inbound.get('users') == wanted:
+        users_changed = (inbound.get('users') != wanted)
+        with _singbox_pending_restart_lock:
+            has_pending_restart = pending_key in _singbox_pending_restart
+        has_force = bool(force_ids)
+        if not (users_changed or has_pending_restart or has_force):
+            return False
+        is_active, indeterminate, st_name = _singbox_sync_service_state(TUIC_SERVICE, service_active)
+        if indeterminate:
+            if _revocation_needed(snapshot, force_ids) or has_pending_restart:
+                raise RuntimeError('TUIC service state is indeterminate (%s); '
+                                   'cannot confirm user sync' % (st_name or 'unknown'))
+            if not users_changed:
+                return False
+            inbound['users'] = wanted
+            apply(config, path, restart=False)
+            with _singbox_pending_restart_lock:
+                _singbox_pending_restart.add(pending_key)
+            return True
+        if is_active:
+            inbound['users'] = wanted
+            apply(config, path, restart=True)
+            with _singbox_pending_restart_lock:
+                _singbox_pending_restart.discard(pending_key)
+            return True
+        if not users_changed:
             return False
         inbound['users'] = wanted
-        apply(config, path, restart=service_active())
+        apply(config, path, restart=False)
+        with _singbox_pending_restart_lock:
+            _singbox_pending_restart.add(pending_key)
         return True
 
 
@@ -11835,7 +11970,9 @@ def serve(path):
                 else set()
             )
             with data_lock:
-                pending=pending_revocations(data) | clean_force
+                _pk_fn = globals().get('pending_password_kicks')
+                _cur_pw_kicks = _pk_fn(data) if callable(_pk_fn) else set()
+                pending=pending_revocations(data) | _cur_pw_kicks | clean_force
                 snapshot=copy.deepcopy(data)
                 blocked=blocked_user_ids()
             acquired_core_lock = False
@@ -11886,6 +12023,18 @@ def serve(path):
                 elif had_pending_key:
                     data.pop('_pending_revocations', None)
                     need_save_clear = True
+                # 同步清理已确认完成踢断的改密待踢记录（无此键时不触发额外落盘）。
+                _pk_fn = globals().get('pending_password_kicks')
+                had_pk_key = '_pending_password_kicks' in data
+                previous_pk = _pk_fn(data) if callable(_pk_fn) else set()
+                remaining_pk = previous_pk - pending
+                if remaining_pk:
+                    if remaining_pk != previous_pk:
+                        data['_pending_password_kicks'] = sorted(remaining_pk)
+                        need_save_clear = True
+                elif had_pk_key:
+                    data.pop('_pending_password_kicks', None)
+                    need_save_clear = True
             if need_save_clear:
                 try:
                     save_data()
@@ -11899,6 +12048,9 @@ def serve(path):
                     # 保留撤权重试记录并尽力重新落盘；合并锁外期间并发新增的待撤销用户，避免覆盖丢失。
                     with data_lock:
                         data['_pending_revocations'] = sorted(pending_revocations(data) | previous_pending | pending)
+                        if previous_pk:
+                            _pk_now = _pk_fn(data) if callable(_pk_fn) else set()
+                            data['_pending_password_kicks'] = sorted(_pk_now | previous_pk)
                     try:
                         save_data()
                     except OSError:
@@ -11913,7 +12065,9 @@ def serve(path):
         while True:
             try:
                 with data_lock:
-                    needed=bool(pending_revocations(data)) or blocked_user_ids()!=(last_enforced_blocked or frozenset())
+                    _pk_fn = globals().get('pending_password_kicks')
+                    _has_pk = bool(_pk_fn(data)) if callable(_pk_fn) else False
+                    needed=bool(pending_revocations(data)) or _has_pk or blocked_user_ids()!=(last_enforced_blocked or frozenset())
                 if needed:apply_access()
             except BaseException as exc:
                 # 🔴 2026-10-31：原来是 `except Exception`。这个循环**没有**
@@ -13994,6 +14148,13 @@ if __name__ == '__main__':
             # 🔴 读旧配置、密钥校验/生成、读 xray.json、选口与写回必须整体在 reality_apply_lock 内：
             # 防止双请求锁外撞口或用旧快照覆盖并发写入，并在写盘前提前发布启用态防撤权逃逸。
             with reality_apply_lock:
+                _xfn = globals().get('xray_unit_foreign')
+                if callable(_xfn) and _xfn():
+                    _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                    raise _fcls(globals().get(
+                        'XRAY_FOREIGN_ERROR',
+                        '本机已有不归本工具管理的 xray.service，为免覆盖或控制其服务，已拒绝操作',
+                    ))
                 if refuse_if_suspended and unit_suspended('xray'):
                     raise _UnitSuspendedError('节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动')
                 with data_lock:
@@ -15215,11 +15376,17 @@ if __name__ == '__main__':
                         if self._kick_old_password_sessions(user_id) is False:
                             try:
                                 _need_pending_kick = False
+                                _pk_fn = globals().get('pending_password_kicks')
                                 with data_lock:
                                     _cur_pending = pending_revocations(data)
                                     if user_id not in _cur_pending:
                                         data['_pending_revocations'] = sorted(_cur_pending | {user_id})
                                         _need_pending_kick = True
+                                    if password_changed:
+                                        _cur_pk = _pk_fn(data) if callable(_pk_fn) else set()
+                                        if user_id not in _cur_pk:
+                                            data['_pending_password_kicks'] = sorted(_cur_pk | {user_id})
+                                            _need_pending_kick = True
                                 if _need_pending_kick:
                                     save_data()
                             except Exception as _kerr:
@@ -15425,20 +15592,42 @@ if __name__ == '__main__':
                     if not durability_uncertain:
                         regenerate_page()
                     # 新密码/停用态/到期超额停权已落盘：先踢断 Hy2 在线会话，不被备用协议同步失败阻断，
-                    # 避免 503 重试时差分归零而永久漏踢既有会话；踢断失败入队待撤权队列重试。
+                    # 避免 503 重试时差分归零而永久漏踢既有会话；踢断失败入队待撤权队列重试，改密失败同步登记 _pending_password_kicks。
                     if (password_changed or status_disabled or access_revoked) and hasattr(self, '_kick_old_password_sessions'):
                         if self._kick_old_password_sessions(user_id) is False:
                             try:
                                 _need_pending_kick = False
+                                _pk_fn = globals().get('pending_password_kicks')
                                 with data_lock:
                                     _cur_pending = pending_revocations(data)
                                     if user_id not in _cur_pending:
                                         data['_pending_revocations'] = sorted(_cur_pending | {user_id})
                                         _need_pending_kick = True
+                                    if password_changed:
+                                        _cur_pk = _pk_fn(data) if callable(_pk_fn) else set()
+                                        if user_id not in _cur_pk:
+                                            data['_pending_password_kicks'] = sorted(_cur_pk | {user_id})
+                                            _need_pending_kick = True
                                 if _need_pending_kick:
                                     save_data()
                             except Exception as _kerr:
                                 _log_ignored('update_kick_queue', _kerr)
+                    elif not password_changed:
+                        # 未改密且恢复准入时（且不在改密待踢集合中），先清理残留待撤权并锁外落盘，防止误踢合法用户或误返 503。
+                        _clear_fn = globals().get('_clear_restored_pending_revocation_in_lock')
+                        _need_clear_save = False
+                        with data_lock:
+                            if callable(_clear_fn):
+                                _need_clear_save = _clear_fn(data, user_id)
+                        if _need_clear_save:
+                            try:
+                                save_data()
+                            except AtomicWriteDurabilityError:
+                                durability_uncertain = True
+                            except OSError:
+                                with data_lock:
+                                    data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
+                                return self.reply_json(503, {'ok': False, 'error': 'Pending revocation clear save failed; retry required'})
                     # 即使同值也重试权威同步；不得因上次写入已落盘而吞掉重载失败。
                     if not self._sync_reality_clients():
                         return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
@@ -15538,6 +15727,21 @@ if __name__ == '__main__':
                         return self.reply_json(503, {'ok': False, 'error': 'Renewal save failed; disk state may require verification'})
                     if not durability_uncertain:
                         regenerate_page()
+                    # 续费落盘后若锁内重判用户已恢复准入且无未完成改密踢断，则清理残留待撤销记录并持久化。
+                    _clear_fn = globals().get('_clear_restored_pending_revocation_in_lock')
+                    _need_clear_save = False
+                    with data_lock:
+                        if callable(_clear_fn):
+                            _need_clear_save = _clear_fn(data, user_id)
+                    if _need_clear_save:
+                        try:
+                            save_data()
+                        except AtomicWriteDurabilityError:
+                            durability_uncertain = True
+                        except OSError:
+                            with data_lock:
+                                data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
+                            return self.reply_json(503, {'ok': False, 'error': 'Pending revocation clear save failed; retry required'})
                     # 续费后立即同步协议客户端：过期用户续费后不必等 5 秒的
                     # 后台 worker 才恢复连接。
                     if not self._sync_reality_clients():
@@ -15765,6 +15969,22 @@ if __name__ == '__main__':
                                     save_data()
                             except Exception as _kerr:
                                 _log_ignored('set_status_kick_queue', _kerr)
+                    elif want == 'active':
+                        # 恢复启用后若锁内重判用户已恢复准入且无未完成改密踢断，则安全移出待撤销队列并落盘。
+                        _clear_fn = globals().get('_clear_restored_pending_revocation_in_lock')
+                        _need_clear_save = False
+                        with data_lock:
+                            if callable(_clear_fn):
+                                _need_clear_save = _clear_fn(data, user_id)
+                        if _need_clear_save:
+                            try:
+                                save_data()
+                            except AtomicWriteDurabilityError:
+                                durability_uncertain = True
+                            except OSError:
+                                with data_lock:
+                                    data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
+                                return self.reply_json(503, {'ok': False, 'error': 'Pending revocation clear save failed; retry required'})
                     # ⚠️ 2026-10-04 补：停用/启用必须同步到 xray。
                     #
                     # 原因：status 只在 hy2 的 handle_auth 里被检查，
@@ -16075,6 +16295,13 @@ if __name__ == '__main__':
                     module = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(module)
                     with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                        _xfn = globals().get('xray_unit_foreign')
+                        if callable(_xfn) and _xfn():
+                            _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                            raise _fcls(globals().get(
+                                'XRAY_FOREIGN_ERROR',
+                                '本机已有不归本工具管理的 xray.service，为免覆盖或控制其服务，已拒绝操作',
+                            ))
                         if unit_suspended('xray'):
                             raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再开启')
                         outcome = module.enable_reality_online(str(portal_path.parent / 'xray.json'), cfg['binary'], cfg['address'])
@@ -16439,7 +16666,7 @@ if __name__ == '__main__':
                         'message': '核心更新任务已接受，下载、应用和回滚结果将单独核验'})
                 except OSError:
                     pass
-            except (globals().get('_UnitSuspendedError') or ()) as e:
+            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as e:
                 return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
             except Exception as e:
                 return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
@@ -17266,7 +17493,7 @@ if __name__ == '__main__':
                 if rc != 0:
                     return self.reply_json(500, {'ok': False, 'error': '安装失败：' + awg_err_tail(rc, out, err)})
                 return self.reply_json(200, {'ok': True, 'message': f'AmneziaWG（协议线 AWG {line}.x）安装成功，服务已启动。'})
-            except (globals().get('_UnitSuspendedError') or ()) as e:
+            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as e:
                 return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
             except subprocess.TimeoutExpired:
                 return self.reply_json(500, {'ok': False, 'error': '安装超时（超过 420 秒），请查看服务器上的 journalctl -u amneziawg-server'})
@@ -17423,7 +17650,7 @@ if __name__ == '__main__':
                     if rc != 0:
                         return self.reply_json(500, {'ok': False, 'error': '更新失败：' + awg_err_tail(rc, out, err)})
                     return self.reply_json(200, {'ok': True, 'message': '二进制已更新，协议线与参数保持不变，客户端无需重新导入。'})
-            except (globals().get('_UnitSuspendedError') or ()) as e:
+            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as e:
                 return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
             except subprocess.TimeoutExpired:
                 return self.reply_json(500, {'ok': False, 'error': '操作超时，请查看服务器日志'})
@@ -17746,7 +17973,7 @@ if __name__ == '__main__':
                 with data_lock:
                     reality_port = config_section(data, 'reality_config').get('port', '')
                 return self.reply_json(200, {'ok': True, 'message': 'Xray-core 安装成功，VLESS-Reality 已在 TCP %s 端口就绪！' % reality_port})
-            except (globals().get('_UnitSuspendedError') or ()) as e:
+            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as e:
                 return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
             except Exception as e:
                 # 二进制已经换成新版后，后续配置一步失败（例如找不到空闲端口）时要说清楚：
@@ -17818,6 +18045,10 @@ if __name__ == '__main__':
                         # 将配置移除、更新 data['reality_config']、save_data() 及异常回滚整体纳入三把锁作用域，
                         # 严守 data_lock 绝不包住 save_data()，且回滚仅按最新准入名单恢复本协议入站。
                         with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                            _xfn = globals().get('xray_unit_foreign')
+                            if callable(_xfn) and _xfn():
+                                _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                                raise _fcls(globals().get('XRAY_FOREIGN_ERROR', '本机已有不归本工具管理的 xray.service，已拒绝操作'))
                             current = _read_xray_json(xray_path) or cfg_now
                             if not isinstance(current, dict):
                                 current = cfg_now
@@ -17872,6 +18103,10 @@ if __name__ == '__main__':
                         if unit_suspended('xray'):
                             return self.reply_json(409, {'ok': False, 'error': '节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动'})
                         with core_operation_lock, core_operation_file_lock():
+                            _xfn = globals().get('xray_unit_foreign')
+                            if callable(_xfn) and _xfn():
+                                _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                                raise _fcls(globals().get('XRAY_FOREIGN_ERROR', '本机已有不归本工具管理的 xray.service，已拒绝操作'))
                             if unit_suspended('xray'):
                                 raise _UnitSuspendedError('节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动')
                             self._generate_and_apply_reality(True, refuse_if_suspended=True)
@@ -17904,6 +18139,10 @@ if __name__ == '__main__':
                     _reset_still_active = False
                     _reset_read_err = ''
                     with core_operation_lock, core_operation_file_lock():
+                        _xfn = globals().get('xray_unit_foreign')
+                        if callable(_xfn) and _xfn():
+                            _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                            raise _fcls(globals().get('XRAY_FOREIGN_ERROR', '本机已有不归本工具管理的 xray.service，已拒绝操作'))
                         try:
                             cfg_locked = _read_xray_json(xray_path, strict=True)
                         except (OSError, ValueError) as _xerr:
@@ -17932,7 +18171,7 @@ if __name__ == '__main__':
                     return self.reply_json(200, {'ok': True, 'message': '已重置密钥并重启生效'})
 
                 return self.reply_json(400, {'ok': False, 'error': '未知的 Reality 操作类型，请刷新页面后重试'})
-            except (globals().get('_UnitSuspendedError') or ()) as e:
+            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as e:
                 return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
             except AtomicWriteDurabilityError as e:
                 return self.reply_json(503, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
@@ -18079,6 +18318,10 @@ if __name__ == '__main__':
             # 将读 old / 读 xray.json / 选口 / 生成或复用 ws_path / 写配置 / save_data() 与异常回滚
             # 整体纳入三锁作用域（严守 data_lock 仅短暂包裹内存读写，绝不包磁盘或子进程）。
             with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                _xfn = globals().get('xray_unit_foreign')
+                if callable(_xfn) and _xfn():
+                    _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                    raise _fcls(globals().get('XRAY_FOREIGN_ERROR', '本机已有不归本工具管理的 xray.service，已拒绝操作'))
                 try:
                     _vmess_susp = unit_suspended('xray')
                 except NameError:
@@ -18237,6 +18480,10 @@ if __name__ == '__main__':
             # 读 old / 读 xray.json / 选口 / 生成或复用后量子密钥对 / 读-改-写与 save_data() / 回滚
             # 统一纳入三锁作用域，防止并发启用撞口或互相覆写已下发密钥。
             with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                _xfn = globals().get('xray_unit_foreign')
+                if callable(_xfn) and _xfn():
+                    _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                    raise _fcls(globals().get('XRAY_FOREIGN_ERROR', '本机已有不归本工具管理的 xray.service，已拒绝操作'))
                 try:
                     _vle_susp = unit_suspended('xray')
                 except NameError:
@@ -18433,6 +18680,10 @@ if __name__ == '__main__':
                     closed_port = _valid_port(config_section(data, 'vmess_config').get('port')) or 0
                 # 在统一锁序内完成重读、删入站、更新 data['vmess_config']、save_data() 及异常增量回滚。
                 with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                    _xfn = globals().get('xray_unit_foreign')
+                    if callable(_xfn) and _xfn():
+                        _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                        raise _fcls(globals().get('XRAY_FOREIGN_ERROR', '本机已有不归本工具管理的 xray.service，已拒绝操作'))
                     current = _read_xray_json(xray_path) or config
                     if not isinstance(current, dict):
                         current = config
@@ -18480,7 +18731,7 @@ if __name__ == '__main__':
                     return self.reply_json(500, {'ok': False, 'active': False,
                         'error': 'VMess 已停用，但端口防火墙规则未能回收'})
                 return self.reply_json(200, {'ok': True, 'active': False})
-            except (globals().get('_UnitSuspendedError') or ()) as exc:
+            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as exc:
                 return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
             except AtomicWriteDurabilityError as exc:
                 return self.reply_json(503, {'ok': False, 'error': str(exc)})
@@ -18906,6 +19157,11 @@ if __name__ == '__main__':
                                'anytls_config', 'tuic_config', 'warp_config', 'port')
             unit_path = Path('/etc/systemd/system/%s.service' % ANYTLS_SERVICE)
             with anytls_apply_lock:
+                # 临界区内先核验 sing-box 单元归属，发现第三方单元拒绝覆写或操作。
+                _sbf = globals().get('singbox_unit_foreign')
+                if callable(_sbf) and _sbf():
+                    _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                    raise _fcls(globals().get('SINGBOX_FOREIGN_ERROR', '本机已有不归本工具管理的 sing-box 服务单元，已拒绝操作'))
                 # 临界区内复查整机停用态，阻断获取锁期间与并发停服交错导致的越权拉起。
                 try:
                     _anytls_susp = unit_suspended(ANYTLS_SERVICE)
@@ -19074,6 +19330,10 @@ if __name__ == '__main__':
                         return self.reply_json(409, {'ok': False, 'error':
                             '节点因流量超额停用中，请在控制台恢复节点后再启用 AnyTLS'})
                     with core_operation_lock, core_operation_file_lock():
+                        _sbf = globals().get('singbox_unit_foreign')
+                        if callable(_sbf) and _sbf():
+                            _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                            raise _fcls(globals().get('SINGBOX_FOREIGN_ERROR', '本机已有不归本工具管理的 sing-box 服务单元，已拒绝操作'))
                         cfg = self._apply_anytls_enable()
                     return self.reply_json(200, {'ok': True, 'active': True, 'port': cfg['port'],
                                                  'uri': anytls_uri_for_user(cfg, MASTER_USER_ID,
@@ -19082,6 +19342,10 @@ if __name__ == '__main__':
                     return self.reply_json(200, {'ok': True, 'active': False,
                                                  'message': 'AnyTLS 本来就没有启用'})
                 with core_operation_lock, core_operation_file_lock(), anytls_apply_lock:
+                    _sbf = globals().get('singbox_unit_foreign')
+                    if callable(_sbf) and _sbf():
+                        _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                        raise _fcls(globals().get('SINGBOX_FOREIGN_ERROR', '本机已有不归本工具管理的 sing-box 服务单元，已拒绝操作'))
                     cfg_path = portal_path.parent / ANYTLS_CONFIG_NAME
                     if cfg_path.is_symlink():
                         return self.reply_json(500, {'ok': False, 'error': 'anytls.json 不允许为符号链接，未做任何修改'})
@@ -19138,6 +19402,8 @@ if __name__ == '__main__':
                     return self.reply_json(500, {'ok': False, 'active': False,
                         'error': 'AnyTLS 已停用，但端口防火墙规则未能回收'})
                 return self.reply_json(200, {'ok': True, 'active': False})
+            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as exc:
+                return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
             except AtomicWriteDurabilityError as exc:
                 return self.reply_json(503, {'ok': False, 'error': str(exc)})
             except Exception as exc:
@@ -19219,6 +19485,11 @@ if __name__ == '__main__':
             _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
                                'anytls_config', 'tuic_config', 'warp_config', 'port')
             with tuic_apply_lock:
+                # 临界区内先核验 sing-box 单元归属，发现第三方单元拒绝覆写或操作。
+                _sbf = globals().get('singbox_unit_foreign')
+                if callable(_sbf) and _sbf():
+                    _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                    raise _fcls(globals().get('SINGBOX_FOREIGN_ERROR', '本机已有不归本工具管理的 sing-box 服务单元，已拒绝操作'))
                 # 临界区内复查整机停用态，阻断获取锁期间与并发停服交错导致的越权拉起。
                 try:
                     _tuic_susp = unit_suspended(TUIC_SERVICE)
@@ -19399,6 +19670,10 @@ if __name__ == '__main__':
                         return self.reply_json(409, {'ok': False, 'error':
                             '节点因流量超额停用中，请在控制台恢复节点后再启用 TUIC'})
                     with core_operation_lock, core_operation_file_lock():
+                        _sbf = globals().get('singbox_unit_foreign')
+                        if callable(_sbf) and _sbf():
+                            _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                            raise _fcls(globals().get('SINGBOX_FOREIGN_ERROR', '本机已有不归本工具管理的 sing-box 服务单元，已拒绝操作'))
                         cfg = self._apply_tuic_enable()
                     return self.reply_json(200, {'ok': True, 'active': True, 'port': cfg['port'],
                                                  'uri': tuic_uri_for_user(cfg, MASTER_USER_ID,
@@ -19407,6 +19682,10 @@ if __name__ == '__main__':
                     return self.reply_json(200, {'ok': True, 'active': False,
                                                  'message': 'TUIC 本来就没有启用'})
                 with core_operation_lock, core_operation_file_lock(), tuic_apply_lock:
+                    _sbf = globals().get('singbox_unit_foreign')
+                    if callable(_sbf) and _sbf():
+                        _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                        raise _fcls(globals().get('SINGBOX_FOREIGN_ERROR', '本机已有不归本工具管理的 sing-box 服务单元，已拒绝操作'))
                     cfg_path = portal_path.parent / TUIC_CONFIG_NAME
                     if cfg_path.is_symlink():
                         return self.reply_json(500, {'ok': False, 'error': 'tuic.json 不允许为符号链接，未做任何修改'})
@@ -19463,6 +19742,8 @@ if __name__ == '__main__':
                     return self.reply_json(500, {'ok': False, 'active': False,
                         'error': 'TUIC 已停用，但端口防火墙规则未能回收'})
                 return self.reply_json(200, {'ok': True, 'active': False})
+            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as exc:
+                return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
             except AtomicWriteDurabilityError as exc:
                 return self.reply_json(503, {'ok': False, 'error': str(exc)})
             except Exception as exc:
@@ -19596,6 +19877,10 @@ if __name__ == '__main__':
                     closed_port = _valid_port(config_section(data, 'vlessenc_config').get('port')) or 0
                 # 在统一锁序内完成重读、删入站、更新 data['vlessenc_config']、save_data() 及异常增量回滚。
                 with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                    _xfn = globals().get('xray_unit_foreign')
+                    if callable(_xfn) and _xfn():
+                        _fcls = globals().get('_ForeignUnitError') or RuntimeError
+                        raise _fcls(globals().get('XRAY_FOREIGN_ERROR', '本机已有不归本工具管理的 xray.service，已拒绝操作'))
                     current = _read_xray_json(xray_path) or config
                     if not isinstance(current, dict):
                         current = config
@@ -19643,7 +19928,7 @@ if __name__ == '__main__':
                     return self.reply_json(500, {'ok': False, 'active': False,
                         'error': 'VLESS Encryption 已停用，但端口防火墙规则未能回收'})
                 return self.reply_json(200, {'ok': True, 'active': False})
-            except (globals().get('_UnitSuspendedError') or ()) as exc:
+            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as exc:
                 return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
             except AtomicWriteDurabilityError as exc:
                 return self.reply_json(503, {'ok': False, 'error': str(exc)})
@@ -20335,6 +20620,27 @@ if __name__ == '__main__':
             if not _warp_install_lock.acquire(blocking=False):
                 return self.reply_json(409, {'ok': False, 'error': 'WARP 正在安装中，请等待当前任务完成'})
             try:
+                def _warp_install_suspended():
+                    try:
+                        if unit_suspended('wireproxy'):
+                            return True
+                    except NameError:
+                        _g_us = globals().get('_unit_suspended')
+                        if callable(_g_us) and _g_us('wireproxy'):
+                            return True
+                    _g_tsa = globals().get('traffic_suspension_active')
+                    if callable(_g_tsa) and _g_tsa():
+                        return True
+                    _g_ss = globals().get('suspend_state')
+                    with data_lock:
+                        if callable(_g_ss):
+                            return _g_ss(data).get('suspended') is True
+                        _ts = data.get('traffic_suspend')
+                        return isinstance(_ts, dict) and _ts.get('suspended') is True
+
+                if _warp_install_suspended():
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '节点因流量超额停用中，请在控制台恢复节点后再安装 WARP'})
                 # 安装脚本 subprocess 超时 180 秒，必须同步抬连接死线。
                 if not self._extend_deadline(240, heavy=True):
                     return self.reply_json(409, {'ok': False, 'error':
@@ -20369,7 +20675,8 @@ command -v curl >/dev/null 2>&1 || { echo "缺少 curl，无法继续" >&2; exit
 # unit 与 wp.conf；而 install.sh 卸载只认 .hy2-warp-owned，网页装的 WARP 卸载后
 # 还在跑、开机自启、watchdog 每 3 分钟拉起一次，wp.conf 里的私钥也留在盘上。
 WARP_OWNED_MARKER="/etc/hysteria/.hy2-warp-owned"
-if [ -L "$WARP_OWNED_MARKER" ] || [ -L "$WP_BIN" ] || [ -L /etc/systemd/system/wireproxy.service ] || [ -L "$WP_CFG" ]; then
+WGCF_OWNED_MARKER="/etc/hysteria/.hy2-wgcf-owned"
+if [ -L "$WARP_OWNED_MARKER" ] || [ -L "$WP_BIN" ] || [ -L /etc/systemd/system/wireproxy.service ] || [ -L "$WP_CFG" ] || [ -L "$WGCF_OWNED_MARKER" ] || [ -L "$WGCF_BIN" ]; then
     echo "检测到 WARP 相关路径为符号链接，已拒绝安装以防覆盖宿主文件。" >&2
     exit 1
 fi
@@ -20394,6 +20701,15 @@ claim_warp_assets() {
     fi
     if [ ! -f "$WARP_OWNED_MARKER" ]; then
         (umask 077; : > "$WARP_OWNED_MARKER" && chmod 600 "$WARP_OWNED_MARKER")
+    fi
+}
+claim_wgcf_asset() {
+    if [ -L "$WGCF_OWNED_MARKER" ]; then
+        echo "wgcf 归属标记不允许为符号链接" >&2
+        exit 1
+    fi
+    if [ ! -f "$WGCF_OWNED_MARKER" ]; then
+        (umask 077; : > "$WGCF_OWNED_MARKER" && chmod 600 "$WGCF_OWNED_MARKER")
     fi
 }
 atomic_write_mode() {
@@ -20494,6 +20810,7 @@ if [ ! -x "$WGCF_BIN" ]; then
     install -m 755 "${TD}/${WG_DL}" "$WGCF_STAGE" || { rm -rf "$TD" "$WGCF_STAGE"; exit 1; }
     rm -rf "$TD"; trap - EXIT
     mv -f "$WGCF_STAGE" "$WGCF_BIN" || { rm -f "$WGCF_STAGE"; exit 1; }
+    claim_wgcf_asset
 fi
 
 if [ ! -x "$WP_BIN" ]; then
@@ -20573,12 +20890,21 @@ if [ ! -f "$WGCF_CONF" ]; then
     fi
     rm -f "$WGCF_LOG"
 fi
-[ -f "${WG_DIR}/wgcf-profile.conf" ] && [ ! -f "$WGCF_CONF" ] && mv -f "${WG_DIR}/wgcf-profile.conf" "$WGCF_CONF"
-[ -f /root/wgcf-profile.conf ] && [ ! -f "$WGCF_CONF" ] && mv -f /root/wgcf-profile.conf "$WGCF_CONF"
-if [ ! -f "$WGCF_CONF" ]; then
-    echo "未找到 wgcf 生成的 WireGuard 配置" >&2
+if [ -L "$WGCF_OWNED_MARKER" ] || [ -L "${WG_DIR}/wgcf-profile.conf" ] || [ -L /root/wgcf-profile.conf ] || [ -L "$WGCF_CONF" ]; then
+    echo "检测到 wgcf 配置或归属标记路径为符号链接，已中止以防篡改宿主文件权限。" >&2
     exit 1
 fi
+if [ ! -L "${WG_DIR}/wgcf-profile.conf" ] && [ -f "${WG_DIR}/wgcf-profile.conf" ] && [ ! -f "$WGCF_CONF" ]; then
+    mv -f -- "${WG_DIR}/wgcf-profile.conf" "$WGCF_CONF"
+fi
+if [ ! -L /root/wgcf-profile.conf ] && [ -f /root/wgcf-profile.conf ] && [ ! -f "$WGCF_CONF" ]; then
+    mv -f -- /root/wgcf-profile.conf "$WGCF_CONF"
+fi
+if [ -L "$WGCF_CONF" ] || [ ! -f "$WGCF_CONF" ]; then
+    echo "未找到 wgcf 生成的 WireGuard 配置或路径为符号链接" >&2
+    exit 1
+fi
+[ ! -L "$WGCF_CONF" ] || { echo "WireGuard 配置文件不允许为符号链接" >&2; exit 1; }
 chmod 600 "$WGCF_CONF" 2>/dev/null || true
 
 WG_PRIV=$(awk '/^PrivateKey/{print $3; exit}' "$WGCF_CONF" | tr -d '\r')
@@ -20637,12 +20963,18 @@ LimitNOFILE=65535
 WantedBy=multi-user.target
 WPSVCEOF
 systemctl daemon-reload
-systemctl enable wireproxy >/dev/null 2>&1 || true
+if ! systemctl enable wireproxy >/dev/null 2>&1; then
+    echo "wireproxy 开机自启配置失败" >&2
+    exit 1
+fi
 systemctl reset-failed wireproxy >/dev/null 2>&1 || true
-systemctl restart wireproxy >/dev/null 2>&1 || true
+if ! systemctl restart wireproxy >/dev/null 2>&1 || [ "$(systemctl is-active wireproxy 2>/dev/null || true)" != "active" ]; then
+    echo "wireproxy 启动失败，请检查 journalctl -u wireproxy -n 30" >&2
+    exit 1
+fi
 sleep 3
 
-if ! curl --proto '=https' --proxy "socks5h://${WARP_SOCKS_ADDR}" --silent --fail --max-time 10 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
+if ! curl --proto '=https' --proto-redir '=https' --proxy "socks5h://${WARP_SOCKS_ADDR}" --silent --fail --max-time 10 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
     echo "wireproxy 已启动但 WARP socks5 探活失败（上游可能受限或被封禁）" >&2
     exit 1
 fi
@@ -20661,7 +20993,7 @@ atomic_write_mode /usr/local/bin/hy2-warp-watchdog.sh 755 <<'WDE'
 #!/usr/bin/env bash
 set -u
 # 两个探测点都不通才重启：只看 ipify 的话，ipify 自己故障会让 wireproxy 每 3 分钟被白白重启一次。
-probe() { curl --proto '=https' --proxy socks5h://127.0.0.1:19898 --silent --fail --max-time 6 --max-filesize 65536 "$1" >/dev/null 2>&1; }
+probe() { curl --proto '=https' --proto-redir '=https' --proxy socks5h://127.0.0.1:19898 --silent --fail --max-time 6 --max-filesize 65536 "$1" >/dev/null 2>&1; }
 if ! probe https://api4.ipify.org && ! probe https://www.cloudflare.com/cdn-cgi/trace; then
     logger -t hy2-warp-watchdog "WARP local proxy failed. Restarting wireproxy..."
     systemctl reset-failed wireproxy >/dev/null 2>&1 || true
@@ -20692,7 +21024,10 @@ Unit=hy2-warp-watchdog.service
 WantedBy=timers.target
 WDTE
 systemctl daemon-reload
-systemctl enable --now hy2-warp-watchdog.timer >/dev/null 2>&1 || true
+if ! systemctl enable --now hy2-warp-watchdog.timer >/dev/null 2>&1; then
+    echo "WARP 守护定时器 hy2-warp-watchdog.timer 启用失败" >&2
+    exit 1
+fi
 log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
 '''
                 res = subprocess.run(['bash', '-c', install_warp_sh], capture_output=True, text=True, errors='replace', timeout=180)
@@ -20710,6 +21045,19 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                                       'wgcf 注册接口被限流。排查：journalctl -u hysteria-portal -n 50'
                                       % res.returncode)
                     return self.reply_json(500, {'ok': False, 'error': f'安装失败: {err_detail[-400:]}'})
+
+                # 安装脚本运行期间若并发触发整机流量停用，严禁改写 config.yaml / data['warp_enabled'] 或保留活跃服务。
+                if _warp_install_suspended():
+                    for _stop_cmd in (
+                        ['systemctl', 'stop', 'hy2-warp-watchdog.timer'],
+                        ['systemctl', 'stop', 'wireproxy'],
+                    ):
+                        try:
+                            subprocess.run(_stop_cmd, capture_output=True, timeout=15)
+                        except Exception:
+                            pass
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '节点因流量超额停用中，已中止启用 WARP，请在控制台恢复节点后再试'})
 
                 # 旧版官方 cloudflare-warp 客户端监听 40000：wireproxy 装好后把 config.yaml
                 # 里指向它的出站改成 19898。在出站应用锁内改，并原子落盘（2026-11-04 修）：
