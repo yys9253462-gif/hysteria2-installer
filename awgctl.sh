@@ -1043,14 +1043,11 @@ render_client_config() {
     [[ -f "$AWG_PEERS_FILE" ]] || die "尚无任何客户端，请先执行 peer-add"
 
     local line port hp mtu priv pub psk addr s4v _k _ov
+    local _ov_Jc="" _ov_Jmin="" _ov_Jmax="" _ov_S1="" _ov_S2="" _ov_S3="" _ov_S4="" _ov_H1="" _ov_H2="" _ov_H3="" _ov_H4=""
     line="$(version_line)"
     port="$(meta_get port)"
     hp="$(meta_get HeaderProtectionKey)"
     pub="$(meta_get server_public_key)"
-    s4v="$(meta_get S4)"
-    [[ "$s4v" =~ ^[0-9]{1,5}$ ]] || s4v=0
-    mtu=$(( 1420 - 10#$s4v ))
-    (( mtu < 1280 )) && mtu=1280
 
     priv="$(jq -r --arg n "$name" 'first((.peers // []) | if type=="array" then .[] else empty end | select(type=="object" and .name==$n) | (.private_key | if type=="string" then . else empty end)) // empty' "$AWG_PEERS_FILE")"
     psk="$(jq  -r --arg n "$name" 'first((.peers // []) | if type=="array" then .[] else empty end | select(type=="object" and .name==$n) | (.preshared_key | if type=="string" then . else empty end)) // empty' "$AWG_PEERS_FILE")"
@@ -1061,12 +1058,27 @@ render_client_config() {
 
     [[ -n "$priv" && -n "$addr" ]] || die "找不到客户端或客户端记录损坏: ${name}"
     [[ -n "$pub" ]] || die "meta 中缺少 server_public_key，无法生成客户端配置"
-    if [[ "$priv" == *$'\n'* || "$priv" == *$'\r'* || "$pub" == *$'\n'* || "$pub" == *$'\r'* || "$addr" == *$'\n'* || "$addr" == *$'\r'* ]]; then
-        die "客户端密钥或地址包含非法换行字符，已中止渲染: ${name}"
+    if [[ "$priv" =~ [[:space:][:cntrl:]] || "$pub" =~ [[:space:][:cntrl:]] ]]; then
+        die "客户端密钥或服务端公钥包含非法空白或控制字符，已中止渲染: ${name}"
     fi
-    if [[ -n "$psk" && ( "$psk" == *$'\n'* || "$psk" == *$'\r'* ) ]]; then
-        die "客户端预共享密钥包含非法换行字符，已中止渲染: ${name}"
+    if [[ -n "$psk" && "$psk" =~ [[:space:][:cntrl:]] ]]; then
+        die "客户端预共享密钥包含非法空白或控制字符，已中止渲染: ${name}"
     fi
+    # 严格校验客户端隧道地址为四段 0-255 且无前导零的合法 IPv4
+    local _ip_valid=0 _o1 _o2 _o3 _o4 _oct
+    if [[ "$addr" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        _o1="${BASH_REMATCH[1]}" _o2="${BASH_REMATCH[2]}" _o3="${BASH_REMATCH[3]}" _o4="${BASH_REMATCH[4]}"
+        _ip_valid=1
+        for _oct in "$_o1" "$_o2" "$_o3" "$_o4"; do
+            if (( ${#_oct} > 1 )) && [[ "$_oct" == 0* ]]; then
+                _ip_valid=0; break
+            fi
+            if (( 10#$_oct > 255 )); then
+                _ip_valid=0; break
+            fi
+        done
+    fi
+    [[ "$_ip_valid" == "1" ]] || die "客户端隧道地址不是合法 IPv4，已中止渲染: ${name}"
     if [[ -n "$hp" && "$hp" =~ [[:space:][:cntrl:]] ]]; then
         die "HeaderProtectionKey 包含非法空白或控制字符，已中止渲染"
     fi
@@ -1081,10 +1093,17 @@ render_client_config() {
     fi
     for _k in Jc Jmin Jmax S1 S2 S3 S4 H1 H2 H3 H4; do
         _ov="$(meta_get "$_k")"
-        if [[ -n "$_ov" && ! "$_ov" =~ ^[0-9]{1,10}$ ]]; then
-            die "混淆参数 ${_k} 非法，已中止渲染客户端配置"
+        if [[ -z "$_ov" || ! "$_ov" =~ ^[0-9]{1,10}$ ]]; then
+            die "混淆参数 ${_k} 缺失或非法，已中止渲染客户端配置"
         fi
+        if [[ "$_k" == "S4" && ! "$_ov" =~ ^[0-9]{1,5}$ ]]; then
+            die "混淆参数 S4 超出合法范围，已中止渲染客户端配置"
+        fi
+        printf -v "_ov_${_k}" '%s' "$_ov"
     done
+    s4v="$_ov_S4"
+    mtu=$(( 1420 - 10#$s4v ))
+    (( mtu < 1280 )) && mtu=1280
 
     echo "# AmneziaWG 客户端配置 (AWG ${line}.x) —— ${name}"
     echo "# ⚠️ 下方 S1~S4 / H1~H4 等混淆参数必须与服务端完全一致，请勿改动。"
@@ -1093,17 +1112,17 @@ render_client_config() {
     echo "Address = ${addr}/32"
     echo "DNS = 1.1.1.1"
     echo "MTU = ${mtu}"
-    echo "Jc = $(meta_get Jc)"
-    echo "Jmin = $(meta_get Jmin)"
-    echo "Jmax = $(meta_get Jmax)"
-    echo "S1 = $(meta_get S1)"
-    echo "S2 = $(meta_get S2)"
-    echo "S3 = $(meta_get S3)"
-    echo "S4 = $(meta_get S4)"
-    echo "H1 = $(meta_get H1)"
-    echo "H2 = $(meta_get H2)"
-    echo "H3 = $(meta_get H3)"
-    echo "H4 = $(meta_get H4)"
+    echo "Jc = ${_ov_Jc}"
+    echo "Jmin = ${_ov_Jmin}"
+    echo "Jmax = ${_ov_Jmax}"
+    echo "S1 = ${_ov_S1}"
+    echo "S2 = ${_ov_S2}"
+    echo "S3 = ${_ov_S3}"
+    echo "S4 = ${_ov_S4}"
+    echo "H1 = ${_ov_H1}"
+    echo "H2 = ${_ov_H2}"
+    echo "H3 = ${_ov_H3}"
+    echo "H4 = ${_ov_H4}"
     if [[ "$line" == "3" && -n "$hp" ]]; then
         echo "HeaderProtectionKey = ${hp}"
     fi
@@ -1372,6 +1391,7 @@ peer_apply_live_del() {
         log_err "客户端已从配置删除，但无法移除运行中的连接（重启 ${AWG_SERVICE_NAME} 失败）"
         return 1
     fi
+    _AWG_LIVE_DEL_RESTARTED=1
     log_warn "无法热移除该客户端，已按新配置重启 AmneziaWG（其他客户端会短暂重连）。"
 }
 
@@ -1471,6 +1491,10 @@ cmd_peer_add() {
         if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
         die "服务端配置渲染失败，客户端创建已回滚"
     fi
+    local was_active=0
+    if declare -F service_active >/dev/null 2>&1 && service_active; then
+        was_active=1
+    fi
     if ! peer_apply_live_add "$pub" "$psk" "$addr"; then
         trap 'rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; trap - RETURN' RETURN
         if ! restore_peer_files "$peers_backup" "$config_backup" "$had_config"; then
@@ -1482,6 +1506,13 @@ cmd_peer_add() {
         rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
         if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
         peers_backup=""; config_backup=""
+        if [[ "$was_active" == "1" ]] && declare -F service_active >/dev/null 2>&1 && ! service_active; then
+            if declare -F awg_restart_service >/dev/null 2>&1 && awg_restart_service; then
+                log_warn "已回滚配置并重新拉起 ${AWG_SERVICE_NAME} 服务。"
+            else
+                log_err "配置已回滚，但未能重新拉起 ${AWG_SERVICE_NAME} 服务，请立即检查 systemctl status ${AWG_SERVICE_NAME}"
+            fi
+        fi
         die "客户端未能加入运行中的 AWG 接口（重启 ${AWG_SERVICE_NAME} 失败），客户端创建已回滚，可重试"
     fi
     trap 'rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; trap - RETURN' RETURN
@@ -1509,9 +1540,24 @@ cmd_peer_del() {
     [[ "$name" =~ [[:cntrl:]] ]] && die "客户端名称不能包含换行或控制字符"
     peer_exists "$name" || die "客户端不存在: ${name}"
 
-    local pub tmp="" peers_backup="" config_backup="" had_config=0
+    local tmp="" peers_backup="" config_backup="" had_config=0
+    local _pub_line _need_full_restart=0 _matched_rows=0 _dup _ep
+    local -a del_pubs=()
     trap 'rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; trap - RETURN' RETURN
-    pub="$(jq -r --arg n "$name" 'first((.peers // []) | if type=="array" then .[] else empty end | select(type=="object" and .name==$n) | (.public_key | if type=="string" then . else empty end)) // empty' "$AWG_PEERS_FILE")"
+    # 收集全部同名条目的非空去重公钥列表，存在缺失或非法公钥时标记统一重启全量对齐。
+    while IFS= read -r _pub_line; do
+        _matched_rows=$((_matched_rows + 1))
+        if [[ -z "$_pub_line" || "$_pub_line" == "null" || "$_pub_line" == -* || "$_pub_line" =~ [[:space:][:cntrl:]] ]]; then
+            _need_full_restart=1
+        else
+            _dup=0
+            if (( ${#del_pubs[@]} > 0 )); then
+                for _ep in "${del_pubs[@]}"; do if [[ "$_ep" == "$_pub_line" ]]; then _dup=1; break; fi; done
+            fi
+            if [[ "$_dup" == "0" ]]; then del_pubs+=("$_pub_line"); fi
+        fi
+    done < <(jq -r --arg n "$name" '(.peers // []) | if type=="array" then .[] else empty end | select(type=="object" and .name==$n) | (if (.public_key | type) == "string" then (if (.public_key | test("[\\r\\n]")) then "-INVALID" else .public_key end) else "" end)' "$AWG_PEERS_FILE")
+    if [[ "$_matched_rows" -eq 0 || "${#del_pubs[@]}" -eq 0 ]]; then _need_full_restart=1; fi
     peers_backup="$(umask 077 && mktemp "${AWG_DIR}/.peers-backup.XXXXXX")" || die "无法创建客户端列表备份临时文件"
     if declare -F awg_register_temp >/dev/null 2>&1; then awg_register_temp "$peers_backup"; fi
     config_backup="$(umask 077 && mktemp "${AWG_DIR}/.conf-backup.XXXXXX")" || { rm -f -- "${tmp:-}" "${peers_backup:-}"; if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}"; fi; die "无法创建服务端配置备份临时文件"; }
@@ -1558,7 +1604,32 @@ cmd_peer_del() {
         if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
         die "服务端配置渲染失败，客户端删除已回滚"
     fi
-    if ! peer_apply_live_del "$pub"; then
+    local was_active=0 _live_ok=1 _p _del_failed=0
+    if declare -F service_active >/dev/null 2>&1 && service_active; then was_active=1; fi
+    _AWG_LIVE_DEL_RESTARTED=0
+    if [[ "$_need_full_restart" == "1" ]]; then
+        if declare -F service_active >/dev/null 2>&1; then
+            if service_active; then
+                if awg_restart_service; then log_warn "同名记录含缺失或非法公钥，已重启 AmneziaWG 全量对齐。"; else log_err "存在缺失或非法公钥且重启 ${AWG_SERVICE_NAME} 失败"; _live_ok=0; fi
+            fi
+        elif ! peer_apply_live_del "${del_pubs[0]:-}"; then
+            _live_ok=0
+        fi
+    else
+        for _p in "${del_pubs[@]}"; do
+            _AWG_LIVE_DEL_RESTARTED=0
+            if ! peer_apply_live_del "$_p"; then _del_failed=1; break; fi
+            if [[ "${_AWG_LIVE_DEL_RESTARTED:-0}" == "1" ]]; then break; fi
+        done
+        if [[ "$_del_failed" == "1" ]]; then
+            if [[ "${#del_pubs[@]}" -gt 1 ]] && declare -F awg_restart_service >/dev/null 2>&1 && (! declare -F service_active >/dev/null 2>&1 || service_active); then
+                if awg_restart_service; then log_warn "多条同名客户端热移除未全部成功，已重启 AmneziaWG 全量对齐。"; else _live_ok=0; fi
+            else
+                _live_ok=0
+            fi
+        fi
+    fi
+    if [[ "$_live_ok" != "1" ]]; then
         trap 'rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; trap - RETURN' RETURN
         if ! restore_peer_files "$peers_backup" "$config_backup" "$had_config"; then
             rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
@@ -1569,6 +1640,13 @@ cmd_peer_del() {
         rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"
         if declare -F awg_unregister_temp >/dev/null 2>&1; then awg_unregister_temp "${peers_backup:-}" "${config_backup:-}"; fi
         peers_backup=""; config_backup=""
+        if [[ "$was_active" == "1" ]] && declare -F service_active >/dev/null 2>&1 && ! service_active; then
+            if declare -F awg_restart_service >/dev/null 2>&1 && awg_restart_service; then
+                log_warn "已回滚配置并重新拉起 ${AWG_SERVICE_NAME} 服务。"
+            else
+                log_err "配置已回滚，但未能重新拉起 ${AWG_SERVICE_NAME} 服务，请立即检查 systemctl status ${AWG_SERVICE_NAME}"
+            fi
+        fi
         die "客户端未能从运行中的 AWG 接口移除（重启 ${AWG_SERVICE_NAME} 失败），客户端删除已回滚，可重试"
     fi
     trap 'rm -f -- "${tmp:-}" "${peers_backup:-}" "${config_backup:-}"; trap - RETURN' RETURN
@@ -1990,24 +2068,45 @@ cmd_uninstall() {
         revoke_firewall "$old_port"
     fi
 
-    # 防止异常环境变量将 AWG_DIR 指向根目录、顶层系统目录或符号链接导致误删（同时兼容 Windows 单测盘符路径）。
+    # 防止异常环境变量将 AWG_DIR 指向根目录、顶层系统目录、点段路径或符号链接导致误删（同时兼容 Windows 单测盘符路径）。
     if [[ -L "$AWG_DIR" ]]; then
         die "AWG_DIR 为符号链接（${AWG_DIR}），已拒绝递归删除。"
     fi
-    local clean_awg_dir="${AWG_DIR%/}"
-    clean_awg_dir="${clean_awg_dir%\\}"
-    if [[ -z "$clean_awg_dir" \
-        || ( "$clean_awg_dir" != /*/* && ! "$clean_awg_dir" =~ ^[A-Za-z]:[/\\][^/\\]+[/\\].+ ) \
+    local clean_awg_dir="${AWG_DIR:-}" _bs='\'
+    if [[ -z "$clean_awg_dir" || "$clean_awg_dir" =~ [[:cntrl:]] ]]; then
+        die "AWG_DIR 路径不安全（${AWG_DIR:-<empty>}），已拒绝删除目录。"
+    fi
+    # 拒绝包含任意斜杠或反斜杠点段（. / ..）的原始路径，再折叠连续分隔符并循环剥除全部尾部分隔符。
+    if [[ "$clean_awg_dir" == *"/./"* || "$clean_awg_dir" == *"/." \
         || "$clean_awg_dir" == *"/../"* || "$clean_awg_dir" == *"/.." \
-        || "$clean_awg_dir" == *"\\..\\"* || "$clean_awg_dir" == *"\\.." ]]; then
+        || "$clean_awg_dir" == *"\\.\\"* || "$clean_awg_dir" == *"\\." \
+        || "$clean_awg_dir" == *"\\..\\"* || "$clean_awg_dir" == *"\\.." \
+        || "$clean_awg_dir" == "." || "$clean_awg_dir" == ".." ]]; then
+        die "AWG_DIR 包含非法点段路径（${AWG_DIR}），已拒绝删除目录。"
+    fi
+    clean_awg_dir="${clean_awg_dir//"$_bs"//}"
+    while [[ "$clean_awg_dir" == *"//"* ]]; do
+        clean_awg_dir="${clean_awg_dir//\/\//\/}"
+    done
+    while [[ "${#clean_awg_dir}" -gt 1 && "$clean_awg_dir" == */ ]]; do
+        clean_awg_dir="${clean_awg_dir%/}"
+    done
+    if [[ -L "$clean_awg_dir" ]]; then
+        die "AWG_DIR 为符号链接（${AWG_DIR}），已拒绝递归删除。"
+    fi
+    if [[ -z "$clean_awg_dir" \
+        || "$clean_awg_dir" == *"/./"* || "$clean_awg_dir" == *"/." \
+        || "$clean_awg_dir" == *"/../"* || "$clean_awg_dir" == *"/.." \
+        || ( ! "$clean_awg_dir" =~ ^/[^/]+/[^/]+ && ! "$clean_awg_dir" =~ ^[A-Za-z]:/[^/]+/[^/]+ ) ]]; then
         die "AWG_DIR 路径不安全（${AWG_DIR:-<empty>}），已拒绝删除目录。"
     fi
     case "$clean_awg_dir" in
-        /|/etc|/usr|/var|/root|/home|/bin|/sbin|/lib|/lib64|/tmp|/run|/opt|/srv|/boot|/dev|/proc|/sys)
+        /|/etc|/usr|/var|/root|/home|/bin|/sbin|/lib|/lib64|/tmp|/run|/opt|/srv|/boot|/dev|/proc|/sys|/mnt|/media|/usr/local|/usr/bin|/usr/sbin|/usr/lib|/var/lib|/var/log|/var/run)
             die "AWG_DIR 指向系统受保护目录（${AWG_DIR}），已拒绝删除。"
             ;;
     esac
 
+    AWG_DIR="$clean_awg_dir"
     rm -rf -- "$AWG_DIR"
     # 再清掉可能因此变空的厂商级父目录（/etc/amnezia）。
     # 用 rmdir 而不是 rm -rf：只在它确实为空时删除，
@@ -2117,6 +2216,14 @@ cmd_update() {
 
     awg_transaction_snapshot || die "无法为 AWG 更新创建回滚快照"
     trap awg_transaction_on_exit EXIT
+    # 落位新二进制与新配置前，若原服务处于运行态，先在事务快照保护下用旧二进制与旧配置干净停止服务，
+    # 彻底卸除旧接口与旧防火墙规则，防止覆写后再重启导致跨线 ExecStop 解析异常或规则残留。
+    if service_active; then
+        log_step "先使用当前二进制与配置停止 ${AWG_SERVICE_NAME} 以干净清理旧接口与防火墙规则..."
+        if ! systemctl stop "$AWG_SERVICE_NAME"; then
+            die "无法在更新前干净停止 ${AWG_SERVICE_NAME}，已中止更新"
+        fi
+    fi
     download_binaries "$line" "$arch"
     preflight_binaries
     meta_set arch "$arch"

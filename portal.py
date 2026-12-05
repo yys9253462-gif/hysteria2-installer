@@ -525,7 +525,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.92'
+PORTAL_VERSION = '2.93'
 
 # 记录模块初始标准库引用，用于区分真实系统运行态与单测替换桩
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -6020,8 +6020,12 @@ def sync_cert_runtime(root, cert_file, state_path=None):
                 if isinstance(previous, str) and previous == digest:
                     return False
             services = ('hysteria-server', 'xray', ANYTLS_SERVICE, TUIC_SERVICE, 'gost')
+            _owned_fn = globals().get('_unit_owned_for_suspend')
+            _path_cls = globals().get('Path')
             failed = []
             for service in services:
+                if service != 'hysteria-server' and callable(_owned_fn) and not _owned_fn(service, _path_cls):
+                    continue
                 if _systemd_state(service) != 'active':
                     continue
                 try:
@@ -11554,7 +11558,8 @@ def selfheal(meta_path, config_path='/etc/hysteria/config.yaml'):
                 if not configured_path.is_absolute():
                     configured_path = Path(config_path).parent / configured_path
                 configured_missing = not configured_path.is_file()
-            live_cert, _, _, _ = _resolve_live_cert(root, config_path)
+            live_cert, live_cn, live_sans, live_self_signed = _resolve_live_cert(root, config_path)
+            cert_valid = bool(live_cn or live_sans or live_self_signed)
             changed = sync_cert_trust(m, root, meta_path, config_path=config_path)
             # sync_cert_trust 只在漂移时写盘；pin 的修正也一并在此处理（保持与 refresh 一致）。
             pin_before = m.get('pin_sha256')
@@ -11565,8 +11570,9 @@ def selfheal(meta_path, config_path='/etc/hysteria/config.yaml'):
         return False
     # 退出状态文件锁后再执行运行态同步与页面刷新：
     # 1) sync_cert_runtime 会先非阻塞申领核心锁再按需获取状态锁，严守全局锁序绝不死锁；
-    # 2) refresh 内部自行加状态锁完成门户配置更新。
-    runtime_reloaded = False if configured_missing else sync_cert_runtime(root, live_cert)
+    # 2) 仅当配置路径存在且证书主体解析有效（非截断/损坏半成品）时才重载各协议，避免坏证书打瘫全机；
+    # 3) refresh 内部自行加状态锁完成门户配置更新。
+    runtime_reloaded = sync_cert_runtime(root, live_cert) if (not configured_missing and cert_valid) else False
 
     if changed or runtime_reloaded:
         # 留痕：让「刚刚自动对齐过一次」在门户卡片上可见，而不是悄无声息。
@@ -12080,21 +12086,38 @@ def serve(path):
             time.sleep(5)
 
     def save_data():
-        # 写盘与 fsync 不占 data_lock（2026-11-04 修）：慢盘上一次 fsync 可达数百毫秒，
-        # 期间所有 /auth 都在等 data_lock。锁序不变（先 data_lock 后文件锁），只是准备好
-        # payload 后先放掉 data_lock、仍持文件锁写盘；后到的保存者排在文件锁上，
-        # 落盘顺序与序列化顺序一致。调用方自己持着 data_lock 时（可重入）照旧全程持有。
-        file_lock = contextlib.ExitStack()
-        with data_lock:
-            file_lock.enter_context(portal_state_file_lock(portal_path.parent))
-            try:
-                payload = _prepare_save_payload()
-            except BaseException:
-                file_lock.close()
-                raise
-        with file_lock:
-            atomic_write_private(portal_path, payload)
-            disk_state['digest'] = hashlib.sha256(payload).digest()
+        # 严格锁序 + AB-BA 死锁免疫（第 80 批 #80-3）：
+        # 1) 外层先获取跨进程文件锁 portal_state_file_lock，使普通调用者在等待慢盘 fsync 或
+        #    外部 CLI 进程文件锁期间绝不占用 data_lock，全节点 /auth 毫秒级零阻塞；
+        # 2) 拿到文件锁后以短超时尝试获取 data_lock（data_lock.acquire(timeout=0.05)）：
+        #    - 若调用方已持 data_lock 重入（如计量线程 save_meter_data() 在 poll() 锁内落盘），
+        #      RLock.acquire 立即返回 True 绝不退避；
+        #    - 若普通调用者超时未获 data_lock，立即退出文件锁把文件锁礼让给可能已持 data_lock
+        #      正等待文件锁的计量线程，短休眠 5ms 后重试，严格打破循环等待，数学上零死锁且零活锁；
+        # 3) 仅在 data_lock 内执行 _prepare_save_payload()，随即释放 data_lock，再于文件锁内完成
+        #    atomic_write_private 原子落盘与更新摘要。
+        _acq = getattr(data_lock, 'acquire', None)
+        _rel = getattr(data_lock, 'release', None)
+        _sleep = getattr(globals().get('time'), 'sleep', None)
+        while True:
+            with portal_state_file_lock(portal_path.parent):
+                if callable(_acq) and callable(_rel):
+                    if _acq(timeout=0.05):
+                        try:
+                            payload = _prepare_save_payload()
+                        finally:
+                            _rel()
+                        atomic_write_private(portal_path, payload)
+                        disk_state['digest'] = hashlib.sha256(payload).digest()
+                        return
+                else:
+                    with data_lock:
+                        payload = _prepare_save_payload()
+                    atomic_write_private(portal_path, payload)
+                    disk_state['digest'] = hashlib.sha256(payload).digest()
+                    return
+            if callable(_sleep):
+                _sleep(0.005)
 
     def _prepare_save_payload():
         """在 data_lock 与文件锁内：合并 CLI 带外写入的键，序列化整份状态。"""
@@ -12503,16 +12526,16 @@ def serve(path):
     def step_node_traffic_quota(now_ts=None):
         """执行单轮节点总流量限额采样、周期重置、超额硬熔断与熔断期防复活复核。
 
-        所有落盘（save_data）与启停服务（set_traffic_suspension / _unit_active）均严格放在 data_lock 外，
+        所有采样均在 node_quota_lock 内、data_lock 之前执行，杜绝锁外旧采样遇并发清零/保存
+        误判 64 位回绕灌爆新周期并误熔断；所有落盘（save_data）与启停服务均严格放在 data_lock 外，
         确保慢盘与子进程绝不阻塞高并发 /auth 鉴权。
         """
-        ts = int(now_ts) if now_ts is not None else int(time.time())
-        try:
-            counters = node_traffic_counters()
-        except Exception:
-            counters = {'rx_bytes': 0, 'tx_bytes': 0, 'interfaces': [], 'boot_id': ''}
-
         with node_quota_lock:
+            ts = int(now_ts) if now_ts is not None else int(time.time())
+            try:
+                counters = node_traffic_counters()
+            except Exception:
+                counters = {'rx_bytes': 0, 'tx_bytes': 0, 'interfaces': [], 'boot_id': ''}
             with data_lock:
                 raw_q = data.get('node_traffic_quota')
                 cur_q = normalize_node_traffic_quota(raw_q)
@@ -21801,9 +21824,24 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     _clean_exp = int(_raw_exp.strip())
                 else:
                     _clean_exp = None
+                try:
+                    _uc_share_secret = current_session_secret()
+                except NameError:
+                    with data_lock:
+                        _raw_uc_sec = data.get('session_secret')
+                        if (isinstance(_raw_uc_sec, str) and _raw_uc_sec.strip()
+                                and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in _raw_uc_sec)):
+                            _uc_share_secret = _raw_uc_sec
+                        else:
+                            _fb_uc_sec = data.get('auth_hash')
+                            _uc_share_secret = (_fb_uc_sec if isinstance(_fb_uc_sec, str) and _fb_uc_sec
+                                                else str(globals().get('session_secret') or ''))
+                _uc_share_key = (user_view_key(_uc_share_secret, target_uid, u_copy.get('view_nonce', ''))
+                                 if _uc_share_secret else '')
                 return self.reply_json(200, {
                     'ok': True,
                     'user_id': target_uid,
+                    'share_key': _uc_share_key,
                     'note': _clean_note,
                     'uri': uri,
                     # 其它已启用协议的直链，与客户分享页一致（2026-11-13 加；缺公网地址时回落域名）
@@ -22208,14 +22246,16 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
                     self.record_failure()
                 return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
-            try:
-                counters = node_traffic_counters()
-            except Exception:
-                counters = {'rx_bytes': 0, 'tx_bytes': 0, 'interfaces': [], 'boot_id': ''}
+            # 先在 data_lock 内拷贝限额与用户快照，再到锁外采样网卡计数（与 _h_get_traffic_speed 一致），
+            # 防止先采旧计数、再读到并发清零后的新基线导致展示瞬间误判回绕。
             with data_lock:
                 raw_q = copy.deepcopy(data.get('node_traffic_quota')) if isinstance(data.get('node_traffic_quota'), dict) else None
                 raw_susp = copy.deepcopy(data.get('traffic_suspend')) if isinstance(data.get('traffic_suspend'), dict) else None
                 users_map = _quota_users_byte_map(user_table(data))
+            try:
+                counters = node_traffic_counters()
+            except Exception:
+                counters = {'rx_bytes': 0, 'tx_bytes': 0, 'interfaces': [], 'boot_id': ''}
             summary = node_traffic_quota_summary(
                 raw_q, raw_susp, now_ts=int(time.time()),
                 live_counters=counters, users_map=users_map)
@@ -22277,19 +22317,21 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             if hasattr(self, '_extend_deadline'):
                 self._extend_deadline(120)
 
-            now_ts = int(time.time())
-            try:
-                counters = node_traffic_counters()
-            except Exception:
-                counters = {'rx_bytes': 0, 'tx_bytes': 0, 'interfaces': [], 'boot_id': ''}
-            rx_raw = _safe_int(counters.get('rx_bytes'))
-            tx_raw = _safe_int(counters.get('tx_bytes'))
-            boot_id = counters.get('boot_id').strip() if isinstance(counters.get('boot_id'), str) else ''
-            ifaces = [x for x in (counters.get('interfaces') if isinstance(counters.get('interfaces'), list) else [])
-                      if isinstance(x, str) and x and len(x) <= 64 and not any(ord(c) < 32 or ord(c) == 127 for c in x)][:16]
-            has_iface_sample = bool(ifaces) or tx_raw > 0 or rx_raw > 0
-
             with node_quota_lock:
+                # 当前时间戳与网卡计数采样统一在 node_quota_lock 内、data_lock 之前执行，
+                # 消除锁外旧采样遇并发清零/守护推进时被误判 64 位回绕的风险，且不阻塞 /auth。
+                now_ts = int(time.time())
+                try:
+                    counters = node_traffic_counters()
+                except Exception:
+                    counters = {'rx_bytes': 0, 'tx_bytes': 0, 'interfaces': [], 'boot_id': ''}
+                rx_raw = _safe_int(counters.get('rx_bytes'))
+                tx_raw = _safe_int(counters.get('tx_bytes'))
+                boot_id = counters.get('boot_id').strip() if isinstance(counters.get('boot_id'), str) else ''
+                ifaces = [x for x in (counters.get('interfaces') if isinstance(counters.get('interfaces'), list) else [])
+                          if isinstance(x, str) and x and len(x) <= 64 and not any(ord(c) < 32 or ord(c) == 127 for c in x)][:16]
+                has_iface_sample = bool(ifaces) or tx_raw > 0 or rx_raw > 0
+
                 with data_lock:
                     prev_exists = 'node_traffic_quota' in data
                     prev_quota = copy.deepcopy(data.get('node_traffic_quota'))

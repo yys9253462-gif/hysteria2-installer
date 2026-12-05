@@ -524,7 +524,7 @@ class TestCertRuntimeReload(unittest.TestCase):
             meta_path.write_text('{}', encoding='utf-8')
             state = root / 'cert-selfheal.json'
             calls = []
-            with mock.patch.object(portal, '_resolve_live_cert', return_value=(cert, '', [], False)), \
+            with mock.patch.object(portal, '_resolve_live_cert', return_value=(cert, 'example.com', ['example.com'], False)), \
                  mock.patch.object(portal, 'sync_cert_trust', return_value=False), \
                  mock.patch.object(portal, 'sync_pin', side_effect=lambda *_: None), \
                  mock.patch.object(portal, '_systemd_state',
@@ -553,7 +553,7 @@ class TestCertRuntimeReload(unittest.TestCase):
             meta_path.write_text('{}', encoding='utf-8')
             state = root / 'cert-selfheal.json'
             calls = []
-            with mock.patch.object(portal, '_resolve_live_cert', return_value=(cert, '', [], False)), \
+            with mock.patch.object(portal, '_resolve_live_cert', return_value=(cert, 'example.com', ['example.com'], False)), \
                  mock.patch.object(portal, 'sync_cert_trust', return_value=False), \
                  mock.patch.object(portal, 'sync_pin', side_effect=lambda *_: None), \
                  mock.patch.object(portal, '_systemd_state',
@@ -583,7 +583,7 @@ class TestCertRuntimeReload(unittest.TestCase):
             meta_path = root / 'client_meta.json'
             meta_path.write_text('{}', encoding='utf-8')
             calls = []
-            with mock.patch.object(portal, '_resolve_live_cert', return_value=(cert, '', [], False)),                  mock.patch.object(portal, 'sync_cert_trust', return_value=False),                  mock.patch.object(portal, 'sync_pin', side_effect=lambda *_: None),                  mock.patch.object(portal, '_systemd_state',
+            with mock.patch.object(portal, '_resolve_live_cert', return_value=(cert, 'example.com', ['example.com'], False)),                  mock.patch.object(portal, 'sync_cert_trust', return_value=False),                  mock.patch.object(portal, 'sync_pin', side_effect=lambda *_: None),                  mock.patch.object(portal, '_systemd_state',
                                    side_effect=lambda service: 'active' if service == 'xray' else 'inactive'),                  mock.patch.object(portal.subprocess, 'run', side_effect=lambda args, **kwargs:
                      (calls.append(args) or SimpleNamespace(returncode=0))):
                 portal.selfheal(str(meta_path), config_path=str(root / 'config.yaml'))
