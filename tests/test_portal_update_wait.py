@@ -40,6 +40,9 @@ CHECKS = r"""
   assert.ok(events.includes('wait'), 'portal update reloaded without waiting for the portal: ' + events);
   assert.ok(events.indexOf('wait') < events.indexOf('reload'), events.join(','));
   events.length = 0;
+  // 模拟上一轮 location.reload() 完成重载后的干净页面态，继续验证超时不重载分支
+  doUpgrade._busy = false;
+  btnUpdatePortal.disabled = false;
   portalBack = false;
   await doUpgrade('portal');
   assert.ok(!events.includes('reload'), 'reloaded although the portal never came back');

@@ -869,6 +869,7 @@ async function submitUserForm(form) {
   if (form._submitting || (btn && btn.disabled)) return;
   form._submitting = true;
   if (btn) btn.disabled = true;
+  let reloading = false;
   try {
     const res = await fetch(form.getAttribute('action'), {
       method: 'POST',
@@ -878,6 +879,7 @@ async function submitUserForm(form) {
       body: new URLSearchParams(new FormData(form)).toString()
     });
     if (res.type === 'opaqueredirect' || res.ok) {
+      reloading = true;
       location.hash = '#users';
       location.reload();
       return;
@@ -897,8 +899,10 @@ async function submitUserForm(form) {
   } catch (e) {
     alert('请求异常: ' + e.message);
   } finally {
-    form._submitting = false;
-    if (btn) btn.disabled = false;
+    if (!reloading) {
+      form._submitting = false;
+      if (btn) btn.disabled = false;
+    }
   }
 }
 
@@ -1191,14 +1195,20 @@ async function addWarpRule(domain) {
 }
 
 async function delWarpRule(domain) {
-  if (!domain || warpRuleBusy) return;
-  const confirmed = await showConfirm({
-    title: '移除分流域名',
-    text: '确定将 ' + domain + ' 从 WARP 分流列表中移除吗？',
-    icon: '🗑️',
-    confirmText: '移除',
-    isDanger: true
-  });
+  if (!domain || warpRuleBusy || delWarpRule._confirming) return;
+  delWarpRule._confirming = true;
+  let confirmed = false;
+  try {
+    confirmed = await showConfirm({
+      title: '移除分流域名',
+      text: '确定将 ' + domain + ' 从 WARP 分流列表中移除吗？',
+      icon: '🗑️',
+      confirmText: '移除',
+      isDanger: true
+    });
+  } finally {
+    delWarpRule._confirming = false;
+  }
   if (!confirmed || warpRuleBusy) return;
   warpRuleBusy = true;
   try {
@@ -1455,6 +1465,7 @@ document.querySelectorAll('.preset-rule').forEach(el => {
 if (btnResetWarpRules) {
   btnResetWarpRules.addEventListener('click', async () => {
     if (btnResetWarpRules.disabled) return;
+    if (typeof warpRuleBusy !== 'undefined' && warpRuleBusy) return;
     if (btnResetWarpRules._confirming) return;
     btnResetWarpRules._confirming = true;
     let confirmed = false;
@@ -1470,6 +1481,8 @@ if (btnResetWarpRules) {
       btnResetWarpRules._confirming = false;
     }
     if (!confirmed || btnResetWarpRules.disabled) return;
+    if (typeof warpRuleBusy !== 'undefined' && warpRuleBusy) return;
+    if (typeof warpRuleBusy !== 'undefined') warpRuleBusy = true;
     btnResetWarpRules.disabled = true;
     try {
       const res = await fetch(location.pathname + 'manage-warp', {
@@ -1498,6 +1511,7 @@ if (btnResetWarpRules) {
     } catch (e) {
       alert('重置失败: ' + e.message);
     } finally {
+      if (typeof warpRuleBusy !== 'undefined') warpRuleBusy = false;
       btnResetWarpRules.disabled = false;
     }
   });
@@ -3926,6 +3940,7 @@ async function doUpgrade(target) {
         await new Promise(resolve => setTimeout(resolve, 3000));
         const back = await waitPortalBack();
         if (updateStatusMsg) updateStatusMsg.textContent = back ? '面板已恢复，正在刷新...' : '面板长时间未恢复，请稍后手动刷新页面';
+        if (back) reloading = true;
         if (back) { location.reload(); return; }
         if (btn) { btn.disabled = false; btn.textContent = '重试升级'; }
         return;
@@ -4381,6 +4396,7 @@ async function loadProxyServices() {
 loadProxyServices();
 
 function closeUserModal() {
+  if (typeof userModalSeq !== 'undefined') userModalSeq += 1;
   if (uModal && uModal.classList.contains('show')) {
     uModal.classList.remove('show');
     restoreModalFocus();
@@ -4417,7 +4433,7 @@ document.querySelectorAll('.btn-user-connect').forEach(btn => {
     const mySeq = ++userModalSeq;
     const uid = btn.dataset.uid;
     const token = btn.dataset.token;
-    const userKey = btn.dataset.key;
+    let userKey = btn.dataset.key;
     if (!uModal || !uModalBody) return;
     
     if (uModalTitle) uModalTitle.textContent = '用户专属连接: ' + uid;
@@ -4439,6 +4455,10 @@ document.querySelectorAll('.btn-user-connect').forEach(btn => {
       if (res.ok === false || !json || !json.ok) throw new Error((json && json.error) || ('网络请求异常 (HTTP ' + res.status + ')'));
       
       if (uModalSub) uModalSub.textContent = (typeof json.note === 'string' && json.note) ? ('备注: ' + json.note) : '专属独立配置与下载链接';
+      if (typeof json.share_key === 'string' && json.share_key) {
+        userKey = json.share_key;
+        if (btn && btn.dataset) btn.dataset.key = json.share_key;
+      }
       
       const encKey = encodeURIComponent(userKey || '');
       const shareUrl = location.origin + '/' + token + '/u/' + encodeURIComponent(uid) + '?k=' + encKey;
@@ -4719,6 +4739,7 @@ function renderAwgPeers(peers) {
   awgPeerTbody.querySelectorAll('[data-awg-del]').forEach(b => {
     b.addEventListener('click', async () => {
       if (b.disabled) return;
+      if (globalThis._awgMutating) return;
       if (b.dataset.confirming === '1') return;
       const rawName = b.getAttribute('data-awg-del') || '';
       let n = rawName;
@@ -4738,15 +4759,20 @@ function renderAwgPeers(peers) {
         delete b.dataset.confirming;
       }
       if (!confirmed || b.disabled) return;
-      // 请求期间禁用按钮（2026-11-04 修）：连点两次第二次必然报「不存在」。
+      if (globalThis._awgMutating) return;
+      // 请求期间禁用按钮并加共享写锁（2026-11-04 修 / 第 80 批加固）：防双击与跨按钮并发写冲突。
+      globalThis._awgMutating = true;
       b.disabled = true;
       try {
         const json = await awgPost('manage-amneziawg', { action: 'peer_del', name: n });
-        if (json && json.ok) { showToast('已删除客户端 ' + n, 'success'); loadAwgState(); }
+        if (json && json.ok) { showToast('已删除客户端 ' + n, 'success'); await loadAwgState(); }
         else { alert((json && json.error) || '删除失败'); }
       } catch (err) {
         alert('删除失败: ' + (err && err.message ? err.message : err));
-      } finally { b.disabled = false; }
+      } finally {
+        globalThis._awgMutating = false;
+        b.disabled = false;
+      }
     });
   });
 }
@@ -4797,6 +4823,7 @@ if (btnDoInstallAwg) {
 if (btnAddAwgPeer) {
   btnAddAwgPeer.addEventListener('click', async () => {
     if (btnAddAwgPeer.disabled) return;
+    if (globalThis._awgMutating) return;
     const name = awgPeerName ? awgPeerName.value.trim() : '';
     const endpoint = (awgPeerEndpoint && awgPeerEndpoint.value.trim()) || awgCurrentEndpoint;
     if (!name) { alert('请填写客户端名称'); return; }
@@ -4806,6 +4833,7 @@ if (btnAddAwgPeer) {
     // after an await because it no longer has transient user activation.
     const confTab = window.open('about:blank', '_blank');
     try { if (confTab) confTab.opener = null; } catch (_) {}
+    globalThis._awgMutating = true;
     btnAddAwgPeer.disabled = true;
     try {
       const json = await awgPost('manage-amneziawg', { action: 'peer_add', name: name, endpoint: endpoint });
@@ -4819,7 +4847,7 @@ if (btnAddAwgPeer) {
         } else {
           showToast('客户端已新增，请用列表中的“配置”按钮打开配置', 'success');
         }
-        loadAwgState();
+        await loadAwgState();
       } else {
         if (confTab && !confTab.closed) confTab.close();
         alert((json && json.error) || '新增失败');
@@ -4828,6 +4856,7 @@ if (btnAddAwgPeer) {
       if (confTab && !confTab.closed) confTab.close();
       alert('新增失败: ' + (e && e.message ? e.message : e));
     } finally {
+      globalThis._awgMutating = false;
       btnAddAwgPeer.disabled = false;
     }
   });
@@ -4836,6 +4865,7 @@ if (btnAddAwgPeer) {
 if (btnSwitchAwgLine) {
   btnSwitchAwgLine.addEventListener('click', async () => {
     if (btnSwitchAwgLine.disabled) return;
+    if (globalThis._awgMutating) return;
     if (btnSwitchAwgLine._confirming) return;
     // 只有两条协议线，直接切到另一条（2026-11-13 修，同终端菜单）：旧实现先弹原生输入框让人手打 2 / 3，
     // 打成当前线还要再弹一次「无需切换」。
@@ -4856,21 +4886,27 @@ if (btnSwitchAwgLine) {
       btnSwitchAwgLine._confirming = false;
     }
     if (!confirmed || btnSwitchAwgLine.disabled) return;
-    // 请求期间禁用（2026-11-04 修）：第二次提交会再生成一遍混淆参数，中间导出的配置随即失效。
+    if (globalThis._awgMutating) return;
+    // 请求期间禁用并加共享写锁（2026-11-04 修 / 第 80 批加固）：确保状态刷新完成前不重复提交。
+    globalThis._awgMutating = true;
     btnSwitchAwgLine.disabled = true;
     try {
       const json = await awgPost('manage-amneziawg', { action: 'set_line', line: target });
-      if (json && json.ok) { showToast(json.message || '已切换协议线', 'success'); loadAwgState(); }
+      if (json && json.ok) { showToast(json.message || '已切换协议线', 'success'); await loadAwgState(); }
       else { alert((json && json.error) || '切换失败'); }
     } catch (err) {
       alert('切换失败: ' + (err && err.message ? err.message : err));
-    } finally { btnSwitchAwgLine.disabled = false; }
+    } finally {
+      globalThis._awgMutating = false;
+      btnSwitchAwgLine.disabled = false;
+    }
   });
 }
 
 if (btnUpdateAwg) {
   btnUpdateAwg.addEventListener('click', async () => {
     if (btnUpdateAwg.disabled) return;
+    if (globalThis._awgMutating) return;
     if (btnUpdateAwg._confirming) return;
     btnUpdateAwg._confirming = true;
     let confirmed = false;
@@ -4886,14 +4922,19 @@ if (btnUpdateAwg) {
       btnUpdateAwg._confirming = false;
     }
     if (!confirmed || btnUpdateAwg.disabled) return;
+    if (globalThis._awgMutating) return;
+    globalThis._awgMutating = true;
     btnUpdateAwg.disabled = true;
     try {
       const json = await awgPost('manage-amneziawg', { action: 'update' });
-      if (json && json.ok) { showToast(json.message || '更新完成', 'success'); loadAwgState(); }
+      if (json && json.ok) { showToast(json.message || '更新完成', 'success'); await loadAwgState(); }
       else { alert((json && json.error) || '更新失败'); }
     } catch (err) {
       alert('更新失败: ' + (err && err.message ? err.message : err));
-    } finally { btnUpdateAwg.disabled = false; }
+    } finally {
+      globalThis._awgMutating = false;
+      btnUpdateAwg.disabled = false;
+    }
   });
 }
 
@@ -5309,7 +5350,7 @@ if (nqEls.bannerGoto) {
 
 if (nqEls.btnRefresh) {
   nqEls.btnRefresh.addEventListener('click', async () => {
-    if (nqEls.btnRefresh.disabled) return;
+    if (nqEls.btnRefresh.disabled || nqMutating) return;
     nqEls.btnRefresh.disabled = true;
     nqSetMsg('正在刷新节点限额状态…', '');
     try {
@@ -5377,6 +5418,8 @@ if (nqEls.btnSave) {
     nqMutating = true;
     const mutateGen = ++nqStateGen;
     nqEls.btnSave.disabled = true;
+    if (nqEls.btnReset) nqEls.btnReset.disabled = true;
+    if (nqEls.btnRefresh) nqEls.btnRefresh.disabled = true;
     nqSetMsg('正在保存配置…', '');
     try {
       const payloadMap = {
@@ -5427,6 +5470,8 @@ if (nqEls.btnSave) {
     } finally {
       nqMutating = false;
       nqEls.btnSave.disabled = false;
+      if (nqEls.btnReset) nqEls.btnReset.disabled = false;
+      if (nqEls.btnRefresh) nqEls.btnRefresh.disabled = false;
     }
   });
 }
@@ -5455,6 +5500,8 @@ if (nqEls.btnReset) {
     nqMutating = true;
     const mutateGen = ++nqStateGen;
     nqEls.btnReset.disabled = true;
+    if (nqEls.btnSave) nqEls.btnSave.disabled = true;
+    if (nqEls.btnRefresh) nqEls.btnRefresh.disabled = true;
     nqSetMsg('正在清零本周期计数…', '');
     try {
       const body = new URLSearchParams({ action: 'reset' });
@@ -5489,6 +5536,8 @@ if (nqEls.btnReset) {
     } finally {
       nqMutating = false;
       nqEls.btnReset.disabled = false;
+      if (nqEls.btnSave) nqEls.btnSave.disabled = false;
+      if (nqEls.btnRefresh) nqEls.btnRefresh.disabled = false;
     }
   });
 }

@@ -990,7 +990,7 @@ class Batch74SecurityAndReliabilityGuardsTests(unittest.TestCase):
             meta_path.write_text(json.dumps({'server_name': 'old.example.com'}), encoding='utf-8')
             sh_trace = []
             with mock.patch.object(portal, 'portal_state_file_lock', side_effect=spy_state), \
-                 mock.patch.object(portal, '_resolve_live_cert', return_value=(cert, '', [], False)), \
+                 mock.patch.object(portal, '_resolve_live_cert', return_value=(cert, 'example.com', ['example.com'], False)), \
                  mock.patch.object(portal, 'sync_cert_trust', side_effect=lambda *a, **kw: (sh_trace.append(('trust', held['state'])) or True)), \
                  mock.patch.object(portal, 'sync_pin', side_effect=lambda *a, **kw: sh_trace.append(('pin', held['state']))), \
                  mock.patch.object(portal, 'sync_cert_runtime', side_effect=lambda *a, **kw: (sh_trace.append(('runtime', held['state'])) or False)), \
