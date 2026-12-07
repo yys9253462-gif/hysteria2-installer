@@ -144,6 +144,7 @@ class WebManageUserAndBbrDurabilityAndInputGuardsTests(unittest.TestCase):
         h = _FakeWebHandler({'action': 'create', 'user_id': 'clean1', 'note': 'line1\r\nline2\x00'})
         h.send_response = lambda code: setattr(h, 'resp', (code, b''))
         h.send_header = lambda k, v: None
+        h._send_transport_security_headers = lambda: None
         h.end_headers = lambda: None
         fn(h, '/tok/')
         self.assertEqual(h.resp[0], 302)

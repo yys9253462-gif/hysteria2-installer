@@ -160,7 +160,10 @@ class AwgEndpointTest(unittest.TestCase):
 
     def post(self, path, form, auth=None):
         body = urllib.parse.urlencode(form)
-        headers = {'Content-Type': 'application/x-www-form-urlencoded'}
+        headers = {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Origin': f'http://127.0.0.1:{self.port}',
+        }
         if auth:
             headers['Authorization'] = auth
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)

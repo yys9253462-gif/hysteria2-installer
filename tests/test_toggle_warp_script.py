@@ -86,6 +86,7 @@ acl:
     - reject(198.18.0.0/15)
     - reject(::/128)
     - reject(64:ff9b::/96)
+    - reject(64:ff9b:1::/48)
     - reject(::ffff:127.0.0.0/104)
     - reject(::ffff:10.0.0.0/104)
     - reject(::ffff:172.16.0.0/108)
@@ -93,6 +94,7 @@ acl:
     - reject(::ffff:169.254.0.0/112)
     - reject(::ffff:100.64.0.0/106)
     - reject(::ffff:0.0.0.0/104)
+    - reject(::ffff:198.18.0.0/111)
     - direct_ipv4(all)
 obfs:
   type: salamander

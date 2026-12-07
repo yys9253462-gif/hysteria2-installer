@@ -183,10 +183,10 @@ class OutboundProbeTests(unittest.TestCase):
             calls.append(args)
             return SimpleNamespace(returncode=0, stdout='203.0.113.1', stderr='')
         with patch.object(portal.subprocess, 'run', side_effect=run):
-            self.assertEqual(portal.detect_outbound_ip('http', 'https://127.0.0.1:8080'),
+            self.assertEqual(portal.detect_outbound_ip('http', 'https://93.184.216.34:8080'),
                              '203.0.113.1')
             self.assertNotIn('--proxy-insecure', calls[-1])
-            self.assertEqual(portal.detect_outbound_ip('http', 'https://127.0.0.1:8080',
+            self.assertEqual(portal.detect_outbound_ip('http', 'https://93.184.216.34:8080',
                                                        proxy_insecure=True), '203.0.113.1')
             self.assertIn('--proxy-insecure', calls[-1])
 

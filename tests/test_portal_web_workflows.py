@@ -98,6 +98,7 @@ class WebWorkflowTests(unittest.TestCase):
         self.handler.reply = lambda status, body, *args, **kwargs: self.reply_json(status, body)
         self.handler.send_response = lambda status: setattr(self, 'response', (status, {}))
         self.handler.send_header = lambda *args: None
+        self.handler._send_transport_security_headers = lambda: None
         self.handler.end_headers = lambda: None
         self.response = None
 

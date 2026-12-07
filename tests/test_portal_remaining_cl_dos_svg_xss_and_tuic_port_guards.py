@@ -61,7 +61,7 @@ class _DummyHandler:
         self.replies.append((code, payload))
         return code, payload
 
-    def reply(self, code, body, mime='text/plain'):
+    def reply(self, code, body, mime='text/plain', extra_headers=None):
         self.replies.append((code, body))
         return code, body
 
@@ -90,6 +90,9 @@ class TestPortalRemainingClDosSvgXssAndTuicPortGuards(unittest.TestCase):
         ):
             fn = _extract_handler_method(name)
             h = _DummyHandler(huge_cl)
+            if name == '_h_post_login':
+                parse_fn = _extract_handler_method('_parse_login_form_body')
+                h._parse_login_form_body = lambda _h=h, _f=parse_fn: _f(_h)
             fn(h, '/tok/')
             self.assertEqual(h.replies[0][0], 413, f'{name} 遇到 5000 位 Content-Length 应返回 413，实际: {h.replies}')
 

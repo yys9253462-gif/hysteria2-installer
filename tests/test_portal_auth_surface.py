@@ -95,6 +95,8 @@ class EndpointAuthTest(unittest.TestCase):
             if isinstance(form, dict):
                 body = urllib.parse.urlencode(form)
                 headers['Content-Type'] = 'application/x-www-form-urlencoded'
+                if method == 'POST':
+                    headers['Origin'] = f'http://127.0.0.1:{self.port}'
             elif isinstance(form, str):
                 body = form
                 headers['Content-Type'] = 'application/json'
@@ -128,8 +130,8 @@ class EndpointAuthTest(unittest.TestCase):
             with self.subTest(endpoint=ep):
                 status, body = self.request('POST', self.prefix + ep, {})
                 if ep == 'login':
-                    # login 本身就是登录入口，返回登录页是设计如此
-                    self.assertEqual(status, 200, f'{ep} 应返回登录页')
+                    # 2.94 加固：login 入口空/错凭据返回 401 及登录页 HTML + X-Login-Result 审计头
+                    self.assertEqual(status, 401, f'{ep} 应返回 401 登录页')
                     self.assertIn(b'login-form', body, f'{ep} 返回的不是登录页')
                 elif ep == 'logout':
                     # 退出登录只清 Cookie 并 302 回登录页；不鉴权是刻意的
@@ -167,13 +169,18 @@ class EndpointAuthTest(unittest.TestCase):
 
     def test_probe_accepts_credentials_only_in_authenticated_post_body(self):
         auth = 'Basic ' + base64.b64encode((self.access['username'] + ':' + self.access['password']).encode()).decode()
-        address = 'user:secret@proxy.example:1080'
+        # 2.94 加固：直传带 @ 凭据的 SOCKS5 地址必须被拒绝；带凭据的 HTTP 公网代理仅走已鉴权 POST body
+        status_raw_socks, body_raw_socks = self.request(
+            'POST', self.prefix + 'outbounds/probe',
+            {'kind': 'socks5', 'addr': 'user:secret@93.184.216.34:1080'}, auth=auth)
+        self.assertEqual(status_raw_socks, 400, body_raw_socks)
+        address = 'http://user:secret@93.184.216.34:8080'
         status, body = self.request('POST', self.prefix + 'outbounds/probe',
-                                    {'kind': 'socks5', 'addr': address}, auth=auth)
+                                    {'kind': 'http', 'addr': address}, auth=auth, timeout=15)
         self.assertEqual(status, 200, body)
         self.assertTrue(json.loads(body)['ok'])
         # GET query-string probing is no longer a route, so credentials cannot be logged in the URL.
-        status, _ = self.request('GET', self.prefix + 'outbounds/probe?kind=socks5&addr=' +
+        status, _ = self.request('GET', self.prefix + 'outbounds/probe?kind=http&addr=' +
                                  urllib.parse.quote(address), auth=auth)
         self.assertEqual(status, 404)
 

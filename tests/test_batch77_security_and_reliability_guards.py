@@ -482,6 +482,9 @@ class Batch77SecurityAndReliabilityGuardsTests(unittest.TestCase):
             def send_header(self, *args):
                 pass
 
+            def _send_transport_security_headers(self):
+                pass
+
             def end_headers(self):
                 pass
 

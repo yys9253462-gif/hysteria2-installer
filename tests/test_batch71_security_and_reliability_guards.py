@@ -339,6 +339,9 @@ class Batch71SecurityAndReliabilityGuardsTests(unittest.TestCase):
             def send_header(self, name, value):
                 self.sent_headers.append((name, value))
 
+            def _send_transport_security_headers(self):
+                pass
+
             def end_headers(self):
                 pass
 
@@ -803,7 +806,11 @@ echo "ROLLBACK_FAILED_AS_EXPECTED"
                 login_body = urllib.parse.urlencode({'username': access['username'], 'password': access['password']})
                 st_login, hdrs_login, _ = req(
                     'POST', prefix + 'login',
-                    {'X-Forwarded-For': '203.0.113.10', 'Content-Type': 'application/x-www-form-urlencoded'},
+                    {
+                        'X-Forwarded-For': '203.0.113.10',
+                        'Origin': f'http://127.0.0.1:{port}',
+                        'Content-Type': 'application/x-www-form-urlencoded',
+                    },
                     login_body,
                 )
                 self.assertEqual(st_login, 302)

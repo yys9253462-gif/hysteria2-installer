@@ -1,3 +1,13 @@
+## 2026-12-07 — 第八十一批七项门户安全加固与私网规则同步，门户 2.94
+
+- 封堵出口公网地址探测服务端请求伪造与域名重绑定漏洞（`portal.py`，控制中心主程序）：新增 `_is_blocked_probe_ip()`、`_resolve_probe_host()`、`_validate_probe_host()`、`_format_curl_resolve_entry()`、`_normalize_http_proxy_url()`、`_resolve_outbound_probe_target()` 与 `validate_outbound_probe_target()`，全面拦截回环、私网、链路本地、云元数据、运营商级共享段（`100.64.0.0/10`）、地址转换前缀（`64:ff9b::/96`、`64:ff9b:1::/48`）、基准测试段（`198.18.0.0/15`）、第四版映射第六版私网及保留主机名（`localhost`/`metadata.google.internal`/`*.local`/`*.internal`）；对多记录混合解析按故障闭合整单拒访，未显式写端口的网页代理补齐标准端口，并在 `detect_outbound_ip()` 通过 `--resolve` 锁定已校验解析地址阻断域名重绑定；直传代理地址禁带凭据符号，已保存出站内部解析保留认证能力但仍严拦内网目标，仅在显式内部标志下豁免旧版回环隧道端口 `127.0.0.1:40000`。
+- 升级全协议私网拒访黑洞至 22 条并同步安装脚本全部三处内联规则（`portal.py`、`install.sh`）：在 `PRIVATE_REJECT_RULES`、`XRAY_PRIVATE_REJECT_IPS` 与 `install.sh` 的 `generate_server_config()` 及内嵌 `toggle_warp.sh` 开关全部三处内联访问控制列表中同步补齐 `64:ff9b:1::/48`（本地地址转换段）与 `::ffff:198.18.0.0/111`（映射基准测试段），保持四引擎与安装脚本逐项零漂移。
+- 为全部网页管理写路由补齐同源校验防范跨站请求伪造并兼容无会话基础认证运维通道（`portal.py`）：新增 `_parse_origin_tuple()`、`_single_header_str()`、`_check_web_same_origin()` 与 `_verify_web_same_origin()`，在 `do_POST()` 网页管理通道最前端校验 `Origin`/`Referer` 与 `Host` 协议主机端口三元组一致并拒绝重复冲突头与畸形主机头，缺失来源头时仅放行不携带任何浏览器会话凭证的纯基础认证运维面板通道，跨站写请求统一返回 HTTP `403`。
+- 收紧门户可信外层网关真实来源地址提取并封堵鉴权接口伪造头（`portal.py`）：新增 `_normalize_ip_literal()` 与 `_extract_web_source_ip()`，仅当转发头末跳精确匹配可信网关（默认 `172.19.0.7`，支持 `PORTAL_TRUSTED_CADDY_IP` 环境变量覆盖）时采信 `X-Caddy-Client-IP`，防前置伪造绕过限流；同步在 `/auth` 接口代理头黑名单补齐 `'X-Caddy-Client-IP'`。
+- 为全部六处响应出口统一补齐严格传输安全与权限策略响应标头（`portal.py`）：新增 `_send_transport_security_headers()` 并挂载至全部 6 处 `send_response()` 分支，加密传输下发 `Strict-Transport-Security: max-age=31536000`，全分支下发 `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()`。
+- 规范网页登录失败状态码为 401 并输出登录审计响应标头对接外层网关冷却与告警（`portal.py`）：抽出 `_parse_login_form_body()` 校验表单请求体，密码错误改返 HTTP `401` 附 `X-Login-Result: invalid_credentials`，限流返 `429` 附 `X-Login-Result: rate_limited`，请求体畸形返 `400`/`413` 附 `X-Login-Result: invalid_payload`，登录成功 `302` 附 `X-Login-Success: admin`。
+- 阻断专属用户页路由访问保留用户标识并消除测试正则表达式语法告警（`portal.py`、`tests/test_meter_bundle_guard.py`）：`/u/` 路由命中 `RESERVED_USER_IDS` 直接返回 HTTP `403`；修正 `tests/test_meter_bundle_guard.py` 中 3 处非原始字符串 `\?` 转义，零告警通过严格语法校验。
+
 ## 2026-12-05 — 第八十批十项高/中危安全与并发可靠性修复，门户 2.93
 
 - 修复节点总流量限额锁外采样网卡计数遇并发清零或保存触发 64 位回绕误判致全机误熔断（`portal.py`，控制中心主程序）：将 `step_node_traffic_quota()` 与 `_h_post_node_traffic_quota()` 中未显式传参时的当前时间戳采集及 `node_traffic_counters()` 网卡计数采样整体移入 `node_quota_lock` 内部且保持在 `data_lock` 之前（不占全局数据锁，不阻塞 `/auth` 鉴权），彻底杜绝锁外旧采样落后于并发新建基线误判回绕并将全机历史流量灌爆新周期关停 6 个代理服务；同步将 `_h_get_node_traffic_quota()` 调整为先在 `data_lock` 内拷贝限额与用户快照、再于锁外采样网卡计数，与 `_h_get_traffic_speed()` 保持一致。

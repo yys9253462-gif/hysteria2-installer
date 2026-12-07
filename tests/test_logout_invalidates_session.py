@@ -25,6 +25,7 @@ class LogoutInvalidatesSessionTest(surface.EndpointAuthTest):
             if form is not None:
                 body = urllib.parse.urlencode(form)
                 headers['Content-Type'] = 'application/x-www-form-urlencoded'
+                headers['Origin'] = f'http://127.0.0.1:{self.port}'
             conn.request(method, path, body=body, headers=headers)
             resp = conn.getresponse()
             return resp.status, resp.getheader('Set-Cookie') or '', resp.read()

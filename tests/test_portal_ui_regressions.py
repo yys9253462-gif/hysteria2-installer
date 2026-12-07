@@ -112,6 +112,8 @@ class FrontendRegressionTest(unittest.TestCase):
             if isinstance(form, dict):
                 body = urllib.parse.urlencode(form)
                 headers['Content-Type'] = 'application/x-www-form-urlencoded'
+                if method == 'POST':
+                    headers['Origin'] = f'http://127.0.0.1:{self.port}'
             elif isinstance(raw, str):
                 body = raw
                 headers['Content-Type'] = 'application/json'

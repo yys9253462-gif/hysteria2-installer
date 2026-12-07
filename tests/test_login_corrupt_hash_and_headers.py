@@ -49,6 +49,9 @@ class _FakeLoginHandler:
     def send_header(self, k, v):
         self.sent_headers.append((k, v))
 
+    def _send_transport_security_headers(self):
+        pass
+
     def end_headers(self):
         pass
 
@@ -62,7 +65,12 @@ class LoginCorruptHashAndHeadersTests(unittest.TestCase):
             SESSION_MAX_AGE=30 * 86400,
             sign_session=lambda tok: f'{tok}.123.sig',
         )
-        return extract_method('_h_post_login', ns)
+        parse_fn = extract_method('_parse_login_form_body', ns)
+        login_fn = extract_method('_h_post_login', ns)
+        def _bound_login(handler, prefix):
+            handler._parse_login_form_body = lambda: parse_fn(handler)
+            return login_fn(handler, prefix)
+        return _bound_login
 
     def test_corrupt_non_string_auth_hash_fails_cleanly_without_type_error(self):
         """data['auth_hash'] 被改坏为整数或 None 时，登录应优雅返回失败页而不抛 TypeError。"""
@@ -70,7 +78,7 @@ class LoginCorruptHashAndHeadersTests(unittest.TestCase):
         fn = self._build_fn(data)
         h = _FakeLoginHandler(b'username=admin&password=wrong')
         code, _ = fn(h, '/tok123/')
-        self.assertEqual(code, 200)
+        self.assertEqual(code, 401)
         self.assertEqual(h.failures, 1)
 
     def test_negative_content_length_returns_400(self):

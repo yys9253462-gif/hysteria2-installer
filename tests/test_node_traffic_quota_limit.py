@@ -1187,7 +1187,11 @@ class RouteHandlerAndCliMergeTests(unittest.TestCase):
 
                 # 1) 匿名访问 GET/POST 均返 401；低权限 /api/v1/node-traffic-quota 返 404
                 self.assertEqual(req('GET', prefix + 'node-traffic-quota')[0], 401)
-                self.assertEqual(req('POST', prefix + 'node-traffic-quota', b'action=reset')[0], 401)
+                self.assertEqual(
+                    req('POST', prefix + 'node-traffic-quota', b'action=reset',
+                        headers={'Origin': f'http://127.0.0.1:{port}'})[0],
+                    401,
+                )
                 self.assertEqual(req('GET', '/api/v1/node-traffic-quota', headers={'Authorization': bearer})[0], 404)
                 self.assertEqual(req('POST', '/api/v1/node-traffic-quota', b'{}',
                                      headers={'Authorization': bearer, 'Content-Type': 'application/json'})[0], 404)

@@ -22,7 +22,9 @@ class DetectOutboundIpSecurityTests(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout='{"ip":"198.51.100.88"}', stderr='')
 
         with mock.patch.object(portal.subprocess, 'run', side_effect=fake_run):
-            ip = portal.detect_outbound_ip('socks5', 'alice:SuperSecretPass@198.51.100.1:1080', timeout=5)
+            # 2.94 加固：直传带 @ 凭据的 SOCKS5 默认拒绝，仅已保存出站内部通道（_allow_loopback_warp=True）允许
+            self.assertEqual(portal.detect_outbound_ip('socks5', 'alice:SuperSecretPass@93.184.216.34:1080', timeout=5), '')
+            ip = portal.detect_outbound_ip('socks5', 'alice:SuperSecretPass@93.184.216.34:1080', timeout=5, _allow_loopback_warp=True)
 
         self.assertEqual(ip, '198.51.100.88')
         argv_joined = ' '.join(captured['args'])
@@ -30,7 +32,7 @@ class DetectOutboundIpSecurityTests(unittest.TestCase):
         self.assertNotIn('alice', argv_joined, f'代理用户名泄漏到命令行参数: {captured["args"]}')
         self.assertIn('--config', captured['args'])
         stdin_text = captured['kwargs'].get('input') or ''
-        self.assertIn('proxy = "socks5h://alice:SuperSecretPass@198.51.100.1:1080"', stdin_text)
+        self.assertIn('proxy = "socks5h://alice:SuperSecretPass@93.184.216.34:1080"', stdin_text)
 
     def test_http_proxy_with_credentials_also_uses_stdin_config(self):
         """带凭据的 HTTP 代理同样通过 stdin 传入 curl 配置。"""
@@ -42,11 +44,13 @@ class DetectOutboundIpSecurityTests(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout='{"ip":"203.0.113.9"}', stderr='')
 
         with mock.patch.object(portal.subprocess, 'run', side_effect=fake_run):
-            ip = portal.detect_outbound_ip('http', 'http://u:p@127.0.0.1:8080', timeout=5)
+            # 2.94 加固：回环地址被服务端请求伪造防护拦截，公网代理凭据经标准输入传入
+            self.assertEqual(portal.detect_outbound_ip('http', 'http://u:p@127.0.0.1:8080', timeout=5), '')
+            ip = portal.detect_outbound_ip('http', 'http://u:p@93.184.216.35:8080', timeout=5)
 
         self.assertEqual(ip, '203.0.113.9')
         self.assertNotIn('u:p@', ' '.join(captured['args']))
-        self.assertIn('proxy = "http://u:p@127.0.0.1:8080"', captured['kwargs'].get('input') or '')
+        self.assertIn('proxy = "http://u:p@93.184.216.35:8080"', captured['kwargs'].get('input') or '')
 
     def test_rejects_proxy_addr_with_control_chars_or_whitespace(self):
         """含换行、控制字符或空白的畸形代理地址必须被直接拦截，不调用 curl。"""

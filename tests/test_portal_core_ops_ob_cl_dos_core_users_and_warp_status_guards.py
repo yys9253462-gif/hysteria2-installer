@@ -44,8 +44,10 @@ class TestPortalCoreOpsObClDosCoreUsersAndWarpStatusGuards(unittest.TestCase):
         ):
             env = {
                 'parse_qs': portal.parse_qs,
+                '_parse_request_body_length': portal._parse_request_body_length,
             }
             fn = _load_method(method_name, env)
+            read_params_fn = _load_method('_read_ob_probe_params', env) if method_name == '_ob_probe' else None
             replies = []
             headers = SimpleNamespace(
                 get_all=lambda k: [huge_cl] if k == 'Content-Length' else [],
@@ -57,6 +59,8 @@ class TestPortalCoreOpsObClDosCoreUsersAndWarpStatusGuards(unittest.TestCase):
                 rfile=io.BytesIO(b''),
                 reply_json=lambda code, payload: replies.append((code, payload)),
             )
+            if read_params_fn is not None:
+                handler._read_ob_probe_params = lambda _h=handler, _f=read_params_fn: _f(_h)
             fn(handler, *args)
             self.assertEqual(len(replies), 1, f'{method_name} 未返回响应')
             code, payload = replies[0]

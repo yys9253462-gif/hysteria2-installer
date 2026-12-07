@@ -80,12 +80,12 @@ curl() {
     return
   fi
   # 目录列表（contents/?ref=<sha>）与单文件 JSON（contents/<name>?ref=<sha>）都要答
-  if [[ "$url" == */contents/\?ref=* ]]; then
+  if [[ "$url" == */contents/\\?ref=* ]]; then
     printf '%s' "$LISTING" > "$dest"
     return
   fi
-  if [[ "$url" == */contents/*\?ref=* ]]; then
-    local n="${url#*/contents/}"; n="${n%%\?*}"
+  if [[ "$url" == */contents/*\\?ref=* ]]; then
+    local n="${url#*/contents/}"; n="${n%%\\?*}"
     cp "$PWD/fixture/$n" "$dest"
     return
   fi

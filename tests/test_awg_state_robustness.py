@@ -119,7 +119,7 @@ class AwgConfDownloadPeersTests(unittest.TestCase):
             _extend_deadline=lambda *a, **k: True,
             reply=lambda status, body, *a, **kw: sent.update(status=status, body=body),
             send_response=lambda status: sent.update(status=status),
-            send_header=lambda *a: None, end_headers=lambda: None,
+            send_header=lambda *a: None, _send_transport_security_headers=lambda: None, end_headers=lambda: None,
             wfile=io.BytesIO(), connection=SimpleNamespace(shutdown=lambda how: None))
         env['route'](handler, 'awg-conf')
         self.assertEqual(sent.get('status'), 200, sent)

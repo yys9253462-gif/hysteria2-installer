@@ -44,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from socketserver import ThreadingMixIn
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
 
 try:
     import fcntl
@@ -525,7 +525,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.93'
+PORTAL_VERSION = '2.94'
 
 # 记录模块初始标准库引用，用于区分真实系统运行态与单测替换桩
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -1277,10 +1277,10 @@ def strip_managed_outbounds(cfg_text):
 PRIVATE_REJECT_RULES = [
     '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
     '169.254.0.0/16', '100.64.0.0/10', '0.0.0.0/8', '198.18.0.0/15',
-    '::1/128', '::/128', 'fc00::/7', 'fe80::/10', '64:ff9b::/96',
+    '::1/128', '::/128', 'fc00::/7', 'fe80::/10', '64:ff9b::/96', '64:ff9b:1::/48',
     '::ffff:127.0.0.0/104', '::ffff:10.0.0.0/104', '::ffff:172.16.0.0/108',
     '::ffff:192.168.0.0/112', '::ffff:169.254.0.0/112',
-    '::ffff:100.64.0.0/106', '::ffff:0.0.0.0/104',
+    '::ffff:100.64.0.0/106', '::ffff:0.0.0.0/104', '::ffff:198.18.0.0/111',
 ]
 
 
@@ -1732,12 +1732,178 @@ def warp_acl_matches(config_text, enabled, rules):
     return config_text == build_warp_acl_config(config_text, enabled, rules)
 
 
-def detect_outbound_ip(kind='auto', addr='', timeout=6, proxy_insecure=False):
-    """探测出站真实出口 IP —— 面板要显示"现在出去是哪个 IP"。
+_PROBE_CGNAT_NET = ipaddress.ip_network('100.64.0.0/10')
+_PROBE_NAT64_NETS = (
+    ipaddress.ip_network('64:ff9b::/96'),
+    ipaddress.ip_network('64:ff9b:1::/48'),
+)
+_PROBE_BLOCKED_HOSTS = {'localhost', 'metadata.google.internal', 'metadata'}
+_PROBE_BLOCKED_SUFFIXES = ('.localhost', '.local', '.internal')
 
-    🔴 这是用户判断"到底生效没有"的唯一依据。旧面板只显示 WARP 装没装，
-    显示不了实际出口，用户只能靠访问 ipify 自己猜。
-    """
+
+def _is_blocked_probe_ip(ip_obj):
+    """拦截所有非公网路由地址：回环、私网、链路本地（含云元数据）、未指定、多播、保留、运营商级与地址转换网段。"""
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        elif any(ip_obj in net for net in _PROBE_NAT64_NETS):
+            return True
+    if (
+        ip_obj.is_loopback
+        or ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_unspecified
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or not ip_obj.is_global
+    ):
+        return True
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _PROBE_CGNAT_NET:
+        return True
+    return False
+
+
+def _resolve_probe_host(host, resolver=None):
+    """校验出口探测目标代理主机并返回已验证的公网解析地址列表与字面地址标记，阻断域名重绑定攻击。"""
+    h = (host or '').strip().lower().rstrip('.')
+    if not h or h in _PROBE_BLOCKED_HOSTS or h.endswith(_PROBE_BLOCKED_SUFFIXES):
+        return False, '禁止探测指向本机、内网或保留域名的代理地址', [], False
+    try:
+        ip_obj = ipaddress.ip_address(h)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if _is_blocked_probe_ip(ip_obj):
+            return False, '禁止探测指向回环、私网、链路本地或云元数据地址的代理', [], True
+        return True, '', [str(ip_obj)], True
+    lookup = resolver or socket.getaddrinfo
+    try:
+        infos = lookup(h, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False, '代理主机无法解析，已拒绝探测', [], False
+    resolved = []
+    seen = set()
+    for item in infos or ():
+        sockaddr = item[4] if len(item) >= 5 else None
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split('%', 1)[0]
+        try:
+            ip_parsed = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_blocked_probe_ip(ip_parsed):
+            return False, '代理主机解析到回环、私网、链路本地或云元数据地址，已拒绝探测', [], False
+        ip_text = str(ip_parsed)
+        if ip_text not in seen:
+            seen.add(ip_text)
+            resolved.append(ip_text)
+    if not resolved:
+        return False, '代理主机未解析出有效地址，已拒绝探测', [], False
+    return True, '', resolved, False
+
+
+def _validate_probe_host(host, resolver=None):
+    """校验出口探测目标代理主机：仅放行公网地址或全部解析记录均为公网地址的主机名，无法解析时默认拒绝。"""
+    ok, err, _, _ = _resolve_probe_host(host, resolver=resolver)
+    return ok, err
+
+
+def _format_curl_resolve_entry(host, port, resolved_ips):
+    """构造外部探测命令行解析绑定参数（第六版网际协议地址用方括号包裹）。"""
+    formatted = []
+    for ip_text in resolved_ips:
+        formatted.append(f'[{ip_text}]' if ':' in ip_text else ip_text)
+    return f'{host}:{int(port)}:{",".join(formatted)}'
+
+
+def _normalize_http_proxy_url(parsed, eff_port):
+    """为未显式写端口的网页代理地址补齐默认端口（80 或 443），防止探测客户端隐式回退到 1080 端口。"""
+    scheme = (parsed.scheme or '').lower()
+    host = parsed.hostname or ''
+    host_part = f'[{host}]' if ':' in host else host
+    userinfo = ''
+    if parsed.username is not None:
+        userinfo = parsed.username
+        if parsed.password is not None:
+            userinfo += ':' + parsed.password
+        userinfo += '@'
+    netloc = f'{userinfo}{host_part}:{int(eff_port)}'
+    return urlunsplit((scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _resolve_outbound_probe_target(kind, addr='', resolver=None):
+    """复用出站校验并收紧出口探测目标，返回四元组（是否合法、清洗后地址、错误说明、解析绑定参数列表）。"""
+    k = (kind or '').strip().lower()
+    raw = (addr or '').strip() if isinstance(addr, str) else ''
+    if k in ('direct', 'auto', 'warp'):
+        return True, '', '', []
+    if k not in ('socks5', 'http'):
+        return False, '', '不支持的出口探测类型', []
+    if not isinstance(addr, str) or not raw or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in raw):
+        return False, '', '代理地址不能为空且不能包含空白或控制字符', []
+    if k == 'socks5':
+        if '/' in raw or '?' in raw or '#' in raw:
+            return False, '', '代理地址格式不合法，应为主机与端口组合', []
+        cred_prefix = ''
+        host_port_raw = raw
+        if '@' in raw:
+            cred_part, host_port_raw = raw.rsplit('@', 1)
+            if not cred_part or '@' in cred_part:
+                return False, '', '代理认证信息格式不合法', []
+            cred_prefix = cred_part + '@'
+        ok, cleaned, err = validate_outbound({'name': 'probe', 'type': 'socks5', 'addr': host_port_raw})
+        if not ok:
+            return False, '', err, []
+        clean_host_port = cleaned['addr']
+        parsed = urlsplit('socks5h://' + clean_host_port)
+        try:
+            port = parsed.port
+        except ValueError:
+            return False, '', '代理端口不合法', []
+        if not parsed.hostname or not port or not (1 <= port <= 65535):
+            return False, '', '代理地址格式不合法', []
+        host_ok, host_err, resolved_ips, is_literal = _resolve_probe_host(parsed.hostname, resolver=resolver)
+        if not host_ok:
+            return False, '', host_err, []
+        resolves = [] if is_literal else [_format_curl_resolve_entry(parsed.hostname.lower(), port, resolved_ips)]
+        return True, cred_prefix + clean_host_port, '', resolves
+    ok, cleaned, err = validate_outbound({'name': 'probe', 'type': 'http', 'url': raw})
+    if not ok:
+        return False, '', err, []
+    clean_url = cleaned['url']
+    parsed = urlsplit(clean_url)
+    scheme = (parsed.scheme or '').lower()
+    if scheme not in ('http', 'https'):
+        return False, '', '代理探测仅支持网页标准明文或加密协议', []
+    try:
+        port = parsed.port
+    except ValueError:
+        return False, '', '代理端口不合法', []
+    if port is not None and not (1 <= port <= 65535):
+        return False, '', '代理端口超出范围', []
+    if not parsed.hostname:
+        return False, '', '代理缺少合法主机名', []
+    eff_port = port if port is not None else (443 if scheme == 'https' else 80)
+    if port is None:
+        clean_url = _normalize_http_proxy_url(parsed, eff_port)
+    host_ok, host_err, resolved_ips, is_literal = _resolve_probe_host(parsed.hostname, resolver=resolver)
+    if not host_ok:
+        return False, '', host_err, []
+    resolves = [] if is_literal else [_format_curl_resolve_entry(parsed.hostname.lower(), eff_port, resolved_ips)]
+    return True, clean_url, '', resolves
+
+
+def validate_outbound_probe_target(kind, addr='', resolver=None):
+    """复用出站校验并收紧出口探测目标：仅允许直连或内置隧道或指向公网地址的代理。"""
+    if kind == 'socks5' and isinstance(addr, str) and '@' in addr:
+        return False, '', '代理地址格式不合法，直传地址不应包含凭据符号'
+    ok, clean_addr, err, _ = _resolve_outbound_probe_target(kind, addr, resolver=resolver)
+    return ok, clean_addr, err
+
+
+def detect_outbound_ip(kind='auto', addr='', timeout=6, proxy_insecure=False, _allow_loopback_warp=False):
+    """探测出站真实出口地址：锁定已校验公网解析记录并规范化默认端口，阻断私网探测与域名重绑定。"""
     if isinstance(timeout, bool):
         return ''
     try:
@@ -1749,44 +1915,24 @@ def detect_outbound_ip(kind='auto', addr='', timeout=6, proxy_insecure=False):
     seconds = min(30.0, max(1.0, seconds))
 
     proxy_url = ''
-    if kind == 'socks5' and addr:
-        if not isinstance(addr, str):
+    resolve_entries = []
+    if _allow_loopback_warp and kind == 'socks5' and addr == '127.0.0.1:40000':
+        proxy_url = 'socks5h://127.0.0.1:40000'
+    elif kind in ('socks5', 'http'):
+        if kind == 'socks5' and isinstance(addr, str) and '@' in addr and not _allow_loopback_warp:
             return ''
-        raw_addr = addr
-        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw_addr):
+        ok, clean_addr, _, resolve_entries = _resolve_outbound_probe_target(kind, addr)
+        if not ok:
             return ''
-        lower = raw_addr.lower()
-        if '://' in raw_addr:
-            if lower.startswith('socks5h://'):
-                raw_addr = raw_addr[10:]
-            elif lower.startswith('socks5://'):
-                raw_addr = raw_addr[9:]
-            else:
-                return ''
-        if not raw_addr:
-            return ''
-        proxy_url = 'socks5h://' + raw_addr
-    elif kind == 'http' and addr:
-        if not isinstance(addr, str):
-            return ''
-        raw_addr = addr
-        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw_addr):
-            return ''
-        lower = raw_addr.lower()
-        if '://' in raw_addr:
-            if not (lower.startswith('http://') or lower.startswith('https://')):
-                return ''
-            proxy_url = raw_addr
-        else:
-            proxy_url = 'http://' + raw_addr
+        proxy_url = ('socks5h://' + clean_addr) if kind == 'socks5' else clean_addr
     elif kind == 'warp':
         proxy_url = 'socks5h://127.0.0.1:19898'
+    elif kind not in ('direct', 'auto'):
+        return ''
 
     if proxy_url and any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in proxy_url):
         return ''
     try:
-        # urllib's ProxyHandler speaks HTTP CONNECT, not the SOCKS5 protocol.
-        # Explicitly override no_proxy: '*' would silently bypass this proxy.
         args = ['curl', '--disable', '--silent', '--show-error', '--fail',
                 '--proto', '=https', '--proto-redir', '=https',
                 '--max-filesize', '65536',
@@ -1794,7 +1940,7 @@ def detect_outbound_ip(kind='auto', addr='', timeout=6, proxy_insecure=False):
         stdin_cfg = None
         if proxy_url:
             if '@' in proxy_url:
-                # 含认证凭据时经 stdin 传入 curl 配置，避免明文密码暴露在进程列表。
+                # 含认证凭据时经标准输入传入配置，避免明文密码暴露在系统进程列表
                 escaped = proxy_url.replace('\\', '\\\\').replace('"', '\\"')
                 args.extend(['--config', '-'])
                 stdin_cfg = 'proxy = "%s"\n' % escaped
@@ -1803,6 +1949,8 @@ def detect_outbound_ip(kind='auto', addr='', timeout=6, proxy_insecure=False):
             args.extend(['--noproxy', ''])
         else:
             args.extend(['--noproxy', '*'])
+        for entry in resolve_entries:
+            args.extend(['--resolve', entry])
         if proxy_insecure:
             args.append('--proxy-insecure')
         args.append('https://api4.ipify.org?format=json')
@@ -1825,6 +1973,98 @@ def detect_outbound_ip(kind='auto', addr='', timeout=6, proxy_insecure=False):
         return str(ipaddress.ip_address(result.strip()))
     except Exception:
         return ''
+
+
+def _normalize_ip_literal(raw_val):
+    """将来源地址字符串规范化为标准网际协议地址字面值（剥离端口与第四版映射前缀），非法时返回空串。"""
+    val = (raw_val or '').strip() if isinstance(raw_val, str) else ''
+    if not val:
+        return ''
+    if val.startswith('[') and ']' in val:
+        val = val[1:val.index(']')]
+    elif val.count(':') == 1 and '.' in val:
+        val = val.split(':', 1)[0]
+    try:
+        addr = ipaddress.ip_address(val)
+        if addr.version == 6 and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        return str(addr)
+    except ValueError:
+        return ''
+
+
+def _extract_web_source_ip(headers, client_ip=''):
+    """提取门户网页请求真实客户端地址：仅当转发头末跳精确等于可信外层网关（默认 172.19.0.7）时采信网关透传头。"""
+    if headers is None:
+        return client_ip
+    hop = _last_forwarded_header_item(headers, 'X-Forwarded-For')
+    trusted_proxy = _normalize_ip_literal(os.environ.get('PORTAL_TRUSTED_CADDY_IP', '172.19.0.7'))
+    hop_norm = _normalize_ip_literal(hop)
+    if trusted_proxy and hop_norm == trusted_proxy:
+        caddy_ip = _normalize_ip_literal(_last_forwarded_header_item(headers, 'X-Caddy-Client-IP'))
+        if caddy_ip:
+            return caddy_ip
+    return hop_norm or hop or client_ip
+
+
+def _parse_origin_tuple(raw_url):
+    """解析统一资源定位符为归一化三元组（协议、小写主机、有效端口），无效时返回空值。"""
+    sp = urlsplit((raw_url or '').strip())
+    scheme = (sp.scheme or '').lower()
+    if scheme not in ('http', 'https') or not sp.hostname:
+        return None
+    try:
+        port = sp.port
+    except ValueError:
+        return None
+    eff_port = port if port is not None else (443 if scheme == 'https' else 80)
+    return (scheme, sp.hostname.lower(), eff_port)
+
+
+def _single_header_str(headers, name):
+    """提取单值请求头字符串；若存在多个相互冲突的同名头则返回拒绝标记。"""
+    if headers is None:
+        return '', True
+    get_all = getattr(headers, 'get_all', None)
+    if callable(get_all):
+        vals = [str(v).strip() for v in (get_all(name) or []) if v is not None and str(v).strip()]
+        if len(vals) > 1:
+            return '', False
+        return (vals[0] if vals else ''), True
+    val = headers.get(name)
+    return (str(val).strip() if val is not None else ''), True
+
+
+def _check_web_same_origin(headers, is_https):
+    """校验网页写路由同源性，防范跨站请求伪造并豁免运维面板无会话凭证的纯基础认证管理通道。"""
+    host_hdr, host_ok = _single_header_str(headers, 'Host')
+    if not host_ok or not host_hdr or any(ch.isspace() or ch in '/\\@' for ch in host_hdr):
+        return False
+    expected = _parse_origin_tuple(f'{"https" if is_https else "http"}://{host_hdr}')
+    if expected is None:
+        return False
+
+    origin_hdr, origin_ok = _single_header_str(headers, 'Origin')
+    referer_hdr, referer_ok = _single_header_str(headers, 'Referer')
+    if not origin_ok or not referer_ok:
+        return False
+
+    if origin_hdr or referer_hdr:
+        if origin_hdr and _parse_origin_tuple(origin_hdr) != expected:
+            return False
+        if referer_hdr and _parse_origin_tuple(referer_hdr) != expected:
+            return False
+        return True
+
+    # 来源头与引用页头均缺失时：仅放行运维面板纯基础认证且不携带任何浏览器会话凭证的远程管理请求
+    auth_hdr, auth_ok = _single_header_str(headers, 'Authorization')
+    cookie_hdr = (headers.get('Cookie') or '').strip() if headers is not None else ''
+    if hasattr(headers, 'get_all') and callable(headers.get_all):
+        all_cookies = [str(v).strip() for v in (headers.get_all('Cookie') or []) if v is not None and str(v).strip()]
+        cookie_hdr = '; '.join(all_cookies)
+    if auth_ok and auth_hdr.startswith('Basic ') and not cookie_hdr:
+        return True
+    return False
 
 
 def apply_outbounds_config(data, data_lock, config_path='/etc/hysteria/config.yaml'):
@@ -14472,6 +14712,7 @@ if __name__ == '__main__':
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-Frame-Options', 'DENY')
             self.send_header('Referrer-Policy', 'no-referrer')
+            self._send_transport_security_headers()
             # BUGFIX portal hang: 强制短连接避免 keepalive 导致 server 端等待 client 下一请求挂死
             self.send_header('Connection', 'close')
             self.end_headers()
@@ -14503,6 +14744,15 @@ if __name__ == '__main__':
                 return isinstance(getattr(self.connection, 'cipher', lambda: None)(), tuple)
             except Exception:
                 return False
+
+        def _send_transport_security_headers(self):
+            """按加密传输条件补齐严格传输安全标头，并全分支下发含外设禁用的权限策略标头。"""
+            if self._is_https_request():
+                self.send_header('Strict-Transport-Security', 'max-age=31536000')
+            self.send_header(
+                'Permissions-Policy',
+                'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+            )
 
         def _has_valid_web_credential(self, prefix, allow_share_key=False):
             """无副作用轻量凭据预判：仅用于区分受保护网页速率桶与匿名网页速率桶。
@@ -14719,16 +14969,17 @@ if __name__ == '__main__':
                         logged.pop('全局', None)
 
         def _web_source_key(self):
-            """提取网页与接口失败计数的来源键：仅本机回环反代才采信转发来源头最后非空项。
-
-            合并全部同名转发来源头后按逗号取最后一个非空项，杜绝多同名头与前置伪造绕过；
-            非回环直连对端一律忽略转发头，直接使用真实套接字对端地址。
-            """
+            """提取网页与接口失败计数的来源键：回环反代下仅当末跳匹配可信外层网关 172.19.0.7 时采信真实客户地址。"""
             headers = getattr(self, 'headers', None)
-            hop = _last_forwarded_header_item(headers, 'X-Forwarded-For') if _is_trusted_proxy_peer(self) else ''
             addr = getattr(self, 'client_address', None)
             peer = addr[0] if isinstance(addr, (tuple, list)) and addr else ''
-            return auth_rate_key(hop or peer)
+            if _is_trusted_proxy_peer(self) and headers is not None:
+                return auth_rate_key(_extract_web_source_ip(headers, peer))
+            return auth_rate_key(peer)
+
+        def _verify_web_same_origin(self):
+            """网页写路由同源校验：拦截跨站写请求并兼容运维面板纯基础认证无会话凭证直调。"""
+            return _check_web_same_origin(self.headers, self._is_https_request())
 
         def record_failure(self):
             now = time.monotonic()
@@ -14897,7 +15148,7 @@ if __name__ == '__main__':
                 if (self.client_address[0] not in ('127.0.0.1', '::1') or
                         any(name in self.headers for name in
                             ('X-Forwarded-For', 'X-Forwarded-Host',
-                             'X-Forwarded-Proto', 'Forwarded'))):
+                             'X-Forwarded-Proto', 'Forwarded', 'X-Caddy-Client-IP'))):
                     return self.reply_json(200, {'ok': False, 'msg': 'Forbidden'})
                 # 先解析出客户端地址再限流：限流按来源分桶（H4，2026-11-02）。
                 try:
@@ -16123,6 +16374,10 @@ if __name__ == '__main__':
                            else 'web_anon')
             if not self.check_rate_limit(bucket=_web_bucket):
                 return self.reply(429, b'Too many requests')
+            if not self.path.startswith(prefix):
+                return self.reply(404, b'Not found')
+            if not self._verify_web_same_origin():
+                return self.reply_json(403, {'ok': False, 'error': '跨站写请求已被拒绝'})
             if self.path == prefix + 'do-upgrade':
                 return self._h_post_do_upgrade(prefix)
 
@@ -16209,6 +16464,7 @@ if __name__ == '__main__':
                 self.send_header('X-Content-Type-Options', 'nosniff')
                 self.send_header('X-Frame-Options', 'DENY')
                 self.send_header('Referrer-Policy', 'no-referrer')
+                self._send_transport_security_headers()
                 self.send_header('Connection', 'close')
                 self.end_headers()
                 return
@@ -20529,6 +20785,7 @@ if __name__ == '__main__':
                 self.send_header('X-Content-Type-Options', 'nosniff')
                 self.send_header('X-Frame-Options', 'DENY')
                 self.send_header('Referrer-Policy', 'no-referrer')
+                self._send_transport_security_headers()
                 self.send_header('Connection', 'close')
                 self.end_headers()
                 return
@@ -20542,35 +20799,40 @@ if __name__ == '__main__':
                 return self.reply(500, ('用户操作未能完成（%s），请检查服务器磁盘与日志后刷新页面确认'
                                         % type(exc).__name__).encode('utf-8'))
 
+        def _parse_login_form_body(self):
+            """解析登录表单请求体并校验内容长度上限与多重头冲突。"""
+            _hdrs = getattr(self, 'headers', None)
+            _cl_vals = _hdrs.get_all('Content-Length') if hasattr(_hdrs, 'get_all') else None
+            _raw_cl = (_cl_vals[0] if _cl_vals else '0') if _cl_vals is not None else _hdrs.get('Content-Length', '0')
+            if _cl_vals is not None and len(_cl_vals) > 1:
+                return 400, b'Bad request', None
+            if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
+                _raw_cl = str(_raw_cl)
+            _raw_cl_s = _raw_cl.strip() if isinstance(_raw_cl, str) else ''
+            if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
+                return 400, b'Bad request', None
+            if len(_raw_cl_s) > 10:
+                return 413, b'Payload too large', None
+            length = int(_raw_cl_s)
+            if length > 4096:
+                return 400, b'Bad request', None
+            body = self.rfile.read(length).decode('utf-8', errors='ignore') if length > 0 else ''
+            params = parse_qs(body)
+            return None, None, (
+                params.get('username', [''])[0],
+                params.get('password', [''])[0],
+                params.get('remember', ['0'])[0] == '1',
+            )
+
         def _h_post_login(self, prefix):
-            """POST /login 的处理逻辑（从 do_POST 机械搬移而来）。"""
+            """登录表单处理：密码错误返回状态码 401 并输出登录结果响应标头对接网关冷却与安全告警。"""
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply(400, b'Bad request')
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply(400, b'Bad request')
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply(400, b'Bad request')
-                if len(_raw_cl_s) > 10:
-                    return self.reply(413, b'Payload too large')
-                length = int(_raw_cl_s)
-                if length > 4096:
-                    return self.reply(400, b'Bad request')
-                body = self.rfile.read(length).decode('utf-8', errors='ignore') if length > 0 else ''
-                params = parse_qs(body)
-                user = params.get('username', [''])[0]
-                pwd = params.get('password', [''])[0]
-                remember = params.get('remember', ['0'])[0] == '1'
+                err_code, err_body, parsed_login = self._parse_login_form_body()
+                if err_code is not None:
+                    return self.reply(err_code, err_body, extra_headers=(('X-Login-Result', 'invalid_payload'),))
+                user, pwd, remember = parsed_login
             except Exception:
-                return self.reply(400, b'Bad request')
+                return self.reply(400, b'Bad request', extra_headers=(('X-Login-Result', 'invalid_payload'),))
 
             with data_lock:
                 raw_tok = data.get('token')
@@ -20580,13 +20842,9 @@ if __name__ == '__main__':
                 return self.reply(503, b'Portal token unavailable')
 
             if self.login_rate_limited():
-                # 与密码错误用同一页面形态，不给爆破者「已被限流」的区分信号。
-                page = login_html(portal_token,
-                                  error_msg='尝试次数过多，请 10 分钟后再试', username=user)
-                return self.reply(429, page.encode('utf-8'), 'text/html; charset=utf-8')
+                page = login_html(portal_token, error_msg='尝试次数过多，请 10 分钟后再试', username=user)
+                return self.reply(429, page.encode('utf-8'), 'text/html; charset=utf-8', extra_headers=(('X-Login-Result', 'rate_limited'),))
 
-            # 凭据都是随机生成的，首尾不会有空白（2026-11-12 修）：从聊天软件 / 终端复制常带进空格，
-            # 手机输入法也会在词后补空格，旧实现照样判「不正确」。先按原样比，再比去掉首尾空白的。
             attempts = [(user, pwd)]
             if (user.strip(), pwd.strip()) != (user, pwd):
                 attempts.append((user.strip(), pwd.strip()))
@@ -20599,35 +20857,24 @@ if __name__ == '__main__':
             if not matched:
                 self.record_login_failure()
                 page = login_html(portal_token, error_msg='用户名或密码不正确，请重新输入', username=user)
-                return self.reply(200, page.encode('utf-8'), 'text/html; charset=utf-8')
+                return self.reply(401, page.encode('utf-8'), 'text/html; charset=utf-8', extra_headers=(('X-Login-Result', 'invalid_credentials'),))
 
-            # 🔴 2026-10-31：登录成功必须清空失败桶。
-            # 旧实现从不清零 → 管理员自己累计输错 10 次就被锁 10 分钟，
-            # 而且这个桶是全局的（所有请求都从 127.0.0.1 经 masquerade 进来，
-            # 无法按来源区分），知道 token 的人刷 10 次就能把管理员锁出去。
             self.clear_login_failures()
             sess_val = sign_session(portal_token)
             max_age = f'; Max-Age={SESSION_MAX_AGE}' if remember else ''
-            # 🔴 2026-10-31：Secure 只在**真的是 HTTPS** 时加。
-            # 门户本体监听 127.0.0.1 的明文 HTTP，运维排障时常用
-            # `ssh -L 8080:127.0.0.1:<port>` 直接打开 —— 那时浏览器按
-            # http:// 访问，带 Secure 的 Cookie 会被**静默丢弃**：
-            # 登录页 302 跳回去、又跳回登录页，无限循环，且没有任何报错。
-            # 判断依据只看本请求是否经 TLS（masquerade 会带
-            # X-Forwarded-Proto），不看配置 —— 配置读错会把所有人锁在门外。
             secure = '; Secure' if self._is_https_request() else ''
-            cookie_path = _safe_cookie_path_token(portal_token)
-            cookie = (f'hy2_session={sess_val}; Path={cookie_path}; '
-                      f'HttpOnly; SameSite=Strict{secure}{max_age}')
+            cookie = f'hy2_session={sess_val}; Path={_safe_cookie_path_token(portal_token)}; HttpOnly; SameSite=Strict{secure}{max_age}'
             self.send_response(302)
             self._responded = True
             safe_loc = ''.join(ch for ch in str(prefix) if ord(ch) >= 32 and ord(ch) != 127)
             self.send_header('Location', safe_loc or '/')
             self.send_header('Set-Cookie', cookie)
+            self.send_header('X-Login-Success', 'admin')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-Frame-Options', 'DENY')
             self.send_header('Referrer-Policy', 'no-referrer')
+            self._send_transport_security_headers()
             self.send_header('Connection', 'close')
             self.end_headers()
             return
@@ -21554,6 +21801,8 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
 
                 if not VALID_USER_ID_RE.match(target_uid):
                     return self.reply(400, b'Invalid user_id format')
+                if target_uid in RESERVED_USER_IDS:
+                    return self.reply(403, b'Access denied')
 
                 authed = self.is_authenticated()
                 if not authed and getattr(self, '_auth_rate_limited', False):
@@ -21937,6 +22186,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     self.send_header('X-Content-Type-Options', 'nosniff')
                     self.send_header('X-Frame-Options', 'DENY')
                     self.send_header('Referrer-Policy', 'no-referrer')
+                    self._send_transport_security_headers()
                     self.send_header('X-Robots-Tag', 'noindex, nofollow, noarchive')
                     self.send_header('Connection', 'close')
                     self.end_headers()
@@ -23153,80 +23403,33 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 'types': [{'id': k, 'label': v[0]} for k, v in OUTBOUND_TYPES.items()],
             })
 
-        def _ob_probe(self):
-            """POST <prefix>outbounds/probe —— 探测真实出口 IP。
-
-            🔴 只探测、不改任何配置，可以放心反复点。
-            这是用户判断"到底生效没有"的唯一依据。
-            """
-            if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+        def _read_ob_probe_params(self):
+            """解析出站探测请求参数并按需加载已保存自定义出站凭据。"""
             try:
                 _len_reader = getattr(self, '_read_request_body_length', None)
-                _len_parser = globals().get('_parse_request_body_length')
                 if callable(_len_reader):
                     length, _len_err_code, _len_err_msg = _len_reader(
                         max_bytes=8192, over_limit_code=413,
                         over_limit_msg='探测请求过大，请刷新页面后重试',
                         invalid_msg='探测请求无效，请刷新页面后重试')
-                elif callable(_len_parser):
-                    length, _len_err_code, _len_err_msg = _len_parser(
+                else:
+                    length, _len_err_code, _len_err_msg = _parse_request_body_length(
                         getattr(self, 'headers', None), max_bytes=8192, over_limit_code=413,
                         over_limit_msg='探测请求过大，请刷新页面后重试',
                         invalid_msg='探测请求无效，请刷新页面后重试')
-                else:
-                    _hdrs = getattr(self, 'headers', None)
-                    if hasattr(_hdrs, 'get_all'):
-                        _te_vals = list(_hdrs.get_all('Transfer-Encoding') or [])
-                        _cl_vals = list(_hdrs.get_all('Content-Length') or [])
-                    elif isinstance(_hdrs, dict):
-                        _te_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'transfer-encoding']
-                        _cl_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'content-length']
-                    else:
-                        _te_vals, _cl_vals = [], []
-                    _has_te = any(
-                        (isinstance(v, str) and v.strip() != '')
-                        or (v is not None and not isinstance(v, str) and str(v).strip() != '')
-                        for v in _te_vals
-                    )
-                    if _has_te:
-                        if _cl_vals:
-                            length, _len_err_code, _len_err_msg = None, 400, 'Transfer-Encoding and Content-Length cannot both be present'
-                        else:
-                            length, _len_err_code, _len_err_msg = None, 501, 'Transfer-Encoding is not supported'
-                    elif len(_cl_vals) > 1:
-                        length, _len_err_code, _len_err_msg = None, 400, '探测请求无效，请刷新页面后重试'
-                    else:
-                        _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                        if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                            _raw_cl = str(_raw_cl)
-                        if not isinstance(_raw_cl, str):
-                            length, _len_err_code, _len_err_msg = None, 400, '探测请求无效，请刷新页面后重试'
-                        else:
-                            _raw_cl_s = _raw_cl.strip()
-                            if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                                length, _len_err_code, _len_err_msg = None, 400, '探测请求无效，请刷新页面后重试'
-                            elif len(_raw_cl_s) > 10 or int(_raw_cl_s) > 8192:
-                                length, _len_err_code, _len_err_msg = None, 413, '探测请求过大，请刷新页面后重试'
-                            else:
-                                length, _len_err_code, _len_err_msg = int(_raw_cl_s), None, None
                 if _len_err_code is not None:
                     self.close_connection = True
-                    return self.reply_json(_len_err_code, {'ok': False, 'error': _len_err_msg})
+                    return _len_err_code, _len_err_msg, None
                 form = parse_qs(self.rfile.read(length).decode('utf-8', errors='replace'))
             except (ValueError, TypeError, OSError):
-                return self.reply_json(400, {'ok': False, 'error': '探测请求无效，请刷新页面后重试'})
+                return 400, '探测请求无效，请刷新页面后重试', None
             kind = (form.get('kind', ['direct'])[0] or 'direct').strip().lower()
             addr = (form.get('addr', [''])[0] or '').strip()
             insecure = (form.get('insecure', [''])[0] or '').strip().lower() in ('1', 'true', 'yes')
             outbound_name = (form.get('outbound_name', [''])[0] or '').strip()
             if outbound_name:
                 if len(outbound_name) > 64 or not OUTBOUND_NAME_RE.match(outbound_name):
-                    return self.reply_json(400, {'ok': False, 'error': '出站名称格式不合法'})
+                    return 400, '出站名称格式不合法', None
                 saved_ob = None
                 try:
                     with data_lock:
@@ -23237,7 +23440,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 except NameError:
                     saved_ob = None
                 if not saved_ob:
-                    return self.reply_json(404, {'ok': False, 'error': '未找到指定的自定义出站，请刷新列表后重试'})
+                    return 404, '未找到指定的自定义出站，请刷新列表后重试', None
                 kind = (saved_ob.get('type') or 'direct').strip().lower()
                 if kind == 'socks5':
                     _raw_host_port = (saved_ob.get('addr') or '').strip()
@@ -23249,16 +23452,33 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     addr = (saved_ob.get('url') or '').strip()
                     insecure = bool(saved_ob.get('insecure'))
                 else:
-                    kind = 'direct'
-                    addr = ''
-                    insecure = False
-            # 报错直接显示在探测结果下面，写中文（2026-11-13 修）。
+                    kind, addr, insecure = 'direct', '', False
             if kind not in ('direct', 'auto', 'warp', 'socks5', 'http'):
-                return self.reply_json(400, {'ok': False, 'error': '未知的出站类型，请刷新页面后重试'})
+                return 400, '未知的出站类型，请刷新页面后重试', None
             if kind in ('socks5', 'http') and not addr:
-                return self.reply_json(400, {'ok': False, 'error': '探测 SOCKS5 / HTTP 代理需要先填写代理地址'})
+                return 400, '探测代理需要先填写代理地址', None
             if len(addr) > 512 or any(ord(ch) < 32 or ord(ch) == 127 for ch in addr):
-                return self.reply_json(400, {'ok': False, 'error': '代理地址格式不合法或长度超限'})
+                return 400, '代理地址格式不合法或长度超限', None
+            return None, '', (kind, addr, insecure, outbound_name)
+
+        def _ob_probe(self):
+            """探测真实出口地址：先经公网目标校验阻断内网与重绑定，再调用受限探测。"""
+            if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
+                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+            err_code, err_msg, parsed_probe = self._read_ob_probe_params()
+            if err_code is not None:
+                return self.reply_json(err_code, {'ok': False, 'error': err_msg})
+            kind, addr, insecure, outbound_name = parsed_probe
+            if outbound_name and kind == 'socks5' and '@' in addr:
+                ok_probe, clean_probe_addr, err_probe, _ = _resolve_outbound_probe_target(kind, addr)
+            else:
+                ok_probe, clean_probe_addr, err_probe = validate_outbound_probe_target(kind, addr)
+            if not ok_probe:
+                return self.reply_json(400, {'ok': False, 'error': err_probe})
             try:
                 _probe_sem = _ob_probe_sem
             except NameError:
@@ -23268,10 +23488,13 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             try:
                 if hasattr(self, '_extend_deadline'):
                     self._extend_deadline(45)
-                ip = detect_outbound_ip(kind, addr, proxy_insecure=insecure)
+                if outbound_name and kind == 'socks5' and '@' in clean_probe_addr:
+                    ip = detect_outbound_ip(kind, clean_probe_addr, proxy_insecure=insecure, _allow_loopback_warp=True)
+                else:
+                    ip = detect_outbound_ip(kind, clean_probe_addr, proxy_insecure=insecure)
                 if kind == 'warp' and not ip:
-                    # 兼容尚未升级的旧官方 cloudflare-warp（127.0.0.1:40000），与 /warp-status 一致。
-                    ip = detect_outbound_ip('socks5', '127.0.0.1:40000', proxy_insecure=insecure)
+                    # 兼容尚未升级的旧官方守护进程回环端口
+                    ip = detect_outbound_ip('socks5', '127.0.0.1:40000', proxy_insecure=insecure, _allow_loopback_warp=True)
             finally:
                 if _probe_sem is not None:
                     _probe_sem.release()
@@ -23704,6 +23927,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-Frame-Options', 'DENY')
             self.send_header('Referrer-Policy', 'no-referrer')
+            self._send_transport_security_headers()
             self.send_header('X-Robots-Tag', 'noindex, nofollow, noarchive')
             if safe_mime.lower().startswith('image/svg+xml'):
                 self.send_header('Content-Security-Policy', _SVG_RESPONSE_CSP)

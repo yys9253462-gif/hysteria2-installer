@@ -3795,7 +3795,7 @@ outbounds:
     socks5:
       addr: 127.0.0.1:19898
 
-# 安全：禁止代理用户访问节点本机/内网/云元数据（与 portal.py 的 PRIVATE_REJECT_RULES 保持 20 条全量一致）
+# 安全：禁止代理用户访问节点本机/内网/云元数据（与 portal.py 的 PRIVATE_REJECT_RULES 保持 22 条全量一致）
 acl:
   inline:
     - reject(127.0.0.0/8)
@@ -3811,6 +3811,7 @@ acl:
     - reject(198.18.0.0/15)
     - reject(::/128)
     - reject(64:ff9b::/96)
+    - reject(64:ff9b:1::/48)
     - reject(::ffff:127.0.0.0/104)
     - reject(::ffff:10.0.0.0/104)
     - reject(::ffff:172.16.0.0/108)
@@ -3818,6 +3819,7 @@ acl:
     - reject(::ffff:169.254.0.0/112)
     - reject(::ffff:100.64.0.0/106)
     - reject(::ffff:0.0.0.0/104)
+    - reject(::ffff:198.18.0.0/111)
     - direct_ipv4(all)
 EOF
 
@@ -3882,6 +3884,7 @@ acl:
     - reject(198.18.0.0/15)
     - reject(::/128)
     - reject(64:ff9b::/96)
+    - reject(64:ff9b:1::/48)
     - reject(::ffff:127.0.0.0/104)
     - reject(::ffff:10.0.0.0/104)
     - reject(::ffff:172.16.0.0/108)
@@ -3889,6 +3892,7 @@ acl:
     - reject(::ffff:169.254.0.0/112)
     - reject(::ffff:100.64.0.0/106)
     - reject(::ffff:0.0.0.0/104)
+    - reject(::ffff:198.18.0.0/111)
     - warp_socks(suffix:ipify.org)
     - warp_socks(suffix:cloudflare.com)
     - warp_socks(suffix:openai.com)
@@ -3907,7 +3911,7 @@ EOF
 fi
 
 if ! grep -q '^acl:' "$TMP_CFG"; then
-    # 关闭 WARP 时也保留完整 20 条内网与映射私网拦截
+    # 关闭 WARP 时也保留完整 22 条内网与映射私网拦截
     cat >> "$TMP_CFG" <<'EOF'
 acl:
   inline:
@@ -3924,6 +3928,7 @@ acl:
     - reject(198.18.0.0/15)
     - reject(::/128)
     - reject(64:ff9b::/96)
+    - reject(64:ff9b:1::/48)
     - reject(::ffff:127.0.0.0/104)
     - reject(::ffff:10.0.0.0/104)
     - reject(::ffff:172.16.0.0/108)
@@ -3931,6 +3936,7 @@ acl:
     - reject(::ffff:169.254.0.0/112)
     - reject(::ffff:100.64.0.0/106)
     - reject(::ffff:0.0.0.0/104)
+    - reject(::ffff:198.18.0.0/111)
     - direct_ipv4(all)
 EOF
 fi

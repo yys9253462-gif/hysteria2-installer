@@ -1066,14 +1066,19 @@ globalThis.fetch = async (url, opts) => {{
             ]
         }
 
-        def fake_detect(kind, addr, proxy_insecure=False):
+        def fake_detect(kind, addr, proxy_insecure=False, _allow_loopback_warp=False):
             probed.append((kind, addr, proxy_insecure))
             return '198.51.100.77'
 
+        shared_lock = threading.RLock()
         probe_fn = _extract_portal_func('_ob_probe', {
             'data': data,
-            'data_lock': threading.RLock(),
+            'data_lock': shared_lock,
             'detect_outbound_ip': fake_detect,
+        })
+        read_params_fn = _extract_portal_func('_read_ob_probe_params', {
+            'data': data,
+            'data_lock': shared_lock,
         })
 
         def call_probe(params):
@@ -1085,6 +1090,7 @@ globalThis.fetch = async (url, opts) => {{
                 _extend_deadline=lambda s: True,
                 reply_json=lambda code, payload: (code, payload),
             )
+            h._read_ob_probe_params = lambda: read_params_fn(h)
             return probe_fn(h)
 
         st1, res1 = call_probe({'outbound_name': 'my_socks'})

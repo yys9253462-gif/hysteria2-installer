@@ -1139,6 +1139,7 @@ class Batch69PortalSecurityAndReliabilityGuardsTests(unittest.TestCase):
         h_svg = SimpleNamespace(
             send_response=lambda code: None,
             send_header=lambda k, v: headers_svg.__setitem__(k, v),
+            _send_transport_security_headers=lambda: None,
             end_headers=lambda: None,
             wfile=io.BytesIO(),
             connection=SimpleNamespace(shutdown=lambda _: None),
@@ -1154,6 +1155,7 @@ class Batch69PortalSecurityAndReliabilityGuardsTests(unittest.TestCase):
         h_html = SimpleNamespace(
             send_response=lambda code: None,
             send_header=lambda k, v: headers_html.__setitem__(k, v),
+            _send_transport_security_headers=lambda: None,
             end_headers=lambda: None,
             wfile=io.BytesIO(),
             connection=SimpleNamespace(shutdown=lambda _: None),

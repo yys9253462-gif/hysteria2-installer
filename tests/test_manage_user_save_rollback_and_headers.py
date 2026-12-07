@@ -43,6 +43,9 @@ class _FakeHandler:
     def send_header(self, k, v):
         self.sent_headers.append((k, v))
 
+    def _send_transport_security_headers(self):
+        pass
+
     def end_headers(self):
         pass
 

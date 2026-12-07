@@ -136,15 +136,15 @@ class Batch75SecurityAndReliabilityGuardsTests(unittest.TestCase):
             '169.254.0.0/16', '100.64.0.0/10', '0.0.0.0/8',
             '::1/128', 'fc00::/7', 'fe80::/10',
         ]
-        added_10 = [
-            '198.18.0.0/15', '::/128', '64:ff9b::/96',
+        added_12 = [
+            '198.18.0.0/15', '::/128', '64:ff9b::/96', '64:ff9b:1::/48',
             '::ffff:127.0.0.0/104', '::ffff:10.0.0.0/104', '::ffff:172.16.0.0/108',
             '::ffff:192.168.0.0/112', '::ffff:169.254.0.0/112',
-            '::ffff:100.64.0.0/106', '::ffff:0.0.0.0/104',
+            '::ffff:100.64.0.0/106', '::ffff:0.0.0.0/104', '::ffff:198.18.0.0/111',
         ]
-        expected_20 = legacy_10 + added_10
-        self.assertEqual(set(expected_20), set(portal.PRIVATE_REJECT_RULES))
-        self.assertEqual(len(portal.PRIVATE_REJECT_RULES), 20)
+        expected_22 = legacy_10 + added_12
+        self.assertEqual(set(expected_22), set(portal.PRIVATE_REJECT_RULES))
+        self.assertEqual(len(portal.PRIVATE_REJECT_RULES), 22)
 
         # 定位 generate_server_config 与 toggle_warp.sh 中的三段内联 ACL
         gen_start = INSTALL_SRC.index('generate_server_config() {')
@@ -167,16 +167,16 @@ class Batch75SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 body = m.group(1)
                 rejects = re.findall(r'^\s*-\s*reject\(([^)]+)\)\s*$', body, re.M)
                 self.assertEqual(
-                    rejects, expected_20,
+                    rejects, expected_22,
                     f'{label} 的内联 reject 规则必须精确包含全部 20 条且前 10 后 10 顺序不变',
                 )
                 self.assertIn('- direct_ipv4(all)', body)
                 catch_pos = body.index('- direct_ipv4(all)')
-                for cidr in expected_20:
+                for cidr in expected_22:
                     self.assertLess(body.index(f'reject({cidr})'), catch_pos, f'{label} 中 {cidr} 落在 direct_ipv4(all) 之后')
                 if label == 'toggle_warp_enable':
                     first_warp = body.index('warp_socks(')
-                    for cidr in expected_20:
+                    for cidr in expected_22:
                         self.assertLess(body.index(f'reject({cidr})'), first_warp, f'{label} 中 {cidr} 必须排在 warp_socks 规则之前')
 
         # 真 Bash 运行 toggle_warp.sh 1 与 0，验证旧 10 条配置会被无损升级到完整 20 条且不丢 obfs
@@ -202,7 +202,7 @@ class Batch75SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     res = _run_bash(f'set -- {action}\n' + script)
                     self.assertEqual(res.returncode, 0, res.stderr)
                     updated = cfg.read_text(encoding='utf-8')
-                    for cidr in expected_20:
+                    for cidr in expected_22:
                         self.assertIn(f'reject({cidr})', updated, f'toggle_warp.sh {action} 漏写规则 {cidr}')
                     self.assertIn('obfs:\n  type: salamander', updated)
 
@@ -210,13 +210,13 @@ class Batch75SecurityAndReliabilityGuardsTests(unittest.TestCase):
     def test_75_02_detect_outbound_ip_enforces_https_and_max_filesize_and_handles_rc63(self):
         """#75-2：detect_outbound_ip 必须传空格分隔 --proto =https / --proto-redir =https / --max-filesize 65536，超限码 63 安全返回空串。"""
         cases = [
-            ('auto', ''),
-            ('warp', ''),
-            ('socks5', '198.51.100.1:1080'),
-            ('socks5', 'alice:SecretPass@198.51.100.1:1080'),
-            ('http', 'http://bob:Pass123@198.51.100.2:8080'),
+            ('auto', '', False),
+            ('warp', '', False),
+            ('socks5', '93.184.216.34:1080', False),
+            ('socks5', 'alice:SecretPass@93.184.216.34:1080', True),
+            ('http', 'http://bob:Pass123@93.184.216.35:8080', False),
         ]
-        for kind, addr in cases:
+        for kind, addr, allow_saved_cred in cases:
             with self.subTest(kind=kind, addr=addr):
                 seen = {}
 
@@ -226,7 +226,7 @@ class Batch75SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     return SimpleNamespace(returncode=0, stdout='{"ip":"203.0.113.75"}', stderr='')
 
                 with mock.patch.object(portal.subprocess, 'run', side_effect=fake_run):
-                    ip = portal.detect_outbound_ip(kind, addr, timeout=5)
+                    ip = portal.detect_outbound_ip(kind, addr, timeout=5, _allow_loopback_warp=allow_saved_cred)
                 self.assertEqual(ip, '203.0.113.75')
                 argv = seen['args']
                 self.assertIn('--disable', argv)
@@ -246,7 +246,7 @@ class Batch75SecurityAndReliabilityGuardsTests(unittest.TestCase):
             'run',
             return_value=SimpleNamespace(returncode=63, stdout='{"ip":"203.0.113.99"}' + 'A' * 1024, stderr='Maximum file size exceeded'),
         ):
-            self.assertEqual(portal.detect_outbound_ip('socks5', '198.51.100.1:1080'), '')
+            self.assertEqual(portal.detect_outbound_ip('socks5', '93.184.216.34:1080'), '')
 
     # ------------------------------------------------------------------ #75-3
     def test_75_03_vmess_and_vlessenc_enable_select_port_and_secrets_inside_three_locks(self):

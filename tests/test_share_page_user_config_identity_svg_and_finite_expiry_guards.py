@@ -33,6 +33,7 @@ def _extract_do_get(extra_ns):
                 'Path': Path,
                 'parse_qs': parse_qs,
                 'VALID_USER_ID_RE': portal.USER_ID_RE,
+                'RESERVED_USER_IDS': portal.RESERVED_USER_IDS,
                 'ANYTLS_SERVICE': portal.ANYTLS_SERVICE,
                 'TUIC_SERVICE': portal.TUIC_SERVICE,
                 'QR_UNAVAILABLE_SVG': portal.QR_UNAVAILABLE_SVG,

@@ -143,7 +143,8 @@ class SessionExpiryTest(PortalServer):
     def test_login_sets_three_part_cookie(self):
         form = 'username=%s&password=%s&remember=1' % (self.access['username'], self.access['password'])
         req = urllib.request.Request('http://127.0.0.1:%d%slogin' % (self.port, self.prefix),
-                                     data=form.encode(), method='POST')
+                                     data=form.encode(), method='POST',
+                                     headers={'Origin': f'http://127.0.0.1:{self.port}'})
 
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *args, **kwargs):

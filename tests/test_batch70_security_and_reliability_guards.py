@@ -217,7 +217,8 @@ class Batch70SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 bad_login_body = urllib.parse.urlencode({'username': access['username'], 'password': 'bad'})
                 for _ in range(10):
                     req('POST', prefix + 'login',
-                        {'X-Forwarded-For': atk_c, 'Content-Type': 'application/x-www-form-urlencoded'},
+                        {'X-Forwarded-For': atk_c, 'Origin': f'http://127.0.0.1:{port}',
+                         'Content-Type': 'application/x-www-form-urlencoded'},
                         bad_login_body)
                     time.sleep(0.025)
                 st_bypass, _ = req('GET', prefix + 'upgrade-status',

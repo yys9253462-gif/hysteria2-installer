@@ -92,7 +92,10 @@ class TestOutboundSnapshotProbeDeadlineAndBbrSysctlGuards(unittest.TestCase):
         fn = _extract_method('_ob_probe', {
             'detect_outbound_ip': lambda *a, **k: (events.append(('probe', a[0])) or '1.2.3.4'),
         })
-        st, body = fn(_FakeHandler(b'kind=warp', events=events))
+        read_params_fn = _extract_method('_read_ob_probe_params', {})
+        h = _FakeHandler(b'kind=warp', events=events)
+        h._read_ob_probe_params = lambda: read_params_fn(h)
+        st, body = fn(h)
         self.assertEqual(st, 200)
         self.assertEqual(body['ip'], '1.2.3.4')
         self.assertEqual(events[0][0], 'deadline')
@@ -127,7 +130,10 @@ class TestOutboundSnapshotProbeDeadlineAndBbrSysctlGuards(unittest.TestCase):
             'data_lock': threading.Lock(),
             'data': {'token': '', 'auth_hash': 'a' * 64},
         })
-        st, body = fn(_FakeHandler(b'username=u&password=p'), '/tok/')
+        parse_login_fn = _extract_method('_parse_login_form_body', {})
+        h_login = _FakeHandler(b'username=u&password=p')
+        h_login._parse_login_form_body = lambda: parse_login_fn(h_login)
+        st, body = fn(h_login, '/tok/')
         self.assertEqual(st, 503)
 
 

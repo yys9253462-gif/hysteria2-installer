@@ -20,7 +20,7 @@ class PortalManageUserLocObProbeBbrAndWarpSymlinkGuardsTests(unittest.TestCase):
 
     def test_ob_probe_validates_addr_bounds_ctrl_chars_and_bounds_concurrency(self):
         """_ob_probe 须拒绝超长或含控制字符的 addr，并通过有界非阻塞信号量防止探活耗尽门户线程槽。"""
-        start = SOURCE.index('def _ob_probe(self):')
+        start = SOURCE.index('def _read_ob_probe_params(self):')
         end = SOURCE.index('def _ob_manage(self):', start)
         block = SOURCE[start:end]
 

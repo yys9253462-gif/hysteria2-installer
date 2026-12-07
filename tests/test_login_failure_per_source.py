@@ -23,6 +23,7 @@ class LoginFailurePerSourceTest(surface.EndpointAuthTest):
                          body=urllib.parse.urlencode({'username': self.access['username'],
                                                       'password': password}),
                          headers={'Content-Type': 'application/x-www-form-urlencoded',
+                                  'Origin': f'http://127.0.0.1:{self.port}',
                                   'X-Forwarded-For': source})
             resp = conn.getresponse()
             body = resp.read()

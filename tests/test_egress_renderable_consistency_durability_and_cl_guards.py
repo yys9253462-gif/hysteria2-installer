@@ -158,10 +158,14 @@ class EgressRenderableConsistencyDurabilityAndClGuardsTests(unittest.TestCase):
         self.assertEqual(st_w, 503)
 
         probe_fn = _extract_method('_ob_probe', {})
+        read_params_fn = _extract_method('_read_ob_probe_params', {
+            '_parse_request_body_length': portal._parse_request_body_length,
+        })
         dup_headers = email.message.Message()
         dup_headers.add_header('Content-Length', '5')
         dup_headers.add_header('Content-Length', '6')
         h_p = _FakeHandler({}, headers=dup_headers)
+        h_p._read_ob_probe_params = lambda: read_params_fn(h_p)
         st_p, _ = probe_fn(h_p)
         self.assertEqual(st_p, 400)
 
