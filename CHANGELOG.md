@@ -1,3 +1,7 @@
+## 2026-12-08 — 修复同源表单来源策略误拦登录与管理写请求，门户 2.95
+
+- 将网页、接口与表单重定向响应的 `Referrer-Policy`（来源引用策略）从 `no-referrer` 调整为 `same-origin`（`portal.py`，控制中心主程序）：修复现代内核浏览器在 `no-referrer` 页面下提交原生登录/登出/管理表单时发出 `Origin: null` 且省略 `Referer` 导致被同源校验误判为跨站写请求返回 `403` 的问题；`same-origin` 既保证同源写请求正常携带真实来源头，又对全部跨站外链保持零来源泄露；同时 `reply()` 支持通过 `extra_headers` 去重覆写 `Referrer-Policy`，使不含写表单且含分享密钥参数的客户专属只读分享页 `/u/<uid>` 与 `awg-conf` 配置下载响应继续维持最严 `no-referrer`。
+
 ## 2026-12-07 — 第八十一批七项门户安全加固与私网规则同步，门户 2.94
 
 - 封堵出口公网地址探测服务端请求伪造与域名重绑定漏洞（`portal.py`，控制中心主程序）：新增 `_is_blocked_probe_ip()`、`_resolve_probe_host()`、`_validate_probe_host()`、`_format_curl_resolve_entry()`、`_normalize_http_proxy_url()`、`_resolve_outbound_probe_target()` 与 `validate_outbound_probe_target()`，全面拦截回环、私网、链路本地、云元数据、运营商级共享段（`100.64.0.0/10`）、地址转换前缀（`64:ff9b::/96`、`64:ff9b:1::/48`）、基准测试段（`198.18.0.0/15`）、第四版映射第六版私网及保留主机名（`localhost`/`metadata.google.internal`/`*.local`/`*.internal`）；对多记录混合解析按故障闭合整单拒访，未显式写端口的网页代理补齐标准端口，并在 `detect_outbound_ip()` 通过 `--resolve` 锁定已校验解析地址阻断域名重绑定；直传代理地址禁带凭据符号，已保存出站内部解析保留认证能力但仍严拦内网目标，仅在显式内部标志下豁免旧版回环隧道端口 `127.0.0.1:40000`。

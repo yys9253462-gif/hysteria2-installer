@@ -525,7 +525,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.94'
+PORTAL_VERSION = '2.95'
 
 # 记录模块初始标准库引用，用于区分真实系统运行态与单测替换桩
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -14711,7 +14711,8 @@ if __name__ == '__main__':
             # 被错误标成 text/html 的响应当页面执行，属于低成本纵深防御。
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-Frame-Options', 'DENY')
-            self.send_header('Referrer-Policy', 'no-referrer')
+            # 仅同源携带来源头：既防跨站外链泄露秘密路径，又避免浏览器对同源表单发 Origin: null 触发 403
+            self.send_header('Referrer-Policy', 'same-origin')
             self._send_transport_security_headers()
             # BUGFIX portal hang: 强制短连接避免 keepalive 导致 server 端等待 client 下一请求挂死
             self.send_header('Connection', 'close')
@@ -16463,7 +16464,7 @@ if __name__ == '__main__':
                 self.send_header('Cache-Control', 'no-store')
                 self.send_header('X-Content-Type-Options', 'nosniff')
                 self.send_header('X-Frame-Options', 'DENY')
-                self.send_header('Referrer-Policy', 'no-referrer')
+                self.send_header('Referrer-Policy', 'same-origin')
                 self._send_transport_security_headers()
                 self.send_header('Connection', 'close')
                 self.end_headers()
@@ -20784,7 +20785,7 @@ if __name__ == '__main__':
                 self.send_header('Cache-Control', 'no-store')
                 self.send_header('X-Content-Type-Options', 'nosniff')
                 self.send_header('X-Frame-Options', 'DENY')
-                self.send_header('Referrer-Policy', 'no-referrer')
+                self.send_header('Referrer-Policy', 'same-origin')
                 self._send_transport_security_headers()
                 self.send_header('Connection', 'close')
                 self.end_headers()
@@ -20873,7 +20874,7 @@ if __name__ == '__main__':
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-Frame-Options', 'DENY')
-            self.send_header('Referrer-Policy', 'no-referrer')
+            self.send_header('Referrer-Policy', 'same-origin')
             self._send_transport_security_headers()
             self.send_header('Connection', 'close')
             self.end_headers()
@@ -21942,7 +21943,13 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     page = user_page_html(server_name, host, listen_port, obfs_badge, target_uid, u_copy, uri, clash_yaml, sing_json, qr_svg, _portal_tok, expected_k, resolve_subscription_port(m)[0],
                                           extra_links=self._user_extra_links(target_uid, _pub_clean, with_qr=True),
                                           qr_busy=_qr_busy)
-                    return self.reply(200, page.encode('utf-8'), 'text/html; charset=utf-8')
+                    # 客户专属只读分享页不含写表单且地址含分享密钥参数，显式维持最严 no-referrer 防外链泄露
+                    return self.reply(
+                        200,
+                        page.encode('utf-8'),
+                        'text/html; charset=utf-8',
+                        extra_headers=(('Referrer-Policy', 'no-referrer'),),
+                    )
                 else:
                     return self.reply(404, b'Not found')
 
@@ -23914,6 +23921,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             self.send_header('Content-Type', safe_mime)
             self.send_header('Content-Length', str(len(body)))
             _has_retry_after = False
+            _has_referrer_policy = False
             for _name, _value in extra_headers:
                 if not isinstance(_name, str) or not _name or any(ord(ch) <= 32 or ord(ch) == 127 or ch == ':' for ch in _name):
                     continue
@@ -23922,11 +23930,16 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     if not _safe_val:
                         continue
                     _has_retry_after = True
+                elif _name.lower() == 'referrer-policy':
+                    if not _safe_val:
+                        continue
+                    _has_referrer_policy = True
                 self.send_header(_name, _safe_val)
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-Frame-Options', 'DENY')
-            self.send_header('Referrer-Policy', 'no-referrer')
+            if not _has_referrer_policy:
+                self.send_header('Referrer-Policy', 'same-origin')
             self._send_transport_security_headers()
             self.send_header('X-Robots-Tag', 'noindex, nofollow, noarchive')
             if safe_mime.lower().startswith('image/svg+xml'):

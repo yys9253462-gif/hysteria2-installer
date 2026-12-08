@@ -101,7 +101,7 @@ class LoginCorruptHashAndHeadersTests(unittest.TestCase):
         self.assertEqual(hdrs.get('connection'), 'close')
         self.assertEqual(hdrs.get('x-content-type-options'), 'nosniff')
         self.assertEqual(hdrs.get('x-frame-options'), 'DENY')
-        self.assertEqual(hdrs.get('referrer-policy'), 'no-referrer')
+        self.assertEqual(hdrs.get('referrer-policy'), 'same-origin')
 
 
 if __name__ == '__main__':
