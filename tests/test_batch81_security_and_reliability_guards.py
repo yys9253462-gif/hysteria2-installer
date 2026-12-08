@@ -73,32 +73,29 @@ class Batch81Portal294SecurityHardeningTests(unittest.TestCase):
         self.assertGreaterEqual(INSTALL_SRC.count('reject(::ffff:198.18.0.0/111)'), 3)
 
     def test_81_03_probe_ip_and_host_ssrf_and_dns_rebinding_guard(self):
-        """出口探测严格拦截全部非公网地址、保留主机名、混合私网解析与域名重绑定。"""
+        """出口探测拦截高危云元数据、未指定、多播、保留段与混合元数据重绑定，同时放行管理员自用本机与私网/组网代理。"""
         blocked_ips = (
-            '127.0.0.1', '10.1.2.3', '172.19.0.7', '192.168.0.1',
-            '169.254.169.254', '100.64.0.1', '0.0.0.0', '198.18.0.1',
-            '224.0.0.1', '::1', '::', 'fc00::1', 'fe80::1',
-            '::ffff:127.0.0.1', '::ffff:169.254.169.254', '::ffff:10.0.0.1',
-            '64:ff9b::7f00:1', '64:ff9b:1::1',
+            '169.254.169.254', '0.0.0.0', '224.0.0.1', '240.0.0.1',
+            '::', 'fe80::1', 'ff02::1',
+            '::ffff:169.254.169.254', '64:ff9b::a9fe:a9fe', '64:ff9b:1::a9fe:a9fe',
         )
         for raw in blocked_ips:
             self.assertTrue(
                 portal._is_blocked_probe_ip(ipaddress.ip_address(raw)),
-                f'非公网地址 {raw} 必须被拦截',
+                f'高危或无效地址 {raw} 必须被拦截',
             )
-        for raw in ('1.1.1.1', '93.184.216.34', '2606:4700:4700::1111'):
+        for raw in ('1.1.1.1', '93.184.216.34', '2606:4700:4700::1111', '127.0.0.1', '10.1.2.3', '192.168.0.1', '100.64.0.1', '::1'):
             self.assertFalse(
                 portal._is_blocked_probe_ip(ipaddress.ip_address(raw)),
-                f'公网地址 {raw} 不应被误拦',
+                f'管理员合法公网/本机/组网地址 {raw} 不应被误拦',
             )
 
         for bad_host in (
-            '', 'localhost', 'LOCALHOST.', 'metadata.google.internal',
-            'metadata', 'sub.localhost', 'node.local', 'db.internal',
-            '127.0.0.1', '169.254.169.254', '::ffff:127.0.0.1', '64:ff9b:1::1',
+            '', 'metadata.google.internal', 'metadata', 'db.internal',
+            '169.254.169.254', '::ffff:169.254.169.254', '64:ff9b:1::a9fe:a9fe',
         ):
             ok, _, ips, _ = portal._resolve_probe_host(bad_host)
-            self.assertFalse(ok, f'危险主机 {bad_host!r} 必须被拒绝')
+            self.assertFalse(ok, f'高危云元数据或非法主机 {bad_host!r} 必须被拒绝')
             self.assertEqual(ips, [])
 
         # 解析失败与空记录均按故障闭合拒绝
@@ -135,21 +132,21 @@ class Batch81Portal294SecurityHardeningTests(unittest.TestCase):
         self.assertEqual(clean_http, 'https://proxy.example.com:443')
         self.assertEqual(resolves, ['proxy.example.com:443:93.184.216.34,[2606:4700:4700::1111]'])
 
-        # 直传代理地址禁带凭据符号，已保存出站内部解析允许凭据但仍拦私网主机
-        ok_raw_cred, _, _ = portal.validate_outbound_probe_target('socks5', 'user:pass@1.1.1.1:1080')
-        self.assertFalse(ok_raw_cred)
-        ok_saved_pub, clean_saved, _, _ = portal._resolve_outbound_probe_target('socks5', 'user:pass@1.1.1.1:1080')
-        self.assertTrue(ok_saved_pub)
-        self.assertEqual(clean_saved, 'user:pass@1.1.1.1:1080')
-        ok_saved_priv, _, _, _ = portal._resolve_outbound_probe_target('socks5', 'user:pass@127.0.0.1:1080')
-        self.assertFalse(ok_saved_priv)
+        # 2.96 可用性修复：允许已鉴权管理端测试带账号密码与本机代理，继续拦截云元数据
+        ok_raw_cred, clean_raw, _ = portal.validate_outbound_probe_target('socks5', 'user:pass@1.1.1.1:1080')
+        self.assertTrue(ok_raw_cred)
+        self.assertEqual(clean_raw, 'user:pass@1.1.1.1:1080')
+        ok_saved_local, clean_local, _, _ = portal._resolve_outbound_probe_target('socks5', 'user:pass@127.0.0.1:1080')
+        self.assertTrue(ok_saved_local)
+        self.assertEqual(clean_local, 'user:pass@127.0.0.1:1080')
+        ok_meta, _, _, _ = portal._resolve_outbound_probe_target('socks5', 'user:pass@169.254.169.254:1080')
+        self.assertFalse(ok_meta)
 
     def test_81_04_detect_outbound_ip_pins_resolve_and_blocks_private_curl(self):
-        """detect_outbound_ip 对域名代理下发 --resolve 绑定参数，内网目标零调用外部探测程序。"""
+        """detect_outbound_ip 对域名代理下发 --resolve 绑定参数，云元数据零调用外部探测程序，本机代理正常放行。"""
         with mock.patch.object(portal.subprocess, 'run') as m_run:
-            self.assertEqual(portal.detect_outbound_ip('socks5', '127.0.0.1:8080'), '')
             self.assertEqual(portal.detect_outbound_ip('http', 'http://169.254.169.254/latest/meta-data/'), '')
-            self.assertEqual(portal.detect_outbound_ip('socks5', '127.0.0.1:8080', _allow_loopback_warp=True), '')
+            self.assertEqual(portal.detect_outbound_ip('socks5', '169.254.169.254:8080'), '')
             m_run.assert_not_called()
 
         fake_proc = mock.Mock(returncode=0, stdout='93.184.216.34\n', stderr='')
@@ -164,11 +161,13 @@ class Batch81Portal294SecurityHardeningTests(unittest.TestCase):
             self.assertEqual(cmd[idx + 1], 'proxy.example.com:80:93.184.216.34')
             self.assertIn('http://proxy.example.com:80', cmd)
 
-        # 旧版回环隧道端口 127.0.0.1:40000 仅在显式内部标志下放行
+        # 管理员本机代理与旧版回环隧道端口均可正常探测
         with mock.patch.object(portal.subprocess, 'run', return_value=fake_proc) as m_run:
             out_warp = portal.detect_outbound_ip('socks5', '127.0.0.1:40000', _allow_loopback_warp=True)
             self.assertEqual(out_warp, '93.184.216.34')
-            m_run.assert_called_once()
+            out_local = portal.detect_outbound_ip('socks5', '127.0.0.1:7890')
+            self.assertEqual(out_local, '93.184.216.34')
+            self.assertEqual(m_run.call_count, 2)
 
     def test_81_05_web_same_origin_csrf_guard_and_basic_auth_exemption(self):
         """网页写路由同源校验拦截跨站与畸形头，豁免无会话凭证的纯基础认证运维通道。"""

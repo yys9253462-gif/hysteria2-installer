@@ -169,11 +169,18 @@ class EndpointAuthTest(unittest.TestCase):
 
     def test_probe_accepts_credentials_only_in_authenticated_post_body(self):
         auth = 'Basic ' + base64.b64encode((self.access['username'] + ':' + self.access['password']).encode()).decode()
-        # 2.94 加固：直传带 @ 凭据的 SOCKS5 地址必须被拒绝；带凭据的 HTTP 公网代理仅走已鉴权 POST body
+        # 2.96 可用性修复：已鉴权 POST 支持新建带密码 SOCKS5（含独立字段与兼容直传）与 HTTP 代理探测
+        status_split_socks, body_split_socks = self.request(
+            'POST', self.prefix + 'outbounds/probe',
+            {'kind': 'socks5', 'addr': '93.184.216.34:1080', 'username': 'user', 'password': 'secret'},
+            auth=auth, timeout=15)
+        self.assertEqual(status_split_socks, 200, body_split_socks)
+        self.assertTrue(json.loads(body_split_socks)['ok'])
         status_raw_socks, body_raw_socks = self.request(
             'POST', self.prefix + 'outbounds/probe',
-            {'kind': 'socks5', 'addr': 'user:secret@93.184.216.34:1080'}, auth=auth)
-        self.assertEqual(status_raw_socks, 400, body_raw_socks)
+            {'kind': 'socks5', 'addr': 'user:secret@93.184.216.34:1080'}, auth=auth, timeout=15)
+        self.assertEqual(status_raw_socks, 200, body_raw_socks)
+        self.assertTrue(json.loads(body_raw_socks)['ok'])
         address = 'http://user:secret@93.184.216.34:8080'
         status, body = self.request('POST', self.prefix + 'outbounds/probe',
                                     {'kind': 'http', 'addr': address}, auth=auth, timeout=15)

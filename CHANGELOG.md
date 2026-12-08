@@ -1,3 +1,10 @@
+## 2026-12-08 — 修正四项过度安全限制恢复自签证书访问、带密码出站测试与反代同源兼容，门户 2.96
+
+- 自签证书与裸地址模式绝不下发长期强制加密响应头（`portal.py`，控制中心主程序）：新增 `_host_is_ip_literal()` 与按元信息文件签名缓存的 `_is_self_signed_cert()`，仅在使用正式受信任域名加密访问时下发 `Strict-Transport-Security: max-age=31536000`，彻底消除无域名自签证书安装后被浏览器强制锁死 1 年无法打开控制中心的问题。
+- 恢复管理面板新建带账号密码的 `SOCKS5` 落地出站「测试连通」按钮功能（`portal.py`、`portal_assets.py`）：前端 `obTestForm()` 将代理账号密码拆为独立表单字段提交，后端 `_read_ob_probe_params()` 同时支持独立凭据字段与旧版直传格式，并保持通过标准输入 `curl --config -` 传入代理串杜绝进程列表泄密。
+- 优化网页写路由同源校验消除外层反代与老核心场景误报 403（`portal.py`）：`_check_web_same_origin()` 严谨兼容浏览器受保护标头 `Sec-Fetch-Site: same-origin`（即使外层反代强加 `no-referrer` 致提交表单发出 `Origin: null` 也不误杀，同时跨站仍严格拦截），兼容明文回源未透传 `X-Forwarded-Proto` 时来自同主机同端口的加密来源，并在 `_is_trusted_proxy_peer()` 中精准支持显式配置的单个可信网关地址 `PORTAL_TRUSTED_CADDY_IP`。
+- 放宽已登录管理员后台出站探测对本机回环、局域网与组网代理的支持（`portal.py`）：`_is_blocked_probe_ip()` 与 `_resolve_probe_host()` 保留对高危链路本地/云元数据（`169.254.0.0/16`、`fe80::/10`、`metadata.google.internal`）、未指定、多播与保留地址以及混合元数据域名重绑定的拦截，同时放行管理员自用的本机分流端口与私网/组网落地代理测试（外部客户端节点转发的 22 条私网拒访黑洞维持不变）。
+
 ## 2026-12-08 — 修复同源表单来源策略误拦登录与管理写请求，门户 2.95
 
 - 将网页、接口与表单重定向响应的 `Referrer-Policy`（来源引用策略）从 `no-referrer` 调整为 `same-origin`（`portal.py`，控制中心主程序）：修复现代内核浏览器在 `no-referrer` 页面下提交原生登录/登出/管理表单时发出 `Origin: null` 且省略 `Referer` 导致被同源校验误判为跨站写请求返回 `403` 的问题；`same-origin` 既保证同源写请求正常携带真实来源头，又对全部跨站外链保持零来源泄露；同时 `reply()` 支持通过 `extra_headers` 去重覆写 `Referrer-Policy`，使不含写表单且含分享密钥参数的客户专属只读分享页 `/u/<uid>` 与 `awg-conf` 配置下载响应继续维持最严 `no-referrer`。

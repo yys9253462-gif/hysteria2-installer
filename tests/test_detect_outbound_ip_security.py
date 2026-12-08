@@ -22,9 +22,8 @@ class DetectOutboundIpSecurityTests(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout='{"ip":"198.51.100.88"}', stderr='')
 
         with mock.patch.object(portal.subprocess, 'run', side_effect=fake_run):
-            # 2.94 加固：直传带 @ 凭据的 SOCKS5 默认拒绝，仅已保存出站内部通道（_allow_loopback_warp=True）允许
-            self.assertEqual(portal.detect_outbound_ip('socks5', 'alice:SuperSecretPass@93.184.216.34:1080', timeout=5), '')
-            ip = portal.detect_outbound_ip('socks5', 'alice:SuperSecretPass@93.184.216.34:1080', timeout=5, _allow_loopback_warp=True)
+            # 2.96 可用性修复：恢复直传带密码 SOCKS5 代理探测，凭据严格通过 stdin 传入绝不出现在命令行
+            ip = portal.detect_outbound_ip('socks5', 'alice:SuperSecretPass@93.184.216.34:1080', timeout=5)
 
         self.assertEqual(ip, '198.51.100.88')
         argv_joined = ' '.join(captured['args'])
@@ -44,8 +43,10 @@ class DetectOutboundIpSecurityTests(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout='{"ip":"203.0.113.9"}', stderr='')
 
         with mock.patch.object(portal.subprocess, 'run', side_effect=fake_run):
-            # 2.94 加固：回环地址被服务端请求伪造防护拦截，公网代理凭据经标准输入传入
-            self.assertEqual(portal.detect_outbound_ip('http', 'http://u:p@127.0.0.1:8080', timeout=5), '')
+            # 2.96 可用性修复：拦截云元数据地址，放行管理员自用本机及公网带凭据代理且均走标准输入防泄密
+            self.assertEqual(portal.detect_outbound_ip('http', 'http://u:p@169.254.169.254:8080', timeout=5), '')
+            ip_local = portal.detect_outbound_ip('http', 'http://u:p@127.0.0.1:8080', timeout=5)
+            self.assertEqual(ip_local, '203.0.113.9')
             ip = portal.detect_outbound_ip('http', 'http://u:p@93.184.216.35:8080', timeout=5)
 
         self.assertEqual(ip, '203.0.113.9')

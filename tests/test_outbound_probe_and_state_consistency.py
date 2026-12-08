@@ -35,9 +35,11 @@ class OutboundProbeAndStateConsistencyTests(unittest.TestCase):
         self.assertEqual(ip, '198.51.100.42')
         self.assertEqual(captured[0][0][captured[0][0].index('--proxy') + 1], 'socks5h://93.184.216.34:1080')
 
+        with mock.patch.object(portal.subprocess, 'run', side_effect=fake_run):
+            self.assertEqual(portal.detect_outbound_ip('socks5', '127.0.0.1:1080', timeout=4), '198.51.100.42')
         with mock.patch.object(portal.subprocess, 'run') as run_mock:
             self.assertEqual(portal.detect_outbound_ip('socks5', 'socks5h://127.0.0.1:1080', timeout=4), '')
-            self.assertEqual(portal.detect_outbound_ip('socks5', '127.0.0.1:1080', timeout=4), '')
+            self.assertEqual(portal.detect_outbound_ip('socks5', '169.254.169.254:1080', timeout=4), '')
             self.assertEqual(portal.detect_outbound_ip('socks5', 'file:///etc/passwd'), '')
             self.assertEqual(portal.detect_outbound_ip('http', 'file:///etc/passwd'), '')
             self.assertEqual(portal.detect_outbound_ip('http', 'socks5://93.184.216.34:1080'), '')
