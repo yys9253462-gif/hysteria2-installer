@@ -2069,15 +2069,15 @@ function obApplyQuick() {
 async function obTestForm() {
   if (obEls.btnTest && obEls.btnTest.disabled) return;
   const t = obEls.type ? obEls.type.value : 'socks5';
-  let kind = t, addr = '';
+  let kind = t, addr = '', socksUser = '', socksPass = '';
   if (t === 'socks5') {
     const a = obEls.socksAddr ? obEls.socksAddr.value.trim() : '';
     const am = a.match(/^(?:\[[0-9a-fA-F:]+\]|[^\s:[\]]+):([1-9]\d{0,4})$/);
     const port = am ? Number(am[1]) : 0;
     if (!am || port < 1 || port > 65535) { obMsg('SOCKS5 地址格式应为 host:port（端口 1-65535，不含前导零）', 'err'); return; }
-    const u = obEls.socksUser ? obEls.socksUser.value.trim() : '';
-    const pw = obEls.socksPass ? obEls.socksPass.value.trim() : '';
-    addr = (u || pw) ? encodeURIComponent(u) + ':' + encodeURIComponent(pw) + '@' + a : a;
+    socksUser = obEls.socksUser ? obEls.socksUser.value.trim() : '';
+    socksPass = obEls.socksPass ? obEls.socksPass.value.trim() : '';
+    addr = a;
   } else if (t === 'http') {
     addr = obEls.httpUrl ? obEls.httpUrl.value.trim() : '';
     if (!/^https?:\/\/\S+$/i.test(addr)) { obMsg('HTTP 代理地址应以 http:// 或 https:// 开头', 'err'); return; }
@@ -2087,8 +2087,13 @@ async function obTestForm() {
   if (obEls.btnTest) obEls.btnTest.disabled = true;
   obMsg('测试中...', '');
   try {
-    const body = new URLSearchParams({ kind: kind, addr: addr,
-      insecure: (kind === 'http' && obEls.httpInsecure && obEls.httpInsecure.checked) ? 'true' : '' });
+    const params = { kind: kind, addr: addr,
+      insecure: (kind === 'http' && obEls.httpInsecure && obEls.httpInsecure.checked) ? 'true' : '' };
+    if (kind === 'socks5' && (socksUser || socksPass)) {
+      params.username = socksUser;
+      params.password = socksPass;
+    }
+    const body = new URLSearchParams(params);
     const res = await fetch(location.pathname + 'outbounds/probe', {
       method: 'POST', credentials: 'same-origin',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
