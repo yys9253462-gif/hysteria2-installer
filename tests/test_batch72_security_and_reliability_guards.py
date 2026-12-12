@@ -977,7 +977,8 @@ const qClear = Object.assign({{}}, qTripped, {{ used_bytes: 0, remaining_bytes: 
   console.log('QUOTA_RACE_OK');
 }})().catch(e => {{ console.error(e); process.exitCode = 1; }});
 """
-        r = subprocess.run([NODE, '-e', js], capture_output=True, text=True, encoding='utf-8', timeout=20)
+        # 轮询和限额两个脚本片段合并后可能超过 Windows 单条命令行长度上限。
+        r = subprocess.run([NODE, '-'], input=js, capture_output=True, text=True, encoding='utf-8', timeout=20)
         self.assertEqual(r.returncode, 0, r.stderr or r.stdout)
         self.assertIn('QUOTA_RACE_OK', r.stdout)
 
