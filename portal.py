@@ -3300,6 +3300,30 @@ def _unit_failure_hint(unit, lines=6):
     return ('：' + ' | '.join(line[:140] for line in tail[-3:])) if tail else ''
 
 
+def _atomic_write_text(path, text, *, mode):
+    """在同一目录写完服务单元再替换，失败时保留旧文件。"""
+    path = Path(path)
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise OSError('拒绝覆盖符号链接或非常规文件')
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=str(path.parent), prefix='.' + path.name + '.',
+                                         suffix='.tmp', delete=False) as fh:
+            tmp = Path(fh.name)
+            fh.write(text.encode('utf-8'))
+            fh.flush()
+            if hasattr(os, 'fchmod'):
+                os.fchmod(fh.fileno(), mode)
+            else:
+                os.chmod(tmp, mode)
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def _write_private_bytes(target, payload, mode=0o600, call_path_chmod=False):
     """以指定权限直接创建并落盘敏感配置，避免默认 umask 先落明文再改权。"""
     target = Path(target)

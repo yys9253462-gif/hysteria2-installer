@@ -1,7 +1,6 @@
 """第六十九批十项门户核心安全与可靠性修复回归测试（门户 2.82）。"""
 
 import ast
-import contextlib
 import copy
 import hashlib
 import http.server
@@ -926,6 +925,26 @@ class Batch69PortalSecurityAndReliabilityGuardsTests(unittest.TestCase):
                 restore_svc.assert_called_once_with('xray', snap)
 
     # ------------------------------------------------------------------ #69-8
+    def test_gost_unit_write_preserves_old_unit_on_io_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            unit = Path(td) / 'gost.service'
+            unit.write_bytes(b'original')
+            for step in ('fsync', 'replace'):
+                with self.subTest(step=step), mock.patch.object(portal.os, step, side_effect=OSError):
+                    with self.assertRaises(OSError):
+                        portal._atomic_write_text(unit, 'new', mode=0o644)
+                    self.assertEqual(unit.read_bytes(), b'original')
+                    self.assertEqual(list(unit.parent.iterdir()), [unit])
+            portal._atomic_write_text(unit, '[Unit]\nDescription=测试\n', mode=0o644)
+            self.assertEqual(unit.read_bytes(), '[Unit]\nDescription=测试\n'.encode('utf-8'))
+            if os.name == 'posix':
+                self.assertEqual(unit.stat().st_mode & 0o777, 0o644)
+                link = unit.with_suffix('.link')
+                link.symlink_to(unit)
+                with self.assertRaises(OSError):
+                    portal._atomic_write_text(link, 'new', mode=0o644)
+                self.assertTrue(link.is_symlink())
+
     def test_69_08_install_gost_suspend_409_lock_serialized_and_preserves_concurrent_proxies(self):
         """#69-8：_h_post_install_gost 停用态 409 拒绝，替换/重载/回滚持 gost_operation_lock，且回滚不覆写并发 proxy_services。"""
         # 1) 停用态明确 409 拒绝（即使已有资产也不走修复返回 200）
@@ -1017,7 +1036,7 @@ class Batch69PortalSecurityAndReliabilityGuardsTests(unittest.TestCase):
                 'urllib': SimpleNamespace(request=SimpleNamespace(Request=urllib.request.Request, urlopen=fake_urlopen)),
                 'fetch_expected_sha256': lambda *a, **kw: tar_sha,
                 'write_gost_selfcheck': lambda: True,
-                '_atomic_write_text': lambda p, txt, mode=0o644: p.write_text(txt, encoding='utf-8'),
+                '_atomic_write_text': portal._atomic_write_text,
                 'GOST_SELFCHECK_PATH': lib_dir / 'hy2-gost-selfcheck',
                 'GOST_UNIT_CONTENT': '[Unit]\nDescription=gost\n',
                 'reload_gost': fake_reload,
