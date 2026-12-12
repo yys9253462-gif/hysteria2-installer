@@ -404,9 +404,11 @@ class TestPortalSelfHealEntry(unittest.TestCase):
             if "portal" in sys.modules:
                 del sys.modules["portal"]
             import portal  # noqa
-            return portal.selfheal(
-                str(root / "client_meta.json"),
-                config_path=str(config_path or (root / "config.yaml")))
+            from unittest import mock
+            with mock.patch.object(portal, '_systemd_state', return_value='inactive'):
+                return portal.selfheal(
+                    str(root / "client_meta.json"),
+                    config_path=str(config_path or (root / "config.yaml")))
         finally:
             sys.path.pop(0)
 
@@ -493,6 +495,13 @@ class TestPortalSelfHealEntry(unittest.TestCase):
 # portal.py::cert_status —— 证书状态 + 到期告警
 # ----------------------------------------------------------------------------
 class TestCertRuntimeReload(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch as patch_invocation
+        invocation = patch_invocation('portal._cert_invocation', side_effect=(format(n, '032x') for n in range(1, 100)))
+        invocation.start()
+        self.addCleanup(invocation.stop)
+
+
     def test_first_fingerprint_observation_reloads_active_service_after_upgrade(self):
         import portal
         from types import SimpleNamespace

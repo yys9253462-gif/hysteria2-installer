@@ -61,7 +61,7 @@ class HotSummaryTest(unittest.TestCase):
     def test_hot_summary_returns_scalar_fields_only(self):
         """返回字典只含 4 个标量字段，没有 gaps/sources/online 等重负载键。"""
         for node in ast.walk(RUNTIME_TREE):
-            if isinstance(node, ast.FunctionDef) and node.name == 'hot_summary':
+            if isinstance(node, ast.FunctionDef) and node.name == '_hot_user':
                 seg = ast.get_source_segment(RUNTIME_SRC, node)
                 for key in ('measurement_gaps', 'measurement_sources',
                             'current_online', 'online_devices',

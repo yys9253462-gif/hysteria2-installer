@@ -1,5 +1,6 @@
 """Behavior tests for the Web/CLI portal update lock; no service commands run."""
 import ast
+import contextlib
 import io
 import os
 from pathlib import Path
@@ -112,7 +113,42 @@ class PortalUpdateFixture(unittest.TestCase):
         self.lock = threading.Lock()
         self.popen = Mock()
         self.fetch = Mock(return_value=b'# new\n')
+        @contextlib.contextmanager
+        def verification(program, ref):
+            # Only replace systemd and the remote transport. Retain the production worker,
+            # differential validation, parent receipt validation and transaction.
+            seen = {}
+            def fetch(name, **kwargs):
+                return seen[name]
+            def expected(name, **kwargs):
+                seen[name] = self.fetch(name, **kwargs)
+                return portal.git_blob_sha(seen[name])
+            def execute(command, **kwargs):
+                self.assertIn('--property=MemoryMax=%dM' % portal.PORTAL_CHECK_MEMORY_MIB, command)
+                self.assertIn('--property=MemorySwapMax=0', command)
+                self.assertIn('--property=ProtectSystem=strict', command)
+                self.assertIn('--property=ReadWritePaths=' + command[-1], command)
+                self.assertEqual(command[-4:-2], [str(program), 'verify-portal-update'])
+                self.assertLess(kwargs['timeout'], 600)
+                try:
+                    portal.stage_portal_update(command[-2], command[-1], program.parent)
+                    return SimpleNamespace(returncode=0)
+                except (ValueError, OSError, SyntaxError, MemoryError):
+                    return SimpleNamespace(returncode=1)
+            temporary = tempfile.TemporaryDirectory
+            with patch.object(portal, '_remote_blob_sha', side_effect=expected), \
+                 patch.object(portal, '_fetch_repo_file', side_effect=fetch), \
+                 patch.object(portal, 'resolve_update_ref', return_value='a' * 40), \
+                 patch.object(portal.shutil, 'which', return_value='/fixture/systemd-run'), \
+                 patch.object(portal, 'Path', wraps=Path) as paths, \
+                 patch.object(portal.tempfile, 'TemporaryDirectory', side_effect=lambda **kw: temporary(dir=self.base)), \
+                 patch.object(portal, 'subprocess', SimpleNamespace(run=execute, DEVNULL=subprocess.DEVNULL)):
+                paths.side_effect = lambda path: self.base if str(path) == '/run/systemd/system' else Path(path)
+                with portal.verified_portal_update(program, ref) as bundle:
+                    yield bundle
+
         self.env = {
+            'verified_portal_update': verification,
             'ast': ast, 'os': os, 'Path': Path, 'fcntl': fcntl, 'uuid': uuid, 'select': select,
             # 2026-10-31：备份/临时文件名现在带时间戳（固定名 .bak/.new 会跨轮次
             # 互相覆盖，导致回滚到也是坏的那一版），需要 time 与 shlex。
@@ -125,9 +161,6 @@ class PortalUpdateFixture(unittest.TestCase):
             'PortalBundleTransaction': portal.PortalBundleTransaction,
             'PORTAL_BUNDLE_FILES': BUNDLE,
             'portal_upgrade_lock': self.lock, 'data': {'port': 18080},
-            'resolve_update_ref': lambda ref: 'a' * 40,
-            '_remote_blob_sha': lambda *args, **kwargs: 'b' * 40,
-            '_fetch_repo_file': self.fetch,
             '_log_ignored': lambda *args: None,
             'portal_update_restart_script': Mock(return_value='exit 0'),
             'subprocess': SimpleNamespace(Popen=self.popen, DEVNULL=subprocess.DEVNULL),
@@ -190,6 +223,23 @@ class PortalUpdateFixture(unittest.TestCase):
 
 @unittest.skipIf(fcntl is None, 'requires POSIX flock; run on Linux')
 class PortalUpdateProcessLockTests(PortalUpdateFixture):
+    def test_missing_service_manager_rejects_before_download_or_publish(self):
+        self.env['verified_portal_update'] = portal.verified_portal_update
+        self.env['portal_update_restart_prefix'] = self.restart_prefix
+        with patch.object(Path, 'is_dir', return_value=False), \
+             patch.object(portal.shutil, 'which', return_value='/fixture/systemd-run'), \
+             patch.object(portal.subprocess, 'run') as run, \
+             patch.object(portal, 'resolve_update_ref') as resolve:
+            status, payload = self.update()
+        self.assertEqual(status, 500)
+        self.assertIn('终端安装器', payload['error'])
+        self.assert_original_bundle()
+        self.assertFalse(list(self.base.glob('*.bak-*')))
+        self.popen.assert_not_called()
+        run.assert_not_called()
+        resolve.assert_not_called()
+        self.assertEqual(self.probe(), 0)
+
     def test_low_memory_rejects_before_publication_and_releases_lock(self):
         with patch.object(portal, '_portal_update_headroom', return_value=12 * 1024**2):
             status, payload = self.update()
@@ -425,6 +475,22 @@ class PortalUpdateProcessLockTests(PortalUpdateFixture):
         validate.assert_not_called()
         self.popen.assert_not_called()
         self.assertFalse(list(self.base.glob('*.bak-*')))
+        self.assertEqual(self.probe(), 0)
+
+    def test_recheck_rejects_files_changed_since_worker_skipped_compilation(self):
+        self.fetch.return_value = b'# old\n'
+        real_read = portal.read_staged_portal_file
+        def changed_after_worker(directory, name, blob):
+            if name == BUNDLE[0]:
+                (self.base / name).write_bytes(b'# another installed generation\n')
+            return real_read(directory, name, blob)
+        with patch.object(portal, 'read_staged_portal_file', side_effect=changed_after_worker):
+            status, payload = self.update()
+        self.assertEqual(status, 500)
+        self.assertIn('在校验期间变化', payload['error'])
+        self.assertEqual((self.base / BUNDLE[0]).read_bytes(), b'# another installed generation\n')
+        self.assertFalse(list(self.base.glob('*.bak-*')))
+        self.popen.assert_not_called()
         self.assertEqual(self.probe(), 0)
 
     def test_unchanged_entrypoint_does_not_hide_corrupt_last_module(self):

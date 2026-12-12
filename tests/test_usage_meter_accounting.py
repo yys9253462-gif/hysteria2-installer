@@ -487,7 +487,7 @@ class MeterAccountingTest(unittest.TestCase):
                'users_list_rows': lambda users: list(users.items())
                    if isinstance(users, dict) else [],
                'usage_summary': lambda uid: self.meter.summary(uid),
-               'usage_hot_summary': lambda uid: self.meter.hot_summary(uid)}
+               'usage_meter': None, 'usage_hot_summary': lambda uid: self.meter.hot_summary(uid)}
         exec(compile(ast.Module(body=functions, type_ignores=[]), 'portal-speed', 'exec'), env)
         class Handler:
             path = '/fixture/check-version'
@@ -545,17 +545,11 @@ class MeterAccountingTest(unittest.TestCase):
         self.assertIn('id="total-used-bytes">3.00 MB</span>', page)
 
     def test_portal_self_update_includes_all_meter_modules(self):
-        tree = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
-        fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
-                  and n.name == '_h_post_do_upgrade_impl')
-        loop = next(n for n in ast.walk(fn) if isinstance(n, ast.For)
-                    and isinstance(n.target, ast.Tuple)
-                    and [x.id for x in n.target.elts] == ['fname', 'marker', 'minsize'])
-        files = ast.literal_eval(loop.iter)
-        self.assertEqual({item[0] for item in files},
-                         {'portal.py', 'portal_assets.py'} |
-                         {p.name for p in ROOT.glob('usage-meter-*-v1.py')})
-        for name, marker, minimum in files:
+        import portal
+        expected = {'portal.py', 'portal_assets.py'} | {p.name for p in ROOT.glob('usage-meter-*-v1.py')}
+        self.assertEqual(set(portal.PORTAL_BUNDLE_FILES), expected)
+        self.assertEqual(set(portal._PORTAL_MARKERS), expected)
+        for name, (marker, minimum) in portal._PORTAL_MARKERS.items():
             content = (ROOT / name).read_bytes()
             self.assertIn(marker, content)
             self.assertGreaterEqual(len(content), minimum)

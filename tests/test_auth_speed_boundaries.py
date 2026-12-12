@@ -72,7 +72,7 @@ class SpeedBoundaryTests(unittest.TestCase):
                 env = dict(portal.__dict__,
                     data={'users': {'live': {'used_bytes': 17}, 'bad': bad}},
                     data_lock=threading.RLock(), speed_tracker=tracker,
-                    usage_hot_summary=lambda uid: {}, SPEED_WINDOW_SECONDS=15)
+                    usage_meter=None, usage_hot_summary=lambda uid: {}, SPEED_WINDOW_SECONDS=15)
                 exec(compile(ast.Module(body=[node], type_ignores=[]), '<speed-boundary>', 'exec'), env)
                 handler = SimpleNamespace(is_authenticated=lambda: True,
                                           reply_json=lambda status, payload: payload)
@@ -90,7 +90,7 @@ class SpeedBoundaryTests(unittest.TestCase):
                    'live': {'hysteria': (100, 3, 4)}}
         env = dict(portal.__dict__, data={'users': {'live': {'used_bytes': 17}}},
                    data_lock=threading.RLock(), speed_tracker=tracker,
-                   usage_hot_summary=lambda uid: {}, SPEED_WINDOW_SECONDS=15)
+                   usage_meter=None, usage_hot_summary=lambda uid: {}, SPEED_WINDOW_SECONDS=15)
         exec(compile(ast.Module(body=[node], type_ignores=[]), '<speed-boundary>', 'exec'), env)
         handler = SimpleNamespace(is_authenticated=lambda: True,
                                   reply_json=lambda status, payload: payload)

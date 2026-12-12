@@ -44,7 +44,7 @@ def load(tracker, data, summaries=None):
            'user_table': lambda d: d.get('users') if isinstance(d.get('users'), dict) else {},
            'users_list_rows': lambda users: list(users.items())
            if isinstance(users, dict) else [],
-           'usage_hot_summary': summaries or (lambda uid: {
+           'usage_meter': None, 'usage_hot_summary': summaries or (lambda uid: {
                'measured_bytes': None, 'measurement_ok': False,
                'measurement_started_at': None, 'measurement_scope': 'unavailable'})}
     exec(compile(ast.Module(body=funcs, type_ignores=[]), '<speed>', 'exec'), env)

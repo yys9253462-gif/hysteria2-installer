@@ -18,6 +18,9 @@ import portal  # noqa: E402
 class CertSelfhealAndXrayRecoverGuardsTests(unittest.TestCase):
     def test_sync_cert_runtime_recovers_when_state_file_is_corrupted(self):
         """cert-selfheal.json 损坏（坏 JSON / 非 UTF-8）时不得阻断证书运行态重载。"""
+        invocation = mock.patch.object(portal, '_cert_invocation', side_effect=(format(n, '032x') for n in range(1, 100)))
+        invocation.start()
+        self.addCleanup(invocation.stop)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cert_file = root / 'server.crt'

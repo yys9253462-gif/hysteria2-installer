@@ -538,33 +538,33 @@ class PortalMeter:
                 'measurement_gaps':copy.deepcopy(gaps),
                 'legacy_auth_value':legacy}
 
-    def hot_summary(self, uid):
-        """summary() 的轻量版：只算 /traffic-speed 高频轮询需要的标量字段。
+    def _hot_snapshot(self):
+        # Caller holds the meter lock throughout this request. Nothing survives into the next poll.
+        meter = self.data.get('usage_meter') if isinstance(self.data, dict) else None
+        meter = meter if isinstance(meter, dict) else {}
+        health = meter.get('health')
+        health = health if isinstance(health, dict) else {}
+        enabled = self.enabled_sources()
+        failed = getattr(self, 'failed_sources', set())
+        healthy = bool(enabled) and all(s not in failed and _source_fresh(health, s) for s in enabled)
+        return meter, enabled, healthy and not _has_recent_gaps(meter)
 
-        🔴 2026-10-28 修（性能）：summary() 对每个用户 deepcopy
-        measurement_gaps（最多 100 条）、measurement_sources、
-        current_online —— 而 /traffic-speed 每 2 秒一次 × 全部用户，
-        前端只消费 measured_bytes / measurement_ok / used_bytes 等
-        5 个标量。200 用户实测每次 56ms 全花在没人读的深拷贝上，
-        且全程持有 meter lock 与 portal 的 data_lock（usage_summary
-        在 data_lock 内被调用），用户量大时会卡 /auth 鉴权。
-        热路径改用本方法：不做任何 deepcopy，只读标量。
-        """
+    @staticmethod
+    def _hot_user(snapshot, uid):
+        meter, enabled, complete = snapshot
+        measured = _measurement_total(meter, enabled, uid)
+        return {'measured_bytes': measured, 'measurement_ok': measured is not None and complete,
+                'measurement_started_at': meter.get('started_at'),
+                'measurement_scope': 'since_measurement_started'}
+
+    def hot_summary(self, uid):
         with self.lock:
-            m=self.data.get('usage_meter',{}) if isinstance(self.data, dict) else {}
-            if not isinstance(m, dict):
-                m={}
-            health=m.get('health')
-            if not isinstance(health, dict):
-                health={}
-            enabled=self.enabled_sources()
-            fresh=bool(enabled) and all(s not in getattr(self, 'failed_sources', set()) and _source_fresh(health, s) for s in enabled)
-            measured=_measurement_total(m,enabled,uid)
-            initialized=measured is not None
-            return {'measured_bytes':measured,
-                'measurement_ok':initialized and fresh and not _has_recent_gaps(m),
-                'measurement_started_at':m.get('started_at'),
-                'measurement_scope':'since_measurement_started'}
+            return self._hot_user(self._hot_snapshot(), uid)
+
+    def hot_summaries(self, users):
+        with self.lock:
+            snapshot = self._hot_snapshot()
+            return {uid: self._hot_user(snapshot, uid) for uid in users}
 
     def run(self):
         # 🔴 2026-10-31：poll() 内部已尽量兜住每个来源，但它自己仍可能以

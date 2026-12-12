@@ -5548,13 +5548,17 @@ async function pollTrafficSpeed() {
   if (document.hidden || trafficPollPending || portalSessionExpired) return;
   trafficPollPending = true;
   const nqGenAtStart = (typeof nqStateGen === 'number') ? nqStateGen : 0;
+  let deadline;
+  let refreshed = false;
   try {
-    const res = await fetch(location.pathname + 'traffic-speed', { credentials: 'same-origin' });
+    const controller = new AbortController();
+    deadline = setTimeout(() => controller.abort(), 8000);
+    const res = await fetch(location.pathname + 'traffic-speed', { credentials: 'same-origin', signal: controller.signal });
     if (res.status === 401) { portalSessionExpired = true; return; }
     if (!res.ok) return;
     let json = null;
     try { json = await res.json(); } catch (_) { json = null; }
-    if (!json || typeof json !== 'object' || !json.ok) return;
+    if (controller.signal.aborted || !json || typeof json !== 'object' || !json.ok) return;
 
     if (speedRxEl) renderUserSpeed(speedRxEl, 'rx', json.node_rx);
     if (speedTxEl) renderUserSpeed(speedTxEl, 'tx', json.node_tx);
@@ -5604,7 +5608,20 @@ async function pollTrafficSpeed() {
         renderNodeQuotaSummary(json.node_traffic_quota, false, { gen: nqGenAtStart, fromPoll: true });
       }
     }
-  } catch (_) {} finally { trafficPollPending = false; }
+    refreshed = true;
+  } catch (_) {
+    // A failed poll keeps the last valid values on screen.
+  } finally {
+    clearTimeout(deadline);
+    trafficPollPending = false;
+    const status = document.getElementById('traffic-poll-status');
+    if (status) {
+      if (refreshed) status.dataset.lastUpdate = new Date().toLocaleTimeString();
+      const last = status.dataset.lastUpdate;
+      status.textContent = refreshed ? '更新于 ' + last :
+        (portalSessionExpired ? '登录已过期' : '实时数据未刷新') + (last ? '，上次更新于 ' + last : '');
+    }
+  }
 }
 
 setInterval(() => { if (!document.hidden && !portalSessionExpired && panelVisible('users')) pollTrafficSpeed(); }, 2000);
@@ -7573,6 +7590,7 @@ def admin_user_metrics(active_count, user_count, used_text):
 <div class="tab-pane" id="pane-users">
   <header class="accounts-heading">
     <h2>用户与用量</h2>
+    <small id="traffic-poll-status"></small>
     <span class="badge-count quota-pill" id="node-quota-header-badge">节点限额: 未启用</span>
   </header>
 

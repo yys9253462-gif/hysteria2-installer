@@ -741,6 +741,9 @@ class Batch80SecurityAndReliabilityGuardsTests(unittest.TestCase):
     # ------------------------------------------------------------------ #80-4
     def test_80_04_sync_cert_runtime_ownership_and_selfheal_invalid_cert_guard(self):
         """#80-4：sync_cert_runtime 须校验非主服务归属防越权重启第三方服务；selfheal 遇坏证书禁止强重载 5 协议。"""
+        invocation = mock.patch.object(portal, '_cert_invocation', side_effect=(format(n, '032x') for n in range(1, 100)))
+        invocation.start()
+        self.addCleanup(invocation.stop)
         with tempfile.TemporaryDirectory(prefix='hy2-b80-cert-') as td:
             root = Path(td)
             cert = root / 'fullchain.pem'

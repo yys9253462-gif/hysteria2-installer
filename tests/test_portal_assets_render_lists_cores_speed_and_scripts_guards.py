@@ -97,7 +97,7 @@ let portalSessionExpired = false;
 const location = { pathname: '/' };
 globalThis.document = {
   hidden: false,
-  getElementById: () => ({ textContent: '' }),
+  getElementById: () => ({ textContent: '', dataset: {} }),
   querySelectorAll: sel => sel === '[data-user-usage]' ? [usageEl] : [speedBadge],
 };
 globalThis.fetch = async () => ({

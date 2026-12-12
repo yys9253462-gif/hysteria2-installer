@@ -876,6 +876,9 @@ class Batch74SecurityAndReliabilityGuardsTests(unittest.TestCase):
     # ------------------------------------------------------------------ #74-8
     def test_74_08_cert_selfheal_locks_order_and_busy_core_lock_skip(self):
         """#74-8：证书自愈严守先核心锁后状态锁顺序，核心锁忙时跳过零重启不覆写，且释放状态锁后再调 refresh。"""
+        invocation = mock.patch.object(portal, '_cert_invocation', side_effect=(format(n, '032x') for n in range(1, 100)))
+        invocation.start()
+        self.addCleanup(invocation.stop)
         with tempfile.TemporaryDirectory(prefix='hy2-b74-lock-') as td:
             root = Path(td)
             cert = root / 'fullchain.pem'

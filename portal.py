@@ -2813,6 +2813,117 @@ PORTAL_BUNDLE_FILES = (
 )
 
 
+_PORTAL_MARKERS = {
+    'portal.py': (b'hysteria2-installer', 20000),
+    'portal_assets.py': (b'SCRIPT = r', 10000),
+    'usage-meter-core-20261007-v1.py': (b'ACCOUNTING_REVISION = "2026-10-12-real-usage-v2"', 1024),
+    'usage-meter-readers-20261007-v1.py': (b'def read_hysteria', 1024),
+    'usage-meter-runtime-20261007-v1.py': (b'ACCOUNTING_REVISION = "2026-10-12-real-usage-v2"', 1024),
+    'usage-meter-xray-config-20261007-v1.py': (b'def add_stats', 1024),
+}
+PORTAL_CHECK_MEMORY_MIB = 224
+
+
+def portal_check_budget():
+    """Verify the *worker's* actual cgroup before doing network or AST work."""
+    entries = Path('/proc/self/cgroup').read_text().splitlines()
+    group = next((line[3:] for line in entries if line.startswith('0::/')), '')
+    if (not re.fullmatch(r'hysteria-portal-verify-[0-9a-f]{32}\.service', Path(group).name)
+            or '..' in Path(group).parts):
+        raise RuntimeError('升级校验任务缺少独立服务 cgroup')
+    directory = Path('/sys/fs/cgroup') / group.lstrip('/')
+    limit = (directory / 'memory.max').read_text().strip()
+    if (not limit.isdecimal() or not 0 < int(limit) <= PORTAL_CHECK_MEMORY_MIB * 1024**2
+            or (directory / 'memory.swap.max').read_text().strip() != '0'):
+        raise RuntimeError('升级校验任务没有生效的内存与交换区限额')
+
+
+def stage_portal_update(ref, directory, installed_directory=None):
+    """Worker entry point. Only the installed program runs; candidate sources are parsed as data."""
+    directory = Path(directory)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
+        raise ValueError('更新暂存目录权限不正确')
+    revision = resolve_update_ref(ref)
+    transaction = PortalBundleTransaction(installed_directory or Path(__file__).resolve().parent)
+    blobs = {}
+    unchanged = []
+    for name in PORTAL_BUNDLE_FILES:
+        marker, min_size = _PORTAL_MARKERS[name]
+        expected = _remote_blob_sha(name, marker=marker, ref=revision)
+        if not expected:
+            raise ValueError('%s 缺少可信版本摘要' % name)
+        content = _fetch_repo_file(name, marker=marker, min_size=min_size, ref=revision, expect_blob=expected)
+        if content is None or git_blob_sha(content) != expected:
+            raise ValueError('%s 下载或摘要校验失败' % name)
+        if transaction.matches_installed(name, content):
+            unchanged.append(name)
+        else:
+            try:
+                transaction.validate_source(name, content)
+            except (SyntaxError, UnicodeError, MemoryError) as error:
+                kind = 'memory' if isinstance(error, MemoryError) else 'syntax'
+                with (directory / 'error.json').open('x', encoding='ascii') as handle:
+                    json.dump({'kind': kind, 'file': name}, handle)
+                raise
+        with (directory / name).open('xb') as handle:
+            handle.write(content)
+        blobs[name] = expected
+    with (directory / 'verified.json').open('x', encoding='ascii') as handle:
+        json.dump({'revision': revision, 'blobs': blobs, 'unchanged': unchanged}, handle)
+
+
+def read_staged_portal_file(directory, name, blob):
+    content = _read_regular_file_bytes(directory / name, max_bytes=4 * 1024 * 1024)
+    if git_blob_sha(content) != blob:
+        raise ValueError('%s 暂存内容已改变' % name)
+    return content
+
+
+@contextlib.contextmanager
+def verified_portal_update(program, ref):
+    """Start validation in a bounded sibling service; accept only its complete, pinned six-file receipt."""
+    runner = shutil.which('systemd-run')
+    if not runner or not Path('/run/systemd/system').is_dir():
+        raise RuntimeError('缺少独立校验服务；请从终端安装器更新')
+    with tempfile.TemporaryDirectory(prefix='hysteria-portal-check-', dir='/run') as directory:
+        stage = Path(directory)
+        command = [runner, '--quiet', '--wait', '--collect', '--service-type=exec',
+                   '--unit=hysteria-portal-verify-' + uuid.uuid4().hex,
+                   '--property=MemoryMax=%dM' % PORTAL_CHECK_MEMORY_MIB, '--property=MemorySwapMax=0',
+                   '--property=RuntimeMaxSec=550', '--property=Nice=10', '--property=UMask=0077',
+                   '--property=ProtectSystem=strict', '--property=ReadWritePaths=' + directory,
+                   sys.executable, '-E', '-s', '-B', str(program), 'verify-portal-update', ref, directory]
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=575)
+        if result.returncode:
+            if (stage / 'error.json').exists():
+                failure = json.loads(_read_regular_file_bytes(stage / 'error.json', max_bytes=1024))
+                if failure.get('file') in PORTAL_BUNDLE_FILES:
+                    if failure.get('kind') == 'memory':
+                        raise RuntimeError('门户内存不足，原文件未改动；建议为门户预留 256 MiB，或通过终端升级。')
+                    if failure.get('kind') == 'syntax':
+                        raise RuntimeError('%s 未通过 Python 语法校验' % failure['file'])
+            raise RuntimeError('独立升级校验未通过（状态 %d），现有门户保持原版本' % result.returncode)
+        receipt = json.loads(_read_regular_file_bytes(stage / 'verified.json', max_bytes=4096))
+        revision, blobs = receipt['revision'], receipt['blobs']
+        if (not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{40}', revision)
+                or ref not in ('main', revision) or not isinstance(blobs, dict)
+                or set(blobs) != set(PORTAL_BUNDLE_FILES)):
+            raise ValueError('升级校验回执不完整')
+        unchanged = receipt.get('unchanged')
+        if (not isinstance(unchanged, list) or any(name not in PORTAL_BUNDLE_FILES for name in unchanged)
+                or len(unchanged) != len(set(unchanged))):
+            raise ValueError('升级校验回执中的未变更文件无效')
+        transaction = PortalBundleTransaction(Path(program).parent)
+        for name in PORTAL_BUNDLE_FILES:
+            content = read_staged_portal_file(stage, name, blobs[name])
+            if name in unchanged and not transaction.matches_installed(name, content):
+                raise ValueError('%s 在校验期间变化，请重试' % name)
+        yield revision, ((name, read_staged_portal_file(stage, name, blobs[name]))
+                         for name in PORTAL_BUNDLE_FILES if name not in unchanged)
+
+
 def portal_bundle_version(local_shas, remote_shas):
     """Compare every required file; partial observations cannot establish currency."""
     # 两个入参都可能不是 dict：local_shas 由本机文件算出（文件读失败时为 None），
@@ -5240,103 +5351,101 @@ def _scrub_nonfinite_json(obj):
     return obj
 
 
-def sync_cert_runtime(root, cert_file, state_path=None):
-    """Reload active TLS listeners after the certificate file actually changes.
+class CertRuntimeIncomplete(RuntimeError):
+    """A certificate refresh needs a later retry."""
 
-    `try-restart` preserves disabled/suspended services: it refreshes processes that
-    already loaded the old certificate and never starts one that is currently off.
-    """
+
+def _cert_invocation(service):
+    result = subprocess.run(['systemctl', 'show', service, '--property=InvocationID', '--value'],
+                            capture_output=True, text=True, timeout=5, check=True)
+    value = result.stdout.strip()
+    if not re.fullmatch(r'[0-9a-fA-F]{32}', value) or not int(value, 16):
+        raise CertRuntimeIncomplete('无法确认服务运行代号: ' + service)
+    return value.lower()
+
+
+def sync_cert_runtime(root, cert_file, state_path=None):
+    """Return True on durable completion, False for no change/busy, None on incomplete work."""
     root = Path(root)
     state_path = Path(state_path) if state_path else root / 'cert-selfheal.json'
-    if not cert_file or not isinstance(cert_file, (str, os.PathLike)):
+    if not isinstance(cert_file, (str, os.PathLike)) or not cert_file:
         return False
-    try:
-        cert_file = Path(cert_file)
-        # 证书文件可能为自动续签目录的合法符号链接，放行软链但严格校验常规文件并防命名管道阻塞
-        raw_cert = _read_regular_file_bytes(cert_file, max_bytes=4 * 1024 * 1024, follow_symlinks=True)
-        if not raw_cert:
-            return False
-        digest = hashlib.sha256(raw_cert).hexdigest()
-    except (OSError, TypeError, ValueError):
-        return False
-    try:
+
+    def current_digest():
+        raw = _read_regular_file_bytes(Path(cert_file), max_bytes=4 * 1024 * 1024, follow_symlinks=True)
+        if not raw:
+            raise ValueError('证书文件为空')
+        return hashlib.sha256(raw).hexdigest()
+
+    def load():
+        try:
+            value = json.loads(_read_regular_file_bytes(state_path, max_bytes=1024 * 1024))
+        except (FileNotFoundError, ValueError):
+            return {}
+        return _scrub_nonfinite_json(value) if isinstance(value, dict) else {}
+
+    def save_progress(complete=False):
+        if current_digest() != digest:
+            raise CertRuntimeIncomplete('同步期间证书已变更')
         with portal_state_file_lock(root):
-            state = {}
-            if state_path.exists():
-                try:
-                    loaded = json.loads(
-                        _read_regular_file_bytes(state_path, max_bytes=1024 * 1024).decode('utf-8', errors='replace')
-                    )
-                    if isinstance(loaded, dict):
-                        state = loaded
-                except (OSError, ValueError):
-                    state = {}
-            previous = state.get('loaded_cert_sha256')
-            if isinstance(previous, str) and previous == digest:
-                return False
-    except OSError:
-        return False
-    # 严守全局锁序（先核心操作文件锁、后门户状态文件锁）：
-    # 非阻塞申领核心锁，若升级/卸载/协议变更正忙则跳过本轮，避免撞车强行重启或覆写指纹。
+            state = load()
+            if complete:
+                state['loaded_cert_sha256'] = digest
+                state.pop('cert_runtime_progress', None)
+            else:
+                state.pop('loaded_cert_sha256', None)
+                state['cert_runtime_progress'] = {'digest': digest, 'units': acknowledgements}
+            atomic_write_private(state_path, json.dumps(state, ensure_ascii=False, allow_nan=False).encode())
+
     try:
-        with core_operation_file_lock(root):
-            with portal_state_file_lock(root):
-                state = {}
-                if state_path.exists():
-                    try:
-                        loaded = json.loads(
-                            _read_regular_file_bytes(state_path, max_bytes=1024 * 1024).decode('utf-8', errors='replace')
-                        )
-                        if isinstance(loaded, dict):
-                            state = loaded
-                    except (OSError, ValueError):
-                        state = {}
-                previous = state.get('loaded_cert_sha256')
-                if isinstance(previous, str) and previous == digest:
-                    return False
-            services = ('hysteria-server', 'xray', ANYTLS_SERVICE, TUIC_SERVICE, 'gost')
-            _owned_fn = globals().get('_unit_owned_for_suspend')
-            _path_cls = globals().get('Path')
-            failed = []
-            for service in services:
-                if service != 'hysteria-server' and callable(_owned_fn) and not _owned_fn(service, _path_cls):
-                    continue
-                if _systemd_state(service) != 'active':
-                    continue
-                try:
-                    result = subprocess.run(['systemctl', 'try-restart', service],
-                                            capture_output=True, timeout=20)
-                    if result.returncode != 0:
-                        failed.append(service)
-                except Exception:
-                    failed.append(service)
-            if failed:
-                print('[portal] 证书运行态同步失败（下次自愈会重试）: %s'
-                      % ', '.join(failed), file=sys.stderr)
+        digest = current_digest()
+        with portal_state_file_lock(root):
+            if load().get('loaded_cert_sha256') == digest:
                 return False
-            # 在状态文件锁内重读最新痕迹文件并仅更新运行态指纹，避免与自愈留痕并发互相覆写。
+        with core_operation_file_lock(root):
+            digest = current_digest()
             with portal_state_file_lock(root):
-                latest_state = {}
-                if state_path.exists():
-                    try:
-                        loaded = json.loads(
-                            _read_regular_file_bytes(state_path, max_bytes=1024 * 1024).decode('utf-8', errors='replace')
-                        )
-                        if isinstance(loaded, dict):
-                            latest_state = loaded
-                    except (OSError, ValueError):
-                        latest_state = {}
-                clean_state = _scrub_nonfinite_json(latest_state)
-                clean_state['loaded_cert_sha256'] = digest
-                try:
-                    atomic_write_private(
-                        state_path,
-                        json.dumps(clean_state, ensure_ascii=False, allow_nan=False).encode('utf-8'),
-                    )
-                except (OSError, ValueError, TypeError) as exc:
-                    print('[portal] 证书运行态指纹写入失败: %s' % str(exc)[:120], file=sys.stderr)
+                state = load()
+                if state.get('loaded_cert_sha256') == digest:
+                    return False
+            old = state.get('cert_runtime_progress')
+            acknowledgements = old.get('units') if isinstance(old, dict) and old.get('digest') == digest else {}
+            acknowledgements = dict(acknowledgements) if isinstance(acknowledgements, dict) else {}
+            save_progress()  # Prove the state writer works before touching any running service.
+            unresolved = []
+            for service in ('hysteria-server', 'xray', ANYTLS_SERVICE, TUIC_SERVICE, 'gost'):
+                if service != 'hysteria-server' and not _unit_owned_for_suspend(service, Path):
+                    continue
+                active = _systemd_state(service)
+                if active in ('inactive', 'failed', 'unknown'):
+                    continue
+                if active != 'active':
+                    unresolved.append(service)
+                    continue
+                before = _cert_invocation(service)
+                if acknowledgements.get(service) == before:
+                    continue
+                if current_digest() != digest:
+                    raise CertRuntimeIncomplete('同步期间证书已变更')
+                result = subprocess.run(['systemctl', 'try-restart', service], capture_output=True, timeout=20)
+                if result.returncode or _systemd_state(service) != 'active':
+                    unresolved.append(service)
+                    continue
+                after = _cert_invocation(service)
+                if after == before:
+                    unresolved.append(service)
+                    continue
+                acknowledgements[service] = after
+                save_progress()
+            if unresolved:
+                raise CertRuntimeIncomplete('未确认服务: ' + ', '.join(unresolved))
+            save_progress(complete=True)
             return True
-    except (RuntimeError, OSError):
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError, CertRuntimeIncomplete) as exc:
+        print('[portal] 证书运行态同步未完成，下次重试: %s' % str(exc)[:120], file=sys.stderr)
+        return None
+    except RuntimeError:
+        # The core operation lock is held by another managed operation.
         return False
 
 
@@ -10901,6 +11010,8 @@ def selfheal(meta_path, config_path='/etc/hysteria/config.yaml'):
         except Exception as e:
             print('[portal] 证书自愈已修 meta，但同步门户页面失败: %s' % str(e)[:160],
                   file=sys.stderr)
+    if runtime_reloaded is None:
+        raise CertRuntimeIncomplete('证书同步回执未完成')
     return changed
 
 
@@ -15502,51 +15613,10 @@ def serve(path):
                     # 自更新不走 do_upgrade.sh：那个脚本从 raw.githubusercontent.com
                     # 拉文件，会踩 raw 的 CDN 缓存（实测 push 后数分钟仍返回旧内容），
                     # 表现为"更新完还是旧版"。这里用多源回退直接取。
-                    ref = resolve_update_ref(ref)
                     transaction = PortalBundleTransaction(PORTAL_SELF.parent)
-                    fetched = []
-                    # 标记必须按文件各选各的 —— 踩过：给 portal_assets.py 用了
-                    # b'hysteria2-installer'，但那个字符串只存在于 portal.py 里，
-                    # 于是三个源全被判成"内容不对"，自更新永远失败。
-                    # 现在 portal_assets.py 用 b'SCRIPT = r'：既确实存在，
-                    # 又顺带校验了「JS 常量仍是原始字符串」这个关键属性。
-                    #
-                    # 🔴 除 marker + 语法外，每个文件还必须与**所 pin commit 的 git blob
-                    #    身份**一致。jsDelivr / raw 可能与所 pin 的 commit 不符（缓存污染
-                    #    或 CDN 侧篡改），只校验 marker 挡不住：内容含 marker 且语法合法
-                    #    就会被写成 root 运行的面板代码。
-                    for fname, marker, minsize in (('portal.py', b'hysteria2-installer', 20000),
-                                                   ('portal_assets.py', b'SCRIPT = r', 10000),
-                                                   ('usage-meter-core-20261007-v1.py', b'ACCOUNTING_REVISION = "2026-10-12-real-usage-v2"', 1024),
-                                                   ('usage-meter-readers-20261007-v1.py', b'def read_hysteria', 1024),
-                                                   ('usage-meter-runtime-20261007-v1.py', b'ACCOUNTING_REVISION = "2026-10-12-real-usage-v2"', 1024),
-                                                   ('usage-meter-xray-config-20261007-v1.py', b'def add_stats', 1024)):
-                        expected = _remote_blob_sha(fname, marker=marker, ref=ref)
-                        if not expected:
-                            return self.reply_json(500, {'ok': False, 'error':
-                                '取不到 %s@%s 的预期 blob 身份 —— 已放弃更新，面板保持原样'
-                                % (fname, ref[:7])})
-                        content = _fetch_repo_file(fname, marker=marker, min_size=minsize,
-                                                   ref=ref, expect_blob=expected)
-                        if content is None:
-                            return self.reply_json(500, {'ok': False, 'error':
-                                '取不到 %s（三个源均失败或内容与 %s 不符）—— 已放弃更新，面板保持原样'
-                                % (fname, ref[:7])})
-                        if transaction.matches_installed(fname, content):
-                            continue
-                        try:
-                            PortalBundleTransaction.validate_source(fname, content)
-                        except MemoryError:
-                            return self.reply_json(500, {'ok': False, 'error':
-                                '门户内存不足，已取消更新，原文件未改动。请检查可用内存和服务限制'
-                                '（建议为门户预留 256 MiB），或通过终端升级。'})
-                        except Exception as e:
-                            return self.reply_json(500, {'ok': False, 'error':
-                                '%s 未通过 Python 语法校验（%s）—— 已放弃更新' % (fname, e)})
-                        fetched.append((fname, content))
-
                     try:
-                        changed = transaction.publish(fetched)
+                        with verified_portal_update(PORTAL_SELF, ref) as (ref, fetched):
+                            changed = transaction.publish(fetched)
                         if changed:
                             backups, created = transaction.backups, transaction.created
                             _prune_portal_backups(transaction.directory,
@@ -20557,7 +20627,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     total_tx_speed += u_tx_speed
                     total_rx_speed += u_rx_speed
                     user_speeds[uid] = {'tx': u_tx_speed, 'rx': u_rx_speed}
-                for uid, user in users_list_rows(user_table(data)):
+                rows = users_list_rows(user_table(data))
+                batch = getattr(usage_meter, 'hot_summaries', None)
+                summaries = batch(uid for uid, user in rows if isinstance(user, dict)) if batch else {}
+                for uid, user in rows:
                     if not isinstance(user, dict):
                         continue
                     entry = user_speeds.setdefault(uid, {'tx': 0, 'rx': 0})
@@ -20568,7 +20641,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     # 响应体会随用户数平方级膨胀（实测 500 用户 5.4 MiB/次）。
                     # 2026-10-28 再收紧：改用 usage_hot_summary，把 deepcopy
                     # 本身也省掉 —— 只读标量，锁持有时间从 O(N×gaps) 降到 O(N)。
-                    _summary = usage_hot_summary(uid)
+                    _summary = summaries[uid] if batch else usage_hot_summary(uid)
                     entry['measured_bytes'] = _summary.get('measured_bytes')
                     entry['measurement_ok'] = _summary.get('measurement_ok')
                     entry['measurement_started_at'] = _summary.get('measurement_started_at')
@@ -22190,13 +22263,20 @@ if __name__ == '__main__':
     elif _cmd == 'adopt':
         adopt(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else None)
     elif _cmd == 'selfheal':
-        # 供 systemd timer / path unit 调用；退出码恒 0（自愈失败不应让 timer 报错刷屏，
-        # 真实失败原因已打到 stderr 由 journal 记录）。
         try:
             _cfg = sys.argv[3] if len(sys.argv) > 3 else '/etc/hysteria/config.yaml'
             selfheal(sys.argv[2], config_path=_cfg)
+        except CertRuntimeIncomplete:
+            sys.exit(1)
         except Exception as e:
             print('[portal] selfheal 失败: %s' % str(e)[:200], file=sys.stderr)
+    elif _cmd == 'verify-portal-update' and len(sys.argv) == 4:
+        try:
+            portal_check_budget()
+            stage_portal_update(sys.argv[2], sys.argv[3])
+        except Exception as exc:
+            print('[portal] 升级候选校验失败: %s' % type(exc).__name__, file=sys.stderr)
+            sys.exit(1)
     elif _cmd == 'serve':
         serve(sys.argv[2])
     else:

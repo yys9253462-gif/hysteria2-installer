@@ -28,7 +28,7 @@ def _extract_traffic_speed(data, speed_tracker):
         data_lock=threading.RLock(),
         speed_tracker=speed_tracker,
         SPEED_WINDOW_SECONDS=15,
-        usage_hot_summary=lambda uid: {
+        usage_meter=None, usage_hot_summary=lambda uid: {
             'measured_bytes': 0,
             'measurement_ok': True,
             'measurement_started_at': None,

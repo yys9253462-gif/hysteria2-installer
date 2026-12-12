@@ -1,6 +1,7 @@
 """回归测试：_h_post_do_upgrade_impl 长度校验、reality-online 配置校验与续期、awg 刷新检查及锁内读端口。"""
 
 import ast
+import contextlib
 import copy
 import io
 import sys
@@ -116,9 +117,8 @@ class DoUpgradeHardeningTests(unittest.TestCase):
                 'data': Data(port=18080), 'data_lock': lock,
                 'portal_update_process_lock': lambda _: None,
                 'portal_update_restart_prefix': lambda: [],
-                'resolve_update_ref': lambda ref: 'a' * 40,
-                '_remote_blob_sha': lambda *args, **kw: 'b' * 40,
-                '_fetch_repo_file': lambda *args, **kw: b'# updated\n',
+                'verified_portal_update': lambda *_: contextlib.nullcontext(
+                    ('a' * 40, [(name, b'# updated\n') for name in portal.PORTAL_BUNDLE_FILES])),
                 'portal_start_update': lambda prefix, script, fd: launches.append((lock.locked(), script)),
             })
             status, payload = handler(_FakeHandler(b'target=portal'), '/tok/')
