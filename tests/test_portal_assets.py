@@ -29,7 +29,7 @@ import portal
 REPO_ROOT = Path(portal.__file__).parent
 NODE = shutil.which('node')
 
-JS_CONSTANTS = ('SCRIPT', 'LOGIN_SCRIPT', 'USER_SCRIPT')
+JS_CONSTANTS = ('SCRIPT', 'LOGIN_SCRIPT', 'USER_SCRIPT', 'THEME_SCRIPT')
 
 # 前端资源常量已从 portal.py 拆到 portal_assets.py（portal.py 用 import 引入，
 # 所以 portal.SCRIPT 这些名字照常可用）。查源码字面量时两个文件都要找。
@@ -633,6 +633,47 @@ def _literal_body(segment):
         return False, segment
     prefix, quote = m.group(1), m.group(2)
     return ('r' in prefix.lower()), segment[len(m.group(0)):-len(quote)]
+
+
+class PortalAppearanceTests(unittest.TestCase):
+    @unittest.skipUnless(NODE, 'requires node')
+    def test_theme_restores_preference_and_works_without_storage(self):
+        """无痕窗口禁用存储时，主题按钮仍能工作，且不会阻断页面初始化。"""
+        code = r"""
+const assert = require('assert');
+const vm = require('vm');
+const script = require('fs').readFileSync(0, 'utf8');
+function openPage(localStorage) {
+  const root = {dataset: {}};
+  const button = {
+    setAttribute(k, v) {this[k] = v;},
+    addEventListener(k, fn) {this[k] = fn;}
+  };
+  const document = {
+    documentElement: root,
+    querySelectorAll: selector => selector === '.theme-toggle' ? [button] : []
+  };
+  vm.runInNewContext(script, {document, localStorage});
+  return {button, root};
+}
+const saved = new Map();
+const storage = {getItem: k => saved.get(k), setItem: (k, v) => saved.set(k, v)};
+const first = openPage(storage);
+first.button.click();
+assert.strictEqual(first.root.dataset.theme, 'dark');
+const next = openPage(storage);
+assert.strictEqual(next.button['aria-pressed'], 'true');
+next.button.click();
+assert.strictEqual(openPage(storage).root.dataset.theme, 'light');
+const blocked = openPage(undefined);
+blocked.button.click();
+assert.strictEqual(blocked.root.dataset.theme, 'dark');
+blocked.button.click();
+assert.strictEqual(blocked.button['aria-pressed'], 'false');
+"""
+        result = subprocess.run([NODE, '-e', code], input=portal.THEME_SCRIPT,
+                                capture_output=True, text=True, encoding='utf-8', timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class JsAssetTest(unittest.TestCase):

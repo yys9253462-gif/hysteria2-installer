@@ -7,12 +7,10 @@
 """
 import ast
 import importlib.util
-import io
 import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -317,7 +315,7 @@ class ContentPolicyTests(unittest.TestCase):
     def test_policy_upgrades_insecure_requests(self):
         fn = exec_function('content_policy', {
             'base64': __import__('base64'), 'hashlib': __import__('hashlib'),
-            'SCRIPT': 'a', 'LOGIN_SCRIPT': 'b', 'USER_SCRIPT': 'c', 'STYLE': 'd',
+            'SCRIPT': 'a', 'LOGIN_SCRIPT': 'b', 'USER_SCRIPT': 'c', 'STYLE': 'd', 'THEME_SCRIPT': 'e',
         })
         policy = fn()
         self.assertIn('upgrade-insecure-requests', policy)

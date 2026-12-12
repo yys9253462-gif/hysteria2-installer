@@ -64,7 +64,10 @@ except Exception:  # 兼容缺失 zoneinfo / tzdata 的极简运行环境
 # 这里 import 进来后，portal.STYLE / portal.SCRIPT 等名字依然照常可用，
 # 所以 content_policy()、page_html() 与既有测试都不需要改。
 try:
-    from portal_assets import STYLE, SCRIPT, LOGIN_SCRIPT, USER_SCRIPT
+    from portal_assets import (
+        STYLE, SCRIPT, LOGIN_SCRIPT, USER_SCRIPT, THEME_SCRIPT, PORTAL_MARK, PORTAL_GLOBE,
+        PORTAL_THEME_BUTTON, portal_icon as icon,
+    )
 except ImportError as _e:      # pragma: no cover - 只在部署缺文件时触发
     raise SystemExit(
         '缺少 portal_assets.py —— 门户由 portal.py、portal_assets.py 与四个计量模块组成，\n'
@@ -5445,19 +5448,46 @@ def login_html(token, error_msg=None, username=''):
     if isinstance(error_msg, str) and error_msg:
         error_banner = ('<div class="error-tip" role="alert"><span>⚠</span><span>'
                         f'{html.escape(error_msg)}</span></div>')
-    return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>验证访问 · Hysteria 2 节点中心</title><style>{STYLE}</style></head><body>
-<div class="login-wrap"><div class="login-card">
-<div class="login-brand"><div class="login-logo">H₂</div><div class="login-badge">HYSTERIA 2 GATEWAY</div><h1 class="login-title">私密身份认证</h1><p class="login-sub">请输入服务器生成的专属凭据以进入节点中心</p></div>
-<form class="login-form" method="POST" action="/{html.escape(token)}/login">
-{error_banner}
-<div class="field-group"><label class="field-label" for="username">用户名 (Username)</label><input class="field-input" id="username" name="username" type="text" autocomplete="username" {no_rewrite} required{user_attrs} placeholder="输入随机生成的用户名"></div>
-<div class="field-group"><div class="field-label"><label for="password">密码 (Password)</label></div><div class="field-pwd"><input class="field-input" id="password" name="password" type="password" autocomplete="current-password" {no_rewrite} required{pwd_focus} placeholder="输入访问密钥"><button type="button" class="toggle-pwd">显示</button></div></div>
-<div class="remember-row"><input type="checkbox" id="remember" name="remember" value="1" checked><label for="remember">在此浏览器保持登录（30天）</label></div>
-<button class="btn-submit" type="submit">立即进入私密中心 →</button>
-</form>
-<div class="login-footer">如果遗忘凭据，随时在服务器终端执行<br><code>bash install.sh info</code> 找回账号密码</div>
-</div></div>
-<script>{LOGIN_SCRIPT}</script></body></html>'''
+    return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>验证访问 · Hysteria 2 节点中心</title><style>{STYLE}</style></head><body class="login-page">
+<main class="gateway-shell">
+  <aside class="gateway-art" aria-label="Hysteria 2 节点控制中心">
+    {PORTAL_GLOBE}
+    <div class="access-brand">{PORTAL_MARK} Hysteria 2</div>
+    <div class="gateway-caption">
+      <div>NODE CONSOLE</div>
+      <strong>节点控制中心</strong>
+    </div>
+  </aside>
+  <section class="gateway-panel">
+    <div class="gateway-theme">{PORTAL_THEME_BUTTON}</div>
+    <h1>管理员登录</h1>
+    <p>请使用安装时生成的用户名和密码。</p>
+    <form class="login-form" method="POST" action="/{html.escape(token)}/login">
+      {error_banner}
+      <div class="field-group">
+        <label for="username">用户名</label>
+        <div class="gateway-input">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="7.5" r="4"/><path d="M4.5 21v-1.5a6 6 0 0 1 6-6h3a6 6 0 0 1 6 6V21"/></svg>
+          <input class="field-input" id="username" name="username" type="text" autocomplete="username" {no_rewrite} required{user_attrs} placeholder="请输入用户名">
+        </div>
+      </div>
+      <div class="field-group">
+        <label for="password">密码</label>
+        <div class="gateway-input field-pwd">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2.5"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 4v3"/></svg>
+          <input class="field-input" id="password" name="password" type="password" autocomplete="current-password" {no_rewrite} required{pwd_focus} placeholder="请输入密码">
+          <button type="button" class="toggle-pwd" aria-controls="password">显示</button>
+        </div>
+      </div>
+      <div class="remember-row"><input type="checkbox" id="remember" name="remember" value="1" checked><label for="remember">保持登录 30 天</label></div>
+      <button class="btn-submit" type="submit">登录控制中心<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+    </form>
+    <details class="gateway-help"><summary>忘记用户名或密码？</summary>
+      <p>在服务器终端执行 <code>bash install.sh info</code> 查看登录凭据。</p>
+    </details>
+  </section>
+</main>
+<script>{THEME_SCRIPT}</script><script>{LOGIN_SCRIPT}</script></body></html>'''
 
 
 
@@ -5473,11 +5503,16 @@ def share_unavailable_html(reason):
     body = html.escape(reason if isinstance(reason, str) and reason else '该链接当前不可用')
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>链接不可用</title>
-<style>{STYLE}</style></head><body><main style="max-width:640px">
-<header class="hero"><div class="eyebrow">HYSTERIA 2 CLIENT ACCESS</div>
-<h1>链接当前不可用</h1><p>{body}</p></header>
-<section class="card"><p class="hint">如需继续使用，请联系节点管理员续费或恢复账号。
-本页不包含任何连接凭据。</p></section></main></body></html>"""
+<style>{STYLE}</style></head><body class="unavailable-page">
+<main class="access-issue">
+  <div class="access-brand">{PORTAL_MARK} Hysteria 2</div>
+  <div class="card">
+    <svg class="issue-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M10 7a5 5 0 0 1 7 7l-1 1M14 17a5 5 0 0 1-7-7l1-1M6 4 4 2m14 18 2 2M3 6H1m20 12h2M9 15l6-6"/></svg>
+    <h1>链接当前不可用</h1>
+    <p class="issue-reason">{body}</p>
+    <p>请联系节点管理员续费或恢复账号。</p>
+  </div>
+</main></body></html>"""
 
 
 def _safe_int(value, default=0):
@@ -5605,85 +5640,93 @@ def user_page_html(server_name, host, listen_port, obfs_badge, uid, uinfo, uri, 
     qr_block = (qr_clean if qr_clean
                 else '<p class="hint">%s</p>' % html.escape(qr_fallback_text))
 
-    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>个人专属连接 · {html.escape(uid)}</title><style>{STYLE}</style></head><body><main style="max-width:860px">
-<nav class="topbar"><div class="brand"><span class="logo">H₂</span> HYSTERIA <span> / 个人连接中心</span></div><div>{status_html}</div></nav>
-<header class="hero"><div class="eyebrow">HYSTERIA 2 CLIENT ACCESS</div><h1>{html.escape(uid)}</h1><p>专属节点连接凭据与客户端配置 · 备注: {html.escape(note)}</p></header>
-
-<!-- 配额用量卡片 -->
-<section class="card" style="margin-bottom:22px">
-  <div class="user-header" style="margin-bottom:12px">
-    <h2>账号服务状态</h2>
-    <div>{status_html}</div>
-  </div>
-  <div class="user-meta-bar" style="font-size:13px;padding:14px;background:#f8fbfb">
-    <div style="flex:1;min-width:180px">📅 有效期至: <b>{expires_str}</b></div>
-    <div style="flex:1;min-width:180px">📱 同时在线限制: <b>{ip_limit_str}</b></div>
-    <div style="flex:2;min-width:220px">📊 流量消耗: {traffic_display}</div>
-  </div>
-</section>
-
-<div class="layout" style="grid-template-columns:300px minmax(0,1fr)">
-  <!-- 扫码卡片 -->
-  <section class="card qr-card" style="margin-top:0">
-    <div class="eyebrow">QUICK CONNECT</div>
-    <h2>扫码快速导入</h2>
-    <p class="hint">支持 v2rayNG / Shadowrocket / Nekobox</p>
-    <div class="qr-frame" style="margin:16px 0">{qr_block}</div>
-    <p class="hint">在客户端点击右上角扫描即可直接接入</p>
-    <div class="tags"><span class="tag">Hysteria 2</span><span class="tag">专属认证</span><span class="tag">{html.escape(obfs_badge)}</span></div>
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>个人专属连接 · {html.escape(uid)}</title><style>{STYLE}</style></head><body class="personal-page">
+<main class="client-shell">
+  <header class="client-top">
+    <div class="access-brand">{PORTAL_MARK} Hysteria 2 <span>个人连接中心</span></div>
+    {PORTAL_THEME_BUTTON}
+  </header>
+  <section class="client-overview" aria-label="账号服务状态">
+    <div class="client-banner">
+      {PORTAL_GLOBE}
+      <div class="client-identity"><h1>{html.escape(uid)}</h1>{status_html}</div>
+      <p>{html.escape(host)} · UDP {_valid_port(listen_port) or 19984}</p>
+      {f'<p class="client-note">{html.escape(note)}</p>' if note != '-' else ''}
+    </div>
+    <div class="client-metrics">
+      <div>
+        <h2><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2.5"/><path d="M7 3v4m10-4v4M3 10h18"/></svg>有效期至</h2>
+        <strong>{expires_str}</strong>
+      </div>
+      <div>
+        <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 8q10-9 20 0M5 12q7-6.5 14 0M8 16q4-4 8 0"/><circle cx="12" cy="19" r="1"/></svg>同时在线限制</h2>
+        <strong>{ip_limit_str}</strong>
+      </div>
+      <div>
+        <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 20V4m-5 5 5-5 5 5m5-5v16m-5-5 5 5 5-5"/></svg>已用流量</h2>
+        {traffic_display}
+      </div>
+    </div>
   </section>
 
-  <!-- 直链与客户端配置 -->
-  <div class="stack">
-    <section class="card">
-      <div class="card-head"><span class="step">01</span><div><h2>节点直链 (URI)</h2><p>全平台通用直链 (点击一键导入/剪贴板导入)</p></div></div>
-      <textarea id="u-hy2-uri" class="link" aria-label="Hy2 节点直链" readonly>{html.escape(uri)}</textarea>
-      <div class="actions">
-        <button class="button primary" type="button" data-copy="u-hy2-uri">复制直链</button>
-      </div>
-      <p class="note">{html.escape(host)} · UDP {_valid_port(listen_port) or 19984}</p>
-      {_extra_link_boxes(extra_links)}
-    </section>
-
-    <section class="card">
-      <div class="card-head"><span class="step">02</span><div><h2>Clash / Mihomo 专属订阅</h2><p>适用于 Clash Verge / Clash.Meta 核心客户端 (一键订阅同步)</p></div></div>
-      <textarea id="u-clash-sub" class="link" aria-label="Clash 订阅链接" style="height:68px" readonly>{html.escape(clash_sub_url)}</textarea>
-      <div class="actions">
-        <button class="button primary" type="button" data-copy="u-clash-sub">复制订阅链接</button>
-        <a class="button" href="/{token_attr}/u/{uid_url}/clash.yaml?k={user_key_attr}" download="clash-{uid_attr}.yaml">下载 clash.yaml ↓</a>
-      </div>
-      <details style="margin-top:10px">
-        <summary style="font-size:11px;color:var(--muted)">查看/复制原始配置源码 (备用)</summary>
-        <textarea id="u-clash-cfg" class="config" aria-label="Clash 原始配置" style="height:110px;margin-top:6px" readonly>{html.escape(clash)}</textarea>
-        <div style="margin-top:4px"><button class="button" type="button" data-copy="u-clash-cfg" style="padding:4px 10px;font-size:11px">复制配置文本</button></div>
-      </details>
-    </section>
-
-    <section class="card">
-      <div class="card-head"><span class="step">03</span><div><h2>Sing-box 专属订阅</h2><p>适用 SFI / SFA / Sing-box 客户端（远程配置，一键订阅同步）</p></div></div>
-      <textarea id="u-sing-sub" class="link" aria-label="Sing-box 订阅链接" style="height:68px" readonly>{html.escape(sing_sub_url)}</textarea>
-      <div class="actions">
-        <button class="button primary" type="button" data-copy="u-sing-sub">复制订阅链接</button>
-        <a class="button" href="/{token_attr}/u/{uid_url}/sing-box.json?k={user_key_attr}" download="sing-box-{uid_attr}.json">下载 sing-box.json ↓</a>
-      </div>
-      <details style="margin-top:10px">
-        <summary style="font-size:11px;color:var(--muted)">查看/复制原始配置源码 (备用)</summary>
-        <textarea id="u-sing-cfg" class="config" aria-label="Sing-box 原始配置" style="height:110px;margin-top:6px" readonly>{html.escape(sing)}</textarea>
-        <div style="margin-top:4px"><button class="button" type="button" data-copy="u-sing-cfg" style="padding:4px 10px;font-size:11px">复制配置文本</button></div>
-      </details>
-    </section>
+  <div class="client-grid">
+    <div class="client-aside">
+      <section class="card qr-card">
+        <h2>扫码快速导入</h2>
+        <p class="hint">使用支持 Hysteria 2 的客户端扫码</p>
+        <div class="qr-frame">{qr_block}</div>
+        <div class="tags"><span class="tag">Hysteria 2</span><span class="tag">专属认证</span>{f'<span class="tag">{html.escape(obfs_badge)}</span>' if obfs_badge else ''}</div>
+      </section>
+      <p class="client-reminder">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2 3.5 5.5V11q0 7 8.5 11 8.5-4 8.5-11V5.5Z"/><path d="m8 12 3 3 5-6"/></svg>
+        <span>本页包含个人连接密钥，请勿转发链接或二维码。</span>
+      </p>
+    </div>
+    <div class="client-methods">
+      <section class="card">
+        <div class="card-head"><span class="step">01</span><div><h2>节点直链</h2><p>在 v2rayNG、Shadowrocket 或 NekoBox 中从剪贴板导入</p></div></div>
+        <textarea id="u-hy2-uri" class="link" aria-label="Hy2 节点直链" readonly>{html.escape(uri)}</textarea>
+        <div class="actions">
+          <button class="button primary" type="button" data-copy="u-hy2-uri">复制直链</button>
+        </div>
+        {_extra_link_boxes(extra_links)}
+      </section>
+      <section class="card">
+        <div class="card-head"><span class="step">02</span><div><h2>Clash / Mihomo 订阅</h2><p>在客户端添加订阅链接，自动同步配置</p></div></div>
+        <textarea id="u-clash-sub" class="link" aria-label="Clash 订阅链接" readonly>{html.escape(clash_sub_url)}</textarea>
+        <div class="actions">
+          <button class="button primary" type="button" data-copy="u-clash-sub">复制订阅链接</button>
+          <a class="button" href="/{token_attr}/u/{uid_url}/clash.yaml?k={user_key_attr}" download="clash-{uid_attr}.yaml">下载 clash.yaml</a>
+        </div>
+        <details>
+          <summary>查看原始配置</summary>
+          <textarea id="u-clash-cfg" class="config" aria-label="Clash 原始配置" readonly>{html.escape(clash)}</textarea>
+          <button class="button" type="button" data-copy="u-clash-cfg">复制配置文本</button>
+        </details>
+      </section>
+      <section class="card">
+        <div class="card-head"><span class="step">03</span><div><h2>sing-box 订阅</h2><p>在 SFI 或 SFA 中添加远程配置，自动同步节点</p></div></div>
+        <textarea id="u-sing-sub" class="link" aria-label="Sing-box 订阅链接" readonly>{html.escape(sing_sub_url)}</textarea>
+        <div class="actions">
+          <button class="button primary" type="button" data-copy="u-sing-sub">复制订阅链接</button>
+          <a class="button" href="/{token_attr}/u/{uid_url}/sing-box.json?k={user_key_attr}" download="sing-box-{uid_attr}.json">下载 sing-box.json</a>
+        </div>
+        <details>
+          <summary>查看原始配置</summary>
+          <textarea id="u-sing-cfg" class="config" aria-label="Sing-box 原始配置" readonly>{html.escape(sing)}</textarea>
+          <button class="button" type="button" data-copy="u-sing-cfg">复制配置文本</button>
+        </details>
+      </section>
+    </div>
   </div>
-</div>
-
-<div class="security">私密提示 · 该页面为你的个人节点专属连接页面，包含连接密钥，请妥善保管。</div>
-<footer><span>HYSTERIA 2 / PERSONAL PORTAL</span><span>由你的专属服务器动态生成</span></footer>
-</main><script>{USER_SCRIPT}</script></body></html>"""
+</main><script>{THEME_SCRIPT}</script><script>{USER_SCRIPT}</script></body></html>"""
 
 
 def content_policy(extra_script=None):
     def digest(value):
         return base64.b64encode(hashlib.sha256(value.encode()).digest()).decode()
-    scripts = ["'sha256-" + digest(SCRIPT) + "'", "'sha256-" + digest(LOGIN_SCRIPT) + "'", "'sha256-" + digest(USER_SCRIPT) + "'"]
+    scripts = ["'sha256-" + digest(source) + "'" for source in
+               (THEME_SCRIPT, SCRIPT, LOGIN_SCRIPT, USER_SCRIPT)]
     if extra_script:
         scripts.append("'sha256-" + digest(extra_script) + "'")
     # ⚠️ style-src 里的哈希只覆盖 <style> 块，**不覆盖 style="..." 属性** ——
