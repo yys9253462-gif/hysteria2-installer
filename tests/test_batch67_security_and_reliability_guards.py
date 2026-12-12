@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from installer_script_fixture import generated_tool
+from installer_script_fixture import generated_repair, generated_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -125,11 +125,7 @@ def _extract_do_upgrade(src: str) -> str:
 
 
 def _extract_repair_config(src: str) -> str:
-    ug = _extract_do_upgrade(src)
-    m = re.search(r"cat > \"\$_bundle_dir/repair-config\.sh\" <<'PORTALREPAIR'\n(.*?)\nPORTALREPAIR\n", ug, re.S)
-    if not m:
-        raise AssertionError('do_upgrade.sh 中未找到 PORTALREPAIR 块')
-    return m.group(1)
+    return generated_repair(src)
 
 
 def _extract_pybundle(src: str) -> str:
@@ -221,7 +217,7 @@ class Batch67SecurityAndReliabilityGuardsTests(unittest.TestCase):
         fn_awg = _extract_fn(src, 'awg_ensure_ctl')
         fn_refresh = _extract_fn(src, 'refresh_portal')
         fn_setup = _extract_fn(src, 'setup_portal')
-        fn_selfheal = _extract_fn(src, 'setup_cert_selfheal')
+        fn_selfheal = _extract_fn(src, '_write_selfheal_files')
 
         self.assertIn('python3 -I -c', fn_ok, 'portal_files_ok 必须启用 python3 -I 隔离模式')
         self.assertIn('python3 -E -s "$HY2_DIR/portal.py" refresh', fn_refresh)
@@ -491,12 +487,6 @@ class Batch67SecurityAndReliabilityGuardsTests(unittest.TestCase):
         self.assertIn('set -euo pipefail', repair[:200])
         self.assertIn(r"(?m)^masquerade:[ \t]*(?:#.*)?$", repair)
         self.assertIn('tempfile.mkstemp(', repair)
-        self.assertIn('chmod 644 "$_sh_svc_tmp"', repair)
-        self.assertIn('chmod 644 "$_sh_tmr_tmp"', repair)
-        self.assertIn('chmod 644 "$_sh_pth_tmp"', repair)
-        self.assertIn('chmod 755 "$_sh_bin_tmp"', repair)
-        self.assertIn('[[:cntrl:]%\\$]', repair)
-
         py_exe = _to_posix_path(Path(sys.executable))
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

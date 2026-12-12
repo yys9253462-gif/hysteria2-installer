@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 
 
+from installer_script_fixture import UPGRADE_FUNCTIONS, installer_functions
+
 BASH = shutil.which('bash')
 NAMES = ('do_upgrade.sh', 'toggle_warp.sh')
 # 故意包含变量、引号和无换行的末行。只做语法检查时不会执行脚本。
@@ -85,6 +87,18 @@ _publish_portal_helper "$1"
                     self.assertEqual(previous.read(), OLD)
                 self.assert_published(dest)
         self.assertEqual({p.name for p in self.directory.iterdir()}, set(NAMES))
+
+    def test_missing_embedded_helper_preserves_working_upgrade_tool(self):
+        source = (Path(__file__).resolve().parents[1] / 'install.sh').read_text(encoding='utf-8')
+        dest = self.directory / 'do_upgrade.sh'
+        dest.write_bytes(OLD)
+        script = (installer_functions(source, '_publish_portal_helper', *UPGRADE_FUNCTIONS)
+                  + 'HY2_DIR="$PWD"\nunset -f config_tls_cert\n_write_portal_upgrade_script\n')
+        result = subprocess.run([BASH, '-s'], cwd=self.directory, input=script.encode('utf-8'),
+                                capture_output=True, timeout=8)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(dest.read_bytes(), OLD)
+        self.assertEqual(list(self.directory.iterdir()), [dest])
 
     def test_failure_leaves_original_file_and_cleans_staging(self):
         dest = self.directory / NAMES[0]

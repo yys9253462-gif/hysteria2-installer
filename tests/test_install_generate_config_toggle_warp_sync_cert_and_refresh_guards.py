@@ -1,5 +1,6 @@
 """回归测试：install.sh generate_server_config / toggle_warp.sh / sync_cert_meta / refresh_portal 符号链接、端口与写盘返回值守卫。"""
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -47,7 +48,6 @@ class InstallGenerateConfigToggleWarpSyncCertAndRefreshGuardsTests(unittest.Test
     def test_sync_cert_meta_guards_symlinks_cert_path_ctrl_and_mv_rc(self):
         """sync_cert_meta 须拒符号链接配置/元数据、拦截脏证书路径并联合检查 chmod/mv 返回码。"""
         fn = _extract_fn('sync_cert_meta')
-        self.assertIn('[[ -L "$HY2_META_FILE" || -L "$HY2_CONFIG" ]]', fn)
         self.assertIn('[[ "$cert_file" == -* || "$cert_file" =~ [[:cntrl:]] ]]', fn)
         self.assertIn('chmod 600 "$tmp_meta" && mv -f "$tmp_meta" "$HY2_META_FILE"', fn)
 
@@ -82,6 +82,18 @@ class InstallGenerateConfigToggleWarpSyncCertAndRefreshGuardsTests(unittest.Test
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn('REJECTED', res.stdout)
             self.assertNotIn('UNEXPECTED_OPENSSL', res.stderr)
+            if os.name == 'posix':
+                for target in (meta, cfg):
+                    with self.subTest(target=target):
+                        backup = target.with_suffix('.old')
+                        target.rename(backup)
+                        target.symlink_to(backup)
+                        linked = subprocess.run([bash, '-c', script], capture_output=True, text=True,
+                                                encoding='utf-8', errors='replace', timeout=15)
+                        self.assertEqual(linked.returncode, 0, linked.stderr)
+                        self.assertIn('符号链接', linked.stderr)
+                        target.unlink()
+                        backup.rename(target)
 
     def test_refresh_portal_rejects_symlink_dir_and_files(self):
         """refresh_portal 须拒绝符号链接目录、portal.json 与 portal.py。"""

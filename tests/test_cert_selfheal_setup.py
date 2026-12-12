@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import SELFHEAL_FUNCTIONS, installer_functions
+
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = (ROOT / 'install.sh').read_text(encoding='utf-8')
 
@@ -30,9 +32,10 @@ def extract(name):
 
 def relocated(name):
     """把函数里写死的系统目录换到 $TEST_ROOT 下，测试不碰真实的 systemd。"""
-    return (extract(name)
-            .replace('/usr/local/bin/', '$TEST_ROOT/bin/')
-            .replace('/etc/systemd/system/', '$TEST_ROOT/units/'))
+    helpers = SELFHEAL_FUNCTIONS if name == 'setup_cert_selfheal' else ()
+    return (installer_functions(INSTALL, *helpers, name)
+            .replace('/usr/local/bin', '$TEST_ROOT/bin')
+            .replace('/etc/systemd/system', '$TEST_ROOT/units'))
 
 
 STUBS = r'''

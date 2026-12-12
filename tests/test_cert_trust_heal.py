@@ -841,8 +841,6 @@ class TestRepoInvariants(unittest.TestCase):
         self.assertIn("sync_cert_meta() {", text)
         self.assertIn("sync_cert_meta; then", text)  # checked before refresh
         self.assertIn("证书信任模型已自愈", text)
-        # do_upgrade.sh portal path must self-heal too
-        self.assertIn("证书信任模型已自愈:", text)
 
     def test_install_ships_scheduled_selfheal_units(self):
         """选项 2：定时 + 事件双保险必须在仓库里存在且被启用。"""
@@ -864,8 +862,6 @@ class TestRepoInvariants(unittest.TestCase):
         self.assertIn("enable --now hy2-cert-selfheal.path", text)
         # the executable the units call must invoke `portal.py selfheal`
         self.assertIn('"$HY2_DIR/portal.py" selfheal', text)
-        # do_upgrade.sh must also install them for already-deployed nodes
-        self.assertIn("证书一致性自愈单元已启用", text)
         # uninstall must clean them up
         self.assertIn('disable --now "hy2-cert-selfheal.${selfheal_unit}"', text)
         self.assertIn('rm -f "/etc/systemd/system/hy2-cert-selfheal.${selfheal_unit}"', text)

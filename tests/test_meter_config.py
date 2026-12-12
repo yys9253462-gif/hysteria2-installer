@@ -41,11 +41,10 @@ import os
 import re
 import subprocess
 import tempfile
-import textwrap
 import unittest
 from pathlib import Path
 
-from installer_script_fixture import generated_tool
+from installer_script_fixture import generated_repair
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -232,37 +231,8 @@ class SelfHealHarnessTest(unittest.TestCase):
         Path(win_path).write_text(content, encoding='utf-8', newline='\n')
 
     def _extract_upgrade_selfheal(self):
-        """从 install.sh 里抠出 do_upgrade.sh 的自愈段，返回可执行片段。
-
-        注意：切片起点选在 `if [[ -f ...` 而不是它上方的注释 ——
-        注释块第一行顶格（列 0），会让 textwrap.dedent 认为"公共缩进为 0"
-        而整段不去缩进，拼进 bash 后立刻语法错。
-        """
-        src = _read_install()
-        body = generated_tool(src, 'do_upgrade.sh')
-        i = body.index('# 计量配置自愈')
-        # 从注释块之后的第一个 `if [[ -f` 开始切，跳过顶格注释
-        start = body.index('if [[ -f "$HY2_DIR/config.yaml" ]]', i)
-        # ⚠️ 终点必须锚在「计量自愈块的收尾 fi」上，不能按 systemctl restart 找。
-        # 2026-10-09 之后 do_upgrade.sh 的同一个 heredoc 里又追加了「证书自愈」块，
-        # 它同样以 systemctl restart hysteria-portal 收尾；按后者切会把证书块
-        # （含嵌套 <<'PYEOF2' heredoc）整段带进来，dedent 遇到顶格终止符算错缩进，
-        # 拼进 bash 立刻语法错 —— 表现为「trafficStats 被重复插入」这种假象。
-        _gen = body.index('计量配置已生成（真实计量启用）', i)
-        j = body.index('\n', body.index('\n        fi', _gen) + 1)
-        seg = body[start:j]
-        # 本地仿真没有 systemd，替换掉重启调用
-        seg = seg.replace(
-            'systemctl restart hysteria-server 2>/dev/null || true',
-            'echo "[sim] restart hysteria-server"',
-        )
-        out = textwrap.dedent(seg)
-        # 自检：不得残留 8 空格缩进的 shebang 级别语句
-        self.assertFalse(
-            out.startswith(' '),
-            '自愈段提取后仍有前导空格 —— dedent 失败，bash 会语法错',
-        )
-        return out
+        """老节点没有 client_meta.json，在隔离目录直接执行完整自愈脚本。"""
+        return 'systemctl() { :; }\n' + generated_repair(_read_install())
 
     def test_selfheal_adds_traffic_stats_and_meter_config(self):
         base = self._posix_dir()

@@ -3883,12 +3883,15 @@ EOF
 _publish_portal_helper() {
     (
         umask 077
-        local name="${1:-}" tmp
-        case "$name" in toggle_warp.sh|do_upgrade.sh) ;; *) exit 1 ;; esac
+        local name="${1:-}" writer="${2:-cat}" tmp
+        case "$name:$writer" in
+            toggle_warp.sh:cat|do_upgrade.sh:cat|do_upgrade.sh:_render_portal_upgrade) ;;
+            *) exit 1 ;;
+        esac
         [[ -d "$HY2_DIR" && ! -L "$HY2_DIR" ]] || exit 1
         tmp="$(mktemp "$HY2_DIR/.${name}.XXXXXX")" || exit 1
         trap 'rm -f -- "$tmp"' EXIT
-        cat > "$tmp" || exit 1
+        "$writer" > "$tmp" || exit 1
         [[ -s "$tmp" ]] && bash -n "$tmp" || exit 1
         chmod 700 "$tmp" || exit 1
         mv -fT -- "$tmp" "$HY2_DIR/$name" || exit 1
@@ -4020,7 +4023,13 @@ EOTW
 }
 
 _write_portal_upgrade_script() {
-    _publish_portal_helper do_upgrade.sh <<'EOUG'
+    _publish_portal_helper do_upgrade.sh _render_portal_upgrade
+}
+
+# 仅在安装时把本脚本已定义的配置、自愈函数写入独立工具，不序列化变量或凭据。
+# 写入任一段失败时让发布器丢弃临时文件，保留旧工具。
+_render_portal_upgrade() {
+    cat <<'EOUG' || return 1
 #!/usr/bin/env bash
 # 与 install.sh 相同的 umask（2026-11-03 修）：本脚本由门户服务或手工 shell 调用，
 # 继承的 umask 通常是 022，自愈重写 client_meta.json（含 auth_password /
@@ -4316,12 +4325,18 @@ for it in items if isinstance(items, list) else []:
     rm -f "$_bundle_map"
     if [[ "$_file_ok" == "1" ]]; then
         # 配置自愈在持有跨进程锁的事务内执行，与发布/验证/回滚串行。
-        cat > "$_bundle_dir/repair-config.sh" <<'PORTALREPAIR'
+        if ! cat > "$_bundle_dir/repair-config.sh" <<'PORTALREPAIR'
         set -euo pipefail
-        # 本脚本是独立执行文件，不能依赖 install.sh 里的函数定义，需内联同一套 tls.cert 解析规则。
-        config_tls_cert() {
-            awk '/^tls:/{f=1;next} f&&/^[ \t]+cert:/{sub(/^[ \t]*cert:[ \t]*/,"");sub(/[ \t]+#.*$/,"");gsub(/["\x27]/,"");print;exit} f&&/^[^ \t#]/{f=0}' "$1" 2>/dev/null || true
-        }
+        HY2_CONFIG="$HY2_DIR/config.yaml"
+        HY2_META_FILE="$HY2_DIR/client_meta.json"
+        HY2_CERT_DIR="$HY2_DIR/cert"
+        log_info() { printf '%s\n' "$1"; }
+        log_warn() { printf '%s\n' "$1" >&2; }
+        log_err()  { printf '%s\n' "$1" >&2; }
+EOUG
+    declare -f traffic_stats_secret config_tls_cert sync_cert_meta \
+        _publish_selfheal_file _write_selfheal_files _enable_cert_selfheal || return 1
+    cat <<'EOUGTAIL'
         # 计量配置自愈（2026-10-08）：老装机 / 手工改过的 config.yaml 可能没有
         # trafficStats 段，于是 usage-meter-config.json 从未生成，portal 启动即
         # `真实计量未初始化: FileNotFoundError` —— 换模块也治不好。
@@ -4331,46 +4346,7 @@ for it in items if isinstance(items, list) else []:
                 echo "配置目录或目标文件不允许为符号链接，拒绝计量配置自愈" >&2
                 exit 1
             fi
-            # 生成的终端脚本脱离安装器独立运行。复用同一读取器做首读和写后核验。
-            _read_update_meter_secret() {
-                python3 -I - "$HY2_DIR/config.yaml" 2>/dev/null <<'PYSECRET'
-import os, re, stat, sys
-p = sys.argv[1]
-if os.path.islink(p):
-    sys.exit(1)
-fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-try:
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
-        sys.exit(1)
-    with os.fdopen(fd, 'rb') as fh:
-        fd = -1
-        raw = fh.read(4 * 1024 * 1024 + 1)
-finally:
-    if fd >= 0:
-        os.close(fd)
-if len(raw) > 4 * 1024 * 1024:
-    sys.exit(1)
-in_block = False
-for line in raw.decode('utf-8', errors='replace').splitlines():
-    if re.match(r'^trafficStats:\s*(#.*)?$', line):
-        in_block = True
-        continue
-    if in_block and line.strip() and not line[:1].isspace():
-        break
-    m = re.match(r'^\s+secret:\s*(.*?)\s*$', line) if in_block else None
-    if m:
-        v = m.group(1)
-        if v[:1] in ('"', "'") and v[-1:] == v[:1] and len(v) >= 2:
-            v = v[1:-1]
-        else:
-            v = re.sub(r'\s+#.*$', '', v)
-        if re.fullmatch(r'[A-Za-z0-9._~+/=-]{8,128}', v):
-            print(v)
-        break
-PYSECRET
-            }
-            _upd_secret="$(_read_update_meter_secret)" || _upd_secret=""
+            _upd_secret="$(traffic_stats_secret "$HY2_CONFIG")" || _upd_secret=""
             if [[ -z "$_upd_secret" ]]; then
                 _upd_secret="$(openssl rand -hex 16)"
                 python3 -I - "$HY2_DIR/config.yaml" "$_upd_secret" <<'PYEOF2'
@@ -4461,7 +4437,7 @@ except BaseException:
     raise
 PYEOF2
                 chmod 600 "$HY2_DIR/config.yaml"
-                _verified_secret="$(_read_update_meter_secret)" || _verified_secret=""
+                _verified_secret="$(traffic_stats_secret "$HY2_CONFIG")" || _verified_secret=""
                 if [[ -z "$_verified_secret" || "$_verified_secret" != "$_upd_secret" ]]; then
                     echo "回读 config.yaml 的 trafficStats.secret 与预期不一致，拒绝写入失配的 usage-meter-config.json" >&2
                     exit 1
@@ -4520,181 +4496,18 @@ METEREOF2
             unset _upd_secret _meter_tmp
             echo "计量配置已生成（真实计量启用）"
         fi
-        # 证书信任模型自愈（2026-10-08）：证书文件被带外替换后，client_meta.json 的
-        # cert_type/server_name/is_insecure/pin_sha256 会与真实证书漂移，面板就会把
-        # 错误的 sni 发给客户端（CRYPTO_ERROR 0x150）。以证书为唯一事实来源修正。
-        if [[ -L "$HY2_DIR" || -L "$HY2_DIR/client_meta.json" || -L "$HY2_DIR/config.yaml" ]]; then
-            echo "配置目录或元数据/主配置不允许为符号链接，拒绝证书信任模型自愈" >&2
-            exit 1
-        fi
-        if [[ -f "$HY2_DIR/client_meta.json" && -f "$HY2_DIR/config.yaml" ]] && command -v jq >/dev/null 2>&1; then
-            if declare -F config_tls_cert >/dev/null 2>&1; then
-                _raw_cert="$(config_tls_cert "$HY2_DIR/config.yaml")"
-            else
-                _raw_cert="$(awk '/^tls:/{f=1;next} f&&/^[ \t]+cert:/{sub(/^[ \t]*cert:[ \t]*/,"");sub(/[ \t]+#.*$/,"");gsub(/["\x27]/,"");print;exit} f&&/^[^ \t#]/{f=0}' "$HY2_DIR/config.yaml" 2>/dev/null || true)"
-            fi
-            _cert="$_raw_cert"
-            # config.yaml 里的 cert 是相对 /etc/hysteria 的路径，无条件按 HY2_DIR 解析并拒 .. 穿越。
-            if [[ -n "$_cert" && "$_cert" != /* && ! "$_cert" =~ ^[A-Za-z]:[/\\] ]]; then
-                case "/${_cert}/" in
-                    */../*|*\\*) _cert="" ;;
-                    *) _cert="$HY2_DIR/$_cert" ;;
-                esac
-            fi
-            # 显式声明 tls.cert 但文件暂缺时绝不回退旧自签；内置 ACME 同样不退回旧自签。
-            if [[ -n "$_raw_cert" ]]; then
-                [[ -n "$_cert" && -f "$_cert" ]] || _cert=""
-            elif [[ -z "$_cert" || ! -f "$_cert" ]]; then
-                grep -q '^acme:' "$HY2_DIR/config.yaml" 2>/dev/null && _cert="" || _cert="$HY2_DIR/cert/server.crt"
-            fi
-            if [[ -n "$_cert" && -f "$_cert" ]] && openssl x509 -in "$_cert" -noout >/dev/null 2>&1; then
-                _subj="$(openssl x509 -in "$_cert" -noout -subject 2>/dev/null | sed 's/^subject=//' | sed 's/ *$//' || true)"
-                _iss="$(openssl x509 -in "$_cert" -noout -issuer 2>/dev/null | sed 's/^issuer=//' | sed 's/ *$//' || true)"
-                _cn="$(openssl x509 -in "$_cert" -noout -subject -nameopt multiline 2>/dev/null | sed -n 's/^[[:space:]]*commonName[[:space:]]*=[[:space:]]*//p' | head -1 | sed 's/[[:space:]]*$//' || true)"
-                _self="false"; [[ -n "$_subj" && "$_subj" == "$_iss" ]] && _self="true"
-                _acme="false"; grep -q '^acme:' "$HY2_DIR/config.yaml" 2>/dev/null && _acme="true"
-                _cs="$(jq -r '.server_name // empty' "$HY2_DIR/client_meta.json" 2>/dev/null || true)"
-                _nsn=""
-                _has_san=0
-                while IFS= read -r _san; do
-                    _san="${_san#"${_san%%[![:space:]]*}"}"
-                    _san="${_san%"${_san##*[![:space:]]}"}"
-                    [[ -z "$_san" ]] && continue
-                    _has_san=1
-                    [[ "$_san" == \** ]] && continue
-                    if [[ -n "$_cs" && "$_san" == "$_cs" ]]; then _nsn="$_san"; break; fi
-                    [[ -z "$_nsn" ]] && _nsn="$_san"
-                done < <(openssl x509 -in "$_cert" -noout -ext subjectAltName 2>/dev/null | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | tr -d '\r')
-                if [[ -z "$_nsn" && -n "$_cn" && "$_cn" != \** ]]; then _nsn="$_cn"; fi
-                if [[ -n "$_nsn" && ( -n "$_cn" || "$_has_san" == "1" || -n "$_subj" ) ]]; then
-                    if [[ "$_self" == "true" ]]; then
-                        _nt="self_signed"; _ni="true"
-                        _np="$(openssl x509 -in "$_cert" -outform DER 2>/dev/null | openssl dgst -sha256 2>/dev/null | awk '{print $NF}' | tr 'A-F' 'a-f' || true)"
-                        [[ "$_np" =~ ^[0-9a-f]{64}$ ]] || _np=""
-                    else
-                        [[ "$_acme" == "true" ]] && _nt="acme" || _nt="custom"
-                        _ni="false"; _np=""
-                    fi
-                    _ct="$(jq -r '.cert_type // empty' "$HY2_DIR/client_meta.json" 2>/dev/null || true)"
-                    _ci="$(jq -r 'if has("is_insecure") then (.is_insecure|tostring) else "" end' "$HY2_DIR/client_meta.json" 2>/dev/null || true)"
-                    _cs="$(jq -r '.server_name // empty' "$HY2_DIR/client_meta.json" 2>/dev/null || true)"
-                    _cp="$(jq -r '.pin_sha256 // empty' "$HY2_DIR/client_meta.json" 2>/dev/null || true)"
-                    if [[ "$_ct" != "$_nt" || "$_ci" != "$_ni" || "$_cs" != "$_nsn" || "$_cp" != "$_np" ]]; then
-                        _tmp_meta="$(umask 077 && mktemp "$HY2_DIR/.client_meta.json.XXXXXX")" || exit 1
-                        if jq --arg t "$_nt" --argjson i "$_ni" --arg s "$_nsn" --arg p "$_np" \
-                              '.cert_type=$t | .is_insecure=$i | .server_name=$s | .pin_sha256=$p' \
-                              "$HY2_DIR/client_meta.json" > "$_tmp_meta" 2>/dev/null && [[ -s "$_tmp_meta" ]] \
-                              && chmod 600 "$_tmp_meta" && mv -f "$_tmp_meta" "$HY2_DIR/client_meta.json"; then
-                            echo "证书信任模型已自愈: cert_type=${_ct:-<空>} -> ${_nt}, server_name=${_cs:-<空>} -> ${_nsn}"
-                        else
-                            rm -f "$_tmp_meta"
-                            echo "证书信任模型自愈失败，client_meta.json 保持不变" >&2
-                        fi
-                    fi
-                fi
-            fi
-        fi
-        # 证书自愈单元自愈安装（2026-10-08）：老装机在线升级后也补齐
-        # timer + path 单元，让 Caddy 等外部续期换证后无需人工点刷新即可自动对齐。
-        if [[ -f "$HY2_DIR/client_meta.json" ]]; then
-            for _sh_p in /usr/local/bin /etc/systemd/system \
-                         /usr/local/bin/hy2-cert-selfheal.sh \
-                         /etc/systemd/system/hy2-cert-selfheal.service \
-                         /etc/systemd/system/hy2-cert-selfheal.timer \
-                         /etc/systemd/system/hy2-cert-selfheal.path; do
-                if [[ -L "$_sh_p" ]]; then
-                    echo "证书自愈父目录或目标文件不允许为符号链接: ${_sh_p}" >&2
-                    exit 1
-                fi
-            done
-            _sh_bin_tmp="$(umask 077 && mktemp /usr/local/bin/.hy2-cert-selfheal.sh.XXXXXX)" || exit 1
-            if cat > "$_sh_bin_tmp" <<'EOCS2'
-#!/usr/bin/env bash
-set -u
-HY2_DIR="/etc/hysteria"
-if [[ ! -f "$HY2_DIR/portal.py" || ! -f "$HY2_DIR/client_meta.json" ]]; then
-    logger -t hy2-cert-selfheal "缺少 portal.py 或 client_meta.json，跳过"
-    exit 0
-fi
-if ! grep -q 'def selfheal(' "$HY2_DIR/portal.py" 2>/dev/null; then
-    logger -t hy2-cert-selfheal "当前 portal.py 不支持 selfheal 子命令（版本过旧），请升级门户"
-    exit 0
-fi
-_out="$(python3 -E -s "$HY2_DIR/portal.py" selfheal "$HY2_DIR/client_meta.json" 2>&1)"
-if [[ -n "$_out" ]]; then
-    printf '%s\n' "$_out" | logger -t hy2-cert-selfheal
-fi
-unset _out
-exit 0
-EOCS2
-            then
-                chmod 755 "$_sh_bin_tmp" && mv -f "$_sh_bin_tmp" /usr/local/bin/hy2-cert-selfheal.sh || { rm -f "$_sh_bin_tmp"; exit 1; }
-            else
-                rm -f "$_sh_bin_tmp"; exit 1
-            fi
-            _sh_svc_tmp="$(umask 077 && mktemp /etc/systemd/system/.hy2-cert-selfheal.service.XXXXXX)" || exit 1
-            if printf '%s\n' \
-              '[Unit]' \
-              'Description=Hysteria 2 certificate trust-model self-heal' \
-              '' \
-              '[Service]' \
-              'Type=oneshot' \
-              'ExecStart=/usr/local/bin/hy2-cert-selfheal.sh' \
-              > "$_sh_svc_tmp"; then
-                chmod 644 "$_sh_svc_tmp" && mv -f "$_sh_svc_tmp" /etc/systemd/system/hy2-cert-selfheal.service || { rm -f "$_sh_svc_tmp"; exit 1; }
-            else
-                rm -f "$_sh_svc_tmp"; exit 1
-            fi
-            _sh_tmr_tmp="$(umask 077 && mktemp /etc/systemd/system/.hy2-cert-selfheal.timer.XXXXXX)" || exit 1
-            if printf '%s\n' \
-              '[Unit]' \
-              'Description=Run certificate self-heal every 30 minutes' \
-              '' \
-              '[Timer]' \
-              'OnBootSec=2min' \
-              'OnUnitActiveSec=30min' \
-              'Unit=hy2-cert-selfheal.service' \
-              '' \
-              '[Install]' \
-              'WantedBy=timers.target' \
-              > "$_sh_tmr_tmp"; then
-                chmod 644 "$_sh_tmr_tmp" && mv -f "$_sh_tmr_tmp" /etc/systemd/system/hy2-cert-selfheal.timer || { rm -f "$_sh_tmr_tmp"; exit 1; }
-            else
-                rm -f "$_sh_tmr_tmp"; exit 1
-            fi
-            _cwd="$HY2_DIR/cert"
-            _cc="$(config_tls_cert "$HY2_DIR/config.yaml" || true)"
-            if [[ -n "$_cc" ]]; then
-                case "$_cc" in
-                    /*) _cwd="$(dirname "$_cc")" ;;
-                    *)  _cwd="$(dirname "$HY2_DIR/$_cc")" ;;
-                esac
-            fi
-            if [[ "$_cwd" == *$'\n'* || "$_cwd" == *$'\r'* || "$_cwd" =~ [[:cntrl:]%\$] || -L "$_cwd" || ! -d "$_cwd" ]]; then
-                _cwd="$HY2_DIR/cert"
-            fi
-            _sh_pth_tmp="$(umask 077 && mktemp /etc/systemd/system/.hy2-cert-selfheal.path.XXXXXX)" || exit 1
-            if printf '%s\n' \
-              '[Unit]' \
-              'Description=Watch certificate dir and self-heal trust model on change' \
-              '' \
-              '[Path]' \
-              "PathChanged=$_cwd" \
-              'Unit=hy2-cert-selfheal.service' \
-              '' \
-              '[Install]' \
-              'WantedBy=paths.target' \
-              > "$_sh_pth_tmp"; then
-                chmod 644 "$_sh_pth_tmp" && mv -f "$_sh_pth_tmp" /etc/systemd/system/hy2-cert-selfheal.path || { rm -f "$_sh_pth_tmp"; exit 1; }
-            else
-                rm -f "$_sh_pth_tmp"; exit 1
-            fi
-            systemctl daemon-reload 2>/dev/null || true
-            systemctl enable --now hy2-cert-selfheal.timer >/dev/null 2>&1 || true
-            systemctl enable --now hy2-cert-selfheal.path  >/dev/null 2>&1 || true
-            echo "证书一致性自愈单元已启用"
+        # 文件写入失败中止整包升级。监控单元无法启用时保留已修复的配置并提示手工检查。
+        sync_cert_meta upgrade
+        if [[ -f "$HY2_META_FILE" ]]; then
+            _write_selfheal_files
+            _enable_cert_selfheal || log_warn "证书自愈单元未能启用，门户升级继续，请检查 systemd。"
         fi
 PORTALREPAIR
+        then
+            echo "无法写入门户配置自愈脚本，保留全部旧文件" >&2
+            exit 1
+        fi
+        bash -n "$_bundle_dir/repair-config.sh" || exit 1
         export HY2_DIR
         python3 -I - "$HY2_DIR" "$_bundle_dir" $_bundle_files <<'PYBUNDLE'
 import fcntl, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.error, urllib.request
@@ -4861,7 +4674,7 @@ else
     echo "无效的升级目标：只能使用 core 或 portal" >&2
     exit 2
 fi
-EOUG
+EOUGTAIL
 }
 
 
@@ -5710,6 +5523,8 @@ if not re.fullmatch(r'[A-Za-z0-9._-]{8,128}', secret):
 if os.path.islink(path):
     sys.exit('refusing to write symlink config.yaml')
 st_info = os.lstat(path)
+if not stat.S_ISREG(st_info.st_mode):
+    sys.exit('config.yaml is not a regular file')
 if st_info.st_size > 4 * 1024 * 1024:
     sys.exit('config.yaml exceeds 4 MiB limit')
 st_mode = stat.S_IMODE(st_info.st_mode)
@@ -5811,9 +5626,25 @@ with open(sys.argv[1], "wb") as fh:
 # 让调用方走「补写新 secret」或硬失败。
 traffic_stats_secret() {
     python3 -I - "$1" <<'PYSECRET' 2>/dev/null || true
-import re, sys
+import os, re, stat, sys
+p = sys.argv[1]
+if os.path.islink(p):
+    sys.exit(1)
+fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
+        sys.exit(1)
+    with os.fdopen(fd, 'rb') as fh:
+        fd = -1
+        raw = fh.read(4 * 1024 * 1024 + 1)
+finally:
+    if fd >= 0:
+        os.close(fd)
+if len(raw) > 4 * 1024 * 1024:
+    sys.exit(1)
 in_block = False
-for line in open(sys.argv[1], encoding='utf-8'):
+for line in raw.decode('utf-8', errors='replace').splitlines():
     if re.match(r'^trafficStats:\s*(#.*)?$', line):
         in_block = True
         continue
@@ -5846,12 +5677,14 @@ PYSECRET
 # 一份 awk，`cert: /a.crt  # 注释` 读成带注释的路径，meta 自愈找不到证书、path 单元盯错目录。
 # 用法：config_tls_cert <config.yaml>
 config_tls_cert() {
+    [[ -f "$1" && ! -L "$1" ]] || return 0
     awk '/^tls:/{f=1;next} f&&/^[ \t]+cert:/{sub(/^[ \t]*cert:[ \t]*/,"");sub(/[ \t]+#.*$/,"");gsub(/["\x27]/,"");print;exit} f&&/^[^ \t#]/{f=0}' "$1" 2>/dev/null || true
 }
 
 sync_cert_meta() {
-    if [[ -L "$HY2_META_FILE" || -L "$HY2_CONFIG" ]]; then
-        log_err "client_meta.json 或 config.yaml 不允许为符号链接，拒绝证书信任模型自愈。"
+    local context="${1:-refresh}"
+    if [[ -L "$HY2_DIR" || -L "$HY2_META_FILE" || -L "$HY2_CONFIG" ]]; then
+        log_err "配置目录、client_meta.json 或 config.yaml 不允许为符号链接，拒绝证书信任模型自愈。"
         return 1
     fi
     [[ -f "$HY2_META_FILE" ]] || return 0
@@ -5867,12 +5700,14 @@ sync_cert_meta() {
     cert_file="$raw_cert_file"
     if [[ -n "$cert_file" && ( "$cert_file" == -* || "$cert_file" =~ [[:cntrl:]] ) ]]; then
         log_err "tls.cert 路径非法（以 - 开头或含控制字符），已拒绝解析。"
+        [[ "$context" == upgrade ]] && return 0
         return 1
     fi
     if [[ -n "$cert_file" && "$cert_file" != /* && ! "$cert_file" =~ ^[A-Za-z]:[/\\] ]]; then
         case "/${cert_file}/" in
             */../*|*\\*)
                 log_err "tls.cert 相对路径包含非法上级穿越段或反斜杠，已拒绝解析: ${cert_file}"
+                [[ "$context" == upgrade ]] && return 0
                 return 1
                 ;;
         esac
@@ -5910,7 +5745,11 @@ sync_cert_meta() {
     # server_name：SAN 优先（现代客户端只认 SAN），CN 兜底；过滤 wildcard。
     # 逐行读取并保持双引号，彻底消除未加引号循环对通配符 SAN 触发工作目录文件名展开的污染风险。
     local new_sn="" _san _has_san=0
+    # 终端升级沿用仍有效的旧 SNI，不受调用者环境变量影响。菜单刷新保留显式域名偏好。
     local _wanted="${SERVER_NAME:-${HY2_DOMAIN:-}}"
+    if [[ "$context" == upgrade ]]; then
+        _wanted="$(jq -r '.server_name // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+    fi
     while IFS= read -r _san; do
         _san="${_san#"${_san%%[![:space:]]*}"}"
         _san="${_san%"${_san##*[![:space:]]}"}"
@@ -5927,6 +5766,8 @@ sync_cert_meta() {
     if [[ -z "$new_sn" && -n "$cn" && "$cn" != \** ]]; then
         new_sn="$cn"
     fi
+    # 升级时只有通配名称或无法确认具体域名时保留原模型。
+    [[ "$context" != upgrade || -n "$new_sn" ]] || return 0
     [[ -n "$new_sn" ]] || new_sn="$(jq -r '.server_name // .public_ip // "localhost"' "$HY2_META_FILE" 2>/dev/null || echo localhost)"
 
     local new_type new_insecure new_pin=""
@@ -5978,6 +5819,7 @@ sync_cert_meta() {
         rm -f "$tmp_meta"
         tmp_meta=""
         log_err "证书信任模型自愈写盘失败，client_meta.json 保持不变。"
+        [[ "$context" == upgrade ]] && return 0
         return 1
     fi
     return 0
@@ -6134,26 +5976,43 @@ EOF
 #    表现为换了正式证书后仍 CRYPTO_ERROR 0x150。
 # 双保险：
 #   1) hy2-cert-selfheal.timer  —— 每 30 分钟兜底扫一次（覆盖任何换证方式）；
-#   2) hy2-cert-selfheal.path   —— 监听证书文件本身，inode 一变立刻触发（Caddy
-#      续期是 rename 替换，PathChanged 必然命中），做到「换完即修」。
+#   2) hy2-cert-selfheal.path   —— 监听证书目录，覆盖 Caddy 续期的 rename 替换。
 # 执行体是一个只调 `portal.py selfheal` 的脚本：幂等，无漂移时零写入。
 setup_cert_selfheal() {
-    local _sh_target
-    for _sh_target in \
+    _write_selfheal_files || return 1
+    _enable_cert_selfheal
+}
+
+_publish_selfheal_file() {
+    (
+        umask 077
+        local target="$1" mode="$2" tmp
+        [[ ! -L "$target" && ! -L "${target%/*}" ]] || exit 1
+        tmp="$(mktemp "${target}.XXXXXX")" || exit 1
+        trap 'rm -f -- "$tmp"' EXIT
+        cat > "$tmp" && [[ -s "$tmp" ]] || exit 1
+        if [[ "$mode" == 755 ]]; then
+            bash -n "$tmp" || exit 1
+        fi
+        chmod "$mode" "$tmp" && mv -fT -- "$tmp" "$target" || exit 1
+        trap - EXIT
+    )
+}
+
+_write_selfheal_files() {
+    # 先检查全部目标，防止写完前几个才发现后面的单元被替换成链接。
+    local target
+    for target in /usr/local/bin /etc/systemd/system \
         /usr/local/bin/hy2-cert-selfheal.sh \
         /etc/systemd/system/hy2-cert-selfheal.service \
         /etc/systemd/system/hy2-cert-selfheal.timer \
         /etc/systemd/system/hy2-cert-selfheal.path; do
-        if [[ -L "$_sh_target" ]]; then
-            log_err "${_sh_target} 不允许为符号链接，拒绝写入证书自愈文件。"
+        if [[ -L "$target" ]]; then
+            log_err "${target} 不允许为符号链接，拒绝写入证书自愈文件。"
             return 1
         fi
     done
-    local _sh_script_tmp="" _sh_svc_tmp="" _sh_tmr_tmp="" _sh_pth_tmp=""
-    trap 'trap - RETURN; rm -f -- "${_sh_script_tmp:-}" "${_sh_svc_tmp:-}" "${_sh_tmr_tmp:-}" "${_sh_pth_tmp:-}"' RETURN
-    _sh_script_tmp="$(umask 077; mktemp /usr/local/bin/hy2-cert-selfheal.sh.XXXXXX)" || return 1
-    {
-        cat > "$_sh_script_tmp" <<'EOCS'
+    _publish_selfheal_file /usr/local/bin/hy2-cert-selfheal.sh 755 <<'EOCS' || return 1
 #!/usr/bin/env bash
 # 证书信任模型自愈：以 config.yaml 实际使用的证书为唯一事实来源，
 # 幂等修正 client_meta.json 的 cert_type/server_name/is_insecure/pin_sha256。
@@ -6179,14 +6038,8 @@ fi
 unset _out
 exit 0
 EOCS
-    } && chmod 755 "$_sh_script_tmp" && mv -f "$_sh_script_tmp" /usr/local/bin/hy2-cert-selfheal.sh || {
-        rm -f -- "$_sh_script_tmp"
-        return 1
-    }
 
-    _sh_svc_tmp="$(umask 077; mktemp /etc/systemd/system/hy2-cert-selfheal.service.XXXXXX)" || return 1
-    {
-        cat > "$_sh_svc_tmp" <<'EOCU'
+    _publish_selfheal_file /etc/systemd/system/hy2-cert-selfheal.service 644 <<'EOCU' || return 1
 [Unit]
 Description=Hysteria 2 certificate trust-model self-heal
 After=network.target
@@ -6195,14 +6048,8 @@ After=network.target
 Type=oneshot
 ExecStart=/usr/local/bin/hy2-cert-selfheal.sh
 EOCU
-    } && chmod 644 "$_sh_svc_tmp" && mv -f "$_sh_svc_tmp" /etc/systemd/system/hy2-cert-selfheal.service || {
-        rm -f -- "$_sh_svc_tmp"
-        return 1
-    }
 
-    _sh_tmr_tmp="$(umask 077; mktemp /etc/systemd/system/hy2-cert-selfheal.timer.XXXXXX)" || return 1
-    {
-        cat > "$_sh_tmr_tmp" <<'EOCT'
+    _publish_selfheal_file /etc/systemd/system/hy2-cert-selfheal.timer 644 <<'EOCT' || return 1
 [Unit]
 Description=Run certificate self-heal every 30 minutes
 
@@ -6214,29 +6061,22 @@ Unit=hy2-cert-selfheal.service
 [Install]
 WantedBy=timers.target
 EOCT
-    } && chmod 644 "$_sh_tmr_tmp" && mv -f "$_sh_tmr_tmp" /etc/systemd/system/hy2-cert-selfheal.timer || {
-        rm -f -- "$_sh_tmr_tmp"
-        return 1
-    }
 
-    # path 单元：监听证书目录（config.yaml 里 tls.cert 所在目录）。
-    # 用目录而非单文件：Caddy/acme.sh 续期是「写新文件再 rename 覆盖」，
-    # 单文件 PathChanged 在 rename 场景下可能因 inode 变化而漏触发，盯目录更稳。
-    local cert_watch_dir="$HY2_CERT_DIR"
-    local _cc
-    _cc="$(config_tls_cert "$HY2_CONFIG")"
-    if [[ -n "$_cc" && ! "$_cc" =~ [[:cntrl:]] && ! "$_cc" =~ [%\$] ]]; then
-        if [[ "$_cc" != /* ]]; then
-            cert_watch_dir="$(dirname "${HY2_DIR}/${_cc}")"
-        else
-            cert_watch_dir="$(dirname "$_cc")"
-        fi
+    # 监听目录而非文件，避免续期 rename 替换后仍盯着旧 inode。
+    local cert_watch_dir="$HY2_CERT_DIR" cert
+    cert="$(config_tls_cert "$HY2_CONFIG")"
+    if [[ -n "$cert" && "$cert" != -* && ! "$cert" =~ [[:cntrl:]%\$] ]]; then
+        case "$cert" in
+            /*) cert_watch_dir="$(dirname "$cert")" ;;
+            *)  case "/$cert/" in
+                    */../*|*\\*) ;;
+                    *) cert_watch_dir="$(dirname "$HY2_DIR/$cert")" ;;
+                esac ;;
+        esac
     fi
-    [[ -d "$cert_watch_dir" && ! -L "$cert_watch_dir" && ! "$cert_watch_dir" =~ [[:cntrl:]] && ! "$cert_watch_dir" =~ [%\$] ]] || cert_watch_dir="$HY2_CERT_DIR"
-
-    _sh_pth_tmp="$(umask 077; mktemp /etc/systemd/system/hy2-cert-selfheal.path.XXXXXX)" || return 1
-    {
-        cat > "$_sh_pth_tmp" <<EOCP
+    [[ -d "$cert_watch_dir" && ! -L "$cert_watch_dir" ]] || cert_watch_dir="$HY2_CERT_DIR"
+    [[ ! "$cert_watch_dir" =~ [[:cntrl:]%\$] ]] || return 1
+    _publish_selfheal_file /etc/systemd/system/hy2-cert-selfheal.path 644 <<EOCP || return 1
 [Unit]
 Description=Watch certificate dir and self-heal trust model on change
 
@@ -6247,16 +6087,14 @@ Unit=hy2-cert-selfheal.service
 [Install]
 WantedBy=paths.target
 EOCP
-    } && chmod 644 "$_sh_pth_tmp" && mv -f "$_sh_pth_tmp" /etc/systemd/system/hy2-cert-selfheal.path || {
-        rm -f -- "$_sh_pth_tmp"
-        return 1
-    }
+}
 
+_enable_cert_selfheal() {
+    local rc=0
     systemctl daemon-reload || return 1
-    # 看结果再报（2026-11-12 修）：旧实现两条 enable 失败都吞掉、照报「已启用」并返回 0，
-    # refresh_portal 里「证书自愈单元未能补齐」的提示永远不会出现。
-    systemctl enable --now hy2-cert-selfheal.timer >/dev/null 2>&1 || return 1
-    systemctl enable --now hy2-cert-selfheal.path  >/dev/null 2>&1 || return 1
+    systemctl enable --now hy2-cert-selfheal.timer >/dev/null 2>&1 || rc=1
+    systemctl enable --now hy2-cert-selfheal.path  >/dev/null 2>&1 || rc=1
+    (( rc == 0 )) || return 1
     log_info "证书一致性自愈已启用（每 30 分钟 + 证书目录变更即时触发）。"
 }
 

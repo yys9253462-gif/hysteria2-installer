@@ -72,11 +72,10 @@ class TestInstallDoUpgradeGuardsBatch60(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(r.stdout.strip(), good_sha)
 
-    def test_do_upgrade_portal_sets_cleanup_trap_and_sanitizes_path_changed(self):
-        """do_upgrade.sh portal 必须注册 _bundle_dir/_bundle_map EXIT 清理陷阱并拦 _cwd 换行注入。"""
+    def test_do_upgrade_portal_sets_cleanup_trap_on_failure(self):
+        """do_upgrade.sh portal 必须注册 _bundle_dir/_bundle_map EXIT 清理陷阱。"""
         body = _extract_do_upgrade()
         self.assertIn('trap \'_rc=$?; rm -f "${_bundle_map:-}"; [[ $_rc -ne 0 ]] && rm -rf "${_bundle_dir:-}"\' EXIT', body)
-        self.assertIn('[[ "$_cwd" == *$', body, '写入 PathChanged 前必须拦截换行/回车控制字符')
 
 
 if __name__ == '__main__':

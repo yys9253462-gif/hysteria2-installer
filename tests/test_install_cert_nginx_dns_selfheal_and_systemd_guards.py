@@ -82,13 +82,29 @@ echo "BOTH_REJECTED"
         self.assertIn('[[ ! -s "$out_cert" || ! -s "$out_key" ]]', body,
                       'setup_cert_via_nginx 在 acme.sh --install-cert 后必须校验目标证书与私钥非空')
 
-    def test_setup_cert_selfheal_writes_script_atomically_and_registers_return_cleanup(self):
-        """setup_cert_selfheal 写入 hy2-cert-selfheal.sh 必须走同目录临时文件原子替换，不得直接重定向截断。"""
-        body = _extract_fn('setup_cert_selfheal')
-        self.assertNotIn('cat > /usr/local/bin/hy2-cert-selfheal.sh', body,
-                         '不得直接重定向覆写正在被 timer 调用的 hy2-cert-selfheal.sh')
-        self.assertIn('mv -f "$_sh_script_tmp" /usr/local/bin/hy2-cert-selfheal.sh', body)
-        self.assertRegex(body, r"trap\s+'.*'\s+RETURN", 'setup_cert_selfheal 必须注册 RETURN 清理所有临时单元文件')
+    @unittest.skipUnless(BASH and os.name == 'posix', '需要 POSIX 文件权限')
+    def test_selfheal_publication_failure_preserves_old_target_and_removes_staging(self):
+        body = _extract_fn('_publish_selfheal_file') + r"""
+umask 022
+mv() { stat -c %a "${@: -2:1}" > mode; return 1; }
+_publish_selfheal_file "$PWD/old" 755
+"""
+        for payload, expected in (('if true; then\n', None), ('#!/bin/bash\nexit 0\n', '755')):
+            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                old = root / 'old'
+                old.write_text('original')
+                ino = old.stat().st_ino
+                result = subprocess.run([BASH, '-c', body], input=payload, text=True, cwd=root,
+                                        capture_output=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(old.stat().st_ino, ino)
+                self.assertEqual(old.read_text(), 'original')
+                self.assertEqual(list(root.glob('old.*')), [])
+                if expected:
+                    self.assertEqual((root / 'mode').read_text().strip(), expected)
+                else:
+                    self.assertFalse((root / 'mode').exists())
 
     def test_setup_systemd_rejects_symlink_sysctl_and_registers_return_cleanup(self):
         """setup_systemd 须拒绝符号链接 99-hysteria2.conf，使用 umask 077 暂存并挂 RETURN 清理。"""

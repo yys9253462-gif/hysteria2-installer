@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import isolated_repair
+
 REPO = Path(__file__).resolve().parents[1]
 INSTALL_SH = (REPO / 'install.sh').read_text(encoding='utf-8')
 
@@ -54,21 +56,24 @@ class InstallHopPortalSelfhealAndWarpMigrateGuardsTests(unittest.TestCase):
         self.assertIn('[[ -L "$HY2_DIR" || "$HY2_DIR" =~ [[:cntrl:]%\\$] ]]', fn_portal)
         self.assertIn('mv -f -- "$_portal_svc_tmp" /etc/systemd/system/hysteria-portal.service', fn_portal)
 
-    def test_setup_cert_selfheal_guards_symlinks_umask_specifiers_and_reload(self):
-        """setup_cert_selfheal 须拒绝 4 个目标为符号链接、统一 umask 077、防 % 注入并检查 daemon-reload。"""
-        fn_sh = _extract_sh_func(INSTALL_SH, 'setup_cert_selfheal')
-        for target in (
-            '/usr/local/bin/hy2-cert-selfheal.sh',
-            '/etc/systemd/system/hy2-cert-selfheal.service',
-            '/etc/systemd/system/hy2-cert-selfheal.timer',
-            '/etc/systemd/system/hy2-cert-selfheal.path',
-        ):
-            self.assertIn(target, fn_sh)
-        self.assertIn('[[ -L "$_sh_target" ]]', fn_sh)
-        self.assertIn('umask 077; mktemp /etc/systemd/system/hy2-cert-selfheal.timer.XXXXXX', fn_sh)
-        self.assertIn('umask 077; mktemp /etc/systemd/system/hy2-cert-selfheal.path.XXXXXX', fn_sh)
-        self.assertIn('[[ -d "$cert_watch_dir" && ! -L "$cert_watch_dir" && ! "$cert_watch_dir" =~ [[:cntrl:]] && ! "$cert_watch_dir" =~ [%\\$] ]]', fn_sh)
-        self.assertIn('systemctl daemon-reload || return 1', fn_sh)
+    @unittest.skipUnless(os.name == 'posix', '需要符号链接')
+    def test_selfheal_refuses_linked_targets_before_any_publication(self):
+        body = 'HY2_DIR="$PWD"\nsystemctl() { touch enabled; }\n' + isolated_repair(INSTALL_SH)
+        for target in ('bin', 'units', 'bin/hy2-cert-selfheal.sh', 'units/hy2-cert-selfheal.service',
+                       'units/hy2-cert-selfheal.timer', 'units/hy2-cert-selfheal.path'):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                for folder in ('bin', 'units'):
+                    if target != folder:
+                        (root / folder).mkdir()
+                (root / 'client_meta.json').write_text('{}')
+                (root / target).symlink_to(root / 'other')
+                before = set(root.rglob('*'))
+                result = subprocess.run([_find_bash(), '-s'], cwd=root, input=body,
+                                        capture_output=True, text=True, encoding='utf-8', timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('符号链接', result.stderr)
+                self.assertEqual(set(root.rglob('*')), before)
 
     def test_warp_migrate_legacy_outbound_runtime_validation_and_trap(self):
         """warp_migrate_legacy_outbound 须拒绝空/脏地址与符号链接配置，并挂 RETURN 清理陷阱。"""

@@ -156,7 +156,7 @@ echo OK
         self.assertIn('OK', r.stdout)
 
     def test_select_local_certificate_and_portal_selfheal_guards(self):
-        """select_local_certificate 拒前导零与使用 multiline CN；setup_portal 有清理陷阱；setup_cert_selfheal 拦换行路径。"""
+        """select_local_certificate 拒前导零与使用 multiline CN；setup_portal 有清理陷阱。"""
         sel = _extract(self.src, 'select_local_certificate')
         self.assertIn('^[1-9][0-9]{0,5}$', sel)
         self.assertIn('-nameopt multiline', sel)
@@ -164,9 +164,6 @@ echo OK
         sp = _extract(self.src, 'setup_portal')
         self.assertIn('trap ', sp)
         self.assertIn('umask 077', sp)
-
-        sc = _extract(self.src, 'setup_cert_selfheal')
-        self.assertIn('[[:cntrl:]]', sc)
 
 
 if __name__ == '__main__':

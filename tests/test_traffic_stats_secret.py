@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from installer_script_fixture import generated_tool
+from installer_script_fixture import generated_repair
 
 ROOT = Path(__file__).resolve().parents[1]
 BASH = shutil.which('bash')
@@ -53,13 +53,14 @@ class TrafficStatsSecretTests(unittest.TestCase):
                 self.assertEqual(out, want)
 
     def test_generated_reader_matches_install_helper(self):
-        body = generated_tool(SRC, 'do_upgrade.sh')
-        reader = re.search(r'^ +_read_update_meter_secret\(\) \{\n.*?^ +\}', body, re.M | re.S).group()
+        body = generated_repair(SRC)
         for line, want in CASES.items():
             with self.subTest(line=line), tempfile.TemporaryDirectory() as td:
                 self.config(td, line)
-                script = 'HY2_DIR="%s"\n%s\n_read_update_meter_secret' % (bash_path(td), reader)
-                result = subprocess.run([BASH, '-c', script], capture_output=True, text=True,
+                # 已有计量文件时自愈不应改写配置。在独立脚本执行后调用实际读取器。
+                (Path(td) / 'usage-meter-config.json').write_text('{}')
+                script = 'HY2_DIR="$1"\n' + body + 'traffic_stats_secret "$HY2_CONFIG"\n'
+                result = subprocess.run([BASH, '-c', script, 'test', bash_path(td)], capture_output=True, text=True,
                                         encoding='utf-8', timeout=20)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), want)

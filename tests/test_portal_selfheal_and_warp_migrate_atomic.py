@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import isolated_repair
+
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / 'install.sh'
 BASH = shutil.which('bash')
@@ -34,10 +36,23 @@ class PortalSelfhealAndWarpMigrateAtomicTests(unittest.TestCase):
         self.assertNotIn('cat > /etc/systemd/system/hysteria-portal.service', sp)
         self.assertIn('mv -f', sp)
 
-        sc = _extract_fn(src, 'setup_cert_selfheal')
-        for unit in ('hy2-cert-selfheal.service', 'hy2-cert-selfheal.timer', 'hy2-cert-selfheal.path'):
-            self.assertNotIn(f'cat > /etc/systemd/system/{unit}', sc, f'{unit} 仍裸覆写')
-        self.assertIn('mv -f', sc)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'bin').mkdir()
+            (root / 'units').mkdir()
+            (root / 'client_meta.json').write_text('{}')
+            targets = [root / 'bin/hy2-cert-selfheal.sh'] + [
+                root / 'units' / ('hy2-cert-selfheal.' + suffix) for suffix in ('service', 'timer', 'path')]
+            for target in targets:
+                target.write_text('OLD')
+            previous = [target.stat().st_ino for target in targets]
+            body = 'HY2_DIR="$PWD"\nsystemctl() { :; }\n' + isolated_repair(src)
+            result = subprocess.run([BASH, '-s'], cwd=root, input=body, text=True, encoding='utf-8',
+                                    capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for target, ino in zip(targets, previous):
+                self.assertNotEqual(ino, target.stat().st_ino, target.name)
+                self.assertNotEqual(target.read_text(encoding='utf-8'), 'OLD')
 
     def test_warp_migrate_legacy_outbound_replaces_literally_and_atomically(self):
         """warp_migrate_legacy_outbound 不得用 sed -i，且能把 127.0.0.1:40000 原子替换为目标地址。"""

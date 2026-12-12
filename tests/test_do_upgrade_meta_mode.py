@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from installer_script_fixture import generated_tool
+from installer_script_fixture import generated_tool, isolated_repair
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = (ROOT / 'install.sh').read_text(encoding='utf-8')
@@ -26,10 +26,11 @@ def generated_script():
 
 
 def trust_heal_block():
-    repair = generated_script().split("<<'PORTALREPAIR'\n", 1)[1].split('\nPORTALREPAIR\n', 1)[0]
-    start = repair.index('        # 证书信任模型自愈')
-    end = repair.index('        # 证书自愈单元自愈安装')
-    return repair[start:end]
+    return (r"""
+mkdir -p "$HY2_DIR/bin" "$HY2_DIR/units"
+: > "$HY2_DIR/usage-meter-config.json"
+systemctl() { :; }
+""" + isolated_repair(INSTALL))
 
 
 @unittest.skipUnless(all(shutil.which(t) for t in ('bash', 'jq', 'openssl')), 'needs bash + jq + openssl')
@@ -61,6 +62,8 @@ class DoUpgradeMetaModeTests(unittest.TestCase):
             umask = 'umask 077' if 'umask 077' in (line.strip() for line in prelude[:12]) else ':'
             script = 'set -u\numask 022\n%s\nHY2_DIR=%s\n%s' % (umask, root, trust_heal_block())
             result = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(meta.read_text(encoding='utf-8'))['auth_password'], 'master-secret')
             self.assertIn('证书信任模型已自愈', result.stdout + result.stderr)
             self.assertEqual(json.loads(meta.read_text(encoding='utf-8'))['server_name'], 'node.example.com')
             mode = stat.S_IMODE(meta.stat().st_mode)
@@ -82,7 +85,8 @@ class DoUpgradeMetaModeTests(unittest.TestCase):
             meta.write_text(json.dumps({'cert_type': 'acme', 'server_name': current,
                                         'is_insecure': False, 'pin_sha256': ''}), encoding='utf-8')
             script = 'set -u\nHY2_DIR=%s\n%s' % (root, trust_heal_block())
-            subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=60)
+            result = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(meta.read_text(encoding='utf-8'))['server_name']
 
     def test_multi_san_certificate_keeps_the_current_server_name(self):
@@ -93,6 +97,10 @@ class DoUpgradeMetaModeTests(unittest.TestCase):
     def test_wildcard_first_san_still_heals_to_a_concrete_name(self):
         self.assertEqual(self.heal_with_sans(['*.example.com', 'node.example.com'], '*.example.com',
                                              'gone.example.org'), 'node.example.com')
+
+    def test_only_wildcards_keep_the_old_trust_model(self):
+        self.assertEqual(self.heal_with_sans(['*.example.com'], '*.example.com', 'keep.example.org'),
+                         'keep.example.org')
 
 
 if __name__ == '__main__':

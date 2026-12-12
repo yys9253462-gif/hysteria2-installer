@@ -19,7 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from installer_script_fixture import generated_tool
+from installer_script_fixture import generated_repair, generated_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -145,11 +145,7 @@ def _extract_do_upgrade(src: str) -> str:
 
 
 def _extract_repair_config(src: str) -> str:
-    ug = _extract_do_upgrade(src)
-    m = re.search(r"cat > \"\$_bundle_dir/repair-config\.sh\" <<'PORTALREPAIR'\n(.*?)\nPORTALREPAIR\n", ug, re.S)
-    if not m:
-        raise AssertionError('do_upgrade.sh 中未找到 PORTALREPAIR 块')
-    return m.group(1)
+    return generated_repair(src)
 
 
 def _extract_pybundle(src: str) -> str:
