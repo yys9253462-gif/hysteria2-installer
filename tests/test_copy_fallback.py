@@ -77,6 +77,24 @@ class CopyFallbackTests(unittest.TestCase):
         r = self.run_block(portal.SCRIPT)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_hidden_connection_copy_failure_does_not_claim_selection(self):
+        start = portal.SCRIPT.index("document.querySelectorAll('[data-copy]').forEach(button => {")
+        end = portal.SCRIPT.index('\n});\n', start) + 5
+        checks = r"""
+document.execCommand = () => false;
+field.closest = sel => sel === '.credentials-hidden' ? {} : null;
+field.select = field.focus = () => assert.fail('不得在隐藏状态下静默选择凭据');
+(async () => {
+  await handler();
+  assert(status.textContent.includes('显示凭据'));
+  assert(!/已选中|已复制/.test(status.textContent));
+  assert(!button.dataset.copyBusy);
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        r = subprocess.run([NODE, '-e', HARNESS + portal.SCRIPT[start:end] + checks],
+                           capture_output=True, text=True, encoding='utf-8', timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_user_page_copy_falls_back(self):
         r = self.run_block(portal.USER_SCRIPT)
         self.assertEqual(r.returncode, 0, r.stderr)

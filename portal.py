@@ -528,7 +528,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.96'
+PORTAL_VERSION = '2.97'
 
 # 记录模块初始标准库引用，用于区分真实系统运行态与单测替换桩
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -3952,8 +3952,8 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
         text = value if isinstance(value, str) else ""
         return (f'<textarea id="{identifier}" class="{kind}" aria-label="{html.escape(label or identifier)}" '
                 f'readonly spellcheck="false">{html.escape(text)}</textarea>')
-    def copy(identifier):
-        return f'<button class="button primary" type="button" data-copy="{identifier}" data-orig="复制">复制</button>'
+    def copy(identifier, caption="复制"):
+        return f'<button class="button primary" type="button" data-copy="{identifier}" data-orig="{caption}">{caption}</button>'
 
     token_str = token if isinstance(token, str) else ""
     token_attr = html.escape(token_str, quote=True)
@@ -3970,8 +3970,8 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     # 它也不指向本机。此前 <h1> 直接显示 server_name，于是每个自签节点的门户
     # 标题都是 www.bing.com —— 全页最大字号的那一行偏偏是错的，新手第一眼以为
     # 这面板属于 Bing。标题改用真实 host，并把伪装 SNI 单独标出来说明。
-    fake_sni_hint = (f' · <span style="opacity:.75">伪装 SNI: {html.escape(server_name)}'
-                     f'（自签模式，非真实域名）</span>') if is_insecure else ""
+    fake_sni_hint = (f'<p class="sni-note">伪装 SNI: {html.escape(server_name)}'
+                     f'（自签模式，非真实域名）</p>') if is_insecure else ""
     sub_port = resolve_subscription_port(m)[0]
     _raw_pin = m.get("pin_sha256")
     _raw_pin = _raw_pin.strip().lower() if isinstance(_raw_pin, str) else ""
@@ -4050,11 +4050,11 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
           <td>{expires_str}</td>
           <td><code style="font-size:11px">{html.escape(password_hint(u.get("password")))}</code></td>
           <td>
-            {'' if uid == MASTER_USER_ID else f'''<button class="button primary btn-user-connect" style="padding:4px 10px;font-size:11px;margin-right:6px" type="button" data-uid="{html.escape(uid)}" data-token="{token_attr}" data-key="{html.escape(user_key, quote=True)}">专属连接</button>'''}
+            {'' if uid == MASTER_USER_ID else f'''<button class="button primary btn-user-connect" style="padding:5px 10px;margin-right:6px" type="button" data-uid="{html.escape(uid)}" data-token="{token_attr}" data-key="{html.escape(user_key, quote=True)}">专属连接</button>'''}
             {'' if uid == MASTER_USER_ID else f'''<form method="POST" action="/{token_attr}/manage-user" style="display:inline" class="js-confirm-delete" data-confirm="确定注销此用户？此操作不可撤销。">
               <input type="hidden" name="action" value="delete">
               <input type="hidden" name="user_id" value="{html.escape(uid)}">
-              <button class="button danger" style="padding:4px 10px;font-size:11px" type="submit">删除</button>
+              <button class="button danger" style="padding:5px 10px" type="submit">删除</button>
             </form>'''}
             {'<span style="font-size:11px;color:var(--muted)">机主账号不可注销，也不提供专属分享链接（其密码即节点主密码，链接不会轮换）</span>' if uid == MASTER_USER_ID else ''}
           </td>
@@ -4063,9 +4063,9 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     users_table_html = "".join(user_rows) or '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px">暂无多用户数据</td></tr>'
     obfs_badge = "Salamander" if obfs_pw else "QUIC"
     field_hy2 = field("hy2-link", uri, label="Hy2 节点直链")
-    copy_hy2 = copy("hy2-link")
+    copy_hy2 = copy("hy2-link", "复制直链")
     field_sub = field("clash-subscription", subscription, label="Clash 订阅链接")
-    copy_sub = copy("clash-subscription")
+    copy_sub = copy("clash-subscription", "复制订阅")
     field_clash_cfg = field("clash-config", clash, "config", label="Clash 完整配置")
     copy_clash_cfg = copy("clash-config")
     field_sing_cfg = field("sing-config", sing, "config", label="Sing-box 出站配置")
@@ -4100,10 +4100,10 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
                 f'data-orig="复制">复制</button></div>')
 
     teyir_block = f"""
-<section class="card" id="teyir-join-card" style="border-left:4px solid var(--accent)">
-  <div class="card-head"><span class="step">面板</span><div>
-    <h2>接入 TEYIR 控制台（一键复制）</h2>
-    <p>把整份凭据粘到控制台的「添加节点」输入框，就不必再 SSH 上机器 cat 文件</p>
+<section class="card" id="teyir-join-card">
+  <div class="card-head"><span class="step">{icon("cluster")}</span><div>
+    <h2>接入 TEYIR 控制台</h2>
+    <p>复制整份凭据，粘贴到控制台的「添加节点」输入框。</p>
   </div></div>
 
   <div class="api-box" style="align-items:flex-start">
@@ -4140,11 +4140,41 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     nq_hour_options = _quota_hour_options_html()
     nq_minute_options = _quota_minute_options_html()
 
-    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>HY2 · 节点与集群中心</title><style>{STYLE}</style></head><body><main>
-<nav class="topbar" aria-label="页面标识"><div class="brand"><span class="logo">H₂</span> HYSTERIA <span> / 控制中心</span></div><span class="private">● 集群运行中</span></nav>
-<header class="hero"><div class="eyebrow">HYSTERIA 2 NODE DASHBOARD</div><h1>{html.escape(host)}</h1><p>官方核心驱动 · 极速 QUIC 代理 · 多用户开户与流量/IP限制{fake_sni_hint}</p>
-<form method="POST" action="/{token_attr}/logout" style="margin-top:10px"><button class="button" type="submit" style="padding:6px 14px;font-size:12px">退出登录</button></form></header>
-
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>HY2 · 节点与集群中心</title><style>{STYLE}</style></head><body class="console">
+<aside class="sidebar" id="portal-sidebar" aria-label="控制中心导航">
+  <div class="wordmark">{PORTAL_MARK}<span>Hysteria <b>2</b></span>
+    <button type="button" class="icon-button drawer-close" aria-label="关闭导航">{icon("close")}</button>
+  </div>
+  <nav class="tab-bar" aria-label="主菜单">
+    <div class="nav-label">工作台</div>
+    <button class="tab-btn active" data-tab="connect" type="button" aria-current="page" title="节点导入">节点导入{icon("connect")}</button>
+    <button class="tab-btn" data-tab="users" type="button" title="用户管理">用户管理{icon("users")}<span class="nav-count">{len(users)}</span></button>
+    <div class="nav-label">网络服务</div>
+    <button class="tab-btn" data-tab="proxies" type="button" title="扩展服务">扩展服务{icon("proxies")}</button>
+    <button class="tab-btn" data-tab="reality" type="button" title="备用通道与网络">备用通道与网络{icon("reality")}</button>
+    <button class="tab-btn" data-tab="cores" type="button" title="核心管理">核心管理{icon("cores")}</button>
+    <div class="nav-label">系统管理</div>
+    <button class="tab-btn" data-tab="cluster" type="button" title="接入控制台 / API">接入控制台 / API{icon("cluster")}</button>
+    <button class="tab-btn" data-tab="configs" type="button" title="系统与版本">系统与版本{icon("configs")}</button>
+  </nav>
+  <div class="sidebar-end">
+    <div class="version-note">{icon("cube")}<span>面板版本</span><strong>v{PORTAL_VERSION}</strong></div>
+  </div>
+</aside>
+<div class="drawer-shade" hidden></div>
+<div class="workspace">
+  <header class="command-bar">
+    <button class="icon-button nav-toggle" type="button" aria-controls="portal-sidebar" aria-label="切换导航" aria-expanded="true">{icon("menu")}</button>
+    <div class="crumbs"><span>控制中心</span>{icon("next")}<strong id="view-name">节点导入</strong></div>
+    <div class="account-tools">
+      {PORTAL_THEME_BUTTON}
+      <div class="admin-identity"><span class="avatar">{icon("user")}</span><span>管理员</span></div>
+      <form method="POST" action="/{token_attr}/logout">
+        <button class="icon-button sign-out" type="submit" aria-label="退出登录" title="退出登录">{icon("logout")}</button>
+      </form>
+    </div>
+  </header>
+<main id="portal-content" tabindex="-1">
 <!-- 节点总流量超额熔断顶部醒目横幅（实时状态由脚本自动同步） -->
 <div class="quota-alert-banner" id="node-quota-alert-banner" role="alert" style="display:none">
   <div class="quota-alert-body">
@@ -4154,40 +4184,49 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   <button class="button danger" type="button" id="btn-quota-banner-goto">前往管理与恢复 →</button>
 </div>
 
-<!-- 顶部 Tab 导航栏 -->
-<div class="tab-bar">
-  <button class="tab-btn active" data-tab="connect" type="button">🚀 节点导入 (Connect)</button>
-  <button class="tab-btn" data-tab="users" type="button">👥 多用户管理 ({active_count}/{len(users)})</button>
-  <button class="tab-btn" data-tab="proxies" type="button">🧩 扩展服务</button>
-  <button class="tab-btn" data-tab="reality" type="button">🛡️ 备用通道与网络</button>
-  <button class="tab-btn" data-tab="cores" type="button">🧱 核心管理</button>
-  <button class="tab-btn" data-tab="cluster" type="button">🔑 接入控制台 / REST API</button>
-  <button class="tab-btn" data-tab="configs" type="button">⚙️ 系统与版本</button>
-</div>
 
-<!-- Tab 1: 节点连接视图 -->
 <div class="tab-pane active" id="pane-connect">
-  <div class="layout">
+  <header class="node-hero">
+    {PORTAL_GLOBE}
+    <div class="node-info">
+      <div class="node-label">{icon("server")}当前节点</div>
+      <h1>{html.escape(host)}</h1>
+      <div class="node-meta">
+        <span>{icon("bolt")}Hysteria 2</span><span>{icon("ports")}UDP {listen_port}</span>
+        <span>{icon("shield")}TLS</span><span>{icon("layers")}{obfs_badge}</span>
+      </div>
+      {fake_sni_hint}
+    </div>
+  </header>
+  <div class="connect-head">
+    <h2>快速导入</h2>
+    <button type="button" class="privacy-toggle" aria-pressed="false" aria-controls="connect-methods">
+      {icon("eye-off")}{icon("eye")}<span>隐藏凭据</span>
+    </button>
+  </div>
+  <div class="layout" id="connect-methods">
     <section class="card qr-card">
-      <div class="eyebrow">QUICK CONNECT</div>
-      <h2>主管理员扫码</h2>
-      <p class="hint">适用于支持 Hysteria 2 的客户端</p>
+      <div class="method-head"><span class="method-icon">{icon("qr")}</span><h3>扫码导入</h3></div>
       <div class="qr-frame"><img src="qr.svg" alt="HY2 节点导入二维码" width="260" height="260"></div>
-      <p class="hint">打开客户端扫描二维码直接导入</p>
-      <div class="tags"><span class="tag">Hysteria 2</span><span class="tag">TLS</span><span class="tag">{obfs_badge}</span></div>
+      <p class="hint">使用支持 Hysteria 2 的客户端扫码</p>
+      <a class="button" href="qr.svg" download="hysteria2.svg">{icon("download")}下载二维码</a>
     </section>
     <div class="stack">
       <section class="card">
-        <div class="card-head"><span class="step">01</span><div><h2>节点直链 (URI)</h2><p>v2rayN / Nekobox / Shadowrocket</p></div></div>
-        {field_hy2}
-        <div class="actions">{copy_hy2}</div>
-        <p class="note">{html.escape(host)} · UDP {_valid_port(listen_port) or 19984}</p>
+        <div class="method-head"><span class="method-icon">{icon("link")}</span><h3>节点直链 <small>URI</small></h3>
+          <div class="method-actions">{copy_hy2}</div>
+        </div>
+        <div class="secret-field">{field_hy2}</div>
+        <p class="hint">适用于 v2rayN、NekoBox、Shadowrocket 等客户端</p>
       </section>
       <section class="card">
-        <div class="card-head"><span class="step">02</span><div><h2>Clash 订阅</h2><p>适用于 Clash Meta / Mihomo 内核</p></div></div>
-        {field_sub}
-        <div class="actions">{copy_sub}<a class="button" href="clash.yaml" download="clash.yaml">下载配置 ↓</a></div>
-        <p class="note">在客户端添加订阅链接即可自动同步。</p>
+        <div class="method-head"><span class="method-icon">{icon("layers")}</span><h3>Clash 订阅</h3>
+          <div class="method-actions">
+            <a class="button" href="clash.yaml" download="clash.yaml">{icon("download")}下载配置</a>{copy_sub}
+          </div>
+        </div>
+        <div class="secret-field">{field_sub}</div>
+        <p class="hint">在 Clash Meta 或 Mihomo 客户端添加订阅，即可同步节点配置</p>
       </section>
     </div>
   </div>
@@ -4197,10 +4236,10 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
 <div class="tab-pane" id="pane-users">
   <section class="card">
     <div class="user-header">
-      <div><h2>多用户、流量与 IP 限制管理</h2><p style="font-size:13px">实时监控当前节点有效用户、到期时间、实时流量消耗与在线 IP 限制</p></div>
+      <div><h2>用户与用量</h2><p style="font-size:13px">管理账号、到期时间、流量与在线 IP 限制</p></div>
       <div class="user-stats">
         <span class="badge-count">有效用户: {active_count} / {len(users)}</span>
-        <span class="badge-count" style="background:#f0f7f6">总已用流量: <span id="total-used-bytes">{format_bytes(total_used_bytes)}</span></span>
+        <span class="badge-count" style="background:var(--accent-soft)">总已用流量: <span id="total-used-bytes">{format_bytes(total_used_bytes)}</span></span>
         <span class="badge-count quota-pill" id="node-quota-header-badge">节点限额: 未启用</span>
       </div>
     </div>
@@ -4209,15 +4248,15 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     <div class="speed-grid">
       <div class="speed-card">
         <div>
-          <div class="lbl">⚡ 节点实时下行吞吐 (Download)</div>
+          <div class="lbl">{icon("download")}实时下行</div>
           <div class="val" id="node-speed-rx" style="color:var(--accent)">0.0 KB/s</div>
         </div>
         <span class="speed-badge active" id="rx-active-tag">● 实时监听</span>
       </div>
       <div class="speed-card">
         <div>
-          <div class="lbl">⬆️ 节点实时上行吞吐 (Upload)</div>
-          <div class="val" id="node-speed-tx" style="color:#284d56">0.0 KB/s</div>
+          <div class="lbl">{icon("download")}实时上行</div>
+          <div class="val" id="node-speed-tx" style="color:var(--ink)">0.0 KB/s</div>
         </div>
         <span class="speed-badge" id="tx-active-tag">● 实时监听</span>
       </div>
@@ -4228,14 +4267,14 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
       <div class="nq-head">
         <div class="nq-head-left">
           <div class="nq-title-row">
-            <h3 class="nq-title">🛡️ 节点总流量限额与自动熔断</h3>
+            <h3 class="nq-title">节点总流量限额与自动熔断</h3>
             <span class="status-pill nq-pill" id="nq-status-pill">未启用</span>
           </div>
-          <p class="nq-sub">每 5 秒检测，触达上限立即停服并防复活，始终保留控制中心与远程登录</p>
+          <p class="nq-sub">每 5 秒检查一次。达到上限后暂停代理服务，控制中心和远程登录仍可用。</p>
         </div>
         <div class="nq-head-actions">
-          <button class="nq-ghost-btn" type="button" id="btn-nq-refresh">🔄 刷新</button>
-          <button class="nq-toggle-btn" type="button" id="btn-nq-toggle-settings" aria-expanded="false" aria-controls="nq-settings-panel"><span id="nq-toggle-label">⚙️ 修改设置</span><span class="nq-toggle-arrow" aria-hidden="true">▾</span></button>
+          <button class="nq-ghost-btn" type="button" id="btn-nq-refresh">刷新</button>
+          <button class="nq-toggle-btn" type="button" id="btn-nq-toggle-settings" aria-expanded="false" aria-controls="nq-settings-panel"><span id="nq-toggle-label">修改设置</span><span class="nq-toggle-arrow" aria-hidden="true">▾</span></button>
         </div>
       </div>
 
@@ -4341,8 +4380,8 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
         </div>
 
         <div class="nq-actions">
-          <button class="button primary" type="button" id="btn-nq-save">💾 保存限额设置</button>
-          <button class="button danger" type="button" id="btn-nq-reset">🧹 清零本周期已用</button>
+          <button class="button primary" type="button" id="btn-nq-save">保存限额设置</button>
+          <button class="button danger" type="button" id="btn-nq-reset">清零本周期已用</button>
           <button class="nq-collapse-btn" type="button" id="btn-nq-collapse-settings">收起设置 ▴</button>
         </div>
       </div>
@@ -4354,7 +4393,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
 
 
     <details style="margin-bottom:18px">
-      <summary class="button" style="margin-bottom:12px;list-style:none">＋ 手动添加/开通新用户</summary>
+      <summary class="button primary" style="list-style:none">＋ 添加用户</summary>
       <form class="modal-form js-user-form" method="POST" action="/{token_attr}/manage-user">
         <input type="hidden" name="action" value="create">
         
@@ -4362,7 +4401,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
           <label for="f_uid">用户标识 (User ID) <span>必填</span></label>
           <div class="input-with-action">
             <input id="f_uid" name="user_id" placeholder="例如: user_01" required maxlength="64" pattern="[A-Za-z0-9_.\\-]{{1,64}}" title="只能用字母、数字、点、下划线和连字符，长度 1-64" autocomplete="off" spellcheck="false">
-            <button type="button" class="btn-mini" data-gen="f_uid" data-prefix="user">🎲 随机生成</button>
+            <button type="button" class="btn-mini" data-gen="f_uid" data-prefix="user">随机生成</button>
           </div>
           <small>客户端节点命名或用户唯一标识</small>
         </div>
@@ -4371,7 +4410,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
           <label for="f_pwd">连接认证密码 <span>留空随机</span></label>
           <div class="input-with-action">
             <input id="f_pwd" name="password" placeholder="留空提交时自动生成" pattern="\\S(?:.*\\S)?" title="密码首尾不能有空白字符" autocomplete="off" spellcheck="false">
-            <button type="button" class="btn-mini" data-gen="f_pwd">🎲 随机密码</button>
+            <button type="button" class="btn-mini" data-gen="f_pwd">随机密码</button>
           </div>
           <small>买家或客户端用于握手的秘密连接密钥</small>
         </div>
@@ -4430,42 +4469,42 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   <!-- 这四块互相独立，原来全部纵向堆在一页里：最长的「自定义出站」把
        AmneziaWG 推到几屏之外，用户以为没有这个功能。改为组内子标签，
        每页只呈现一件事；按钮 id 与接口保持不变。 -->
-  <div class="subtab-bar" role="tablist" aria-label="扩展服务分类">
-    <button class="subtab-btn active" data-subtab="ingress" type="button">🌐 入站代理</button>
-    <button class="subtab-btn" data-subtab="warp" type="button">⚡ WARP 分流</button>
-    <button class="subtab-btn" data-subtab="outbound" type="button">🔀 自定义出站</button>
-    <button class="subtab-btn" data-subtab="awg" type="button">🛡️ AmneziaWG</button>
+  <div class="subtab-bar" role="group" aria-label="扩展服务分类">
+    <button class="subtab-btn active" data-subtab="ingress" type="button" aria-pressed="true">入站代理</button>
+    <button class="subtab-btn" data-subtab="warp" type="button" aria-pressed="false">WARP 分流</button>
+    <button class="subtab-btn" data-subtab="outbound" type="button" aria-pressed="false">自定义出站</button>
+    <button class="subtab-btn" data-subtab="awg" type="button" aria-pressed="false">AmneziaWG</button>
   </div>
   <div class="subtab-pane active" id="sub-ingress">
   <!-- 区块 1: 入站代理服务 (GOST 驱动) -->
   <section class="card" style="margin-bottom:22px">
     <div class="user-header">
       <div>
-        <h2>🌐 入站代理服务 (GOST 驱动)</h2>
+        <h2>入站代理服务 (GOST 驱动)</h2>
         <p style="font-size:13px">让服务器额外提供独立 SOCKS5 / HTTP / HTTPS 代理端口，普通客户端直连即可使用</p>
       </div>
       <div style="display:flex;gap:10px;align-items:center">
-        <span class="status-pill" id="gost-badge" style="background:#f1efe8;color:#5f5e5a">检测中...</span>
-        <button class="button primary" id="btn-install-gost" type="button" style="padding:6px 14px;font-size:12px;display:none">⚡ 一键安装 GOST</button>
+        <span class="status-pill" id="gost-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <button class="button primary" id="btn-install-gost" type="button" style="padding:6px 14px;font-size:12px;display:none">一键安装 GOST</button>
       </div>
     </div>
 
     <!-- 极速一键生成按钮专区 -->
-    <div style="background:#f8fbfb;border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:18px">
+    <div style="background:var(--soft);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:18px">
       <div style="font-size:13px;font-weight:700;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
-        <span>⚡ 秒级一键生成入站代理服务 (自动分配空闲端口与安全密码)</span>
+        <span>秒级一键生成入站代理服务 (自动分配空闲端口与安全密码)</span>
         <details style="display:inline-block">
           <summary style="font-size:12px;color:var(--accent);cursor:pointer;font-weight:600">高级指定端口 ▾</summary>
-          <div style="margin-top:8px;background:#fff;border:1px solid var(--line);border-radius:10px;padding:12px;display:flex;gap:8px;align-items:center">
+          <div style="margin-top:8px;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px;display:flex;gap:8px;align-items:center">
             <input id="custom-proxy-port" type="number" aria-label="自定义端口" min="1" max="65535" placeholder="输入自定义端口(留空则随机)" style="width:200px;height:34px;padding:0 10px;border:1px solid var(--line);border-radius:6px;font-size:12px">
             <span style="font-size:11px;color:var(--muted)">选填，留空自动分配</span>
           </div>
         </details>
       </div>
       <div style="display:flex;gap:12px;flex-wrap:wrap">
-        <button class="button primary btn-quick-proxy" data-ptype="socks5" type="button" style="height:44px;padding:0 22px;font-size:13px;border-radius:10px">⚡ 一键生成 SOCKS5 代理</button>
-        <button class="button btn-quick-proxy" data-ptype="http" type="button" style="height:44px;padding:0 22px;font-size:13px;border-radius:10px;background:#fff;border-color:#badcd5">⚡ 一键生成 HTTP 代理</button>
-        <button class="button btn-quick-proxy" data-ptype="https" type="button" style="height:44px;padding:0 22px;font-size:13px;border-radius:10px;background:#fff;border-color:#badcd5">⚡ 一键生成 HTTPS 代理</button>
+        <button class="button primary btn-quick-proxy" data-ptype="socks5" type="button" style="height:44px;padding:0 22px;font-size:13px;border-radius:10px">一键生成 SOCKS5 代理</button>
+        <button class="button btn-quick-proxy" data-ptype="http" type="button" style="height:44px;padding:0 22px;font-size:13px;border-radius:10px;background:var(--surface);border-color:var(--line)">一键生成 HTTP 代理</button>
+        <button class="button btn-quick-proxy" data-ptype="https" type="button" style="height:44px;padding:0 22px;font-size:13px;border-radius:10px;background:var(--surface);border-color:var(--line)">一键生成 HTTPS 代理</button>
       </div>
     </div>
 
@@ -4485,18 +4524,18 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   <section class="card warp-section">
     <div class="user-header">
       <div>
-        <h2>⚡ Cloudflare WARP 智能分流出口 (AI 加速)</h2>
+        <h2>Cloudflare WARP 智能分流出口 (AI 加速)</h2>
         <p style="font-size:13px">智能分流主流 AI 大模型流量（ChatGPT、Claude、Gemini），普通网页直连保持原生高速</p>
       </div>
       <div style="display:flex;gap:10px;align-items:center">
-        <span class="status-pill" id="warp-badge" style="background:#eaf3de;color:#27500a">检测中...</span>
-        <button class="button primary" id="btn-install-warp" type="button" style="padding:6px 14px;font-size:12px;display:none">⚡ 一键安装 WARP</button>
+        <span class="status-pill" id="warp-badge" style="background:var(--good-bg);color:var(--good)">检测中...</span>
+        <button class="button primary" id="btn-install-warp" type="button" style="padding:6px 14px;font-size:12px;display:none">一键安装 WARP</button>
         <button class="toggle-btn off" id="btn-toggle-warp" type="button" style="display:none">切换中...</button>
       </div>
     </div>
 
     <div class="warp-switch-card">
-      <div class="warp-desc-title">🛡️ 出口路由与防封号保护机制</div>
+      <div class="warp-desc-title">出口路由与防封号保护机制</div>
       <p class="warp-desc-text">
         开启后，名单内的目标网站出站流量将由 Cloudflare WARP 干净网络出口分流，有效避开数据中心 IP 拦截与高频验证码挑战；其余全球网站维持原生网卡直连。
       </p>
@@ -4505,7 +4544,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     <div class="warp-rules-card">
       <div class="warp-rules-head">
         <div class="warp-rules-title-box">
-          <span class="warp-rules-title">🎯 自定义分流域名列表 (走 WARP 出口)</span>
+          <span class="warp-rules-title">自定义分流域名列表 (走 WARP 出口)</span>
           <span class="warp-count-badge" id="warp-rules-count">加载中...</span>
         </div>
         <button class="warp-reset-btn" id="btn-reset-warp-rules" type="button" title="恢复为系统推荐的常用 AI 域名规则">恢复预设</button>
@@ -4538,7 +4577,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   <section class="card ob-card" style="margin-top:0">
     <div class="ob-head">
       <div class="ob-title-box">
-        <h2 class="ob-title">🌐 自定义出站</h2>
+        <h2 class="ob-title">自定义出站</h2>
         <p class="ob-subtitle">让流量从你指定的出口出去：全部交给一个代理，或按域名分别走不同代理。</p>
       </div>
       <div class="ob-mode-switch" role="group" aria-label="出站模式">
@@ -4556,7 +4595,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     <div class="ob-grid">
       <!-- 真实出口 IP 探测 -->
       <div class="ob-probe-card">
-        <div class="ob-probe-title">📍 出站连通性探测</div>
+        <div class="ob-probe-title">出站连通性探测</div>
         <div class="ob-probe-ip" id="ob-outbound-ip">探测中...</div>
         <div class="ob-probe-sub" id="ob-outbound-ip-note">只检测所选出站端点的可达性，不代表已配置分流规则的实际出口</div>
         <div class="ob-probe-actions">
@@ -4575,7 +4614,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
       <!-- 自定义出站列表 -->
       <div class="ob-list-card">
         <div class="ob-list-head">
-          <span class="ob-list-title">📦 已配置的出站 <span class="ob-count-badge" id="ob-count">0 个</span></span>
+          <span class="ob-list-title">已配置的出站 <span class="ob-count-badge" id="ob-count">0 个</span></span>
           <button class="button primary ob-new-btn" id="btn-ob-new" type="button">＋ 新增出站</button>
         </div>
         <div class="ob-list" id="ob-list">
@@ -4593,7 +4632,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
       </div>
 
       <label class="ob-field ob-quick" id="ob-quick-box">
-        <span>⚡ 粘贴代理链接，自动识别填写（可选）</span>
+        <span>粘贴代理链接，自动识别填写（可选）</span>
         <input type="text" id="ob-quick" class="ob-input" autocomplete="off" spellcheck="false"
                placeholder="socks5://user:pass@1.2.3.4:1080　·　http://1.2.3.4:8080　·　1.2.3.4:1080:user:pass">
         <em id="ob-quick-hint">支持 socks5:// · socks:// · http(s):// 链接，以及代理商常见的 host:port:user:pass 格式</em>
@@ -4678,7 +4717,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     <!-- 分流规则（每条可指定走哪个出站）-->
     <div class="ob-rules-card" id="ob-rules-card">
       <div class="ob-list-head">
-        <span class="ob-list-title">🎯 分流规则 <span class="ob-count-badge" id="ob-rules-count">0 条</span></span>
+        <span class="ob-list-title">分流规则 <span class="ob-count-badge" id="ob-rules-count">0 条</span></span>
         <span class="ob-rules-hint" id="ob-rules-hint">仅在「按域名分流」模式下生效</span>
       </div>
       <div class="ob-add-form">
@@ -4698,11 +4737,11 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   <section class="card awg-card" style="margin-top:0">
     <div class="awg-head">
       <div class="awg-title-box">
-        <h2 class="awg-title">🛡️ AmneziaWG (抗 DPI 的 WireGuard 分支)</h2>
-        <span class="status-pill" id="awg-badge" style="background:#f1efe8;color:#5f5e5a">检测中...</span>
-        <span class="status-pill" id="awg-meta-chip" style="background:#f3f7f6;color:#2e554d">—</span>
+        <h2 class="awg-title">AmneziaWG (抗 DPI 的 WireGuard 分支)</h2>
+        <span class="status-pill" id="awg-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <span class="status-pill" id="awg-meta-chip" style="background:var(--soft);color:var(--ink)">—</span>
       </div>
-      <button class="button primary" id="btn-install-awg" type="button" style="padding:6px 14px;font-size:12px;display:none">⚡ 一键安装 AmneziaWG</button>
+      <button class="button primary" id="btn-install-awg" type="button" style="padding:6px 14px;font-size:12px;display:none">一键安装 AmneziaWG</button>
     </div>
 
     <p class="awg-desc">
@@ -4740,10 +4779,12 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
         <button class="button primary" id="btn-add-awg-peer" type="button" style="white-space:nowrap">＋ 新增客户端</button>
       </div>
 
+      <div class="awg-table-wrap" tabindex="0" role="region" aria-label="客户端列表">
       <table class="awg-table">
         <thead><tr><th>名称</th><th>隧道地址</th><th>创建时间</th><th>操作</th></tr></thead>
         <tbody id="awg-peer-tbody"><tr><td colspan="4" style="text-align:center;color:var(--muted);padding:20px">正在加载客户端...</td></tr></tbody>
       </table>
+      </div>
 
       <div class="awg-foot">
         <button class="button" id="btn-switch-awg-line" type="button" style="padding:6px 14px;font-size:12px">切换协议线</button>
@@ -4761,40 +4802,40 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
 
 <!-- Tab 4: 备用通道与网络加速（Reality / 证书 / BBR） -->
 <div class="tab-pane" id="pane-reality">
-  <div class="subtab-bar" role="tablist" aria-label="备用通道与网络分类">
-    <button class="subtab-btn active" data-subtab="reality-node" type="button">🛡️ Reality 备用节点</button>
-    <button class="subtab-btn" data-subtab="vmess" type="button">🧩 VMess 兼容通道</button>
-    <button class="subtab-btn" data-subtab="vlessenc" type="button">🔐 VLESS Encryption</button>
-    <button class="subtab-btn" data-subtab="anytls" type="button">🧬 AnyTLS</button>
-    <button class="subtab-btn" data-subtab="tuic" type="button">🛸 TUIC</button>
-    <button class="subtab-btn" data-subtab="cert" type="button">🔐 证书状态</button>
-    <button class="subtab-btn" data-subtab="bbr" type="button">🚀 BBR 加速</button>
+  <div class="subtab-bar" role="group" aria-label="备用通道与网络分类">
+    <button class="subtab-btn active" data-subtab="reality-node" type="button" aria-pressed="true">Reality 备用节点</button>
+    <button class="subtab-btn" data-subtab="vmess" type="button" aria-pressed="false">VMess 兼容通道</button>
+    <button class="subtab-btn" data-subtab="vlessenc" type="button" aria-pressed="false">VLESS Encryption</button>
+    <button class="subtab-btn" data-subtab="anytls" type="button" aria-pressed="false">AnyTLS</button>
+    <button class="subtab-btn" data-subtab="tuic" type="button" aria-pressed="false">TUIC</button>
+    <button class="subtab-btn" data-subtab="cert" type="button" aria-pressed="false">证书状态</button>
+    <button class="subtab-btn" data-subtab="bbr" type="button" aria-pressed="false">BBR 加速</button>
   </div>
   <div class="subtab-pane active" id="sub-reality-node">
   <section class="card" style="margin-bottom:22px">
     <div class="user-header">
       <div>
-        <h2>🛡️ VLESS-Reality 应急抗封锁备用节点</h2>
+        <h2>VLESS-Reality 应急抗封锁备用节点</h2>
         <p style="font-size:13px">采用 TCP + TLS 1.3 偷取大厂证书真实握手伪装（借尸还魂），彻底免疫 UDP 丢包限制与 QoS 扼杀</p>
       </div>
       <div style="display:flex;gap:10px;align-items:center">
-        <span class="status-pill" id="reality-badge" style="background:#f1efe8;color:#5f5e5a">检测中...</span>
-        <button class="button primary js-goto" data-goto="cores" id="btn-install-xray" type="button" style="padding:6px 14px;font-size:12px;display:none">🧱 前往核心管理安装</button>
+        <span class="status-pill" id="reality-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <button class="button primary js-goto" data-goto="cores" id="btn-install-xray" type="button" style="padding:6px 14px;font-size:12px;display:none">前往核心管理安装</button>
         <button class="toggle-btn off" id="btn-toggle-reality" type="button" style="display:none">切换中...</button>
       </div>
     </div>
 
-    <div class="warp-switch-card" style="background:#f7f9fc;border-color:#d7e2ee">
-      <div class="warp-desc-title" style="color:#1a365d">💡 双引擎容灾保障哲学</div>
-      <p class="warp-desc-text" style="color:#4a5568">
+    <div class="warp-switch-card" style="background:var(--soft);border-color:var(--line)">
+      <div class="warp-desc-title" style="color:var(--ink)">双引擎容灾保障哲学</div>
+      <p class="warp-desc-text" style="color:var(--muted)">
         Hysteria 2 是 UDP 极速王者，而 VLESS-Reality 是 TCP 终极伪装。当前节点直接借用 Apple 官方服务器 (www.apple.com:443) 真实 TLS 握手，无需自己购买域名与申请证书，在任何限制 UDP 的校园网/公司内网或晚高峰 UDP 劣化的网络环境下作为不掉线的坚固备用通道。
       </p>
     </div>
 
     <div id="reality-content-box" style="display:none">
       <div class="layout" style="margin-top:10px">
-        <section class="card qr-card" style="background:#fbfcfd;border-color:var(--line)">
-          <div class="eyebrow" style="color:#2563eb">REALITY CONNECT</div>
+        <section class="card qr-card" style="background:var(--soft);border-color:var(--line)">
+          <div class="eyebrow" style="color:var(--accent)">REALITY CONNECT</div>
           <h2>Reality 节点扫码</h2>
           <p class="hint">适用于 v2rayN / Shadowrocket / sing-box</p>
           <div class="qr-frame" style="max-width:220px;margin:16px auto;padding:10px"><div id="reality-qr-box" style="width:100%;height:auto"></div></div>
@@ -4803,29 +4844,29 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
         </section>
 
         <div class="stack">
-          <section class="card" style="border-color:#d7e2ee">
-            <div class="card-head"><span class="step" style="background:#eff6ff;color:#2563eb">01</span><div><h2>VLESS 直链 (URI)</h2><p>支持一键导入主流现代客户端</p></div></div>
+          <section class="card" style="border-color:var(--line)">
+            <div class="card-head"><span class="step" style="background:var(--accent-soft);color:var(--accent)">01</span><div><h2>VLESS 直链 (URI)</h2><p>支持一键导入主流现代客户端</p></div></div>
             <textarea class="link" id="reality-uri-val" aria-label="VLESS-Reality 直链" readonly style="height:86px;font-size:11.5px"></textarea>
             <div class="actions" style="margin-top:12px;display:flex;justify-content:space-between;align-items:center">
               <button class="button primary" id="btn-copy-reality-uri" type="button">复制 Reality 直链</button>
-              <button class="button" id="btn-reset-reality-keys" type="button" style="font-size:11px;color:var(--muted)" title="重置将重新生成密钥对（用户 UUID 不变）">🔄 重新生成密钥对</button>
+              <button class="button" id="btn-reset-reality-keys" type="button" style="font-size:11px;color:var(--muted)" title="重置将重新生成密钥对（用户 UUID 不变）">重新生成密钥对</button>
             </div>
           </section>
 
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px">
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">目标伪装域名 (SNI)</div>
               <div style="font-size:13px;font-weight:750;color:var(--ink);font-family:monospace" id="reality-sni-val">www.apple.com:443</div>
             </div>
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">用户 UUID</div>
               <div style="font-size:12px;font-weight:750;color:var(--ink);font-family:monospace;word-break:break-all" id="reality-uuid-val">-</div>
             </div>
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">公钥 (Public Key)</div>
               <div style="font-size:12px;font-weight:750;color:var(--ink);font-family:monospace;word-break:break-all" id="reality-pubkey-val">-</div>
             </div>
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">Short ID / Flow</div>
               <div style="font-size:13px;font-weight:750;color:var(--ink);font-family:monospace" id="reality-flow-val">-</div>
             </div>
@@ -4844,18 +4885,18 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   <section class="card" style="margin-bottom:22px">
     <div class="user-header">
       <div>
-        <h2>🧩 VMess-WS-TLS 兼容通道</h2>
+        <h2>VMess-WS-TLS 兼容通道</h2>
         <p style="font-size:13px">WebSocket + TLS 标准协议，兼容仅支持 VMess 的老客户端；与 Reality 共用 Xray 核心，可同时开启</p>
       </div>
       <div style="display:flex;gap:10px;align-items:center">
-        <span class="status-pill" id="vmess-badge" style="background:#f1efe8;color:#5f5e5a">检测中...</span>
-        <button class="button primary js-goto" data-goto="cores" id="vmess-goto-cores" type="button" style="padding:6px 14px;font-size:12px;display:none">🧱 前往核心管理安装</button>
+        <span class="status-pill" id="vmess-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <button class="button primary js-goto" data-goto="cores" id="vmess-goto-cores" type="button" style="padding:6px 14px;font-size:12px;display:none">前往核心管理安装</button>
         <button class="toggle-btn off" id="btn-toggle-vmess" type="button" style="display:none">切换中...</button>
       </div>
     </div>
-    <div class="warp-switch-card" style="background:#f7f9fc;border-color:#d7e2ee">
-      <div class="warp-desc-title" style="color:#1a365d">🔐 与 Reality 的区别</div>
-      <p class="warp-desc-text" style="color:#4a5568">
+    <div class="warp-switch-card" style="background:var(--soft);border-color:var(--line)">
+      <div class="warp-desc-title" style="color:var(--ink)">与 Reality 的区别</div>
+      <p class="warp-desc-text" style="color:var(--muted)">
         Reality 借用大厂证书握手，无需自己的域名；VMess-WS 是真正的 TLS 服务端，
         <b>必须已绑定域名且持有可被客户端校验的证书</b>（自签证书会被拒绝启用）。
         端口自动挑选空闲 TCP 端口，WS 路径随机生成并保持稳定。
@@ -4863,31 +4904,31 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     </div>
     <div id="vmess-content-box" style="display:none">
       <div class="layout" style="margin-top:10px">
-        <section class="card qr-card" style="background:#fbfcfd;border-color:var(--line)">
-          <div class="eyebrow" style="color:#7c3aed">VMESS CONNECT</div>
+        <section class="card qr-card" style="background:var(--soft);border-color:var(--line)">
+          <div class="eyebrow" style="color:var(--accent)">VMESS CONNECT</div>
           <h2>VMess 节点扫码</h2>
           <p class="hint">适用于 v2rayN / NekoBox / Shadowrocket</p>
           <div class="qr-frame" style="max-width:220px;margin:16px auto;padding:10px"><div id="vmess-qr-box" style="width:100%;height:auto"></div></div>
           <div class="tags"><span class="tag">VMess</span><span class="tag">WebSocket</span><span class="tag">TLS</span><span class="tag" id="vmess-port-tag">TCP --</span></div>
         </section>
         <div class="stack">
-          <section class="card" style="border-color:#d7e2ee">
-            <div class="card-head"><span class="step" style="background:#f3e8ff;color:#7c3aed">01</span><div><h2>VMess 直链 (URI)</h2><p>Base64 标准格式，导入即用</p></div></div>
+          <section class="card" style="border-color:var(--line)">
+            <div class="card-head"><span class="step" style="background:var(--accent-soft);color:var(--accent)">01</span><div><h2>VMess 直链 (URI)</h2><p>Base64 标准格式，导入即用</p></div></div>
             <textarea class="link" id="vmess-uri-val" aria-label="VMess 直链" readonly style="height:86px;font-size:11.5px"></textarea>
             <div class="actions" style="margin-top:12px">
               <button class="button primary" id="btn-copy-vmess-uri" type="button">复制 VMess 直链</button>
             </div>
           </section>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px">
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">域名 / SNI</div>
               <div style="font-size:13px;font-weight:750;color:var(--ink);font-family:monospace" id="vmess-domain-val">-</div>
             </div>
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">用户 UUID</div>
               <div style="font-size:12px;font-weight:750;color:var(--ink);font-family:monospace;word-break:break-all" id="vmess-uuid-val">-</div>
             </div>
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">WS 路径</div>
               <div style="font-size:12px;font-weight:750;color:var(--ink);font-family:monospace;word-break:break-all" id="vmess-path-val">-</div>
             </div>
@@ -4904,18 +4945,18 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   <section class="card" style="margin-bottom:22px">
     <div class="user-header">
       <div>
-        <h2>🔐 VLESS Encryption 通道</h2>
+        <h2>VLESS Encryption 通道</h2>
         <p style="font-size:13px">Xray 官方推荐的 VMess 替代方案：ML-KEM-768 后量子密钥交换 + 1-RTT 前向保密；与 Reality / VMess 共用 Xray 核心，可同时开启</p>
       </div>
       <div style="display:flex;gap:10px;align-items:center">
-        <span class="status-pill" id="vlessenc-badge" style="background:#f1efe8;color:#5f5e5a">检测中...</span>
-        <button class="button primary js-goto" data-goto="cores" id="vlessenc-goto-cores" type="button" style="padding:6px 14px;font-size:12px;display:none">🧱 前往核心管理安装</button>
+        <span class="status-pill" id="vlessenc-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <button class="button primary js-goto" data-goto="cores" id="vlessenc-goto-cores" type="button" style="padding:6px 14px;font-size:12px;display:none">前往核心管理安装</button>
         <button class="toggle-btn off" id="btn-toggle-vlessenc" type="button" style="display:none">切换中...</button>
       </div>
     </div>
-    <div class="warp-switch-card" style="background:#f7f9fc;border-color:#d7e2ee">
-      <div class="warp-desc-title" style="color:#1a365d">🔐 与 Reality / VMess 的区别</div>
-      <p class="warp-desc-text" style="color:#4a5568">
+    <div class="warp-switch-card" style="background:var(--soft);border-color:var(--line)">
+      <div class="warp-desc-title" style="color:var(--ink)">与 Reality / VMess 的区别</div>
+      <p class="warp-desc-text" style="color:var(--muted)">
         Reality 借用大厂证书握手，无需自己的域名；VLESS Encryption 与 VMess 一样是
         <b>真正的 TLS 服务端，必须已绑定域名且持有可被客户端校验的证书</b>。
         相比 VMess，它带后量子密钥交换与前向保密，是上游推荐的方向。
@@ -4924,31 +4965,31 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     </div>
     <div id="vlessenc-content-box" style="display:none">
       <div class="layout" style="margin-top:10px">
-        <section class="card qr-card" style="background:#fbfcfd;border-color:var(--line)">
-          <div class="eyebrow" style="color:#0f766e">VLESS ENCRYPTION</div>
+        <section class="card qr-card" style="background:var(--soft);border-color:var(--line)">
+          <div class="eyebrow" style="color:var(--accent)">VLESS ENCRYPTION</div>
           <h2>VLESS Encryption 扫码</h2>
           <p class="hint">需要支持 VLESS Encryption 的新版客户端</p>
           <div class="qr-frame" style="max-width:220px;margin:16px auto;padding:10px"><div id="vlessenc-qr-box" style="width:100%;height:auto"></div></div>
           <div class="tags"><span class="tag">VLESS</span><span class="tag">ML-KEM-768</span><span class="tag">TLS</span><span class="tag" id="vlessenc-port-tag">TCP --</span></div>
         </section>
         <div class="stack">
-          <section class="card" style="border-color:#d7e2ee">
-            <div class="card-head"><span class="step" style="background:#ccfbf1;color:#0f766e">01</span><div><h2>VLESS 直链 (URI)</h2><p>含 encryption 参数，导入即用</p></div></div>
+          <section class="card" style="border-color:var(--line)">
+            <div class="card-head"><span class="step" style="background:var(--accent-soft);color:var(--accent)">01</span><div><h2>VLESS 直链 (URI)</h2><p>含 encryption 参数，导入即用</p></div></div>
             <textarea class="link" id="vlessenc-uri-val" aria-label="VLESS Encryption 直链" readonly style="height:86px;font-size:11.5px"></textarea>
             <div class="actions" style="margin-top:12px">
               <button class="button primary" id="btn-copy-vlessenc-uri" type="button">复制 VLESS 直链</button>
             </div>
           </section>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px">
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">域名 / SNI</div>
               <div style="font-size:13px;font-weight:750;color:var(--ink);font-family:monospace" id="vlessenc-domain-val">-</div>
             </div>
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">用户 UUID</div>
               <div style="font-size:12px;font-weight:750;color:var(--ink);font-family:monospace;word-break:break-all" id="vlessenc-uuid-val">-</div>
             </div>
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">监听端口</div>
               <div style="font-size:13px;font-weight:750;color:var(--ink);font-family:monospace" id="vlessenc-tcp-val">-</div>
             </div>
@@ -4964,18 +5005,18 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   <section class="card" style="margin-bottom:22px">
     <div class="user-header">
       <div>
-        <h2>🧬 AnyTLS 通道</h2>
+        <h2>AnyTLS 通道</h2>
         <p style="font-size:13px">基于 TLS 的多路复用代理，带填充以弱化 TLS-in-TLS 特征；底层走 TCP，UDP 由客户端封装转发。由 sing-box 承载，与 Xray 上的协议互不影响</p>
       </div>
       <div style="display:flex;gap:10px;align-items:center">
-        <span class="status-pill" id="anytls-badge" style="background:#f1efe8;color:#5f5e5a">检测中...</span>
-        <button class="button primary js-goto" data-goto="cores" id="anytls-goto-cores" type="button" style="padding:6px 14px;font-size:12px;display:none">🧱 前往核心管理安装</button>
+        <span class="status-pill" id="anytls-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <button class="button primary js-goto" data-goto="cores" id="anytls-goto-cores" type="button" style="padding:6px 14px;font-size:12px;display:none">前往核心管理安装</button>
         <button class="toggle-btn off" id="btn-toggle-anytls" type="button" style="display:none">切换中...</button>
       </div>
     </div>
-    <div class="warp-switch-card" style="background:#f7f9fc;border-color:#d7e2ee">
-      <div class="warp-desc-title" style="color:#1a365d">🧬 启用前须知</div>
-      <p class="warp-desc-text" style="color:#4a5568">
+    <div class="warp-switch-card" style="background:var(--soft);border-color:var(--line)">
+      <div class="warp-desc-title" style="color:var(--ink)">启用前须知</div>
+      <p class="warp-desc-text" style="color:var(--muted)">
         AnyTLS 是真正的 TLS 服务端，<b>必须已绑定域名且持有可被客户端校验的证书</b>（与 VMess / VLESS Encryption 相同）。
         首次开启会从 SagerNet/sing-box 官方 Release 下载并校验 sing-box（需 1.12+），可能需要一两分钟。
         客户端需支持 AnyTLS：Clash Verge / mihomo、sing-box 1.12+、Shadowrocket 等。
@@ -4984,31 +5025,31 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     </div>
     <div id="anytls-content-box" style="display:none">
       <div class="layout" style="margin-top:10px">
-        <section class="card qr-card" style="background:#fbfcfd;border-color:var(--line)">
-          <div class="eyebrow" style="color:#0f766e">ANYTLS</div>
+        <section class="card qr-card" style="background:var(--soft);border-color:var(--line)">
+          <div class="eyebrow" style="color:var(--accent)">ANYTLS</div>
           <h2>AnyTLS 扫码</h2>
           <p class="hint">机主账号的连接；其他用户请用「专属连接」</p>
           <div class="qr-frame" style="max-width:220px;margin:16px auto;padding:10px"><div id="anytls-qr-box" style="width:100%;height:auto"></div></div>
           <div class="tags"><span class="tag">AnyTLS</span><span class="tag">TLS</span><span class="tag" id="anytls-port-tag">TCP --</span></div>
         </section>
         <div class="stack">
-          <section class="card" style="border-color:#d7e2ee">
-            <div class="card-head"><span class="step" style="background:#ccfbf1;color:#0f766e">01</span><div><h2>AnyTLS 直链 (URI)</h2><p>anytls:// 格式，导入即用</p></div></div>
+          <section class="card" style="border-color:var(--line)">
+            <div class="card-head"><span class="step" style="background:var(--accent-soft);color:var(--accent)">01</span><div><h2>AnyTLS 直链 (URI)</h2><p>anytls:// 格式，导入即用</p></div></div>
             <textarea class="link" id="anytls-uri-val" aria-label="AnyTLS 直链" readonly style="height:86px;font-size:11.5px"></textarea>
             <div class="actions" style="margin-top:12px">
               <button class="button primary" id="btn-copy-anytls-uri" type="button">复制 AnyTLS 直链</button>
             </div>
           </section>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px">
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">域名 / SNI</div>
               <div style="font-size:13px;font-weight:750;color:var(--ink);font-family:monospace" id="anytls-domain-val">-</div>
             </div>
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">监听端口</div>
               <div style="font-size:13px;font-weight:750;color:var(--ink);font-family:monospace" id="anytls-tcp-val">-</div>
             </div>
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">sing-box 版本</div>
               <div style="font-size:13px;font-weight:750;color:var(--ink);font-family:monospace" id="anytls-ver-val">-</div>
             </div>
@@ -5023,18 +5064,18 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   <section class="card" style="margin-bottom:22px">
     <div class="user-header">
       <div>
-        <h2>🛸 TUIC v5 通道</h2>
+        <h2>TUIC v5 通道</h2>
         <p style="font-size:13px">基于 QUIC（UDP）的代理协议，0-RTT 握手、BBR 拥塞控制，UDP 原生转发。由 sing-box 承载，与 Hy2、AnyTLS、Xray 上的协议互不影响</p>
       </div>
       <div style="display:flex;gap:10px;align-items:center">
-        <span class="status-pill" id="tuic-badge" style="background:#f1efe8;color:#5f5e5a">检测中...</span>
-        <button class="button primary js-goto" data-goto="cores" id="tuic-goto-cores" type="button" style="padding:6px 14px;font-size:12px;display:none">🧱 前往核心管理安装</button>
+        <span class="status-pill" id="tuic-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <button class="button primary js-goto" data-goto="cores" id="tuic-goto-cores" type="button" style="padding:6px 14px;font-size:12px;display:none">前往核心管理安装</button>
         <button class="toggle-btn off" id="btn-toggle-tuic" type="button" style="display:none">切换中...</button>
       </div>
     </div>
-    <div class="warp-switch-card" style="background:#f7f9fc;border-color:#d7e2ee">
-      <div class="warp-desc-title" style="color:#1a365d">🛸 启用前须知</div>
-      <p class="warp-desc-text" style="color:#4a5568">
+    <div class="warp-switch-card" style="background:var(--soft);border-color:var(--line)">
+      <div class="warp-desc-title" style="color:var(--ink)">启用前须知</div>
+      <p class="warp-desc-text" style="color:var(--muted)">
         TUIC 内置 TLS 1.3，<b>必须已绑定域名且持有可被客户端校验的证书</b>（与 VMess / AnyTLS 相同）。
         需要先在「核心管理」安装 sing-box（1.12+）。端口为 <b>UDP</b>，自动从 41000-49999 选取以避开 Hy2 的端口跳跃区间；
         云安全组需要放行该 UDP 端口。UDP 被限速或封锁的网络里它和 Hy2 一样会受影响。
@@ -5044,31 +5085,31 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     </div>
     <div id="tuic-content-box" style="display:none">
       <div class="layout" style="margin-top:10px">
-        <section class="card qr-card" style="background:#fbfcfd;border-color:var(--line)">
-          <div class="eyebrow" style="color:#0f766e">TUIC</div>
+        <section class="card qr-card" style="background:var(--soft);border-color:var(--line)">
+          <div class="eyebrow" style="color:var(--accent)">TUIC</div>
           <h2>TUIC 扫码</h2>
           <p class="hint">机主账号的连接；其他用户请用「专属连接」</p>
           <div class="qr-frame" style="max-width:220px;margin:16px auto;padding:10px"><div id="tuic-qr-box" style="width:100%;height:auto"></div></div>
           <div class="tags"><span class="tag">TUIC</span><span class="tag">QUIC</span><span class="tag" id="tuic-port-tag">UDP --</span></div>
         </section>
         <div class="stack">
-          <section class="card" style="border-color:#d7e2ee">
-            <div class="card-head"><span class="step" style="background:#ccfbf1;color:#0f766e">01</span><div><h2>TUIC 直链 (URI)</h2><p>tuic:// 格式（v5），导入即用</p></div></div>
+          <section class="card" style="border-color:var(--line)">
+            <div class="card-head"><span class="step" style="background:var(--accent-soft);color:var(--accent)">01</span><div><h2>TUIC 直链 (URI)</h2><p>tuic:// 格式（v5），导入即用</p></div></div>
             <textarea class="link" id="tuic-uri-val" aria-label="TUIC 直链" readonly style="height:86px;font-size:11.5px"></textarea>
             <div class="actions" style="margin-top:12px">
               <button class="button primary" id="btn-copy-tuic-uri" type="button">复制 TUIC 直链</button>
             </div>
           </section>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px">
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">域名 / SNI</div>
               <div style="font-size:13px;font-weight:750;color:var(--ink);font-family:monospace" id="tuic-domain-val">-</div>
             </div>
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">监听端口</div>
               <div style="font-size:13px;font-weight:750;color:var(--ink);font-family:monospace" id="tuic-tcp-val">-</div>
             </div>
-            <div style="background:#fbfcfd;border:1px solid var(--line);border-radius:12px;padding:12px">
+            <div style="background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:12px">
               <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:2px">sing-box 版本</div>
               <div style="font-size:13px;font-weight:750;color:var(--ink);font-family:monospace" id="tuic-ver-val">-</div>
             </div>
@@ -5085,12 +5126,12 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   <section class="card cert-section">
     <div class="user-header">
       <div>
-        <h2>🔐 证书状态与到期提醒</h2>
+        <h2>证书状态与到期提醒</h2>
         <p style="font-size:13px">节点对外服务所用的 TLS 证书。临期与过期会在此提前告警，避免突然掉线</p>
         <p id="cert-renewal-note" style="font-size:12px;color:var(--muted);margin:6px 0 0">证书续期方式检测中...</p>
       </div>
       <div style="display:flex;gap:10px;align-items:center">
-        <span class="status-pill" id="cert-badge" style="background:#eaf5ef;color:var(--accent)">检测中...</span>
+        <span class="status-pill" id="cert-badge" style="background:var(--accent-soft);color:var(--accent)">检测中...</span>
       </div>
     </div>
 
@@ -5120,12 +5161,12 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   <section class="card bbr-section">
     <div class="user-header">
       <div>
-        <h2>🚀 TCP 拥塞控制与网络加速引擎 (BBR)</h2>
+        <h2>TCP 拥塞控制与网络加速引擎 (BBR)</h2>
         <p style="font-size:13px">针对 VLESS-Reality 等 TCP 节点提供内核级单边加速，显著降低长距离握手延迟与弱网丢包率</p>
       </div>
       <div style="display:flex;gap:10px;align-items:center">
-        <span class="status-pill" id="bbr-badge" style="background:#eaf5ef;color:var(--accent)">检测中...</span>
-        <button class="button danger" id="btn-reboot-server" type="button" style="display:none;padding:5px 12px;font-size:11.5px">🔄 立即重启服务器生效</button>
+        <span class="status-pill" id="bbr-badge" style="background:var(--accent-soft);color:var(--accent)">检测中...</span>
+        <button class="button danger" id="btn-reboot-server" type="button" style="display:none;padding:5px 12px;font-size:11.5px">立即重启服务器生效</button>
       </div>
     </div>
 
@@ -5137,7 +5178,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
         </div>
         <div class="bbr-sub-text">排队规则: <span id="bbr-qdisc-text" style="font-family:monospace">--</span> · 系统内核: <span id="bbr-kernel-text" style="font-family:monospace">--</span></div>
       </div>
-      <div id="bbr-reboot-tip" style="display:none;background:#fff8e6;border:1px solid #ffd591;color:#d46b08;padding:6px 14px;border-radius:8px;font-size:12px;font-weight:700">
+      <div id="bbr-reboot-tip" style="display:none;background:var(--amber-bg);border:1px solid #ffd591;color:var(--amber);padding:6px 14px;border-radius:8px;font-size:12px;font-weight:700">
         ⚠️ 新配置已写入，需要重启服务器后生效
       </div>
     </div>
@@ -5148,22 +5189,22 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
         <div>
           <div class="bbr-card-head">
             <span class="bbr-card-title">BBR V1 经典稳定版</span>
-            <span class="status-pill" style="font-size:11px;background:#f0f5f4">免换内核</span>
+            <span class="status-pill" style="font-size:11px;background:var(--inset)">免换内核</span>
           </div>
           <p class="bbr-card-desc">Google 官方首代拥塞控制算法，成熟极其稳定，原生内核直接支持，即开即用。</p>
         </div>
-        <button class="bbr-btn v1 btn-apply-bbr" data-version="v1" type="button">⚡ 一键开启 BBR V1</button>
+        <button class="bbr-btn v1 btn-apply-bbr" data-version="v1" type="button">一键开启 BBR V1</button>
       </div>
 
       <div class="bbr-card">
         <div>
           <div class="bbr-card-head">
             <span class="bbr-card-title">BBR V2 平衡抗丢包版</span>
-            <span class="status-pill" style="font-size:11px;background:#e6f4ff;color:#0958d9">更低延迟</span>
+            <span class="status-pill" style="font-size:11px;background:var(--accent-soft);color:var(--accent)">更低延迟</span>
           </div>
           <p class="bbr-card-desc">针对多流竞争与队列膨胀优化，加入 ECN 显式拥塞通知，公平性好、延迟更低。</p>
         </div>
-        <button class="bbr-btn v2 btn-apply-bbr" data-version="v2" type="button">⚡ 一键开启 BBR V2</button>
+        <button class="bbr-btn v2 btn-apply-bbr" data-version="v2" type="button">一键开启 BBR V2</button>
       </div>
 
       <div class="bbr-card">
@@ -5174,7 +5215,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
           </div>
           <p class="bbr-card-desc">Google 最新迭代版，彻底优化丢包退避机制，跨国高延迟长链路吞吐提升显著。</p>
         </div>
-        <button class="bbr-btn v3 btn-apply-bbr" data-version="v3" type="button">⚡ 一键开启 BBR V3</button>
+        <button class="bbr-btn v3 btn-apply-bbr" data-version="v3" type="button">一键开启 BBR V3</button>
       </div>
     </div>
   </section>
@@ -5188,8 +5229,8 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   <section class="card">
     <div class="user-header">
       <div>
-        <h2>🧱 核心管理</h2>
-        <p style="font-size:13px">各协议依赖的核心程序：安装状态、版本、服务运行情况。装好核心后，到对应协议页打开开关即可使用</p>
+        <h2>核心管理</h2>
+        <p style="font-size:13px">查看版本和运行状态。安装核心后，可在对应协议页启用服务。</p>
       </div>
       <button class="button" id="btn-refresh-cores" type="button" style="padding:6px 14px;font-size:12px">↻ 刷新</button>
     </div>
@@ -5200,8 +5241,8 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
 <div class="tab-pane" id="pane-cluster">
 {teyir_block}
 
-  <section class="card" style="border-left:4px solid var(--accent)">
-    <div class="card-head"><span class="step">API</span><div><h2>通用 REST API 接口与集群对接凭据</h2><p>支持接入任何自动化发卡商城、用户控制中心或第三方管理系统</p></div></div>
+  <section class="card">
+    <div class="card-head"><span class="step">{icon("link")}</span><div><h2>REST API 与集群凭据</h2><p>支持接入任何自动化发卡商城、用户控制中心或第三方管理系统</p></div></div>
     
     <div class="api-box">
       <div>
@@ -5223,43 +5264,42 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
 
     <!-- 标准 REST API 接口调用规范与示例 -->
     <div style="margin-top:24px">
-      <h3 style="font-size:15px;margin:0 0 12px;color:var(--ink)">📋 标准 REST API 接口规范与代码示例</h3>
+      <h3 style="font-size:15px;margin:0 0 12px;color:var(--ink)">标准 REST API 接口规范与代码示例</h3>
 
       <div style="display:grid;gap:14px">
-        <details class="card" style="padding:16px;box-shadow:none;border-color:#d7e5e2">
-          <summary style="font-size:13px;color:#1e4c56"><strong>1. 创建/开通用户 (支持流量与IP配额)</strong> <code>POST /api/v1/users/create</code></summary>
+        <details class="card" style="padding:16px;box-shadow:none;border-color:var(--line)">
+          <summary style="font-size:13px;color:var(--ink)"><strong>1. 创建/开通用户 (支持流量与IP配额)</strong> <code>POST /api/v1/users/create</code></summary>
           <div style="margin-top:12px;font-size:12px;color:var(--muted)">
             <p style="margin-bottom:6px"><strong>请求 Header：</strong> <code>Authorization: Bearer &lt;API_KEY&gt;</code> &nbsp;|&nbsp; <code>Content-Type: application/json</code></p>
             <p style="margin-bottom:6px"><strong>请求 Body 参数：</strong></p>
-            <pre style="background:#f4f8f7;padding:10px;border-radius:8px;overflow-x:auto;color:#284850">{{"user_id": "buyer_01", "password": "custom_password", "duration_days": 30, "traffic_gb": 100, "ip_limit": 1, "note": "客户订单"}}</pre>
+            <pre style="background:var(--soft);padding:10px;border-radius:8px;overflow-x:auto;color:var(--ink)">{{"user_id": "buyer_01", "password": "custom_password", "duration_days": 30, "traffic_gb": 100, "ip_limit": 1, "note": "客户订单"}}</pre>
             <p style="margin:8px 0 6px"><strong>响应内容：</strong> 包含 <code>ok: true</code>, 专属 <code>uri</code> 节点直链与 <code>clash</code> 配置片段。</p>
           </div>
         </details>
 
-        <details class="card" style="padding:16px;box-shadow:none;border-color:#d7e5e2">
-          <summary style="font-size:13px;color:#1e4c56"><strong>2. 延长有效期 (续费)</strong> <code>POST /api/v1/users/renew</code></summary>
+        <details class="card" style="padding:16px;box-shadow:none;border-color:var(--line)">
+          <summary style="font-size:13px;color:var(--ink)"><strong>2. 延长有效期 (续费)</strong> <code>POST /api/v1/users/renew</code></summary>
           <div style="margin-top:12px;font-size:12px;color:var(--muted)">
-            <pre style="background:#f4f8f7;padding:10px;border-radius:8px;overflow-x:auto;color:#284850">{{"user_id": "buyer_01", "extend_days": 30, "add_traffic_gb": 100}}</pre>
+            <pre style="background:var(--soft);padding:10px;border-radius:8px;overflow-x:auto;color:var(--ink)">{{"user_id": "buyer_01", "extend_days": 30, "add_traffic_gb": 100}}</pre>
           </div>
         </details>
 
-        <details class="card" style="padding:16px;box-shadow:none;border-color:#d7e5e2">
-          <summary style="font-size:13px;color:#1e4c56"><strong>3. 注销/删除用户</strong> <code>POST /api/v1/users/delete</code></summary>
+        <details class="card" style="padding:16px;box-shadow:none;border-color:var(--line)">
+          <summary style="font-size:13px;color:var(--ink)"><strong>3. 注销/删除用户</strong> <code>POST /api/v1/users/delete</code></summary>
           <div style="margin-top:12px;font-size:12px;color:var(--muted)">
-            <pre style="background:#f4f8f7;padding:10px;border-radius:8px;overflow-x:auto;color:#284850">{{"user_id": "buyer_01"}}</pre>
+            <pre style="background:var(--soft);padding:10px;border-radius:8px;overflow-x:auto;color:var(--ink)">{{"user_id": "buyer_01"}}</pre>
           </div>
         </details>
 
-        <details class="card" style="padding:16px;box-shadow:none;border-color:#d7e5e2">
-          <summary style="font-size:13px;color:#1e4c56"><strong>4. 节点健康状态与用户数</strong> <code>GET /api/v1/node/meta</code></summary>
+        <details class="card" style="padding:16px;box-shadow:none;border-color:var(--line)">
+          <summary style="font-size:13px;color:var(--ink)"><strong>4. 节点健康状态与用户数</strong> <code>GET /api/v1/node/meta</code></summary>
           <div style="margin-top:12px;font-size:12px;color:var(--muted)">
             <p>返回节点对外参数 <code>meta</code>（<code>public_ip</code>、<code>server_name</code>、<code>listen_port</code>、<code>subscription_port</code>、<code>hop_port_range</code>、<code>cert_type</code>、<code>is_insecure</code>，不含任何密钥）、账号总数 <code>users_count</code>（包括机主账号与已停用、已过期的账号）和服务器时间 <code>time</code>。各用户的用量见 <code>GET /api/v1/users/list</code>。</p>
           </div>
         </details>
       </div>
 
-      <div style="margin-top:16px;padding:14px;background:#f3f7f6;border-radius:10px;font-size:12px;color:#456972">
-        💡 <strong>通用性说明：</strong>任何自动化系统（如发卡商城、WHMCS、Telegram 机器人、自建 Python/Node.js/Go 后端）只需发送标准 HTTP POST 请求携带 Bearer Token，即可实现全自动集群开户、流量限制与到期停用。
+      <div style="margin-top:16px;padding:14px;background:var(--soft);border-radius:10px;font-size:12px;color:var(--muted)"><strong>通用性说明：</strong>任何自动化系统（如发卡商城、WHMCS、Telegram 机器人、自建 Python/Node.js/Go 后端）只需发送标准 HTTP POST 请求携带 Bearer Token，即可实现全自动集群开户、流量限制与到期停用。
       </div>
     </div>
   </section>
@@ -5268,10 +5308,10 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
 <!-- Tab 4: 高级配置与版本更新视图 -->
 <div class="tab-pane" id="pane-configs">
   <!-- 版本检测与一键更新卡片 -->
-  <section class="card" style="margin-bottom:20px;border-left:4px solid var(--accent)">
-    <div class="card-head"><span class="step">UP</span><div><h2>系统版本与一键更新</h2><p>在线比对并升级 Hysteria 2 官方内核、控制面板自身与 AmneziaWG 引擎</p></div></div>
+  <section class="card" style="margin-bottom:20px">
+    <div class="card-head"><span class="step">{icon("configs")}</span><div><h2>系统版本与一键更新</h2><p>在线比对并升级 Hysteria 2 官方内核、控制面板自身与 AmneziaWG 引擎</p></div></div>
 
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;margin-bottom:16px">
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:16px;margin-bottom:16px">
       <!-- 核心版本 -->
       <div class="api-box" style="margin-bottom:0">
         <div>
@@ -5299,7 +5339,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     </div>
 
     <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-      <button class="button" id="btn-recheck-update" type="button" style="padding:5px 13px;font-size:12px">🔄 重新检测</button>
+      <button class="button" id="btn-recheck-update" type="button" style="padding:5px 13px;font-size:12px">重新检测</button>
       <div id="update-status-msg" style="font-size:12px;color:var(--muted)"></div>
     </div>
 
@@ -5327,7 +5367,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   </section>
 </div>
 
-<div class="security">私密提示 · 链接和二维码包含连接凭据，请勿公开分享或发送截图给他人。</div>
+<div class="security">{icon("shield")}链接和二维码包含连接凭据，请勿公开分享或发送截图给他人。</div>
 <p id="copy-status" class="status" role="status" aria-live="polite"></p>
 
 <!-- 入站代理创建成功高颜值模态框 (现代轻奢 + 二维码) -->
@@ -5336,7 +5376,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     <div class="modal-head">
       <div>
         <h2 id="pm-title" style="margin:0;font-size:19px;color:var(--accent);display:flex;align-items:center;gap:6px">
-          <span>🎉 入站代理服务创建成功</span>
+          <span>入站代理服务创建成功</span>
         </h2>
         <p style="font-size:12px;margin-top:2px;color:var(--muted)">GOST 核心已秒级热载入并监听，可直接配置或扫码导入使用</p>
       </div>
@@ -5356,14 +5396,14 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
     <div class="pm-cred-grid">
       <div class="pm-cred-card">
         <div>
-          <div class="pm-cred-lbl">👤 认证用户名 (Username)</div>
+          <div class="pm-cred-lbl">认证用户名 (Username)</div>
           <div class="pm-cred-val" id="res-puser">user_123</div>
         </div>
         <button class="button" type="button" style="padding:4px 8px;font-size:11px" data-copy-field="res-puser">复制</button>
       </div>
       <div class="pm-cred-card">
         <div>
-          <div class="pm-cred-lbl">🔑 认证密码 (Password)</div>
+          <div class="pm-cred-lbl">认证密码 (Password)</div>
           <div class="pm-cred-val" id="res-ppass">pwd_456</div>
         </div>
         <button class="button" type="button" style="padding:4px 8px;font-size:11px" data-copy-field="res-ppass">复制</button>
@@ -5376,7 +5416,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
         <div class="pm-qr-frame" id="res-pqr">
           <span style="font-size:11px;color:var(--muted)">生成中...</span>
         </div>
-        <span style="font-size:11px;color:var(--muted);font-weight:600">📱 客户端扫码导入</span>
+        <span style="font-size:11px;color:var(--muted);font-weight:600">客户端扫码导入</span>
       </div>
 
       <div class="pm-links-stack">
@@ -5428,8 +5468,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
   </div>
 </div>
 
-<footer><span>HYSTERIA 2 / CLUSTER AGENT PORTAL</span><span>配置由你的服务器动态生成</span></footer>
-</main><script>{SCRIPT}</script></body></html>"""
+</main></div><script>{THEME_SCRIPT}</script><script>{SCRIPT}</script></body></html>"""
 
 
 def login_html(token, error_msg=None, username=''):
