@@ -10,6 +10,9 @@ portal_ensure_py —— 两个文件一起拉，要么都成功要么都不落�
 """
 
 
+import html
+
+
 # 只在模板中按固定名称选取图标，所有描边继承控件的文字颜色。
 _ICON_PATHS = {
     "file": "M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4",
@@ -192,7 +195,8 @@ PORTAL_LANDSCAPE = """<svg class="alpine" xmlns="http://www.w3.org/2000/svg" vie
 # ============================================================================
 # STYLE
 # ============================================================================
-STYLE = """
+# 共用色板、排版、主题、品牌与焦点。各页面只内联对应样式。
+_BASE_STYLE = """
 :root {
   color-scheme:light;
   --ink:#12213d; --muted:#536783; --line:#e0e6f0; --frame:#c5d0e1;
@@ -239,14 +243,365 @@ a{color:var(--accent)}
 .icon-button:hover{color:var(--accent);background:var(--accent-soft)}
 .theme-toggle svg+svg,html[data-theme=dark] .theme-toggle svg:first-child{display:none}
 html[data-theme=dark] .theme-toggle svg+svg{display:block}
+.wordmark,.access-brand{font-family:var(--display)}
+.brand-mark{width:37px;height:40px;flex:none;filter:drop-shadow(0 3px 8px #2387ff36)}
+summary{font-weight:650;list-style-position:inside}
+summary span{font-size:12px;font-weight:400;color:var(--muted);margin-left:10px}
+.node-hero,.client-banner,.gateway-art,.issue-scene{position:relative;isolation:isolate;overflow:hidden;color:white;background:#0e2153}
+.alpine{display:block;position:absolute;inset:0 0 0 auto;z-index:-1;width:100%;height:100%;max-width:none;pointer-events:none}
+::selection{background:#356fff3d;color:inherit}
+body{font-kerning:normal;text-rendering:optimizeLegibility}
+body,textarea,input,select{scrollbar-width:thin;scrollbar-color:var(--frame) transparent}
+button,.button,summary{-webkit-tap-highlight-color:transparent}
+.button,.icon-button,.tab-btn,.subtab-btn,.nav-label,.method-head h3{user-select:none}
+input:focus-visible:not([readonly]),select:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+@media(max-width:980px){
+  :root{--bar:60px;--gap:16px}
+}
+@media(max-width:600px){
+  :root{--space:15px;--radius:14px;--gap:14px}
+}
+@media(prefers-reduced-motion:no-preference){
+   .signal-wave{animation:ripple 4.8s ease-out infinite;transform-box:fill-box;transform-origin:center}
+   @keyframes ripple{0%,20%{opacity:0;transform:scale(.5)}36%{opacity:.44}75%,100%{transform:scale(1.75);opacity:0}}
+  .theme-toggle:active svg{transform:rotate(26deg)}
+  .privacy-toggle:active svg,.icon-button:active svg{transform:scale(.88)}
+}
+@media(prefers-reduced-motion:reduce){
+  *,*:before,*:after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
+}
+.card{min-width:0;overflow-wrap:anywhere;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:24px;box-shadow:var(--shadow)}
+"""
 
+# 管理员和个人订阅页共用的连接控件。
+_CONNECTION_STYLE = """
+/* 连接卡片、二维码、凭据和用量 */
+.qr-card{text-align:center}
+.qr-frame{background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px;margin:20px auto;max-width:280px}
+.qr-frame img{display:block;width:100%;height:auto}
+.qr-frame svg{display:block;max-width:100%;height:auto;margin:0 auto}
+.hint,.note,.card-head p{font-size:13px}
+.tags{display:flex;gap:6px;justify-content:center;flex-wrap:wrap;margin-top:16px}
+.tag{background:var(--inset);color:var(--muted);border-radius:6px;padding:3px 9px;font-size:12px}
+.card-head>div{min-width:0}
+.card-head{display:flex;gap:14px;align-items:center;margin-bottom:18px}
+.step,.method-icon{display:grid;place-items:center;flex:none;width:40px;height:40px;background:var(--accent-soft);color:var(--accent);border-radius:11px;font:600 14px var(--mono)}
+textarea{display:block;width:100%;min-width:0;border:1px solid var(--line);background:var(--soft);border-radius:10px;padding:12px 14px;color:var(--ink);font:13px/1.65 var(--mono);resize:vertical;overflow-wrap:anywhere}
+textarea.link{height:92px}
+textarea.config{height:290px;margin-top:18px}
+textarea:focus{outline:2px solid var(--accent);outline-offset:1px}
+.actions{display:flex;gap:10px;align-items:center;margin-top:14px;flex-wrap:wrap}
+.button{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:1px solid var(--frame);background:var(--surface);border-radius:9px;min-height:40px;padding:9px 16px;color:var(--ink);text-decoration:none;font:600 13px/1.5 var(--sans);cursor:pointer}
+.button .icon{width:17px;height:17px}
+.button:hover{background:var(--soft);color:var(--accent);border-color:var(--accent)}
+.button.primary,.button.danger{background:var(--primary);color:white;border-color:transparent;box-shadow:0 2px 4px #0e45b819}
+.button.danger{background:var(--danger-fill)}
+.button.primary:hover,.button.danger:hover{filter:brightness(.91);box-shadow:0 3px 10px #153d832a}
+.button:active{transform:translateY(1px)}
+.note{margin-top:12px}
+.node-overview,.client-overview{isolation:isolate;background:var(--surface);border-radius:19px;overflow:hidden;box-shadow:var(--shadow),0 0 0 1px var(--line)}
+.privacy-toggle{display:flex;align-items:center;border:1px solid transparent;background:none;font-size:13px;color:var(--muted);gap:7px;padding:0 10px;min-height:42px;margin-right:-10px;border-radius:9px}
+.privacy-toggle:hover,.privacy-toggle[aria-pressed=true]{background:var(--accent-soft);color:var(--accent);border-color:var(--line)}
+.privacy-toggle .icon{width:17px;height:17px}
+.privacy-toggle[aria-pressed=false] svg+svg,.privacy-toggle[aria-pressed=true] svg:first-child{display:none}
+.secret-field{position:relative;flex:auto;display:grid;grid-template-columns:minmax(0,1fr)}
+.secret-field textarea.link{height:100%;min-height:68px;max-height:255px;resize:vertical;line-height:1.62;color:var(--code);background:var(--soft)}
+#connect-methods .qr-frame,.client-aside .qr-frame{--corner:linear-gradient(var(--primary),var(--primary)) no-repeat;position:relative;border:1px solid #d9e4f2;border-radius:14px;padding:10px}
+#connect-methods:not(.credentials-hidden) .qr-frame:before,.client-aside .qr-frame:before{content:"";position:absolute;inset:-1px;pointer-events:none;border-radius:inherit;
+ background:var(--corner) left top/24px 2px,var(--corner) left top/2px 24px,
+            var(--corner) right top/24px 2px,var(--corner) right top/2px 24px,
+            var(--corner) right bottom/24px 2px,var(--corner) right bottom/2px 24px,
+            var(--corner) left bottom/24px 2px,var(--corner) left bottom/2px 24px}
+.credentials-hidden :is(.qr-frame img,.secret-field textarea){visibility:hidden}
+.credentials-hidden :is(.qr-frame,.secret-field):after{content:"凭据已隐藏";display:grid;place-items:center;position:absolute;inset:0;background:var(--soft);color:var(--muted);font-size:13px;border:1px dashed var(--frame);border-radius:10px}
+.credentials-hidden .qr-frame:after{content:"二维码已隐藏"}
+.status-pill{display:inline-block;padding:4px 9px;border-radius:20px;line-height:1.5;font-size:12px;font-weight:700}
+.status-pill.active{background:var(--good-bg);color:var(--good)}
+.status-pill.expired{background:var(--danger-bg);color:var(--danger)}
+.traffic-bar{height:6px;width:90px;background:var(--inset);border-radius:4px;overflow:hidden;margin-top:5px}
+.traffic-fill{height:100%;background:var(--accent);border-radius:4px}
+.traffic-fill.danger{background:var(--danger)}
+@media(max-width:1180px){
+  .card{padding:18px}
+}
+@media(max-width:760px){
+  .node-hero .alpine,.client-banner .alpine{width:120%;right:-4%}
+  .button{min-height:44px}
+  .card-head{gap:10px}
+  h2,.user-header h2{font-size:17px}
+}
+@media(max-width:600px){
+  .node-overview,.client-overview{border-radius:var(--radius)}
+  .card{padding:16px}
+}
+@media(max-width:360px){
+  .card-head .step{width:32px;height:32px;font-size:12px}
+}
+"""
+
+# 复制、焦点与小屏反馈，排在各控件之后以保持层叠顺序。
+_FEEDBACK_STYLE = """
+/* 复制图标和交互反馈 */
+:root{
+  --ic-copy:url("data:image/svg+xml,%3Csvg viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round' xmlns='http://www.w3.org/2000/svg'%3E%3Crect x='8' y='8' rx='2' width='13' height='13'/%3E%3Cpath d='M16 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h1'/%3E%3C/svg%3E");
+  --ic-tick:url("data:image/svg+xml,%3Csvg viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='m4 12 5 5L20 6'/%3E%3C/svg%3E")
+}
+.button{font-size:13px;letter-spacing:.008em;border-radius:10px}
+.button.primary:where(:not(.btn-user-connect)){background:linear-gradient(115deg,#3469ed,#2b56d8);border-color:#2b59d1;box-shadow:inset 0 1px 0 #ffffff21,0 2px 6px #1c45a321}
+.button.primary:disabled,.button.danger:disabled{box-shadow:none}
+.button:is(.primary,.danger):disabled:hover{filter:saturate(.6)}
+.button:not(:disabled):focus-visible{outline-color:var(--accent);outline-offset:3px}
+.button[data-copy]:before,.confirm-icon-box:before,.toast-item:before,#update-status-msg[data-tone=error]:before{content:"";display:block;flex:none;width:16px;height:16px;background:currentColor;mask:var(--ic-copy) center/contain no-repeat}
+.button[data-copy][data-feedback=done]:before{mask-image:var(--ic-tick)}
+.node-hero .sky-orb,.client-banner .sky-orb{transform-box:fill-box;transform-origin:center;transform:scaleX(.74)}
+.node-info,.node-info h1,.client-identity h1{min-width:0}
+#connect-methods .secret-field textarea,.client-methods .secret-field .link{line-height:1.69;font-size:13px}
+#portal-content .card,.client-grid .card{transition:box-shadow .22s ease,border-color .22s ease}
+#connect-methods .card:focus-within,.client-grid .card:focus-within{border-color:var(--frame);box-shadow:0 6px 22px #14357a0c}
+@media(prefers-reduced-motion:no-preference){
+  .tab-btn .icon,.button .icon,.button:before,.icon-button svg{transition:transform var(--ease)}
+  a[download].button:hover svg{transform:translateY(1px)}
+  .button[data-feedback=done]:before{animation:confirm-tick .2s ease-out}
+  @keyframes confirm-tick{from{opacity:0;transform:scale(.6) rotate(-20deg)}to{opacity:1;transform:none}}
+}
+@media(min-width:761px) and (max-width:1100px){
+  .node-hero .sky-orb,.client-banner .sky-orb{transform:scaleX(1)}
+}
+@media(max-width:760px){
+  .node-hero .sky-orb,.client-banner .sky-orb{transform:scaleX(.97)}
+  .node-hero:after,.client-banner:after{content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(90deg,#0c2156df 4%,#0c215699 55%,transparent 98%)}
+  .node-info h1,.node-info .node-meta,.client-banner p,.client-identity h1{text-shadow:0 1px 5px #09183999}
+  /* 优先按内容撑开短链接；超长配置仍可在框内滚动或手动拉高。 */
+  #connect-methods .stack .link,.client-methods .secret-field textarea.link{height:116px;min-height:94px}
+  @supports (field-sizing:content){
+    #connect-methods .stack .link,.client-methods .secret-field textarea.link{field-sizing:content;height:auto;min-height:72px;max-height:220px}
+  }
+}
+@media(max-width:520px){
+  .node-hero .alpine,.client-banner .alpine{width:165%;right:-20%}
+  .node-hero .sky-orb,.client-banner .sky-orb{transform:scaleX(1.04)}
+}
+"""
+
+# 登录、个人订阅和失效说明页。
+_PUBLIC_STYLE = """
+/* 登录、个人订阅与不可用页共用标识。 */
+.access-brand{display:flex;align-items:center;gap:10px;color:var(--ink);font-weight:760;font-size:21px;letter-spacing:-.035em;line-height:1.15}
+.access-brand .brand-mark{display:block;width:34px;height:34px;flex-shrink:0}
+.gateway-input svg,.gateway-panel .btn-submit svg,.client-metrics svg,.client-reminder svg,.access-issue .issue-icon{display:block;flex:none;width:19px;height:19px;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;fill:none}
+.access-brand b{color:#70dfff;font-weight:700;margin-left:-4px}
+@media(max-width:365px){
+  .access-brand{font-size:17px}
+}
+.gateway-help summary,.client-methods details summary{font-size:13px;font-weight:500;color:var(--muted);padding:12px 0;overflow-wrap:anywhere}
+.gateway-help summary:hover,.client-methods details summary:hover{color:var(--accent)}
+.gateway-help summary,.client-methods details summary{display:flex;gap:8px;align-items:center;justify-content:center;list-style:none;min-height:44px}
+.gateway-help summary::-webkit-details-marker,.client-methods details summary::-webkit-details-marker{display:none}
+.gateway-help summary:after,.client-methods details summary:after{content:"";transform:translateY(-2px) rotate(45deg);width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transition:transform var(--ease)}
+.gateway-help[open] summary:after,.client-methods details[open] summary:after{transform:translateY(1px) rotate(225deg)}
+"""
+
+# 登录与失效说明页的居中框架。
+_ENTRY_STYLE = """
+.login-page,.unavailable-page{min-height:100vh;background:radial-gradient(ellipse at 18% 7%,#558eff17,transparent 45%),radial-gradient(ellipse at 80% 100%,#6995ff0e,transparent 42%),var(--canvas)}
+.login-page .gateway-shell,.unavailable-page .access-issue{display:grid;align-content:center;min-height:100vh;min-height:100svh;margin:auto;padding:36px 24px}
+.gateway-panel h1,.access-issue h1{margin:0 0 7px;line-height:1.4;font-size:28px;color:var(--ink);letter-spacing:-.02em}
+"""
+
+LOGIN_STYLE = _BASE_STYLE + _PUBLIC_STYLE + _ENTRY_STYLE + """
+.login-page .gateway-shell{align-items:stretch;max-width:1104px;grid-template-columns:minmax(0,1.07fr) minmax(414px,1fr);filter:drop-shadow(0 24px 45px #10275419)}
+.gateway-art{display:flex;flex-direction:column;min-height:595px;gap:64px;padding:44px 10%;background:linear-gradient(178deg,#0a1536 0%,#152d66 44%,#305cb5);border-radius:24px 0 0 24px}
+.gateway-art:before{content:"";position:absolute;inset:0;z-index:-2;background:radial-gradient(ellipse 70% 52% at 79% 42%,#578aff30,transparent),url("data:image/svg+xml,%3Csvg width='150' height='136' xmlns='http://www.w3.org/2000/svg' fill='white' opacity='.55'%3E%3Ccircle cx='90' cy='11' r='1'/%3E%3Ccircle cx='7' cy='83' r='.7'/%3E%3Ccircle cx='120' cy='51' r='.8'/%3E%3Ccircle cx='75' cy='45' r='.5'/%3E%3C/svg%3E")}
+.gateway-art .alpine{inset:auto -24% 0 auto;width:252%;height:56%;mask-image:linear-gradient(transparent,#000 10%)}
+.gateway-art .access-brand{color:#fff;font-size:24px;letter-spacing:-.03em}
+.gateway-caption div{display:flex;align-items:center;gap:11px;font:600 12px/1.5 var(--mono);letter-spacing:.16em;color:#b8daff;margin:0 0 16px}
+.gateway-caption div:before{content:"";width:26px;height:2px;background:#75d5ff;border-radius:2px}
+.gateway-caption strong{display:block;font-size:clamp(33px,3.25vw,46px);letter-spacing:.015em;line-height:1.25}
+.gateway-panel{position:relative;display:flex;justify-content:center;flex-direction:column;min-width:0;background:var(--surface);border:1px solid var(--line);border-left:none;border-radius:0 24px 24px 0;padding:50px clamp(36px,4.4vw,67px) 35px}
+.access-symbol{display:grid;place-items:center;width:46px;height:46px;background:var(--accent-soft);color:var(--accent);border-radius:15px;margin-bottom:17px}
+.access-symbol svg{width:24px;height:24px}
+.gateway-panel h1{font-size:26px}
+.gateway-theme{position:absolute;top:18px;right:22px}
+.gateway-panel .login-form{margin-top:24px;gap:17px}
+.gateway-panel .login-form,.gateway-panel .field-group{display:grid;grid-template-columns:minmax(0,1fr)}
+.gateway-panel p{font-size:14px;color:var(--muted)}
+.gateway-panel .field-group{gap:8px}
+.gateway-panel label{color:var(--ink);font-size:14px;font-weight:600;line-height:1.5}
+.gateway-input{position:relative;display:flex;align-items:center;color:var(--muted)}
+.gateway-input svg{pointer-events:none;position:absolute;left:15px}
+.gateway-input:focus-within{color:var(--accent)}
+.gateway-input .field-input{width:100%;min-width:0;padding:0 15px 0 44px;color:var(--ink);font:inherit;font-size:16px;height:49px;background:var(--soft);border:1px solid var(--frame);border-radius:11px}
+.gateway-input .field-input::placeholder{font-size:14px;color:var(--muted);opacity:1}
+.gateway-input .field-input:focus{background:var(--surface);border-color:var(--accent);outline-offset:0;outline:none;box-shadow:0 0 0 3px var(--accent-soft)}
+.gateway-input.field-pwd .field-input{padding-right:60px}
+.gateway-input .toggle-pwd{position:absolute;inset:2px 2px 2px auto;transform:none;padding:0 13px;background:none;border:0;border-radius:9px;color:var(--muted);font:inherit;font-size:13px;cursor:pointer}
+.gateway-input .toggle-pwd:hover{color:var(--accent);background:var(--accent-soft)}
+.gateway-panel .remember-row{display:flex;align-items:center;gap:9px;margin:-9px 0}
+.gateway-panel .remember-row label{cursor:pointer;display:flex;align-items:center;min-height:44px;font-size:13px;font-weight:450;user-select:none}
+.gateway-panel .remember-row input{margin:0;cursor:pointer;accent-color:var(--accent);appearance:none;width:17px;height:17px;display:grid;place-content:center;border:1px solid var(--frame);border-radius:5px}
+.gateway-panel .remember-row input:checked{background:var(--primary);border-color:var(--primary)}
+.gateway-panel .remember-row input:checked:before{content:"";width:8px;height:4px;border:solid white;border-width:0 0 2px 2px;transform:rotate(-45deg) translateY(-1px)}
+.gateway-panel .btn-submit{display:flex;align-items:center;justify-content:center;color:#fff;border:0;font:inherit;font-weight:650;cursor:pointer;height:48px;gap:12px;background:linear-gradient(112deg,#3469f2,#2754d5);box-shadow:0 4px 10px #245be533,inset 0 1px #ffffff30;border-radius:11px}
+.gateway-help{color:var(--muted);text-align:center;margin-top:12px}
+.gateway-panel .btn-submit:hover{background:#1d4ed8}
+.gateway-help p{font-size:13px;line-height:1.85}
+.gateway-help code{color:var(--ink);background:var(--canvas);border-radius:4px;font:13px var(--mono);padding:2px 5px}
+.gateway-panel .error-tip{display:flex;align-items:center;gap:8px;padding:10px 14px;border-radius:9px;color:var(--danger);background:var(--danger-bg);font-size:13px;overflow-wrap:anywhere}
+.gateway-help[open] p{background:var(--soft);border-radius:10px;padding:10px 14px;text-align:left}
+.gateway-panel .error-tip span:first-child{flex:none;width:18px;height:18px;display:grid;place-items:center;border:1.5px solid;border-radius:50%;font:700 13px var(--display)}
+@media(max-width:980px){
+  .gateway-art{padding:36px 8%}
+  .gateway-art .alpine{width:335%;right:-39%}
+}
+@media(max-width:760px){
+  .gateway-art .access-brand{font-size:20px}
+  .login-page .gateway-shell{grid-template-columns:minmax(0,1fr);padding:24px 16px;max-width:490px}
+  .gateway-art{padding:23px 24px;min-height:140px;border-radius:18px 18px 0 0;gap:17px}
+  .gateway-art .alpine{inset:0 -7% 0 auto;width:151%;height:100%;mask-image:linear-gradient(90deg,transparent 37%,#000 96%)}
+  .gateway-caption div,.access-symbol{display:none}
+  .gateway-caption strong{font-size:25px;letter-spacing:0}
+  .gateway-panel{border-left:1px solid var(--line);padding:27px 24px 12px;border-radius:0 0 18px 18px}
+  .gateway-panel h1{font-size:23px}
+  .gateway-theme{top:17px;right:16px}
+  .gateway-panel .login-form{gap:15px;margin-top:20px}
+}
+@media(max-width:365px){
+  .gateway-panel{padding-inline:18px}
+  .gateway-caption strong{font-size:22px}
+}
+@media(prefers-reduced-motion:no-preference){
+  .gateway-panel .btn-submit svg{transition:transform .18s ease-out}
+  .gateway-panel .btn-submit:hover svg{transform:translateX(4px)}
+}
+"""
+
+UNAVAILABLE_STYLE = _BASE_STYLE + _PUBLIC_STYLE + _ENTRY_STYLE + """
+.unavailable-page .access-brand b{color:var(--accent)}
+.unavailable-page .access-issue{max-width:534px;text-align:center;gap:30px;overflow-wrap:anywhere}
+.access-issue .access-brand{justify-content:center}
+.access-issue .issue-reason{color:var(--ink);margin-bottom:8px}
+.access-issue p{font-size:14px}
+.unavailable-page .access-issue .card{overflow:hidden;padding:0 0 34px;border-radius:21px;box-shadow:0 18px 60px -24px #213b7130}
+.access-issue .issue-scene{height:144px}
+.access-issue .issue-scene .alpine{width:148%;right:-8%}
+.access-issue .issue-icon{margin:0 auto 20px;width:58px;height:58px;padding:15px;border-radius:18px;position:relative;margin-top:-29px;background:var(--surface);color:var(--accent);box-shadow:var(--shadow),0 0 0 1px var(--line)}
+.access-issue .card h1{font-size:22px;margin:0 20px 16px}
+.access-issue .card p{padding:0 22px}
+.access-issue .issue-reason{font-size:16px;font-weight:600}
+"""
+
+USER_STYLE = _BASE_STYLE + _PUBLIC_STYLE + _CONNECTION_STYLE + _FEEDBACK_STYLE + """
+/* 个人连接中心：首屏展示账号和配额，二维码与远程订阅并列。 */
+.personal-page .client-shell{max-width:1120px;margin:0 auto;padding:22px 28px 52px;overflow-wrap:anywhere}
+.client-top{display:flex;align-items:center;min-height:46px;justify-content:space-between;margin-bottom:22px;gap:10px}
+.client-top .access-brand span{font-weight:500;font-size:14px;letter-spacing:0;color:var(--muted);border-left:1px solid var(--line);padding-left:14px;margin-left:4px;line-height:1.4}
+.client-overview{overflow:hidden;border-radius:18px;background:var(--surface);box-shadow:var(--shadow);margin:0}
+.client-banner{min-height:166px;padding:31px 34px;display:flex;flex-direction:column;justify-content:center;background:#0d2050;overflow-wrap:anywhere}
+.client-identity{display:flex;align-items:center;max-width:63%;gap:12px;flex-wrap:wrap}
+.client-identity h1{color:#fff;margin:0;font:700 34px/1.3 var(--display);letter-spacing:-.025em}
+.client-banner .status-pill{font-size:12px;padding:5px 12px}
+.client-banner p{margin:10px 0 0;max-width:63%;color:#eaf6ff;font:14px/1.55 var(--mono)}
+.client-banner .client-note{color:#d6e7ff;font:inherit;font-size:13px;margin-top:6px}
+.client-metrics{display:grid;grid-template-columns:1fr 1.2fr 1.2fr;padding:24px 0;font-size:15px;line-height:1.55;font-variant-numeric:tabular-nums}
+.client-metrics>div{padding:0 28px;text-wrap:balance}
+.client-metrics>div+div{border-left:1px solid var(--line)}
+.client-metrics h2{display:flex;gap:7px;align-items:center;margin:0 0 9px;color:var(--muted);font-size:14px;font-weight:500}
+.client-metrics svg,.client-reminder svg{width:17px;height:17px;color:var(--accent)}
+.client-metrics .traffic-bar{background:var(--line);margin-top:8px}
+.client-grid{display:grid;grid-template-columns:minmax(270px,32%) minmax(0,1fr);gap:22px;align-items:start}
+.client-aside{position:sticky;top:20px}
+.client-aside .qr-card{padding:26px 22px}
+.client-aside .hint{text-align:left;font-size:13px}
+.client-aside .qr-frame{display:grid;place-items:center;max-width:228px;margin:20px auto;min-height:80px;background:#fff}
+.client-aside .qr-frame svg,.client-methods .qr-frame svg{display:block;width:100%;height:auto}
+.client-aside .qr-frame .hint{color:#475569}
+.client-reminder{display:flex;gap:9px;font-size:13px;line-height:1.7;margin:17px 8px;color:var(--muted)}
+.client-reminder svg{margin-top:3px}
+.client-methods{display:grid;grid-template-columns:minmax(0,1fr);gap:18px}
+.client-methods .step{flex:none;width:37px;height:37px;background:var(--accent-soft);color:var(--accent);font:600 15px var(--mono)}
+.client-methods .card-head p{font-size:13px;margin-top:4px}
+.client-methods textarea.link{height:76px}
+.client-methods details{margin:16px 0 -13px;border-top:1px solid var(--line)}
+.client-methods .config{height:220px;margin:0 0 12px}
+.client-methods details .button{margin-bottom:9px}
+.client-metrics>div{padding-inline:25px}
+.client-metrics strong{font:600 15px/1.5 var(--sans)}
+.client-metrics .traffic-fill:not(.danger){background:linear-gradient(90deg,#2f62e6,#41acfd)}
+.client-section-head{display:flex;justify-content:space-between;align-items:center;margin:18px 0 10px}
+.client-section-head h2{margin:0;font-size:20px}
+.client-aside .scan-title{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.scan-title h2,.client-methods h2{margin:0;font-size:17px}
+.scan-title .icon{color:var(--accent)}
+.client-grid.credentials-hidden .qr-frame{background:var(--soft);border-color:transparent}
+.client-grid.credentials-hidden .qr-frame>*{visibility:hidden}
+.client-grid.credentials-hidden details{display:none}
+.client-aside .tags{gap:6px;margin-top:17px}
+.client-aside .tag{color:var(--muted);background:var(--inset);font-weight:550;padding:4px 9px;font-size:12px}
+.client-methods .card-head{margin:0 0 14px;gap:12px}
+.client-methods .card:nth-child(2) .step{color:var(--aqua);background:var(--aqua-bg)}
+.client-methods .card:nth-child(3) .step{color:var(--lilac);background:var(--lilac-bg)}
+.client-methods .alt-link{padding-top:15px;margin-top:18px;border-top:1px solid var(--line)}
+.alt-link .note{margin:0 0 9px;color:var(--ink);font-size:14px;font-weight:600}
+.client-methods details summary{justify-content:start;gap:8px;padding-inline-end:5px}
+.client-methods details summary:after{margin-left:auto}
+.client-methods details summary svg{width:16px;height:16px}
+.client-methods .secret-field .link{height:68px}
+.client-methods .actions{gap:10px}
+@media(max-width:980px){
+  .client-aside .qr-card{padding:20px 18px}
+}
+@media(max-width:840px){
+  .client-metrics>div{font-size:14px}
+  .client-grid{gap:16px}
+}
+@media(max-width:760px){
+  .personal-page .client-shell{padding:14px 16px 28px}
+  .client-top .access-brand{font-size:17px;gap:7px}
+  .client-top .access-brand span{font-size:13px;padding-left:10px}
+  .client-metrics{grid-template-columns:minmax(0,1fr);gap:12px;padding:18px 20px}
+  .client-metrics>div{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:6px 8px;padding:0;font-size:14px}
+  .client-metrics>div+div{border-left:none}
+  .client-metrics h2{margin:0}
+  .client-metrics .traffic-bar{margin-top:0}
+  .client-grid{grid-template-columns:minmax(0,1fr)}
+  .client-aside{position:static}
+  .client-reminder{margin:12px 4px 0}
+  .client-methods .actions>*{flex:1 0 auto;max-width:100%}
+  .client-banner{padding:20px;min-height:140px}
+  .client-identity,.client-banner p{max-width:95%}
+  .client-identity h1{font-size:26px}
+  .client-metrics>div{padding-inline:0}
+  .client-grid .client-aside{order:2}
+  .client-section-head{margin:10px 0 6px}
+  .client-methods,.client-grid{gap:14px}
+  .client-methods .card-head{gap:10px}
+  .client-methods .card-head p{font-size:12px}
+  .client-methods .actions{gap:8px}
+  .client-methods .button{font-size:13px;padding:9px}
+  .client-methods .secret-field .link{height:94px}
+  .client-aside .qr-card{padding:18px}
+  .client-methods details{margin-bottom:-7px}
+}
+@media(max-width:440px){
+  .client-metrics>div{display:grid;grid-template-columns:minmax(0,1fr);gap:4px}
+  .client-metrics .traffic-bar{margin-top:3px}
+}
+@media(max-width:365px){
+  .personal-page .client-top .access-brand span{font-size:12px;letter-spacing:-.04em}
+  .personal-page .client-top .access-brand{gap:4px;font-size:15px}
+}
+@media(max-width:360px){
+  .client-methods .step{font-size:12px}
+}
+"""
+
+# 管理控制台。对外保留 STYLE 名称。
+STYLE = _BASE_STYLE + _CONNECTION_STYLE + """
 /* 侧栏、页眉和快速查找 */
 .console{min-height:100vh}
 .sidebar{position:fixed;inset:0 auto 0 0;z-index:60;display:flex;flex-direction:column;width:var(--sidebar);background:radial-gradient(ellipse 110% 40% at 30% 0,#142955,transparent),linear-gradient(180deg,#0b1734,#0c1630 72%,#102655);color:#c8d5ef;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#394c73 transparent}
-.wordmark,.access-brand{font-family:var(--display)}
 .wordmark{display:flex;align-items:center;gap:10px;padding:0 26px;height:86px;flex:none;color:#f5f8ff;font-size:23px;font-weight:700;letter-spacing:-.045em}
 .wordmark b{color:#7fdfff}
-.brand-mark{width:37px;height:40px;flex:none;filter:drop-shadow(0 3px 8px #2387ff36)}
 .tab-bar{display:grid;gap:4px;padding:0 16px 24px}
 .nav-label{display:flex;align-items:center;gap:12px;color:#8fa3c9;font-size:12px;font-weight:500;letter-spacing:.07em;margin:23px 13px 8px}
 .nav-label:first-child{margin-top:14px}
@@ -326,7 +681,6 @@ body:has(.floating-panel[open],.modal-backdrop.show){overflow:hidden}
   .compact-nav .nav-label{font-size:0;border-top:1px solid #ffffff1a;margin:15px 5px}
 }
 @media(max-width:980px){
-  :root{--bar:60px;--gap:16px}
   .sidebar{width:min(288px,86vw);display:none}
   .drawer-open{overflow:hidden}
   .drawer-open .sidebar{display:flex;animation:slide-in .18s ease-out}
@@ -347,7 +701,6 @@ body:has(.floating-panel[open],.modal-backdrop.show){overflow:hidden}
   .account-tools{gap:0}
 }
 @media(max-width:600px){
-  :root{--space:15px;--radius:14px;--gap:14px}
   #portal-content{padding-top:15px}
   .subtab-btn{padding:8px;font-size:13px}
   #pane-proxies .subtab-bar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -356,37 +709,12 @@ body:has(.floating-panel[open],.modal-backdrop.show){overflow:hidden}
 
 /* 卡片、表单和配置文件 */
 .layout{display:grid;grid-template-columns:minmax(260px,31%) minmax(0,1fr);gap:var(--gap);align-items:start}
-.card,.stack,.card-head>div,.user-header>div,.config-grid>*{min-width:0}
-.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:24px;box-shadow:var(--shadow)}
-.qr-card{text-align:center}
-.qr-frame{background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px;margin:20px auto;max-width:280px}
-.qr-frame img{display:block;width:100%;height:auto}
-.qr-frame svg{display:block;max-width:100%;height:auto;margin:0 auto}
-.hint,.note,.card-head p{font-size:13px}
-.tags{display:flex;gap:6px;justify-content:center;flex-wrap:wrap;margin-top:16px}
-.tag{background:var(--inset);color:var(--muted);border-radius:6px;padding:3px 9px;font-size:12px}
+.stack,.user-header>div,.config-grid>*{min-width:0}
 .stack{display:grid;gap:var(--gap);grid-template-columns:minmax(0,1fr)}
-.card-head{display:flex;gap:14px;align-items:center;margin-bottom:18px}
-.step,.method-icon{display:grid;place-items:center;flex:none;width:40px;height:40px;background:var(--accent-soft);color:var(--accent);border-radius:11px;font:600 14px var(--mono)}
-textarea{display:block;width:100%;min-width:0;border:1px solid var(--line);background:var(--soft);border-radius:10px;padding:12px 14px;color:var(--ink);font:13px/1.65 var(--mono);resize:vertical;overflow-wrap:anywhere}
-textarea.link{height:92px}
-textarea.config{height:290px;margin-top:18px}
-textarea:focus{outline:2px solid var(--accent);outline-offset:1px}
-.actions{display:flex;gap:10px;align-items:center;margin-top:14px;flex-wrap:wrap}
-.button{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:1px solid var(--frame);background:var(--surface);border-radius:9px;min-height:40px;padding:9px 16px;color:var(--ink);text-decoration:none;font:600 13px/1.5 var(--sans);cursor:pointer}
-.button .icon{width:17px;height:17px}
-.button:hover{background:var(--soft);color:var(--accent);border-color:var(--accent)}
-.button.primary,.button.danger{background:var(--primary);color:white;border-color:transparent;box-shadow:0 2px 4px #0e45b819}
-.button.danger{background:var(--danger-fill)}
-.button.primary:hover,.button.danger:hover{filter:brightness(.91);box-shadow:0 3px 10px #153d832a}
-.button:active{transform:translateY(1px)}
-.note{margin-top:12px}
 .advanced{margin-top:24px}
 .advanced-title{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
 .advanced-title p{font-size:13px}
 .config-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--gap)}
-summary{font-weight:650;list-style-position:inside}
-summary span{font-size:12px;font-weight:400;color:var(--muted);margin-left:10px}
 .security{display:flex;gap:10px;align-items:center;margin-top:var(--gap);padding:14px 18px;border:1px solid var(--line);border-radius:12px;background:var(--accent-soft);color:var(--muted);font-size:13px}
 .security .icon{color:var(--accent);width:18px;height:18px}
 footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:22px;color:var(--muted);font-size:12px}
@@ -394,11 +722,8 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 #copy-status:not(:empty){position:fixed;inset:auto 50% 22px auto;transform:translateX(50%);background:#0c2042;color:white;padding:10px 16px;z-index:99999;border-radius:12px;box-shadow:0 4px 18px #0002;width:max-content;max-width:90vw;pointer-events:none}
 
 /* 入口概览与客户端配置 */
-.node-overview,.client-overview{isolation:isolate;background:var(--surface);border-radius:19px;overflow:hidden;box-shadow:var(--shadow),0 0 0 1px var(--line)}
-.node-hero,.client-banner,.gateway-art,.issue-scene{position:relative;isolation:isolate;overflow:hidden;color:white;background:#0e2153}
-.alpine{display:block;position:absolute;inset:0 0 0 auto;z-index:-1;width:100%;height:100%;max-width:none;pointer-events:none}
 .node-info{max-width:61%;padding:clamp(23px,2vw,34px) clamp(24px,2.4vw,42px);overflow-wrap:anywhere}
-.node-label,.node-meta,.node-meta span,.connect-head,.method-head,.method-actions,.privacy-toggle{display:flex;align-items:center}
+.node-label,.node-meta,.node-meta span,.connect-head,.method-head,.method-actions{display:flex;align-items:center}
 .node-label{font-size:14px;font-weight:550;gap:8px;color:#d1e5ff}
 .node-label svg{color:#9adaff}
 .node-info .icon{width:17px;height:17px}
@@ -426,10 +751,6 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 .fact-data strong[data-tone=quiet]{font-size:15px;color:var(--muted)}
 .connect-head{justify-content:space-between;margin:17px 0 11px}
 .connect-head h2{font-size:20px;margin:0}
-.privacy-toggle{border:1px solid transparent;background:none;font-size:13px;color:var(--muted);gap:7px;padding:0 10px;min-height:42px;margin-right:-10px;border-radius:9px}
-.privacy-toggle:hover,.privacy-toggle[aria-pressed=true]{background:var(--accent-soft);color:var(--accent);border-color:var(--line)}
-.privacy-toggle .icon{width:17px;height:17px}
-.privacy-toggle[aria-pressed=false] svg+svg,.privacy-toggle[aria-pressed=true] svg:first-child{display:none}
 #connect-methods{align-items:stretch;grid-template-columns:minmax(284px,32%) minmax(0,1fr)}
 #connect-methods .card{display:flex;flex-direction:column;gap:13px;padding:20px 23px}
 #connect-methods .qr-card{align-items:center}
@@ -448,28 +769,15 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 .zoom-qr:disabled{opacity:.45}
 .method-actions{gap:10px;margin-left:auto}
 .method-actions .button{padding:8px 14px}
-.secret-field{position:relative;flex:auto;display:grid;grid-template-columns:minmax(0,1fr)}
-.secret-field textarea.link{height:100%;min-height:68px;max-height:255px;resize:vertical;line-height:1.62;color:var(--code);background:var(--soft)}
-#connect-methods .qr-frame,.client-aside .qr-frame{--corner:linear-gradient(var(--primary),var(--primary)) no-repeat;position:relative;border:1px solid #d9e4f2;border-radius:14px;padding:10px}
-#connect-methods:not(.credentials-hidden) .qr-frame:before,.client-aside .qr-frame:before{content:"";position:absolute;inset:-1px;pointer-events:none;border-radius:inherit;
- background:var(--corner) left top/24px 2px,var(--corner) left top/2px 24px,
-            var(--corner) right top/24px 2px,var(--corner) right top/2px 24px,
-            var(--corner) right bottom/24px 2px,var(--corner) right bottom/2px 24px,
-            var(--corner) left bottom/24px 2px,var(--corner) left bottom/2px 24px}
-.credentials-hidden :is(.qr-frame img,.secret-field textarea){visibility:hidden}
-.credentials-hidden :is(.qr-frame,.secret-field):after{content:"凭据已隐藏";display:grid;place-items:center;position:absolute;inset:0;background:var(--soft);color:var(--muted);font-size:13px;border:1px dashed var(--frame);border-radius:10px}
 #connect-methods.credentials-hidden .qr-frame{cursor:default;background:var(--soft);border-color:transparent}
-.credentials-hidden .qr-frame:after{content:"二维码已隐藏"}
 @media(prefers-reduced-motion:no-preference){
-  .signal-wave{animation:ripple 4.8s ease-out infinite;transform-box:fill-box;transform-origin:center}
-  @keyframes ripple{0%,20%{opacity:0;transform:scale(.5)}36%{opacity:.44}75%,100%{transform:scale(1.75);opacity:0}}
   #pane-connect.active .node-overview,#pane-connect.active .qr-card,#pane-connect.active .stack .card{animation:fadeIn .3s ease-out backwards}
   #pane-connect.active .qr-card{animation-delay:55ms}
   #pane-connect.active .stack .card{animation-delay:95ms}
   #pane-connect.active .stack .card+.card{animation-delay:135ms}
 }
 @media(max-width:1180px){
-  #connect-methods .card,.card{padding:18px}
+  #connect-methods .card{padding:18px}
   #connect-methods{grid-template-columns:minmax(244px,31%) minmax(0,1fr)}
   #connect-methods .method-head{flex-wrap:wrap}
   .method-actions{gap:7px}
@@ -482,21 +790,17 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 @media(max-width:760px){
   .layout,.config-grid,#connect-methods{grid-template-columns:minmax(0,1fr)}
   .node-info{padding:22px;max-width:none}
-  .node-hero .alpine,.client-banner .alpine{width:120%;right:-4%}
-  .node-hero:before,.client-banner:before{content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(90deg,#0e2153d9,#0e21534a 76%,transparent)}
   .node-info h1{font-size:clamp(22px,5.2vw,29px)}
   .node-facts{padding:17px 0}
   .node-facts button{flex-direction:column;align-items:flex-start}
   .fact-icon{width:32px;height:32px}
   .fact-icon .icon{width:17px;height:17px}
   .advanced-title{display:block}
-  .button{min-height:44px}
   .connect-head{margin:10px 0 5px}
   #connect-methods .qr-card{order:2}
   #connect-methods .qr-frame{max-width:208px}
 }
 @media(max-width:600px){
-  .node-overview,.client-overview{border-radius:var(--radius)}
   .node-facts{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 0}
   .node-facts button{flex-direction:row;align-items:center;gap:10px;padding:0 14px}
   .node-facts button:nth-child(odd){border:none}
@@ -509,7 +813,7 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
   .node-meta{gap:5px 12px;font-size:12px}
   .node-meta span{padding:0;background:none;gap:4px;border:0}
   .node-meta .icon{height:14px;width:14px;stroke:white}
-  #connect-methods .card,.card{padding:16px}
+  #connect-methods .card{padding:16px}
   .method-head h3{font-size:16px}
   .security{align-items:start;padding:13px}
   .security svg{margin-top:2px}
@@ -567,18 +871,8 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 .user-pager button.active{background:var(--primary);border-color:var(--primary);color:#fff}
 .user-pager button:disabled{opacity:.4;cursor:not-allowed}
 .user-pager .pager-info{font-size:12px;color:var(--muted);margin:0 6px}
-.status-pill{display:inline-block;padding:2px 8px;border-radius:20px;font-size:11px;font-weight:700}
-.status-pill.active{background:var(--good-bg);color:var(--good)}
-.status-pill.expired{background:var(--danger-bg);color:var(--danger)}
-.traffic-bar{height:6px;width:90px;background:var(--inset);border-radius:4px;overflow:hidden;margin-top:5px}
-.traffic-fill{height:100%;background:var(--accent);border-radius:4px}
-.traffic-fill.danger{background:var(--danger)}
 .speed-badge{display:inline-flex;align-items:center;gap:4px;background:var(--accent-soft);color:var(--accent);border-radius:6px;padding:2px 6px;font-size:11px;font-weight:700;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
 .speed-badge.active{background:var(--good-bg);color:var(--good)}
-.speed-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:18px}
-.speed-card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px 16px;display:flex;align-items:center;justify-content:space-between}
-.speed-card .val{font-size:20px;font-weight:800;letter-spacing:-.02em;color:var(--ink);font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
-.speed-card .lbl{font-size:11px;color:var(--muted);font-weight:700;text-transform:uppercase}
 .proxy-card{border-left:4px solid #534AB7}
 .proxy-table{width:100%;border-collapse:collapse;text-align:left;font-size:13px}
 .proxy-table th{background:var(--soft);padding:10px 12px;color:var(--muted);font-weight:700;border-bottom:1px solid var(--line);white-space:nowrap}
@@ -874,7 +1168,6 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 .quota-alert-body { flex: 1; min-width: 220px; }
 .quota-alert-title { font-size: 14px; font-weight: 800; color: var(--danger); margin-bottom: 4px; }
 .quota-alert-desc { font-size: 12.5px; color: var(--danger); line-height: 1.5; }
-.user-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .quota-pill { display: inline-flex; align-items: center; background: var(--soft); color: var(--muted); border-color: var(--line); max-width: 100%; }
 .quota-pill.ok { background: var(--good-bg); color: var(--good); border-color: var(--line); }
 .quota-pill.warn { background: var(--amber-bg); color: var(--amber); border-color: #f6d598; }
@@ -977,136 +1270,12 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
   .nq-collapse-btn { margin-left: 0; }
 }
 
-/* 登录、个人订阅与不可用页共用标识。 */
-.access-brand{display:flex;align-items:center;gap:10px;color:var(--ink);font-weight:760;font-size:21px;letter-spacing:-.035em;line-height:1.15}
-.access-brand .brand-mark{display:block;width:34px;height:34px;flex-shrink:0}
-.login-page,.unavailable-page{background:radial-gradient(ellipse at 12% 18%,rgba(55,117,255,.10),transparent 56%),var(--canvas)}
-.login-page .gateway-shell,.unavailable-page .access-issue{display:grid;align-content:center;min-height:100vh;min-height:100svh;margin:auto;padding:36px 24px}
-.gateway-input svg,.gateway-panel .btn-submit svg,.client-metrics svg,.client-reminder svg,.access-issue .issue-icon{display:block;flex:none;width:19px;height:19px;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;fill:none}
-.gateway-panel .login-form,.gateway-panel .field-group{display:grid;grid-template-columns:minmax(0,1fr)}
-.login-page .gateway-shell{grid-template-columns:minmax(0,1fr) minmax(390px,1fr);max-width:1060px;align-items:stretch;filter:drop-shadow(0 20px 40px rgba(16,41,86,.10))}
-.gateway-art,.client-banner{position:relative;isolation:isolate;overflow:hidden;color:#fff;background:radial-gradient(ellipse at 90% 85%,#287bfc,transparent 77%),linear-gradient(135deg,#071937,#123988 68%,#1756d6)}
-.gateway-art{border-radius:22px 0 0 22px;display:flex;flex-direction:column;gap:62px;min-height:564px;padding:46px clamp(34px,4vw,56px)}
-.gateway-art .access-brand{color:#fff;font-size:24px;letter-spacing:-.03em}
-.gateway-caption div{font:600 12px/1.5 var(--mono);letter-spacing:.19em;color:#add3ff;margin:0 0 10px}
-.gateway-caption strong{display:block;font-size:clamp(32px,3.4vw,44px);line-height:1.2;letter-spacing:.015em}
-.gateway-panel{position:relative;display:flex;justify-content:center;flex-direction:column;min-width:0;padding:68px clamp(32px,5vw,68px) 42px;background:var(--surface);border:1px solid var(--line);border-left:none;border-radius:0 22px 22px 0}
-.gateway-theme{position:absolute;top:16px;right:18px}
-.gateway-panel h1,.access-issue h1{margin:0 0 7px;line-height:1.4;font-size:28px;color:var(--ink);letter-spacing:-.02em}
-.gateway-panel p{font-size:14px;color:var(--muted)}
-.gateway-panel .login-form{gap:19px;margin-top:28px}
-.gateway-panel .field-group{gap:8px}
-.gateway-panel label{color:var(--ink);font-size:14px;font-weight:600;line-height:1.5}
-.gateway-input{position:relative;display:flex;align-items:center;color:var(--muted)}
-.gateway-input svg{pointer-events:none;position:absolute;left:15px}
-.gateway-input:focus-within{color:var(--accent)}
-.gateway-input .field-input{width:100%;min-width:0;height:48px;border-radius:10px;border:1px solid var(--line);padding:0 15px 0 44px;background:var(--canvas);color:var(--ink);font:inherit;font-size:16px}
-.gateway-input .field-input::placeholder{font-size:14px;color:var(--muted);opacity:1}
-.gateway-input .field-input:focus{background:var(--surface);border-color:var(--accent);outline:3px solid var(--accent-soft);outline-offset:0}
-.gateway-input.field-pwd .field-input{padding-right:60px}
-.gateway-input .toggle-pwd{position:absolute;inset:2px 2px 2px auto;transform:none;padding:0 13px;background:none;border:0;border-radius:9px;color:var(--muted);font:inherit;font-size:13px;cursor:pointer}
-.gateway-input .toggle-pwd:hover{color:var(--accent);background:var(--accent-soft)}
-.gateway-panel .remember-row{display:flex;align-items:center;gap:9px;margin:-9px 0}
-.gateway-panel .remember-row input{width:16px;height:16px;margin:0;cursor:pointer;accent-color:var(--accent)}
-.gateway-panel .remember-row label{cursor:pointer;display:flex;align-items:center;min-height:44px;font-size:13px;font-weight:450;user-select:none}
-.gateway-panel .btn-submit{display:flex;align-items:center;justify-content:center;gap:9px;height:48px;background:#2563eb;color:#fff;border:0;border-radius:10px;font:inherit;font-weight:650;cursor:pointer;box-shadow:0 4px 10px rgba(37,99,235,.17)}
-.gateway-panel .btn-submit:hover{background:#1d4ed8}
-.gateway-help{margin-top:20px;color:var(--muted);text-align:center}
-.gateway-help summary,.client-methods details summary{font-size:13px;font-weight:500;color:var(--muted);padding:12px 0;overflow-wrap:anywhere}
-.gateway-help summary:hover,.client-methods details summary:hover{color:var(--accent)}
-.gateway-help p{font-size:13px;line-height:1.85}
-.gateway-help code{color:var(--ink);background:var(--canvas);border-radius:4px;font:13px var(--mono);padding:2px 5px}
-.gateway-panel .error-tip{display:flex;align-items:center;gap:8px;padding:10px 14px;border-radius:9px;color:var(--danger);background:var(--danger-bg);font-size:13px;overflow-wrap:anywhere}
-.unavailable-page .access-issue{max-width:534px;text-align:center;gap:30px;overflow-wrap:anywhere}
-.access-issue .access-brand{justify-content:center}
-.access-issue .card{padding:44px 24px}
-.access-issue .issue-icon{margin:0 auto 20px;width:58px;height:58px;padding:15px;background:var(--accent-soft);color:var(--accent);border-radius:18px}
-.access-issue .issue-reason{color:var(--ink);margin-bottom:8px}
-.access-issue p{font-size:14px}
 
-/* 个人连接中心：首屏展示账号和配额，二维码与远程订阅并列。 */
-.personal-page .client-shell{max-width:1120px;margin:0 auto;padding:22px 28px 52px;overflow-wrap:anywhere}
-.client-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:22px;gap:10px}
-.client-top .access-brand span{font-weight:500;font-size:14px;letter-spacing:0;color:var(--muted);border-left:1px solid var(--line);padding-left:14px;margin-left:4px;line-height:1.4}
-.client-overview{overflow:hidden;border-radius:18px;background:var(--surface);box-shadow:var(--shadow);margin-bottom:22px}
-.client-banner{padding:30px 34px}
-.client-identity{display:flex;align-items:center;gap:15px;flex-wrap:wrap}
-.client-identity h1{font-size:32px;line-height:1.28;letter-spacing:-.025em;color:#fff;margin:0}
-.client-banner p{margin:10px 0 0;color:#e5efff;font:14px/1.55 var(--mono)}
-.client-banner .client-note{font:inherit;font-size:13px;margin-top:6px}
-.client-metrics{display:grid;grid-template-columns:1fr 1.2fr 1.2fr;padding:24px 0;font-size:15px;line-height:1.55;font-variant-numeric:tabular-nums}
-.client-metrics>div{padding:0 28px;text-wrap:balance}
-.client-metrics>div+div{border-left:1px solid var(--line)}
-.client-metrics h2{display:flex;gap:7px;align-items:center;margin:0 0 9px;color:var(--muted);font-size:13px;font-weight:500}
-.client-metrics svg,.client-reminder svg{width:17px;height:17px;color:var(--accent)}
-.client-metrics .traffic-bar{background:var(--line);margin-top:8px}
-.client-grid{display:grid;grid-template-columns:minmax(270px,32%) minmax(0,1fr);gap:22px;align-items:start}
-.client-aside{position:sticky;top:20px}
-.client-aside .qr-card{padding:26px 22px}
-.client-aside .hint{font-size:13px}
-.client-aside .qr-frame{display:grid;place-items:center;max-width:246px;margin:20px auto;min-height:80px;background:#fff}
-.client-aside .qr-frame svg,.client-methods .qr-frame svg{display:block;width:100%;height:auto}
-.client-aside .qr-frame .hint{color:#475569}
-.client-reminder{display:flex;gap:9px;font-size:13px;line-height:1.7;margin:17px 8px;color:var(--muted)}
-.client-reminder svg{margin-top:3px}
-.client-methods{display:grid;grid-template-columns:minmax(0,1fr);gap:18px}
-.client-methods .step{background:var(--accent-soft);color:var(--accent);font:600 15px var(--mono)}
-.client-methods .card-head p{font-size:13px}
-.client-methods textarea.link{height:76px}
-.client-methods details{margin:10px 0 -10px;border-top:1px solid var(--line)}
-.client-methods .config{height:148px;margin:0 0 12px}
-.client-methods details .button{margin-bottom:9px}
-@media(max-width:840px){
-  .client-metrics>div{padding:0 18px;font-size:14px}
-  .client-grid{gap:16px}
-  .gateway-art{padding:36px 26px}
-}
-@media(max-width:760px){
-  .login-page .gateway-shell{max-width:512px;grid-template-columns:minmax(0,1fr);padding:22px 16px}
-  .gateway-art{padding:24px;min-height:124px;border-radius:18px 18px 0 0;gap:14px}
-  .gateway-art .access-brand{font-size:20px}
-  .gateway-caption div{display:none}
-  .gateway-caption strong{font-size:25px}
-  .gateway-panel{padding:28px 24px 14px;border-radius:0 0 18px 18px;border-left:1px solid var(--line)}
-  .gateway-panel h1{font-size:22px}
-  .gateway-panel .login-form{margin-top:22px;gap:15px}
-  .gateway-help{margin-top:12px}
-  .personal-page .client-shell{padding:14px 16px 28px}
-  .client-top{margin-bottom:16px}
-  .client-top .access-brand{font-size:17px;gap:7px}
-  .client-top .access-brand span{font-size:13px;padding-left:10px}
-  .client-banner{padding:22px}
-  .client-identity h1{font-size:25px}
-  .client-metrics{grid-template-columns:minmax(0,1fr);gap:12px;padding:18px 20px}
-  .client-metrics>div{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:6px 8px;padding:0;font-size:14px}
-  .client-metrics>div+div{border-left:none}
-  .client-metrics h2{margin:0}
-  .client-metrics .traffic-bar{margin-top:0}
-  .client-grid{grid-template-columns:minmax(0,1fr)}
-  .client-aside{position:static}
-  .client-reminder{margin:12px 4px 0}
-  .client-methods .actions>*{flex:1 0 auto;max-width:100%}
-}
-@media(max-width:440px){
-  .client-metrics>div{display:grid;grid-template-columns:minmax(0,1fr);gap:4px}
-  .client-metrics .traffic-bar{margin-top:3px}
-}
-@media(prefers-reduced-motion:no-preference){
-  .gateway-panel .btn-submit svg{transition:transform .18s ease-out}
-  .gateway-panel .btn-submit:hover svg{transform:translateX(4px)}
-}
 
 /* 用户、服务与设置页 */
 #total-used-bytes{display:block}
 .user-header{gap:16px}
 .user-header h2{font-size:20px}
-.user-stats .badge-count{padding:5px 10px;border-radius:8px;border-color:transparent}
-.speed-card{position:relative;min-width:0;gap:8px;background:var(--soft);padding:16px 18px}
-.speed-card .lbl{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:500;margin-bottom:5px}
-.speed-card .lbl svg{width:17px;height:17px;color:var(--accent)}
-.speed-card+.speed-card .lbl svg{transform:rotate(180deg);color:var(--good)}
-.speed-card .val{font:700 23px/1.4 var(--mono);letter-spacing:-.04em}
-.speed-card .speed-badge{flex:none;white-space:nowrap}
 .nq-title{font-size:16px}
 .nq-sub,.nq-field-note,.nq-switch-hint,.form-field small{font-size:12px;line-height:1.65}
 .nq-meter{padding:12px 14px}
@@ -1129,7 +1298,6 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 .user-count{font-size:13px}
 .user-table .speed-badge{margin-top:3px}
 .user-table .traffic-bar{width:100%;max-width:160px}
-.status-pill{padding:4px 9px;line-height:1.5;font-size:12px}
 .user-table td .button{font-size:12px}
 .user-table .btn-user-connect{color:var(--accent);background:var(--accent-soft)}
 .user-table .btn-user-connect:hover{color:#fff;background:var(--primary)}
@@ -1161,7 +1329,7 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 .awg-table th{background:var(--soft)}
 .awg-table td{white-space:nowrap}
 #pane-cluster .card-head,#pane-configs .card-head{align-items:flex-start}
-.modal-card,.confirm-card,.card{overflow-wrap:anywhere}
+.modal-card,.confirm-card{overflow-wrap:anywhere}
 @media(max-width:760px){
   .nq-head-actions{gap:6px}
   .awg-add-form .awg-input,.warp-add-form .warp-domain-input{flex:auto;min-height:44px}
@@ -1187,13 +1355,6 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
   .pm-cred-card>div{min-width:0}
   .nq-ghost-btn,.nq-toggle-btn,.nq-collapse-btn,.btn-mini,.toggle-btn,.user-pager button{min-height:44px}
   .user-pager button{min-width:44px}
-  .user-stats{gap:8px}
-  .user-stats .badge-count{font-size:12px;padding:5px 8px}
-  .speed-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
-  .speed-card{flex-direction:column;align-items:flex-start;padding:12px;gap:6px}
-  .speed-card .val{font-size:clamp(15px,4vw,19px);overflow-wrap:anywhere}
-  .speed-card .lbl{font-size:12px}
-  .speed-card .speed-badge{font-size:11px}
   .nq-meter{padding:11px}
   .nq-switch-row{padding:10px;gap:8px}
   .nq-usage-used{font-size:17px}
@@ -1217,20 +1378,12 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
   .user-table tr[data-user-row] .button{min-width:86px}
   .modal-card,.confirm-card{padding:16px}
   .api-box{padding:13px}
-  .card-head{gap:10px}
-  h2,.user-header h2{font-size:17px}
   .core-card{padding:15px}
   .core-grid{gap:12px}
 }
 @media(max-width:360px){
-  .speed-grid{grid-template-columns:minmax(0,1fr)}
-  .speed-card{flex-direction:row;align-items:center}
   .nq-switch-row{flex-wrap:wrap}
   .method-head small{display:none}
-  .card-head .step{width:32px;height:32px;font-size:12px}
-}
-@media(prefers-reduced-motion:reduce){
-  *,*:before,*:after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 }
 
 /* 用户管理。独立的用量概览、节点限额和账号列表共享同一套边界与字号。 */
@@ -1807,27 +1960,12 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
   #pane-cores .core-card{padding:18px}
   #pane-cores .core-grid{gap:14px}
 }
-
-/* 颜色、字距和操作反馈 */
+""" + _FEEDBACK_STYLE + """
+/* 确认弹窗、通知和小屏调整 */
 :root{
-  --ic-copy:url("data:image/svg+xml,%3Csvg viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round' xmlns='http://www.w3.org/2000/svg'%3E%3Crect x='8' y='8' rx='2' width='13' height='13'/%3E%3Cpath d='M16 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h1'/%3E%3C/svg%3E");
   --ic-info:url("data:image/svg+xml,%3Csvg viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' xmlns='http://www.w3.org/2000/svg'%3E%3Ccircle cx='12' cy='12' r='9.5'/%3E%3Cpath d='M12 7.6v.4m0 3.3v5'/%3E%3C/svg%3E");
   --ic-warn:url("data:image/svg+xml,%3Csvg viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M10.2 4a2.1 2.1 0 0 1 3.6 0L22 18a2 2 0 0 1-1.7 3H3.7A2 2 0 0 1 2 18zM12 9v4m0 3.5v.1'/%3E%3C/svg%3E");
-  --ic-tick:url("data:image/svg+xml,%3Csvg viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='m4 12 5 5L20 6'/%3E%3C/svg%3E")
 }
-::selection{background:#356fff3d;color:inherit}
-body{font-kerning:normal;text-rendering:optimizeLegibility}
-body,textarea,input,select{scrollbar-width:thin;scrollbar-color:var(--frame) transparent}
-button,.button,summary{-webkit-tap-highlight-color:transparent}
-.button,.icon-button,.tab-btn,.subtab-btn,.nav-label,.method-head h3{user-select:none}
-input:focus-visible:not([readonly]),select:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-.button{font-size:13px;letter-spacing:.008em;border-radius:10px}
-.button.primary:where(:not(.btn-user-connect)){background:linear-gradient(115deg,#3469ed,#2b56d8);border-color:#2b59d1;box-shadow:inset 0 1px 0 #ffffff21,0 2px 6px #1c45a321}
-.button.primary:disabled,.button.danger:disabled{box-shadow:none}
-.button:is(.primary,.danger):disabled:hover{filter:saturate(.6)}
-.button:not(:disabled):focus-visible{outline-color:var(--accent);outline-offset:3px}
-.button[data-copy]:before,.confirm-icon-box:before,.toast-item:before,#update-status-msg[data-tone=error]:before{content:"";display:block;flex:none;width:16px;height:16px;background:currentColor;mask:var(--ic-copy) center/contain no-repeat}
-.button[data-copy][data-feedback=done]:before{mask-image:var(--ic-tick)}
 .confirm-icon-box:before{mask-image:var(--ic-info);width:25px;height:25px}
 .confirm-icon-box:is(.warn,.danger):before,#update-status-msg[data-tone=error]:before,.toast-item.error:before{mask-image:var(--ic-warn)}
 .confirm-card{width:min(426px,100%);padding:26px;max-height:calc(100dvh - 40px);overflow:auto}
@@ -1851,25 +1989,13 @@ input:focus-visible:not([readonly]),select:focus-visible,textarea:focus-visible{
 .security{justify-content:center;line-height:1.6;padding:5px 12px;border:none;background:transparent;font-size:13px;color:var(--muted)}
 .security .icon{width:16px;height:16px;color:var(--muted)}
 .console:has(#pane-cores.active) .security,.console:has(#pane-users.active) .security{display:none}
-.node-hero .sky-orb,.client-banner .sky-orb{transform-box:fill-box;transform-origin:center;transform:scaleX(.74)}
-.node-info,.node-info h1,.client-identity h1{min-width:0}
 #connect-methods .method-actions button[data-copy]{min-width:106px}
-#connect-methods .secret-field textarea,.client-methods .secret-field .link{line-height:1.69;font-size:13px}
 #connect-methods .hint{line-height:1.55}
 #connect-methods .qr-card .button{height:40px}
-#portal-content .card,.client-grid .card{transition:box-shadow .22s ease,border-color .22s ease}
-#connect-methods .card:focus-within,.client-grid .card:focus-within{border-color:var(--frame);box-shadow:0 6px 22px #14357a0c}
 @media(prefers-reduced-motion:no-preference){
- .tab-btn .icon,.button .icon,.button:before,.icon-button svg{transition:transform var(--ease)}
  .tab-btn:hover .icon{transform:translateX(2px)}
- a[download].button:hover svg{transform:translateY(1px)}
- .theme-toggle:active svg{transform:rotate(26deg)}
- .privacy-toggle:active svg,.icon-button:active svg{transform:scale(.88)}
- .button[data-feedback=done]:before{animation:confirm-tick .2s ease-out}
- @keyframes confirm-tick{from{opacity:0;transform:scale(.6) rotate(-20deg)}to{opacity:1;transform:none}}
 }
 @media(min-width:761px) and (max-width:1100px){
- .node-hero .sky-orb,.client-banner .sky-orb{transform:scaleX(1)}
  .node-facts button{padding-inline:12px;gap:9px}
  .node-facts .fact-icon{width:34px;height:34px;border-radius:10px}
  .node-facts .fact-data strong{font-size:16px}
@@ -1878,32 +2004,21 @@ input:focus-visible:not([readonly]),select:focus-visible,textarea:focus-visible{
 }
 @media(max-width:760px){
  .toast-container{top:calc(var(--bar) + 8px);left:auto;right:4%}
- .node-hero .sky-orb,.client-banner .sky-orb{transform:scaleX(.97)}
- .node-hero:after,.client-banner:after{content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(90deg,#0c2156df 4%,#0c215699 55%,transparent 98%)}
- .node-hero:before,.client-banner:before{display:none}
  .node-info .node-meta{position:relative;gap:6px 10px;line-height:1.7}
- .node-info h1,.node-info .node-meta,.client-banner p,.client-identity h1{text-shadow:0 1px 5px #09183999}
  .node-info .node-meta span{background:#091f5480;border-radius:6px;padding:4px 6px}
  .node-info .node-meta .icon{height:13px;width:13px}
- /* 优先按内容撑开短链接；超长配置仍可在框内滚动或手动拉高。 */
- #connect-methods .stack .link,.client-methods .secret-field textarea.link{height:116px;min-height:94px}
- @supports (field-sizing:content){
-   #connect-methods .stack .link,.client-methods .secret-field textarea.link{field-sizing:content;height:auto;min-height:72px;max-height:220px}
- }
  .command-bar .icon-button:focus:not(:focus-visible){background:none;color:var(--muted)}
  #connect-methods .qr-card .button{margin-bottom:0}
  #connect-methods .hint{text-wrap:pretty}
  .security{font-size:12px}
 }
 @media(max-width:520px){
- .node-hero .alpine,.client-banner .alpine{width:165%;right:-20%}
  .node-hero .node-info{padding:18px 15px}
  .node-info .node-meta{gap:6px}
  .node-info h1{font-size:clamp(21px,5.5vw,26px)}
  .node-meta span:first-child{display:none}
  .confirm-card{padding:22px}
  .confirm-actions .confirm-btn{flex:1}
- .node-hero .sky-orb,.client-banner .sky-orb{transform:scaleX(1.04)}
 }
 @media(max-width:358px){
  .fact-icon{width:26px;height:28px;border-radius:9px}
@@ -1914,124 +2029,6 @@ input:focus-visible:not([readonly]),select:focus-visible,textarea:focus-visible{
  .node-hero .node-info{padding:16px 13px}
  .node-info .node-meta{gap:4px}
  .node-info .node-meta span{padding:4px 5px;font-size:11px}
-}
-
-/* 登录：同一张横幅在竖向画面只选用右侧山谷，标识区保持安静。 */
-.login-page,.unavailable-page{min-height:100vh;background:radial-gradient(ellipse at 18% 7%,#558eff17,transparent 45%),radial-gradient(ellipse at 80% 100%,#6995ff0e,transparent 42%),var(--canvas)}
-.login-page .gateway-shell{max-width:1104px;grid-template-columns:minmax(0,1.07fr) minmax(414px,1fr);filter:drop-shadow(0 24px 45px #10275419)}
-.gateway-art{min-height:595px;gap:64px;padding:44px 10%;background:linear-gradient(178deg,#0a1536 0%,#152d66 44%,#305cb5);border-radius:24px 0 0 24px}
-.gateway-art:before{content:"";position:absolute;inset:0;z-index:-2;background:radial-gradient(ellipse 70% 52% at 79% 42%,#578aff30,transparent),url("data:image/svg+xml,%3Csvg width='150' height='136' xmlns='http://www.w3.org/2000/svg' fill='white' opacity='.55'%3E%3Ccircle cx='90' cy='11' r='1'/%3E%3Ccircle cx='7' cy='83' r='.7'/%3E%3Ccircle cx='120' cy='51' r='.8'/%3E%3Ccircle cx='75' cy='45' r='.5'/%3E%3C/svg%3E")}
-.gateway-art .alpine{inset:auto -24% 0 auto;width:252%;height:56%;mask-image:linear-gradient(transparent,#000 10%)}
-.unavailable-page .access-brand b{color:var(--accent)}
-.access-brand b{color:#70dfff;font-weight:700;margin-left:-4px}
-.gateway-caption div{display:flex;align-items:center;gap:11px;font-size:12px;letter-spacing:.16em;color:#b8daff;margin-bottom:16px}
-.gateway-caption div:before{content:"";width:26px;height:2px;background:#75d5ff;border-radius:2px}
-.gateway-caption strong{font-size:clamp(33px,3.25vw,46px);letter-spacing:.015em;line-height:1.25}
-.gateway-panel{border-radius:0 24px 24px 0;padding:50px clamp(36px,4.4vw,67px) 35px}
-.access-symbol{display:grid;place-items:center;width:46px;height:46px;background:var(--accent-soft);color:var(--accent);border-radius:15px;margin-bottom:17px}
-.access-symbol svg{width:24px;height:24px}
-.gateway-panel h1{font-size:26px}
-.gateway-theme{top:18px;right:22px}
-.gateway-panel .login-form{margin-top:24px;gap:17px}
-.gateway-input .field-input{height:49px;background:var(--soft);border:1px solid var(--frame);border-radius:11px}
-.gateway-input .field-input:focus{outline:none;box-shadow:0 0 0 3px var(--accent-soft)}
-.gateway-panel .remember-row input{appearance:none;width:17px;height:17px;display:grid;place-content:center;border:1px solid var(--frame);border-radius:5px}
-.gateway-panel .remember-row input:checked{background:var(--primary);border-color:var(--primary)}
-.gateway-panel .remember-row input:checked:before{content:"";width:8px;height:4px;border:solid white;border-width:0 0 2px 2px;transform:rotate(-45deg) translateY(-1px)}
-.gateway-panel .btn-submit{height:48px;gap:12px;background:linear-gradient(112deg,#3469f2,#2754d5);box-shadow:0 4px 10px #245be533,inset 0 1px #ffffff30;border-radius:11px}
-.gateway-help{margin-top:12px}
-.gateway-help summary,.client-methods details summary{display:flex;gap:8px;align-items:center;justify-content:center;list-style:none;min-height:44px}
-.gateway-help summary::-webkit-details-marker,.client-methods details summary::-webkit-details-marker{display:none}
-.gateway-help summary:after,.client-methods details summary:after{content:"";transform:translateY(-2px) rotate(45deg);width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transition:transform var(--ease)}
-.gateway-help[open] summary:after,.client-methods details[open] summary:after{transform:translateY(1px) rotate(225deg)}
-.gateway-help[open] p{background:var(--soft);border-radius:10px;padding:10px 14px;text-align:left}
-.gateway-panel .error-tip span:first-child{flex:none;width:18px;height:18px;display:grid;place-items:center;border:1.5px solid;border-radius:50%;font:700 13px var(--display)}
-.unavailable-page .access-issue .card{overflow:hidden;padding:0 0 34px;border-radius:21px;box-shadow:0 18px 60px -24px #213b7130}
-.access-issue .issue-scene{height:144px}
-.access-issue .issue-scene .alpine{width:148%;right:-8%}
-.access-issue .issue-icon{position:relative;margin-top:-29px;background:var(--surface);color:var(--accent);box-shadow:var(--shadow),0 0 0 1px var(--line)}
-.access-issue .card h1{font-size:22px;margin:0 20px 16px}
-.access-issue .card p{padding:0 22px}
-.access-issue .issue-reason{font-size:16px;font-weight:600}
-.client-shell{max-width:1160px;padding:28px 32px 52px}
-.client-top{min-height:46px;margin-bottom:22px}
-.client-overview{margin:0}
-.client-banner{min-height:166px;padding:31px 34px;display:flex;flex-direction:column;justify-content:center;background:#0d2050;overflow-wrap:anywhere}
-.client-identity{max-width:63%;gap:12px}
-.client-identity h1{font:700 34px/1.3 var(--display);letter-spacing:-.025em}
-.client-banner .status-pill{font-size:12px;padding:5px 12px}
-.client-banner p{max-width:63%;color:#eaf6ff}
-.client-banner .client-note{color:#d6e7ff}
-.client-metrics>div{padding-inline:25px}
-.client-metrics h2{font-size:14px}
-.client-metrics strong{font:600 15px/1.5 var(--sans)}
-.client-metrics .traffic-fill:not(.danger){background:linear-gradient(90deg,#2f62e6,#41acfd)}
-.client-section-head{display:flex;justify-content:space-between;align-items:center;margin:18px 0 10px}
-.client-section-head h2{margin:0;font-size:20px}
-.client-aside .scan-title{display:flex;align-items:center;gap:10px;margin-bottom:12px}
-.scan-title h2,.client-methods h2{margin:0;font-size:17px}
-.scan-title .icon{color:var(--accent)}
-.client-aside .hint{text-align:left}
-.client-aside .qr-frame{max-width:228px}
-.client-grid.credentials-hidden .qr-frame{background:var(--soft);border-color:transparent}
-.client-grid.credentials-hidden .qr-frame>*{visibility:hidden}
-.client-grid.credentials-hidden details{display:none}
-.client-aside .tags{gap:6px;margin-top:17px}
-.client-aside .tag{color:var(--muted);background:var(--inset);font-weight:550;padding:4px 9px;font-size:12px}
-.client-methods .card-head{margin:0 0 14px;gap:12px}
-.client-methods .card-head p{margin-top:4px}
-.client-methods .step{flex:none;width:37px;height:37px}
-.client-methods .card:nth-child(2) .step{color:var(--aqua);background:var(--aqua-bg)}
-.client-methods .card:nth-child(3) .step{color:var(--lilac);background:var(--lilac-bg)}
-.client-methods .alt-link{padding-top:15px;margin-top:18px;border-top:1px solid var(--line)}
-.alt-link .note{margin:0 0 9px;color:var(--ink);font-size:14px;font-weight:600}
-.client-methods details{margin:16px 0 -13px}
-.client-methods details summary{justify-content:start;gap:8px;padding-inline-end:5px}
-.client-methods details summary:after{margin-left:auto}
-.client-methods details summary svg{width:16px;height:16px}
-.client-methods .secret-field .link{height:68px}
-.client-methods .config{height:220px}
-.client-methods .actions{gap:10px}
-@media(max-width:980px){
-  .gateway-art{padding:36px 8%}
-  .gateway-art .alpine{width:335%;right:-39%}
-  .client-aside .qr-card{padding:20px 18px}
-}
-@media(max-width:760px){
-  .login-page .gateway-shell{grid-template-columns:minmax(0,1fr);padding:24px 16px;max-width:490px}
-  .gateway-art{padding:23px 24px;min-height:140px;border-radius:18px 18px 0 0;gap:17px}
-  .gateway-art .alpine{inset:0 -7% 0 auto;width:151%;height:100%;mask-image:linear-gradient(90deg,transparent 37%,#000 96%)}
-  .gateway-caption div,.access-symbol{display:none}
-  .gateway-caption strong{font-size:25px;letter-spacing:0}
-  .gateway-panel{padding:27px 24px 12px;border-radius:0 0 18px 18px}
-  .gateway-panel h1{font-size:23px}
-  .gateway-theme{top:17px;right:16px}
-  .gateway-panel .login-form{gap:15px;margin-top:20px}
-  .client-banner{padding:20px;min-height:140px}
-  .client-identity,.client-banner p{max-width:95%}
-  .client-identity h1{font-size:26px}
-  .client-metrics>div{padding-inline:0}
-  .client-grid .client-aside{order:2}
-  .client-section-head{margin:10px 0 6px}
-  .client-methods,.client-grid{gap:14px}
-  .client-methods .card-head{gap:10px}
-  .client-methods .card-head p{font-size:12px}
-  .client-methods .actions{gap:8px}
-  .client-methods .actions>*{flex:1 0 auto}
-  .client-methods .button{font-size:13px;padding:9px}
-  .client-methods .secret-field .link{height:94px}
-  .client-aside .qr-card{padding:18px}
-  .client-methods details{margin-bottom:-7px}
-}
-@media(max-width:365px){
-  .access-brand{font-size:17px}
-  .gateway-panel{padding-inline:18px}
-  .gateway-caption strong{font-size:22px}
-  .personal-page .client-top .access-brand span{font-size:12px;letter-spacing:-.04em}
-  .personal-page .client-top .access-brand{gap:4px;font-size:15px}
-}
-@media(prefers-reduced-motion:reduce){
-  *,*:before,*:after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 }
 """
 
@@ -7413,3 +7410,1375 @@ document.querySelectorAll('[data-copy]').forEach(button => {
   });
 });
 """
+
+
+# 管理页视图只处理展示。动态值由 portal.py 明确传入，各区块都不访问服务和用户存储。
+# 字段名以 _attr 结尾的参数已经按 HTML 属性转义；代码框、按钮和表格行是预渲染片段。
+def admin_header(version, user_count, token_attr):
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>HY2 · 节点与集群中心</title><style>{STYLE}</style></head><body class="console">
+<aside class="sidebar" id="portal-sidebar" aria-label="控制中心导航">
+  <div class="wordmark">{PORTAL_MARK}<span>Hysteria <b>2</b></span>
+    <button type="button" class="icon-button drawer-close" aria-label="关闭导航">{portal_icon("close")}</button>
+  </div>
+  <nav class="tab-bar" aria-label="主菜单">
+    <div class="nav-label">工作台</div>
+    <button class="tab-btn active" data-tab="connect" type="button" aria-current="page" title="节点导入">节点导入{portal_icon("connect")}</button>
+    <button class="tab-btn" data-tab="users" type="button" title="用户管理">用户管理{portal_icon("users")}<span class="nav-count">{user_count}</span></button>
+    <div class="nav-label">网络服务</div>
+    <button class="tab-btn" data-tab="proxies" type="button" title="扩展服务">扩展服务{portal_icon("proxies")}</button>
+    <button class="tab-btn" data-tab="reality" type="button" title="备用通道与网络">备用通道与网络{portal_icon("reality")}</button>
+    <button class="tab-btn" data-tab="cores" type="button" title="核心管理">核心管理{portal_icon("cores")}</button>
+    <div class="nav-label">系统管理</div>
+    <button class="tab-btn" data-tab="cluster" type="button" title="接入控制台 / API">接入控制台 / API{portal_icon("cluster")}</button>
+    <button class="tab-btn" data-tab="configs" type="button" title="系统与版本">系统与版本{portal_icon("configs")}</button>
+  </nav>
+  <div class="sidebar-end">
+    <svg class="sidebar-terrain" viewBox="0 0 260 148" fill="none" aria-hidden="true">
+      <path d="M0 98 40 72l21 8 26-14 10 2 39-36 28 29 16-7 32 34 13-5 35 12v53H0z" fill="#34579c" opacity=".24"/>
+      <path d="M0 99 40 72l21 8 26-14 10 2 39-36 28 29 16-7 32 34 13-5 35 12M59 102l38-34 29-8 10-28 16 51 28-29 30 45" stroke="#7aa9f7" stroke-opacity=".26"/>
+      <path d="M0 73 31 84 39 82 72 99 100 97 143 113 190 81 217 77 235 52 260 46V148H0z" fill="#11254b"/>
+      <path d="m0 100 59-5 48 28 43-11 16 1 87-26 7 4v57H0z" fill="#101f42"/>
+      <path d="M0 60Q91-7 136 32T260 46" stroke="#76bcff" stroke-dasharray="2 5" stroke-opacity=".38"/>
+      <circle cx="136" cy="32" r="8" fill="#6acfff" fill-opacity=".19"/><circle cx="136" cy="32" r="2.6" fill="#a3edff"/>
+    </svg>
+    <button class="version-note js-goto" type="button" data-goto="configs" title="查看系统与版本">{portal_icon("cube")}<span>面板版本</span><strong>v{version}</strong></button>
+  </div>
+</aside>
+<div class="drawer-shade" hidden></div>
+<div class="workspace">
+  <header class="command-bar">
+    <button class="icon-button nav-toggle" type="button" aria-controls="portal-sidebar" aria-label="切换导航" aria-expanded="true">{portal_icon("menu")}</button>
+    <div class="crumbs"><span>控制中心</span>{portal_icon("next")}<strong id="view-name">节点导入</strong></div>
+    <div class="account-tools">
+      <button class="jump-trigger" type="button" aria-label="快速查找页面" aria-haspopup="dialog" aria-controls="jump-panel">
+        {portal_icon('search')}<span>快速查找</span><kbd>Ctrl K</kbd>
+      </button>
+      {PORTAL_THEME_BUTTON}
+      <div class="admin-identity"><span class="avatar">{portal_icon("user")}</span><span>管理员</span></div>
+      <form method="POST" action="/{token_attr}/logout">
+        <button class="icon-button sign-out" type="submit" aria-label="退出登录" title="退出登录">{portal_icon("logout")}</button>
+      </form>
+    </div>
+  </header>
+<dialog class="floating-panel" id="jump-panel" aria-label="查找页面">
+  <div class="finder-bar">
+    {portal_icon('search')}
+    <input id="jump-query" type="search" role="combobox" aria-controls="jump-list" aria-expanded="true" aria-autocomplete="list" aria-label="搜索页面和服务" autocomplete="off" spellcheck="false" placeholder="搜索页面、协议或服务" autofocus>
+    <button type="button" data-dismiss aria-label="关闭查找" class="icon-button">{portal_icon('close')}</button>
+  </div>
+  <div id="jump-list" role="listbox" aria-label="匹配的页面"></div>
+  <div class="jump-zero" hidden>{portal_icon("search")}没有匹配的页面，试试「用户」或「证书」</div>
+  <div class="jump-keys">
+    <span><kbd>↑</kbd> <kbd>↓</kbd> 选择</span><span><kbd>Enter</kbd> 前往</span><span><kbd>Esc</kbd> 关闭</span>
+  </div>
+</dialog>
+<main id="portal-content" tabindex="-1">
+<!-- 节点总流量超额熔断顶部醒目横幅（实时状态由脚本自动同步） -->
+<div class="quota-alert-banner" id="node-quota-alert-banner" role="alert" style="display:none">
+  <div class="quota-alert-body">
+    <div class="quota-alert-title" id="nq-banner-title">⛔ 节点总流量已达上限，对外代理服务已自动熔断关停</div>
+    <div class="quota-alert-desc" id="nq-banner-desc">已停用全部对外代理服务，控制中心与远程登录保持可用。</div>
+  </div>
+  <button class="button danger" type="button" id="btn-quota-banner-goto">前往管理与恢复 →</button>
+</div>
+
+
+"""
+
+
+def admin_connect(host, listen_port, obfs_badge, fake_sni_hint,
+                  active_count, user_count, used_text,
+                  field_hy2, copy_hy2, field_sub, copy_sub):
+    return f"""<div class="tab-pane active" id="pane-connect">
+  <section class="node-overview" aria-label="节点概览">
+    <header class="node-hero">
+      {PORTAL_LANDSCAPE}
+      <div class="node-info">
+        <div class="node-label">{portal_icon("server")} 当前节点</div>
+        <h1>{html.escape(host)}</h1>
+        <div class="node-meta">
+          <span>{portal_icon("bolt")}Hysteria 2</span><span>{portal_icon("ports")}UDP {listen_port}</span>
+          <span>{portal_icon("shield")}TLS</span><span>{portal_icon("layers")}{obfs_badge}</span>
+        </div>
+        {fake_sni_hint}
+      </div>
+    </header>
+    <div class="node-facts">
+      <button class="js-goto" type="button" data-goto="users" title="查看用户管理">
+        <span class="fact-icon">{portal_icon("users")}</span>
+        <span class="fact-data"><span>有效用户</span><strong>{active_count} <small>/ {user_count}</small></strong></span>
+      </button>
+      <button class="js-goto" type="button" data-goto="users" title="查看用户用量">
+        <span class="fact-icon">{portal_icon("transfer")}</span>
+        <span class="fact-data"><span>用户累计流量</span><strong id="fact-usage">{used_text}</strong></span>
+      </button>
+      <button class="js-goto" type="button" data-goto="users" title="查看节点流量限额">
+        <span class="fact-icon">{portal_icon("gauge")}</span>
+        <span class="fact-data"><span>节点限额用量</span><strong id="fact-limit">待获取</strong></span>
+      </button>
+      <button class="js-goto" type="button" data-goto="reality/cert" title="查看证书状态">
+        <span class="fact-icon">{portal_icon("verified")}</span>
+        <span class="fact-data"><span>证书剩余时间</span><strong id="fact-cert">待获取</strong></span>
+      </button>
+    </div>
+  </section>
+  <div class="connect-head">
+    <h2>快速导入</h2>
+    <button type="button" class="privacy-toggle" aria-pressed="false" aria-controls="connect-methods">
+      {portal_icon("eye-off")}{portal_icon("eye")}<span>隐藏凭据</span>
+    </button>
+  </div>
+  <div class="layout" id="connect-methods">
+    <section class="card qr-card">
+      <div class="method-head"><span class="method-icon">{portal_icon("qr")}</span><h3>扫码导入</h3>
+        <button type="button" class="icon-button zoom-qr" title="放大二维码" aria-label="放大二维码" aria-haspopup="dialog" aria-controls="qr-view">{portal_icon("expand")}</button>
+      </div>
+      <div class="qr-frame"><img src="qr.svg" alt="HY2 节点导入二维码" width="260" height="260"></div>
+      <p class="hint">使用支持 Hysteria 2 的客户端扫码</p>
+      <a class="button" href="qr.svg" download="hysteria2.svg">{portal_icon("download")}下载二维码</a>
+    </section>
+    <div class="stack">
+      <section class="card">
+        <div class="method-head"><span class="method-icon">{portal_icon("link")}</span><h3>节点直链 <small>URI</small></h3>
+          <div class="method-actions">{copy_hy2}</div>
+        </div>
+        <div class="secret-field">{field_hy2}</div>
+        <p class="hint">适用于 v2rayN、NekoBox、Shadowrocket 等客户端</p>
+      </section>
+      <section class="card">
+        <div class="method-head"><span class="method-icon">{portal_icon("layers")}</span><h3>Clash 订阅</h3>
+          <div class="method-actions">
+            <a class="button" href="clash.yaml" download="clash.yaml">{portal_icon("download")}下载配置</a>{copy_sub}
+          </div>
+        </div>
+        <div class="secret-field">{field_sub}</div>
+        <p class="hint">在 Clash Meta 或 Mihomo 中添加订阅链接</p>
+      </section>
+    </div>
+  </div>
+  <dialog class="floating-panel" id="qr-view" aria-labelledby="qr-view-title">
+    <div class="floating-head"><h2 id="qr-view-title">扫码导入</h2>
+      <button class="icon-button" type="button" data-dismiss aria-label="关闭二维码">{portal_icon('close')}</button>
+    </div>
+    <div class="qr-frame"></div>
+    <p class="hint">二维码包含连接密钥，请勿转发。</p>
+  </dialog>
+</div>
+
+"""
+
+
+def admin_user_metrics(active_count, user_count, used_text):
+    return f"""<!-- Tab 2: 多用户与流量/IP 限制视图 -->
+<div class="tab-pane" id="pane-users">
+  <header class="accounts-heading">
+    <h2>用户与用量</h2>
+    <span class="badge-count quota-pill" id="node-quota-header-badge">节点限额: 未启用</span>
+  </header>
+
+  <div class="account-metrics" aria-label="用户与流量概况">
+    <div class="account-metric">
+      <div class="metric-label">{portal_icon("users")}有效用户</div>
+      <div class="metric-value">{active_count}<span class="metric-limit"> / {user_count}</span></div>
+    </div>
+    <div class="account-metric">
+      <div class="metric-label">{portal_icon("layers")}用户累计流量</div>
+      <span class="metric-value" id="total-used-bytes">{used_text}</span>
+    </div>
+    <div class="account-metric metric-down">
+      <div class="metric-label">{portal_icon("download")}实时下行<span class="speed-badge" id="rx-active-tag" aria-hidden="true"></span></div>
+      <div class="metric-value" id="node-speed-rx">—</div>
+      <svg class="speed-trace" viewBox="0 0 144 40" preserveAspectRatio="none" aria-hidden="true">
+        <polyline id="rx-trace" points=""></polyline>
+      </svg>
+    </div>
+    <div class="account-metric metric-up">
+      <div class="metric-label">{portal_icon("download")}实时上行<span class="speed-badge" id="tx-active-tag" aria-hidden="true"></span></div>
+      <div class="metric-value" id="node-speed-tx">—</div>
+      <svg class="speed-trace" viewBox="0 0 144 40" preserveAspectRatio="none" aria-hidden="true">
+        <polyline id="tx-trace" points=""></polyline>
+      </svg>
+    </div>
+  </div>
+
+"""
+
+
+def admin_quota(nq_tz_options, nq_day_options, nq_hour_options, nq_minute_options):
+    return f"""  <!-- 节点总流量限额与自动硬熔断卡片（防云服务器超量计费） -->
+  <div class="nq-card" id="node-quota-card">
+    <div class="nq-head">
+      <div class="nq-head-left">
+        <div class="nq-title-row">
+          <h3 class="nq-title">{portal_icon("shield")}节点总流量限额与自动熔断</h3>
+          <span class="status-pill nq-pill" id="nq-status-pill">未启用</span>
+        </div>
+        <p class="nq-sub">每 5 秒检查一次，达到上限后暂停代理服务。控制中心和远程登录仍可用。</p>
+      </div>
+      <div class="nq-head-actions">
+        <button class="nq-ghost-btn" type="button" id="btn-nq-refresh"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-1 7m1-13v6h-6"/></svg>刷新</button>
+        <button class="nq-toggle-btn" type="button" id="btn-nq-toggle-settings" aria-expanded="false" aria-controls="nq-settings-panel"><span id="nq-toggle-label">修改设置</span><span class="nq-toggle-arrow" aria-hidden="true">▾</span></button>
+      </div>
+    </div>
+
+    <div class="nq-meter">
+      <div class="nq-meter-top">
+        <div class="nq-usage-main" id="nq-usage-text"><strong class="nq-usage-used" id="nq-usage-used">0 B</strong><span class="nq-usage-sep"> / </span><span class="nq-usage-limit" id="nq-usage-limit">未设置上限</span></div>
+        <div class="nq-meter-right">
+          <span class="nq-remaining" id="nq-remaining-text">暂未限额</span>
+          <span class="nq-percent" id="nq-percent-text">0.0%</span>
+        </div>
+      </div>
+      <div class="nq-progress-track">
+        <div class="nq-progress-fill" id="nq-progress-bar" style="width:0%"></div>
+      </div>
+      <div class="nq-meta-bar">
+        <div class="nq-meta-item nq-meta-compact"><span class="nq-meta-k">口径</span><strong class="nq-meta-v" id="nq-meta-mode">物理出口网卡（仅出站）</strong></div>
+        <div class="nq-meta-item nq-meta-compact"><span class="nq-meta-k">网卡</span><strong class="nq-meta-v" id="nq-meta-ifaces">自动探测中</strong></div>
+        <div class="nq-meta-item nq-meta-wide"><span class="nq-meta-k">重置</span><strong class="nq-meta-v nq-meta-reset-val" id="nq-meta-reset">每月 1 日 00:00（北京时间）· 下次重置自动计算</strong></div>
+      </div>
+    </div>
+
+    <div class="nq-trip-notice" id="nq-trip-notice" style="display:none"></div>
+
+    <div class="nq-settings-panel" id="nq-settings-panel" hidden>
+      <div class="nq-form-grid">
+        <div class="nq-field nq-field-full">
+          <label class="nq-switch-row" for="nq-enabled">
+            <span class="nq-switch-copy">
+              <strong class="nq-switch-title">启用流量限额与自动熔断</strong>
+              <span class="nq-switch-hint">超额后持续停用代理，直到流量重置或调高限额。</span>
+            </span>
+            <span class="nq-switch">
+              <input id="nq-enabled" class="nq-switch-input" type="checkbox">
+              <span class="nq-switch-track" aria-hidden="true"><span class="nq-switch-thumb"></span></span>
+            </span>
+          </label>
+        </div>
+
+        <div class="nq-field">
+          <label class="nq-field-label" for="nq-limit-gb">节点总流量上限 (GB)</label>
+          <input id="nq-limit-gb" type="number" step="any" min="0" max="1000000" value="0" placeholder="例如 180">
+          <small class="nq-field-note">启用时须大于 0，建议设为月包额度的 85%–95%</small>
+        </div>
+
+        <div class="nq-field">
+          <label class="nq-field-label" for="nq-mode">流量统计口径</label>
+          <select id="nq-mode">
+            <option value="iface_tx">物理出口网卡 · 仅出站（推荐，贴合云商出站计费）</option>
+            <option value="users_total">所有用户累计总流量（与用户累计流量同源）</option>
+            <option value="iface_both">物理出口网卡 · 双向总计（入站 + 出站）</option>
+          </select>
+          <small class="nq-field-note">物理网卡自动排除隧道与虚拟接口，重启不丢累计</small>
+        </div>
+
+        <div class="nq-field">
+          <label class="nq-field-label" for="nq-reset-mode">周期重置模式</label>
+          <select id="nq-reset-mode">
+            <option value="monthly">每月定时自动重置（到期自动清零并恢复）</option>
+            <option value="cumulative">累计上限（不自动重置，超额后需手动清零）</option>
+          </select>
+        </div>
+
+        <div class="nq-field" id="nq-reset-tz-wrap">
+          <label class="nq-field-label" for="nq-reset-tz">结算时区</label>
+          <select id="nq-reset-tz">
+            {nq_tz_options}
+          </select>
+        </div>
+
+        <div class="nq-field" id="nq-reset-day-wrap">
+          <label class="nq-field-label" for="nq-reset-day">每月重置日</label>
+          <select id="nq-reset-day">
+            {nq_day_options}
+          </select>
+          <small class="nq-field-note">短月自动对齐当月最后一天（如 2 月 28/29 日）</small>
+        </div>
+
+        <div class="nq-field" id="nq-reset-time-wrap">
+          <span class="nq-field-label" id="nq-reset-time-label">重置时间（24 小时制）</span>
+          <div class="nq-time-row" role="group" aria-labelledby="nq-reset-time-label">
+            <div class="nq-time-col">
+              <label class="sr-only" for="nq-reset-hour">重置小时（00–23 时）</label>
+              <select id="nq-reset-hour">
+                {nq_hour_options}
+              </select>
+            </div>
+            <span class="nq-time-sep" aria-hidden="true">:</span>
+            <div class="nq-time-col">
+              <label class="sr-only" for="nq-reset-minute">重置分钟（00–59 分）</label>
+              <select id="nq-reset-minute">
+                {nq_minute_options}
+              </select>
+            </div>
+          </div>
+          <small class="nq-field-note">到点后 5 秒内自动清零并恢复（主控停用除外）</small>
+        </div>
+
+        <div class="nq-field nq-field-full">
+          <label class="nq-field-label" for="nq-calibrate-gb">校准当前周期已用流量 (GB) <span class="nq-label-opt">可选，留空不变</span></label>
+          <input id="nq-calibrate-gb" type="number" step="any" min="0" max="1000000" value="" placeholder="例如 80，留空保持不变">
+          <small class="nq-field-note">填写后立即对齐当前统计口径的本周期累计值，并即时重判熔断或恢复状态</small>
+        </div>
+      </div>
+
+      <div class="nq-actions">
+        <button class="button primary" type="button" id="btn-nq-save">保存限额设置</button>
+        <button class="button danger" type="button" id="btn-nq-reset">清零本周期已用</button>
+        <button class="nq-collapse-btn" type="button" id="btn-nq-collapse-settings">收起设置 ▴</button>
+      </div>
+    </div>
+
+    <div class="nq-msg" id="nq-msg" role="status" aria-live="polite"></div>
+  </div>
+
+"""
+
+
+def admin_user_table(token_attr, users_table_html):
+    return f"""  <section class="card user-directory" aria-labelledby="directory-heading">
+    <div class="user-toolbar">
+      <div class="directory-title">
+        <h3 id="directory-heading">用户列表</h3>
+        <span class="user-count" id="user-count" role="status" tabindex="-1"></span>
+      </div>
+      <div class="directory-filters">
+        <label class="directory-search">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          <input id="user-search" type="search" aria-label="搜索用户" placeholder="搜索用户标识、备注或订单号" autocomplete="off">
+        </label>
+        <select id="user-filter" aria-label="按状态筛选">
+          <option value="all">全部状态</option>
+          <option value="active">仅正常</option>
+          <option value="inactive">仅异常（到期、超额或停用）</option>
+        </select>
+      </div>
+    </div>
+
+    <details class="account-create">
+      <summary class="button primary">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>
+        <span>添加用户</span><span>收起表单</span>
+      </summary>
+      <form class="modal-form js-user-form" method="POST" action="/{token_attr}/manage-user">
+        <input type="hidden" name="action" value="create">
+
+        <div class="form-field">
+          <label for="f_uid">用户标识 <span>必填</span></label>
+          <div class="input-with-action">
+            <input id="f_uid" name="user_id" placeholder="例如: user_01" required maxlength="64" pattern="[A-Za-z0-9_.\\-]{{1,64}}" title="只能用字母、数字、点、下划线和连字符，长度 1-64" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn-mini" data-gen="f_uid" data-prefix="user">随机生成</button>
+          </div>
+          <small>支持字母、数字、点、下划线和连字符，最多 64 位。</small>
+        </div>
+
+        <div class="form-field">
+          <label for="f_pwd">连接认证密码 <span>留空随机</span></label>
+          <div class="input-with-action">
+            <input id="f_pwd" name="password" placeholder="留空提交时自动生成" pattern="\\S(?:.*\\S)?" title="密码首尾不能有空白字符" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn-mini" data-gen="f_pwd">随机密码</button>
+          </div>
+          <small>客户端连接时使用，请妥善保管。</small>
+        </div>
+
+        <div class="form-field">
+          <label for="f_days">服务有效期 (天) <span>默认 30</span></label>
+          <input id="f_days" name="duration_days" type="number" min="1" max="36500" value="30" placeholder="默认 30 天">
+          <small>从创建时间起算的有效天数</small>
+        </div>
+
+        <div class="form-field">
+          <label for="f_traffic">流量限额 (GB) <span>0 为不限</span></label>
+          <input id="f_traffic" name="traffic_gb" type="number" step="any" min="0" max="1000000" value="0" placeholder="输入例如 100">
+          <small>达到限额后系统将自动阻断连接</small>
+        </div>
+
+        <div class="form-field">
+          <label for="f_iplimit">同时在线网络数 <span>按公网 IP 计，0 为不限</span></label>
+          <input id="f_iplimit" name="ip_limit" type="number" min="0" max="1000" value="0" placeholder="例如填 1 或 2">
+          <small>同一公网 IP 下的多台设备共用一个名额。</small>
+        </div>
+
+        <div class="form-field">
+          <label for="f_note">备注信息 <span>选填</span></label>
+          <input id="f_note" name="note" placeholder="例如订单号或账号用途" maxlength="200">
+          <small>可在用户列表中按备注搜索。</small>
+        </div>
+
+        <div class="form-field-full create-actions">
+          <button class="button primary" type="submit">创建并开通用户</button>
+        </div>
+      </form>
+    </details>
+
+    <div class="user-table-wrap user-table-scroll">
+      <table class="user-table" aria-labelledby="directory-heading">
+        <thead><tr><th>用户标识</th><th>状态</th><th>IP 限制</th><th>已用流量 / 配额</th><th>到期时间</th><th>密码提示</th><th>操作</th></tr></thead>
+        <tbody id="user-tbody">{users_table_html}</tbody>
+      </table>
+      <div class="directory-empty" id="user-no-results" hidden>
+        {portal_icon("users")}<strong>没有匹配的用户</strong><p>请更换关键词或调整状态筛选。</p>
+      </div>
+    </div>
+    <div class="user-pager" id="user-pager"></div>
+  </section>
+</div>
+
+"""
+
+
+PROXIES_NAV = r"""<!-- Tab 3: 扩展服务视图 —— 入站代理 / WARP 分流 / 自定义出站 / AmneziaWG -->
+<div class="tab-pane" id="pane-proxies">
+  <!-- 这四块互相独立，原来全部纵向堆在一页里：最长的「自定义出站」把
+       AmneziaWG 推到几屏之外，用户以为没有这个功能。改为组内子标签，
+       每页只呈现一件事；按钮 id 与接口保持不变。 -->
+  <div class="subtab-bar" role="group" aria-label="扩展服务分类">
+    <button class="subtab-btn active" data-subtab="ingress" type="button" aria-pressed="true" aria-controls="sub-ingress"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h13a2 2 0 0 1 2 2v2M3 20h13a2 2 0 0 0 2-2v-2M4 12h17m-4-4 4 4-4 4M4 4v16"/></svg>入站代理</button>
+    <button class="subtab-btn" data-subtab="warp" type="button" aria-pressed="false" aria-controls="sub-warp"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17H5a4 4 0 0 1-.6-7.95A7 7 0 0 1 18 8a4.5 4.5 0 1 1 .5 9H17M9 14l3-3 3 3m-3-3v10"/></svg>WARP 分流</button>
+    <button class="subtab-btn" data-subtab="outbound" type="button" aria-pressed="false" aria-controls="sub-outbound"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h5a3 3 0 0 1 3 3v6a3 3 0 0 0 3 3h5M4 18h5a3 3 0 0 0 3-3V9a3 3 0 0 1 3-3h5M17 3l3 3-3 3m0 6 3 3-3 3"/></svg>自定义出站</button>
+    <button class="subtab-btn" data-subtab="awg" type="button" aria-pressed="false" aria-controls="sub-awg"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4-4 7-8 9-4-2-8-5-8-9V6zM8 12h2l2-4 2 7 1-3h2"/></svg>AmneziaWG</button>
+  </div>
+"""
+
+
+INGRESS_PANEL = r"""  <div class="subtab-pane active" id="sub-ingress">
+  <!-- 区块 1: 入站代理服务 (GOST 驱动) -->
+  <section class="card" style="margin-bottom:22px">
+    <div class="user-header">
+      <div class="svc-title"><span class="svc-emblem"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h13a2 2 0 0 1 2 2v2M3 20h13a2 2 0 0 0 2-2v-2M4 12h17m-4-4 4 4-4 4M4 4v16"/></svg></span><div><h2>入站代理</h2><p>GOST · SOCKS5 / HTTP / HTTPS</p></div></div>
+      <div class="svc-controls">
+        <span class="status-pill" role="status" id="gost-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <button class="button primary" id="btn-install-gost" type="button" style="padding:6px 14px;font-size:12px;display:none">一键安装 GOST</button>
+      </div>
+    </div>
+
+    <div class="svc-create">
+      <div class="svc-create-head">
+        <div><h3>创建代理</h3><p>选择协议后自动分配端口和密码。</p></div>
+        <label class="svc-port">指定端口<input id="custom-proxy-port" type="number" aria-label="自定义端口" inputmode="numeric" min="1" max="65535" placeholder="自动分配"></label>
+      </div>
+      <div class="svc-quick">
+        <button class="button primary btn-quick-proxy" data-ptype="socks5" type="button">创建 SOCKS5</button>
+        <button class="button btn-quick-proxy" data-ptype="http" type="button">创建 HTTP</button>
+        <button class="button btn-quick-proxy" data-ptype="https" type="button">创建 HTTPS</button>
+      </div>
+    </div>
+    <div class="svc-section-head"><h3>代理列表</h3><p>复制的链接包含完整登录凭据，请妥善保管。</p></div>
+    <div class="user-table-wrap" role="region" aria-label="代理列表" tabindex="0">
+      <table class="proxy-table">
+        <thead><tr><th>类型</th><th>端口</th><th>账号</th><th>密码</th><th>直连地址</th><th>操作</th></tr></thead>
+        <tbody id="proxy-tbody"><tr><td colspan="6" style="text-align:center;color:var(--muted);padding:24px">正在加载代理服务...</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+  </div>
+
+"""
+
+
+WARP_PANEL = r"""  <div class="subtab-pane" id="sub-warp">
+  <!-- 区块 2: Cloudflare WARP 智能分流出口 -->
+  <section class="card warp-section">
+    <div class="user-header">
+      <div class="svc-title"><span class="svc-emblem"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17H5a4 4 0 0 1-.6-7.95A7 7 0 0 1 18 8a4.5 4.5 0 1 1 .5 9H17M9 14l3-3 3 3m-3-3v10"/></svg></span><div><h2>Cloudflare WARP</h2><p>按域名分流，未匹配的流量保持直连。</p></div></div>
+      <div class="svc-controls">
+        <span class="status-pill" role="status" id="warp-badge" style="background:var(--good-bg);color:var(--good)">检测中...</span>
+        <button class="button primary" id="btn-install-warp" type="button" style="padding:6px 14px;font-size:12px;display:none">一键安装 WARP</button>
+        <button class="toggle-btn off" id="btn-toggle-warp" type="button" style="display:none">切换中...</button>
+      </div>
+    </div>
+
+    <div class="svc-route" aria-label="启用后的分流路径">
+      <div><span>匹配列表中的域名</span><strong>WARP 出口</strong></div>
+      <div><span>其他域名</span><strong>服务器直连</strong></div>
+    </div>
+
+    <div class="warp-rules-card">
+      <div class="warp-rules-head">
+        <div class="warp-rules-title-box">
+          <span class="warp-rules-title">分流域名</span>
+          <span class="warp-count-badge" id="warp-rules-count">加载中...</span>
+        </div>
+        <button class="warp-reset-btn" id="btn-reset-warp-rules" type="button" title="恢复为系统推荐的常用 AI 域名规则">恢复预设</button>
+      </div>
+
+      <form class="warp-add-form" id="form-add-warp-rule">
+        <input class="warp-domain-input" id="input-warp-domain" type="text" aria-label="要走 WARP 的域名" placeholder="输入域名，例如 example.com" required>
+        <button class="warp-add-btn" type="submit">添加域名</button>
+      </form>
+
+      <div class="warp-presets-bar">
+        <span>快速添加</span>
+        <button type="button" class="warp-preset-chip preset-rule" data-domain="netflix.com">+ Netflix</button>
+        <button type="button" class="warp-preset-chip preset-rule" data-domain="disneyplus.com">+ Disney+</button>
+        <button type="button" class="warp-preset-chip preset-rule" data-domain="spotify.com">+ Spotify</button>
+        <button type="button" class="warp-preset-chip preset-rule" data-domain="bing.com">+ Bing/Copilot</button>
+        <button type="button" class="warp-preset-chip preset-rule" data-domain="twitter.com">+ Twitter/X</button>
+      </div>
+
+      <div class="warp-tags-wrap" id="warp-tags-cloud">
+        <span style="font-size:12px;color:var(--muted)">正在拉取规则...</span>
+      </div>
+    </div>
+  </section>
+  </div>
+
+"""
+
+
+OUTBOUND_PANEL = r"""  <div class="subtab-pane" id="sub-outbound">
+  <!-- 区块 2.5: 自定义出站（全局出口 / 自定义 http·socks5 代理）
+       2026-10-31 改版：模式切换并入标题栏，出口探测与出站列表并排，新增表单默认收起。 -->
+  <section class="card ob-card" style="margin-top:0">
+    <div class="ob-head">
+      <div class="ob-title-box">
+        <div class="svc-title"><span class="svc-emblem"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h5a3 3 0 0 1 3 3v6a3 3 0 0 0 3 3h5M4 18h5a3 3 0 0 0 3-3V9a3 3 0 0 1 3-3h5M17 3l3 3-3 3m0 6 3 3-3 3"/></svg></span><div><h2>自定义出站</h2><p>按域名选择出站，或为全部流量指定同一个出口。</p></div></div>
+      </div>
+      <div class="ob-mode-switch" role="group" aria-label="出站模式">
+        <button class="ob-mode-btn active" id="btn-ob-mode-rules" data-mode="rules" type="button">
+          <b>按域名分流</b>
+        </button>
+        <button class="ob-mode-btn" id="btn-ob-mode-global" data-mode="global" type="button">
+          <b>全局出口</b>
+        </button>
+      </div>
+    </div>
+    <p class="ob-mode-note" id="ob-mode-note">加载中...</p>
+    <span class="ob-form-msg ob-status" id="ob-status" role="status"></span>
+
+    <div class="ob-grid">
+      <!-- 真实出口 IP 探测 -->
+      <div class="ob-probe-card">
+        <div class="ob-probe-title">出口 IP</div>
+        <div class="ob-probe-ip" role="status" id="ob-outbound-ip">探测中...</div>
+        <div class="ob-probe-sub" id="ob-outbound-ip-note">只检测所选出站端点的可达性，不代表已配置分流规则的实际出口</div>
+        <div class="ob-probe-actions">
+          <select id="ob-probe-kind" class="ob-select" aria-label="探测哪个出站">
+            <option value="direct">直连（服务器本机）</option>
+            <option value="warp">WARP (127.0.0.1:19898)</option>
+            <option value="socks5">自定义 SOCKS5</option>
+            <option value="http">自定义 HTTP</option>
+          </select>
+          <input type="text" id="ob-probe-addr" class="ob-input" aria-label="要探测的代理地址"
+                 placeholder="1.2.3.4:1080 或 http://1.2.3.4:8080" hidden>
+          <button class="button" id="btn-ob-probe" type="button">探测出口</button>
+        </div>
+      </div>
+
+      <!-- 自定义出站列表 -->
+      <div class="ob-list-card">
+        <div class="ob-list-head">
+          <span class="ob-list-title">已配置的出站 <span class="ob-count-badge" id="ob-count">0 个</span></span>
+          <button class="button primary ob-new-btn" id="btn-ob-new" type="button">＋ 新增出站</button>
+        </div>
+        <div class="ob-list" id="ob-list">
+          <span class="ob-empty">加载中...</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 新增/编辑出站表单（点「新增」或「编辑」时展开）
+         2026-10-31：粘贴链接自动填写、类型改为分段按钮、保存前可先测连通。 -->
+    <div class="ob-form-card" id="ob-form-card" hidden>
+      <div class="ob-form-head">
+        <div class="ob-form-title" id="ob-form-title">新增出站</div>
+        <button class="ob-form-close" id="btn-ob-close" type="button" aria-label="收起">×</button>
+      </div>
+
+      <label class="ob-field ob-quick" id="ob-quick-box">
+        <span>粘贴代理链接，自动识别填写（可选）</span>
+        <input type="text" id="ob-quick" class="ob-input" autocomplete="off" spellcheck="false"
+               placeholder="socks5://user:pass@1.2.3.4:1080　·　http://1.2.3.4:8080　·　1.2.3.4:1080:user:pass">
+        <em id="ob-quick-hint">支持 socks5:// · socks:// · http(s):// 链接，以及代理商常见的 host:port:user:pass 格式</em>
+      </label>
+
+      <div class="ob-field">
+        <span>类型</span>
+        <div class="ob-type-switch" role="radiogroup" aria-label="出站类型">
+          <button type="button" class="ob-type-btn active" data-ob-type="socks5" role="radio">SOCKS5</button>
+          <button type="button" class="ob-type-btn" data-ob-type="http" role="radio">HTTP / HTTPS</button>
+          <button type="button" class="ob-type-btn" data-ob-type="direct" role="radio">直连</button>
+        </div>
+        <select id="ob-type" class="ob-select" hidden aria-hidden="true" tabindex="-1">
+          <option value="socks5">SOCKS5 代理</option>
+          <option value="http">HTTP / HTTPS 代理</option>
+          <option value="direct">直连（服务器本地网络）</option>
+        </select>
+        <em id="ob-type-hint">需填 host:port</em>
+      </div>
+
+      <!-- SOCKS5 专用字段 -->
+      <div class="ob-form-block" id="ob-block-socks5">
+        <div class="ob-form-grid ob-form-grid-3">
+          <label class="ob-field">
+            <span>SOCKS5 地址</span>
+            <input type="text" id="ob-socks-addr" class="ob-input" placeholder="1.2.3.4:1080 或 proxy.example.com:1080" spellcheck="false">
+          </label>
+          <label class="ob-field">
+            <span>用户名（可选）</span>
+            <input type="text" id="ob-socks-user" class="ob-input" placeholder="留空表示无认证" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="ob-field">
+            <span>密码（可选）</span>
+            <span class="ob-pass-wrap">
+              <input type="password" id="ob-socks-pass" class="ob-input" placeholder="留空表示无认证" autocomplete="new-password">
+              <button type="button" class="ob-pass-eye" id="btn-ob-pass-eye" aria-label="显示密码">显示</button>
+            </span>
+          </label>
+        </div>
+      </div>
+      <!-- 直连地址族（Hysteria direct outbound 的 mode） -->
+      <div class="ob-form-block" id="ob-block-direct" hidden>
+        <label class="ob-field ob-field-wide">
+          <span>IP 地址族</span>
+          <select id="ob-direct-mode" class="ob-select">
+            <option value="auto">自动选择</option>
+            <option value="4">仅 IPv4</option>
+            <option value="6">仅 IPv6</option>
+            <option value="64">优先 IPv4，回退 IPv6</option>
+            <option value="46">优先 IPv6，回退 IPv4</option>
+          </select>
+        </label>
+      </div>
+
+      <!-- HTTP 专用字段 -->
+      <div class="ob-form-block" id="ob-block-http" hidden>
+        <label class="ob-field ob-field-wide">
+          <span>HTTP 代理地址</span>
+          <input type="text" id="ob-http-url" class="ob-input" placeholder="http://1.2.3.4:8080" spellcheck="false">
+          <em>HTTP 出站不支持 UDP，UDP 流量会被拒绝</em>
+        </label>
+        <label class="ob-inline-check">
+          <input type="checkbox" id="ob-http-insecure">
+          <span>跳过证书校验（代理是自签 https 证书时勾选）</span>
+        </label>
+      </div>
+
+      <label class="ob-field ob-name-field">
+        <span>名称</span>
+        <input type="text" id="ob-name" class="ob-input" placeholder="填好地址后自动生成，可改" spellcheck="false">
+        <em id="ob-name-hint">字母、数字与下划线，不能以数字开头；分流规则里用它来指定出站</em>
+      </label>
+
+      <div class="ob-form-actions">
+        <button class="button primary" id="btn-ob-save" type="button">保存并生效</button>
+        <button class="button" id="btn-ob-test" type="button">测试连通</button>
+        <button class="button" id="btn-ob-cancel" type="button">取消</button>
+        <span class="ob-form-msg" id="ob-form-msg"></span>
+      </div>
+    </div>
+
+    <!-- 分流规则（每条可指定走哪个出站）-->
+    <div class="ob-rules-card" id="ob-rules-card">
+      <div class="ob-list-head">
+        <span class="ob-list-title">分流规则 <span class="ob-count-badge" id="ob-rules-count">0 条</span></span>
+        <span class="ob-rules-hint" id="ob-rules-hint">仅在「按域名分流」模式下生效</span>
+      </div>
+      <div class="ob-add-form">
+        <input type="text" id="ob-rule-domain" class="ob-input" aria-label="分流规则的域名" placeholder="域名，如 openai.com">
+        <select id="ob-rule-outbound" class="ob-select" aria-label="该域名走哪个出站"></select>
+        <button class="button" id="btn-ob-rule-add" type="button">添加规则</button>
+      </div>
+      <div class="ob-rules-list" id="ob-rules-list">
+        <span class="ob-empty">加载中...</span>
+      </div>
+    </div>
+  </section>
+  </div>
+
+"""
+
+
+AWG_PANEL = r"""  <div class="subtab-pane" id="sub-awg">
+  <!-- 区块 3: AmneziaWG 抗 DPI 协议 (用户态 WireGuard 分支) -->
+  <section class="card awg-card" style="margin-top:0">
+    <div class="awg-head">
+      <div class="awg-title-box">
+        <div class="svc-title"><span class="svc-emblem"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4-4 7-8 9-4-2-8-5-8-9V6zM8 12h2l2-4 2 7 1-3h2"/></svg></span><div><h2>AmneziaWG</h2><p>管理 UDP 端口与客户端配置。</p></div></div>
+        <span class="status-pill" role="status" id="awg-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <span class="status-pill" id="awg-meta-chip" style="background:var(--soft);color:var(--ink)">—</span>
+      </div>
+      <button class="button primary" id="btn-install-awg" type="button" style="padding:6px 14px;font-size:12px;display:none">一键安装 AmneziaWG</button>
+    </div>
+
+    <details class="svc-awg-details"><summary>协议说明</summary>
+      <p>AmneziaWG (抗 DPI 的 WireGuard 分支) 使用用户态 amneziawg-go，无需编译内核模块或安装 Docker。</p>
+    </details>
+
+    <div class="awg-meta" id="awg-meta" style="display:none">
+      <span id="awg-meta-line">协议线 —</span>
+      <span id="awg-meta-port">UDP —</span>
+      <span id="awg-meta-peers">客户端 —</span>
+    </div>
+
+    <!-- 安装表单（未安装或需要重装时展开） -->
+    <div class="awg-install-box" id="awg-install-box" style="display:none">
+      <label class="awg-label" for="awg-line-select">协议线</label>
+      <select class="awg-select" id="awg-line-select">
+        <option value="3">AWG 3.x — 最新，含头部保护与抗连接行为分析</option>
+        <option value="2">AWG 2.x — 参数体系成熟，生态验证更充分</option>
+      </select>
+
+      <label class="awg-label" for="awg-endpoint-input">客户端连接地址（域名或公网 IP）</label>
+      <input class="awg-input" id="awg-endpoint-input" type="text" placeholder="例如 vpn.example.com" autocomplete="off" spellcheck="false">
+
+      <p class="awg-hint">监听端口自动从 50000-59000 中选取空闲端口，以避开 Hysteria 2 的端口跳跃区间 20000-40000。</p>
+
+      <button class="button primary" id="btn-do-install-awg" type="button" style="margin-top:14px;padding:9px 20px;font-size:13px">开始安装</button>
+    </div>
+
+    <!-- 已安装后的客户端管理面板 -->
+    <div id="awg-panel" style="display:none">
+      <div class="svc-section-head"><h3>客户端</h3><p>不填连接地址时，沿用已保存的地址。</p></div>
+      <div class="awg-add-form">
+        <input class="awg-input" id="awg-peer-name" type="text" aria-label="新客户端名称" placeholder="新客户端名称（字母/数字/._-）" autocomplete="off" spellcheck="false">
+        <input class="awg-input" id="awg-peer-endpoint" type="text" aria-label="客户端连接地址" placeholder="连接地址（可选）" autocomplete="off" spellcheck="false">
+        <button class="button primary" id="btn-add-awg-peer" type="button" style="white-space:nowrap">＋ 新增客户端</button>
+      </div>
+
+      <div class="awg-table-wrap" tabindex="0" role="region" aria-label="客户端列表">
+      <table class="awg-table">
+        <thead><tr><th>名称</th><th>隧道地址</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="awg-peer-tbody"><tr><td colspan="4" style="text-align:center;color:var(--muted);padding:20px">正在加载客户端...</td></tr></tbody>
+      </table>
+      </div>
+
+      <div class="awg-foot">
+        <button class="button" id="btn-switch-awg-line" type="button" style="padding:6px 14px;font-size:12px">切换协议线</button>
+        <button class="button" id="btn-update-awg" type="button" style="padding:6px 14px;font-size:12px">更新二进制</button>
+      </div>
+
+      <p class="awg-hint">
+        下载 .conf 文件导入 AmneziaWG 或 WG Tunnel，也可用手机扫码。
+        请勿手动修改 S1–S4 与 H1–H4，客户端和服务端必须一致。
+      </p>
+    </div>
+  </section>
+  </div>
+</div>
+
+"""
+
+
+CHANNELS_NAV = r"""<!-- Tab 4: 备用通道与网络加速（Reality / 证书 / BBR） -->
+<div class="tab-pane" id="pane-reality">
+  <div class="subtab-bar" role="group" aria-label="备用通道与网络分类">
+    <button class="subtab-btn active" data-subtab="reality-node" type="button" aria-pressed="true" aria-controls="sub-reality-node"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16v6H4zM4 14h16v6H4zM8 7h.1M8 17h.1M11 7h3M11 17h3"/></svg>Reality</button>
+    <button class="subtab-btn" data-subtab="vmess" type="button" aria-pressed="false" aria-controls="sub-vmess"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18v14H3zM3 9h18M10 12l-2 2 2 2m4-4 2 2-2 2"/></svg>VMess</button>
+    <button class="subtab-btn" data-subtab="vlessenc" type="button" aria-pressed="false" aria-controls="sub-vlessenc"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>VLESS Encryption</button>
+    <button class="subtab-btn" data-subtab="anytls" type="button" aria-pressed="false" aria-controls="sub-anytls"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4-4 7-8 9-4-2-8-5-8-9V6zM9 12l2 2 4-4"/></svg>AnyTLS</button>
+    <button class="subtab-btn" data-subtab="tuic" type="button" aria-pressed="false" aria-controls="sub-tuic"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h17l-4-4m4 12H3l4 4M3 12h2m4 0h2m4 0h2m3 0h1"/></svg>TUIC</button>
+    <button class="subtab-btn" data-subtab="cert" type="button" aria-pressed="false" aria-controls="sub-cert"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 20H5V3h13v5M8 7h6M8 11h3M14 16v6l3-2 3 2v-6M13 13.5a4 4 0 1 0 8 0 4 4 0 1 0-8 0"/></svg>证书状态</button>
+    <button class="subtab-btn" data-subtab="bbr" type="button" aria-pressed="false" aria-controls="sub-bbr"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19a10 10 0 1 1 16 0H4zM12 15l5-6M5 13h1m1-5 1 1m4-4v1m6 7h1"/></svg>BBR 加速</button>
+  </div>
+"""
+
+
+REALITY_PANEL = r"""  <div class="subtab-pane active" id="sub-reality-node">
+  <section class="card" style="margin-bottom:22px">
+    <div class="user-header">
+      <div class="svc-title"><span class="svc-emblem"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16v6H4zM4 14h16v6H4zM8 7h.1M8 17h.1M11 7h3M11 17h3"/></svg></span><div><h2>VLESS-Reality</h2><p>Xray · TCP / TLS 1.3</p></div></div>
+      <div class="svc-controls">
+        <span class="status-pill" role="status" id="reality-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <button class="button primary js-goto" data-goto="cores" id="btn-install-xray" type="button" style="padding:6px 14px;font-size:12px;display:none">前往核心管理安装</button>
+        <button class="toggle-btn off" id="btn-toggle-reality" type="button" style="display:none">切换中...</button>
+      </div>
+    </div>
+
+    <div class="svc-condition"><div>UDP 网络不稳定时，可切换到此 TCP 备用通道。</div><details><summary>使用说明</summary><p>无需另行申请域名或证书。默认目标为 www.apple.com:443，启用后请以实际连接参数为准。</p></details></div>
+
+    <div id="reality-content-box" style="display:none">
+      <div class="layout" style="margin-top:10px">
+        <section class="card qr-card" style="background:var(--soft);border-color:var(--line)">
+          <h2>扫码导入</h2>
+          <p class="hint">适用于 v2rayN / Shadowrocket / sing-box</p>
+          <div class="qr-frame" style="max-width:220px;margin:16px auto;padding:10px"><div id="reality-qr-box" style="width:100%;height:auto"></div></div>
+          <div class="tags"><span class="tag">VLESS</span><span class="tag">Reality</span><span class="tag">Vision</span><span class="tag" id="reality-port-tag">TCP --</span></div>
+        </section>
+
+        <div class="stack">
+          <section class="card" style="border-color:var(--line)">
+            <div class="card-head"><span class="svc-link-icon"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 15l6-6M8 10 6 12a4 4 0 0 0 6 6l2-2M10 8l2-2a4 4 0 1 1 6 6l-2 2"/></svg></span><div><h2>VLESS 直链 (URI)</h2><p>支持一键导入主流现代客户端</p></div></div>
+            <textarea class="link" id="reality-uri-val" aria-label="VLESS-Reality 直链" readonly spellcheck="false"></textarea>
+            <div class="actions">
+              <button class="button primary" id="btn-copy-reality-uri" type="button">复制 Reality 直链</button>
+              <button class="button" id="btn-reset-reality-keys" type="button" title="重置将重新生成密钥对（用户 UUID 不变）">重新生成密钥对</button>
+            </div>
+          </section>
+
+          <div class="svc-fields">
+            <div class="svc-field">
+              <div>目标域名 / SNI</div>
+              <div id="reality-sni-val">www.apple.com:443</div>
+            </div>
+            <div class="svc-field">
+              <div>用户 UUID</div>
+              <div id="reality-uuid-val">-</div>
+            </div>
+            <div class="svc-field">
+              <div>公钥</div>
+              <div id="reality-pubkey-val">-</div>
+            </div>
+            <div class="svc-field">
+              <div>Short ID / Flow</div>
+              <div id="reality-flow-val">-</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+  </div>
+
+"""
+
+
+VMESS_PANEL = r"""  <div class="subtab-pane" id="sub-vmess">
+  <!-- VMess-WS-TLS 独立卡片（2026-10-24 加）。
+       与 Reality 分开一张卡、各自一个开关：两者共用 Xray 进程，但启用条件
+       完全不同（Reality 偷握手，VMess 必须出示自己的域名证书），
+       混在一个开关里会出现「点了开启，其实只开了其中一个」。 -->
+  <section class="card" style="margin-bottom:22px">
+    <div class="user-header">
+      <div class="svc-title"><span class="svc-emblem"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18v14H3zM3 9h18M10 12l-2 2 2 2m4-4 2 2-2 2"/></svg></span><div><h2>VMess-WS-TLS</h2><p>Xray · WebSocket / TLS</p></div></div>
+      <div class="svc-controls">
+        <span class="status-pill" role="status" id="vmess-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <button class="button primary js-goto" data-goto="cores" id="vmess-goto-cores" type="button" style="padding:6px 14px;font-size:12px;display:none">前往核心管理安装</button>
+        <button class="toggle-btn off" id="btn-toggle-vmess" type="button" style="display:none">切换中...</button>
+      </div>
+    </div>
+    <div class="svc-condition"><div>适合支持 VMess 的客户端。需绑定域名并使用受信任的证书。</div><details><summary>使用说明</summary><p>不接受自签证书。系统自动选择空闲 TCP 端口，首次生成的 WebSocket 路径会保留。可与 Reality 同时启用。</p></details></div>
+    <div id="vmess-content-box" style="display:none">
+      <div class="layout" style="margin-top:10px">
+        <section class="card qr-card" style="background:var(--soft);border-color:var(--line)">
+          <h2>扫码导入</h2>
+          <p class="hint">适用于 v2rayN / NekoBox / Shadowrocket</p>
+          <div class="qr-frame" style="max-width:220px;margin:16px auto;padding:10px"><div id="vmess-qr-box" style="width:100%;height:auto"></div></div>
+          <div class="tags"><span class="tag">VMess</span><span class="tag">WebSocket</span><span class="tag">TLS</span><span class="tag" id="vmess-port-tag">TCP --</span></div>
+        </section>
+        <div class="stack">
+          <section class="card" style="border-color:var(--line)">
+            <div class="card-head"><span class="svc-link-icon"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 15l6-6M8 10 6 12a4 4 0 0 0 6 6l2-2M10 8l2-2a4 4 0 1 1 6 6l-2 2"/></svg></span><div><h2>VMess 直链 (URI)</h2><p>Base64 标准格式，导入即用</p></div></div>
+            <textarea class="link" id="vmess-uri-val" aria-label="VMess 直链" readonly spellcheck="false"></textarea>
+            <div class="actions">
+              <button class="button primary" id="btn-copy-vmess-uri" type="button">复制 VMess 直链</button>
+            </div>
+          </section>
+          <div class="svc-fields">
+            <div class="svc-field">
+              <div>域名 / SNI</div>
+              <div id="vmess-domain-val">-</div>
+            </div>
+            <div class="svc-field">
+              <div>用户 UUID</div>
+              <div id="vmess-uuid-val">-</div>
+            </div>
+            <div class="svc-field">
+              <div>WS 路径</div>
+              <div id="vmess-path-val">-</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+  </div>
+
+"""
+
+
+VLESSENC_PANEL = r"""  <div class="subtab-pane" id="sub-vlessenc">
+  <!-- VLESS Encryption（2026-10-24 加）：VMess 的上游替代路线，
+       与 VMess 一样需要域名 + 可信证书，但多一层后量子密钥交换。 -->
+  <section class="card" style="margin-bottom:22px">
+    <div class="user-header">
+      <div class="svc-title"><span class="svc-emblem"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg></span><div><h2>VLESS Encryption</h2><p>Xray · ML-KEM-768 / TLS</p></div></div>
+      <div class="svc-controls">
+        <span class="status-pill" role="status" id="vlessenc-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <button class="button primary js-goto" data-goto="cores" id="vlessenc-goto-cores" type="button" style="padding:6px 14px;font-size:12px;display:none">前往核心管理安装</button>
+        <button class="toggle-btn off" id="btn-toggle-vlessenc" type="button" style="display:none">切换中...</button>
+      </div>
+    </div>
+    <div class="svc-condition"><div>需绑定域名、使用受信任的证书，并确认客户端支持 VLESS Encryption。</div><details><summary>使用说明</summary><p>使用 ML-KEM-768 密钥交换及 1-RTT 前向保密。可与 Reality、VMess 同时启用，旧版客户端可能无法识别加密参数。</p></details></div>
+    <div id="vlessenc-content-box" style="display:none">
+      <div class="layout" style="margin-top:10px">
+        <section class="card qr-card" style="background:var(--soft);border-color:var(--line)">
+          <h2>扫码导入</h2>
+          <p class="hint">需要支持 VLESS Encryption 的新版客户端</p>
+          <div class="qr-frame" style="max-width:220px;margin:16px auto;padding:10px"><div id="vlessenc-qr-box" style="width:100%;height:auto"></div></div>
+          <div class="tags"><span class="tag">VLESS</span><span class="tag">ML-KEM-768</span><span class="tag">TLS</span><span class="tag" id="vlessenc-port-tag">TCP --</span></div>
+        </section>
+        <div class="stack">
+          <section class="card" style="border-color:var(--line)">
+            <div class="card-head"><span class="svc-link-icon"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 15l6-6M8 10 6 12a4 4 0 0 0 6 6l2-2M10 8l2-2a4 4 0 1 1 6 6l-2 2"/></svg></span><div><h2>VLESS 直链 (URI)</h2><p>含 encryption 参数，导入即用</p></div></div>
+            <textarea class="link" id="vlessenc-uri-val" aria-label="VLESS Encryption 直链" readonly spellcheck="false"></textarea>
+            <div class="actions">
+              <button class="button primary" id="btn-copy-vlessenc-uri" type="button">复制 VLESS 直链</button>
+            </div>
+          </section>
+          <div class="svc-fields">
+            <div class="svc-field">
+              <div>域名 / SNI</div>
+              <div id="vlessenc-domain-val">-</div>
+            </div>
+            <div class="svc-field">
+              <div>用户 UUID</div>
+              <div id="vlessenc-uuid-val">-</div>
+            </div>
+            <div class="svc-field">
+              <div>监听端口</div>
+              <div id="vlessenc-tcp-val">-</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+  </div>
+
+"""
+
+
+ANYTLS_PANEL = r"""  <div class="subtab-pane" id="sub-anytls">
+  <!-- AnyTLS（2026-10-28 加）：由独立的 sing-box 进程承载，不在 xray.json 里。 -->
+  <section class="card" style="margin-bottom:22px">
+    <div class="user-header">
+      <div class="svc-title"><span class="svc-emblem"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4-4 7-8 9-4-2-8-5-8-9V6zM9 12l2 2 4-4"/></svg></span><div><h2>AnyTLS</h2><p>sing-box · TCP / TLS</p></div></div>
+      <div class="svc-controls">
+        <span class="status-pill" role="status" id="anytls-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <button class="button primary js-goto" data-goto="cores" id="anytls-goto-cores" type="button" style="padding:6px 14px;font-size:12px;display:none">前往核心管理安装</button>
+        <button class="toggle-btn off" id="btn-toggle-anytls" type="button" style="display:none">切换中...</button>
+      </div>
+    </div>
+    <div class="svc-condition"><div>需绑定域名并使用受信任的证书。客户端需支持 AnyTLS。 <strong>AnyTLS 的流量暂不计入用户已用流量。</strong></div><details><summary>使用说明</summary><p>需使用 sing-box 1.12 或更高版本。首次下载并校验核心可能耗时一两分钟。可用 Clash Verge、mihomo、sing-box 或 Shadowrocket。UDP 由客户端封装转发。每位用户使用独立密码，停用、到期或超额时同步收回权限。</p></details></div>
+    <div id="anytls-content-box" style="display:none">
+      <div class="layout" style="margin-top:10px">
+        <section class="card qr-card" style="background:var(--soft);border-color:var(--line)">
+          <h2>扫码导入</h2>
+          <p class="hint">机主账号的连接；其他用户请用「专属连接」</p>
+          <div class="qr-frame" style="max-width:220px;margin:16px auto;padding:10px"><div id="anytls-qr-box" style="width:100%;height:auto"></div></div>
+          <div class="tags"><span class="tag">AnyTLS</span><span class="tag">TLS</span><span class="tag" id="anytls-port-tag">TCP --</span></div>
+        </section>
+        <div class="stack">
+          <section class="card" style="border-color:var(--line)">
+            <div class="card-head"><span class="svc-link-icon"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 15l6-6M8 10 6 12a4 4 0 0 0 6 6l2-2M10 8l2-2a4 4 0 1 1 6 6l-2 2"/></svg></span><div><h2>AnyTLS 直链 (URI)</h2><p>anytls:// 格式，导入即用</p></div></div>
+            <textarea class="link" id="anytls-uri-val" aria-label="AnyTLS 直链" readonly spellcheck="false"></textarea>
+            <div class="actions">
+              <button class="button primary" id="btn-copy-anytls-uri" type="button">复制 AnyTLS 直链</button>
+            </div>
+          </section>
+          <div class="svc-fields">
+            <div class="svc-field">
+              <div>域名 / SNI</div>
+              <div id="anytls-domain-val">-</div>
+            </div>
+            <div class="svc-field">
+              <div>监听端口</div>
+              <div id="anytls-tcp-val">-</div>
+            </div>
+            <div class="svc-field">
+              <div>sing-box 版本</div>
+              <div id="anytls-ver-val">-</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+  </div>
+"""
+
+
+TUIC_PANEL = r"""  <div class="subtab-pane" id="sub-tuic">
+  <!-- TUIC（2026-10-31 加）：由独立的 sing-box 进程 hy2-tuic 承载，与 AnyTLS 互不影响。 -->
+  <section class="card" style="margin-bottom:22px">
+    <div class="user-header">
+      <div class="svc-title"><span class="svc-emblem"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h17l-4-4m4 12H3l4 4M3 12h2m4 0h2m4 0h2m3 0h1"/></svg></span><div><h2>TUIC v5</h2><p>sing-box · QUIC / TLS 1.3</p></div></div>
+      <div class="svc-controls">
+        <span class="status-pill" role="status" id="tuic-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <button class="button primary js-goto" data-goto="cores" id="tuic-goto-cores" type="button" style="padding:6px 14px;font-size:12px;display:none">前往核心管理安装</button>
+        <button class="toggle-btn off" id="btn-toggle-tuic" type="button" style="display:none">切换中...</button>
+      </div>
+    </div>
+    <div class="svc-condition"><div>需绑定域名、使用受信任的证书，并在云安全组放行对应 UDP 端口。 <strong>TUIC 的流量暂不计入用户已用流量。</strong></div><details><summary>使用说明</summary><p>请先在「核心管理」安装 sing-box 1.12 或更高版本。系统从 41000–49999 自动选择端口，避开主节点跳跃端口。UDP 受限时此通道也可能受影响。支持 Clash Verge、mihomo、sing-box、v2rayN、NekoBox 和 Shadowrocket 等。每位用户使用独立 UUID 和密码，停用、到期或超额时同步收回权限。</p></details></div>
+    <div id="tuic-content-box" style="display:none">
+      <div class="layout" style="margin-top:10px">
+        <section class="card qr-card" style="background:var(--soft);border-color:var(--line)">
+          <h2>扫码导入</h2>
+          <p class="hint">机主账号的连接；其他用户请用「专属连接」</p>
+          <div class="qr-frame" style="max-width:220px;margin:16px auto;padding:10px"><div id="tuic-qr-box" style="width:100%;height:auto"></div></div>
+          <div class="tags"><span class="tag">TUIC</span><span class="tag">QUIC</span><span class="tag" id="tuic-port-tag">UDP --</span></div>
+        </section>
+        <div class="stack">
+          <section class="card" style="border-color:var(--line)">
+            <div class="card-head"><span class="svc-link-icon"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 15l6-6M8 10 6 12a4 4 0 0 0 6 6l2-2M10 8l2-2a4 4 0 1 1 6 6l-2 2"/></svg></span><div><h2>TUIC 直链 (URI)</h2><p>tuic:// 格式（v5），导入即用</p></div></div>
+            <textarea class="link" id="tuic-uri-val" aria-label="TUIC 直链" readonly spellcheck="false"></textarea>
+            <div class="actions">
+              <button class="button primary" id="btn-copy-tuic-uri" type="button">复制 TUIC 直链</button>
+            </div>
+          </section>
+          <div class="svc-fields">
+            <div class="svc-field">
+              <div>域名 / SNI</div>
+              <div id="tuic-domain-val">-</div>
+            </div>
+            <div class="svc-field">
+              <div>监听端口</div>
+              <div id="tuic-tcp-val">-</div>
+            </div>
+            <div class="svc-field">
+              <div>sing-box 版本</div>
+              <div id="tuic-ver-val">-</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+  </div>
+"""
+
+
+CERT_PANEL = r"""  <div class="subtab-pane" id="sub-cert">
+  <!-- 区块: 证书状态与到期告警
+       为什么放在最前面：证书过期/临期是「昨天还好好的、今天突然连不上」里最高频的真凶，
+       而自动自愈只对齐信任模型、不会去续期证书 —— 不把剩余天数摆出来就只能在掉线后才发现。 -->
+  <section class="card cert-section">
+    <div class="user-header">
+      <div class="svc-title"><span class="svc-emblem"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 20H5V3h13v5M8 7h6M8 11h3M14 16v6l3-2 3 2v-6M13 13.5a4 4 0 1 0 8 0 4 4 0 1 0-8 0"/></svg></span><div><h2>TLS 证书</h2><p>检查剩余有效期、签发信息与续期方式。</p></div></div>
+      <div class="svc-controls">
+        <span class="status-pill" role="status" id="cert-badge" style="background:var(--accent-soft);color:var(--accent)">检测中...</span>
+      </div>
+    </div>
+
+    <div class="cert-bar">
+      <div><span>剩余有效期</span><strong id="cert-daysleft" class="bbr-stat-val">--</strong></div>
+      <div><span>到期时间</span><strong id="cert-notafter">--</strong></div>
+    </div>
+
+    <p id="cert-renewal-note" role="status">证书续期方式检测中...</p>
+    <div class="cert-fields">
+      <div><div class="cert-field-label">证书主体 (CN)</div><div class="cert-field-val" id="cert-cn">--</div></div>
+      <div><div class="cert-field-label">覆盖域名 (SAN)</div><div class="cert-field-val" id="cert-sans">--</div></div>
+      <div><div class="cert-field-label">签发方</div><div class="cert-field-val" id="cert-issuer">--</div></div>
+      <div><div class="cert-field-label">证书类型</div><div class="cert-field-val" id="cert-type">--</div></div>
+      <div><div class="cert-field-label">订阅使用的 SNI</div><div class="cert-field-val" id="cert-servername">--</div></div>
+      <div><div class="cert-field-label">指纹校验 (pinSHA256)</div><div class="cert-field-val" id="cert-pin">--</div></div>
+    </div>
+
+    <div class="cert-alert" id="cert-alert"></div>
+    <div class="cert-heal-note" id="cert-heal-note" style="display:none"></div>
+  </section>
+  </div>
+
+"""
+
+
+BBR_PANEL = r"""  <div class="subtab-pane" id="sub-bbr">
+  <!-- 区块: TCP 拥塞控制加速引擎 (BBR V1 / V2 / V3) -->
+  <section class="card bbr-section">
+    <div class="user-header">
+      <div class="svc-title"><span class="svc-emblem"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19a10 10 0 1 1 16 0H4zM12 15l5-6M5 13h1m1-5 1 1m4-4v1m6 7h1"/></svg></span><div><h2>TCP 拥塞控制</h2><p>BBR 仅作用于 TCP 连接，可选版本取决于当前内核。</p></div></div>
+      <div class="svc-controls">
+        <span class="status-pill" role="status" id="bbr-badge" style="background:var(--accent-soft);color:var(--accent)">检测中...</span>
+        <button class="button danger" id="btn-reboot-server" type="button" style="display:none;padding:5px 12px;font-size:11.5px">立即重启服务器生效</button>
+      </div>
+    </div>
+
+    <!-- 内核状态横幅 -->
+    <div class="bbr-info-bar">
+      <div class="svc-bbr-facts">
+        <div><span>当前算法</span><strong class="bbr-stat-val" id="bbr-current-text">读取中...</strong></div>
+        <div><span>排队规则</span><strong id="bbr-qdisc-text">--</strong></div>
+        <div><span>系统内核</span><strong id="bbr-kernel-text">--</strong></div>
+      </div>
+      <div id="bbr-reboot-tip" style="display:none;background:var(--amber-bg);border:1px solid #ffd591;color:var(--amber);padding:6px 14px;border-radius:8px;font-size:12px;font-weight:700">
+        新配置已写入，重启服务器后生效
+      </div>
+    </div>
+
+    <!-- 横向三列高质感卡片布局 (彻底消灭挤压堆叠) -->
+    <div class="svc-section-head"><h3>可选算法</h3><p>当前内核不支持的版本已禁用。</p></div>
+    <div class="bbr-grid">
+      <div class="bbr-card">
+        <div>
+          <div class="bbr-card-head">
+            <span class="bbr-card-title">BBR V1</span>
+            <span class="svc-version-tag">基础版</span>
+          </div>
+          <p class="bbr-card-desc">首代 BBR 算法，通过带宽和往返时延估算合适的发送速率。</p>
+        </div>
+        <button class="bbr-btn v1 btn-apply-bbr" data-version="v1" type="button">启用 BBR V1</button>
+      </div>
+
+      <div class="bbr-card">
+        <div>
+          <div class="bbr-card-head">
+            <span class="bbr-card-title">BBR V2</span>
+            <span class="svc-version-tag">排队延迟</span>
+          </div>
+          <p class="bbr-card-desc">在带宽和时延之外，结合丢包及 ECN 信号调整发送速率。</p>
+        </div>
+        <button class="bbr-btn v2 btn-apply-bbr" data-version="v2" type="button">启用 BBR V2</button>
+      </div>
+
+      <div class="bbr-card">
+        <div>
+          <div class="bbr-card-head">
+            <span class="bbr-card-title">BBR V3</span>
+            <span class="svc-version-tag">长距离传输</span>
+          </div>
+          <p class="bbr-card-desc">进一步调整带宽探测和丢包响应，适用于需要评估长距离传输表现的场景。</p>
+        </div>
+        <button class="bbr-btn v3 btn-apply-bbr" data-version="v3" type="button">启用 BBR V3</button>
+      </div>
+    </div>
+  </section>
+  </div>
+</div>
+
+"""
+
+
+CORES_PANEL = r"""<!-- Tab 3: 集群与通用 REST API 对接视图 -->
+<!-- 核心管理（2026-10-28）：所有核心集中在这里看装没装、版本与服务状态，
+     Xray / sing-box 在这里单独安装；各协议页只负责启停，不再各自放安装按钮。 -->
+<div class="tab-pane" id="pane-cores">
+  <header class="sys-header">
+    <div><h2>核心管理</h2><p>查看节点服务的运行状态，安装或维护协议组件。</p></div>
+    <button class="button" id="btn-refresh-cores" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v6h-6M4 20v-6h6M20 10a8.3 8.3 0 0 0-15-3m-1 7a8.3 8.3 0 0 0 15 3"/></svg>刷新状态</button>
+  </header>
+  <div class="core-grid" id="core-grid"><div class="core-empty" role="status">正在读取核心状态…</div></div>
+</div>
+
+"""
+
+
+def admin_cluster(teyir_block, api_host, sub_port, api_key_str, pin_block):
+    return f"""<div class="tab-pane" id="pane-cluster">
+  <header class="sys-header">
+    <div><h2>接入控制台与 API</h2><p>选择管理方式。凭据隐藏时也可以直接复制。</p></div>
+    <button class="button" type="button" id="sys-reveal" aria-pressed="false" aria-controls="sys-credentials">
+      {portal_icon("eye")}{portal_icon("eye-off")}<span>显示凭据</span>
+    </button>
+  </header>
+  <div class="sys-credentials" id="sys-credentials">
+{teyir_block}
+    <section class="card sys-rest">
+      <div class="sys-title"><span class="sys-icon">{portal_icon("link")}</span><div>
+        <h3>REST API</h3><p>供商城、机器人或自建服务管理用户及配额。</p>
+      </div></div>
+      <div class="sys-value-row">
+        <div><div class="sys-label">API 基础地址</div>
+          <div class="api-key-code" id="api-base-val">https://{html.escape(api_host)}:{sub_port}</div>
+        </div>
+        <button class="button" type="button" data-copy="api-base-val" data-orig="复制地址">复制地址</button>
+      </div>
+      <div class="sys-value-row">
+        <div><div class="sys-label">Bearer API Key</div>
+          <div class="sys-mask">{"•••• •••• •••• ••••" if api_key_str else "未设置"}</div>
+          <div class="sys-secret" hidden><div class="api-key-code" id="api-key-val">{html.escape(api_key_str)}</div></div>
+        </div>
+        <button class="button" type="button" data-copy="api-key-val" data-orig="复制 Key" {"" if api_key_str else "disabled"}>复制 Key</button>
+      </div>
+      {pin_block}
+      <p class="sys-aside">{portal_icon("shield")}API Key 仅用于接口鉴权。管理门户需使用用户名和密码，请妥善保管。</p>
+    </section>
+  </div>
+
+  <section class="card sys-api">
+    <h3>接口示例</h3>
+    <p>请求头使用 <code>Authorization: Bearer &lt;API_KEY&gt;</code>，提交 JSON 时添加 <code>Content-Type: application/json</code>。</p>
+    <details>
+      <summary><b>POST</b><code>/api/v1/users/create</code><strong>开通用户</strong>{portal_icon("next")}</summary>
+      <div class="sys-example"><pre>{{
+  "user_id": "buyer_01",
+  "password": "custom_password",
+  "duration_days": 30,
+  "traffic_gb": 100,
+  "ip_limit": 1,
+  "note": "客户订单"
+}}</pre>
+        <p>成功时返回 <code>ok: true</code>、节点直链 <code>uri</code> 和 <code>clash</code> 配置。</p>
+      </div>
+    </details>
+    <details>
+      <summary><b>POST</b><code>/api/v1/users/renew</code><strong>续期与加量</strong>{portal_icon("next")}</summary>
+      <div class="sys-example"><pre>{{"user_id": "buyer_01", "extend_days": 30, "add_traffic_gb": 100}}</pre></div>
+    </details>
+    <details>
+      <summary><b>POST</b><code>/api/v1/users/delete</code><strong>删除用户</strong>{portal_icon("next")}</summary>
+      <div class="sys-example"><pre>{{"user_id": "buyer_01"}}</pre></div>
+    </details>
+    <details>
+      <summary aria-label="GET /api/v1/node/meta 节点信息与用户数"><b class="sys-get">GET</b><code>/api/v1/node/meta</code><strong>节点信息与用户数</strong>{portal_icon("next")}</summary>
+      <div class="sys-example">
+        <p>返回不含密钥的节点信息 <code>meta</code>、用户总数 <code>users_count</code> 和服务器时间 <code>time</code>。总数含机主、停用及过期账号。通过 <code>GET /api/v1/users/list</code> 查询各用户用量。</p>
+        <pre>meta: public_ip, server_name, listen_port, subscription_port, hop_port_range, cert_type, is_insecure</pre>
+      </div>
+    </details>
+  </section>
+</div>
+
+"""
+
+
+def admin_versions(version, field_clash_cfg, copy_clash_cfg, field_sing_cfg, copy_sing_cfg):
+    return f"""<div class="tab-pane" id="pane-configs">
+  <header class="sys-header">
+    <div><h2>系统与版本</h2><p>对比当前安装与远端版本，按需更新组件。</p></div>
+    <button class="button" id="btn-recheck-update" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v6h-6M4 20v-6h6M20 10a8.3 8.3 0 0 0-15-3m-1 7a8.3 8.3 0 0 0 15 3"/></svg>重新检测</button>
+  </header>
+  <section class="card sys-versions" aria-label="组件版本">
+    <div class="sys-version">
+      <span class="sys-icon">{portal_icon("bolt")}</span>
+      <div><h3>Hysteria 2</h3><p>服务端核心</p></div>
+      <div class="sys-version-value" id="core-ver-display">检测中...</div>
+      <button class="button primary" id="btn-update-core" type="button" style="display:none">一键升级核心</button>
+    </div>
+    <div class="sys-version">
+      <span class="sys-icon">{portal_icon("layers")}</span>
+      <div><h3>控制面板</h3><p>v{version} · 整包指纹</p></div>
+      <div class="sys-version-value" id="portal-ver-display">检测中...</div>
+      <button class="button primary" id="btn-update-portal" type="button" style="display:none">一键更新面板</button>
+    </div>
+    <div class="sys-version">
+      <span class="sys-icon">{portal_icon("shield")}</span>
+      <div><h3>AmneziaWG</h3><p>hy2-awgctl 引擎</p></div>
+      <div class="sys-version-value" id="awg-ver-display">检测中...</div>
+      <button class="button primary" id="btn-update-awg-engine" type="button" style="display:none">一键更新 AWG</button>
+    </div>
+    <div id="update-status-msg" role="status" aria-live="polite"></div>
+    <details class="sys-advice">
+      <summary>更新与备份说明</summary>
+      <p>面板按六个文件的整包内容指纹与 main 分支比对。文件缺失或内容不同时提示更新，检测结果缓存 5 分钟。</p>
+      <p>更新面板会备份旧文件、替换整包并重启面板。升级官方核心会替换自定义补丁，更新 AWG 引擎不影响已发放的客户端配置。</p>
+    </details>
+  </section>
+  <h2 class="sys-group">客户端配置</h2>
+  <div class="sys-configs">
+    <section class="card">
+      <div class="sys-title"><span class="sys-file-type">YML</span><div><h3>Clash / Mihomo</h3><p>clash.yaml</p></div></div>
+      <div class="sys-actions">{copy_clash_cfg}<a class="button" href="clash.yaml" download="clash.yaml">{portal_icon("download")}下载配置</a></div>
+      <details class="sys-preview"><summary>预览 YAML</summary>{field_clash_cfg}</details>
+    </section>
+    <section class="card">
+      <div class="sys-title"><span class="sys-file-type">JSON</span><div><h3>sing-box</h3><p>sing-box.json</p></div></div>
+      <div class="sys-actions">{copy_sing_cfg}<a class="button" href="sing-box.json" download="sing-box.json">{portal_icon("download")}下载配置</a></div>
+      <details class="sys-preview"><summary>预览 JSON</summary>{field_sing_cfg}</details>
+    </section>
+  </div>
+</div>
+
+"""
+
+
+def admin_dialogs():
+    return f"""<div class="security">{portal_icon("shield")}链接和二维码包含连接凭据，请勿公开分享或发送截图给他人。</div>
+<p id="copy-status" class="status" role="status" aria-live="polite"></p>
+
+<!-- 入站代理创建成功高颜值模态框 (现代轻奢 + 二维码) -->
+<div class="modal-backdrop" id="proxy-modal" role="dialog" aria-modal="true" aria-labelledby="pm-title">
+  <div class="pm-card">
+    <div class="modal-head">
+      <div>
+        <h2 id="pm-title" style="margin:0;font-size:19px;color:var(--accent);display:flex;align-items:center;gap:6px">
+          <span class="svc-emblem"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg></span><span>入站代理已创建</span>
+        </h2>
+        <p style="font-size:12px;margin-top:2px;color:var(--muted)">以下链接包含账号和密码，请仅分享给授权用户。</p>
+      </div>
+      <button class="modal-close" type="button" id="pm-close" aria-label="关闭">&times;</button>
+    </div>
+
+    <!-- 顶部主连接节点 Banner -->
+    <div class="pm-banner">
+      <div class="pm-host-box">
+        <span class="proxy-type" id="res-ptype-badge">SOCKS5</span>
+        <div class="pm-host-val"><span id="res-phost">—</span> :<span class="pm-port-val" id="res-pport">—</span></div>
+      </div>
+      <span class="pm-status-tag">已创建</span>
+    </div>
+
+    <!-- 中间对称凭据卡片 (告别孤立留白) -->
+    <div class="pm-cred-grid">
+      <div class="pm-cred-card">
+        <div>
+          <div class="pm-cred-lbl">用户名</div>
+          <div class="pm-cred-val" id="res-puser">—</div>
+        </div>
+        <button class="button" type="button" style="padding:4px 8px;font-size:11px" data-copy-field="res-puser">复制</button>
+      </div>
+      <div class="pm-cred-card">
+        <div>
+          <div class="pm-cred-lbl">密码</div>
+          <div class="pm-cred-val" id="res-ppass">—</div>
+        </div>
+        <button class="button" type="button" style="padding:4px 8px;font-size:11px" data-copy-field="res-ppass">复制</button>
+      </div>
+    </div>
+
+    <!-- 二维码与链接复合展示区 (左侧扫码 · 右侧直链) -->
+    <div class="pm-main-grid">
+      <div style="display:flex;flex-direction:column;align-items:center;gap:6px">
+        <div class="pm-qr-frame" id="res-pqr">
+          <span style="font-size:11px;color:var(--muted)">生成中...</span>
+        </div>
+        <span style="font-size:11px;color:var(--muted);font-weight:600">客户端扫码导入</span>
+      </div>
+
+      <div class="pm-links-stack">
+        <div>
+          <div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:4px">直连地址</div>
+          <div class="pm-code-box">
+            <input class="pm-code-input" id="res-purl" aria-label="代理标准直连 URL" readonly value="">
+            <button class="button primary" id="btn-copy-purl" type="button" style="padding:4px 12px;font-size:11px;white-space:nowrap">复制 URL</button>
+          </div>
+        </div>
+        <div>
+          <div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:4px">通用格式 · Host:Port:User:Pass</div>
+          <div class="pm-code-box">
+            <input class="pm-code-input" id="res-pfmt" aria-label="代理 Host:Port:User:Pass 格式" readonly value="">
+            <button class="button" id="btn-copy-pfmt" type="button" style="padding:4px 12px;font-size:11px;white-space:nowrap">复制格式</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+
+<!-- 操作确认 -->
+<div class="modal-backdrop" id="custom-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+  <div class="confirm-card">
+    <div class="confirm-icon-box" id="confirm-icon" aria-hidden="true"></div>
+    <div class="confirm-title" id="confirm-title">请确认操作</div>
+    <div class="confirm-text" id="confirm-text">确定要执行此操作吗？</div>
+    <div class="confirm-actions">
+      <button class="confirm-btn cancel" id="confirm-btn-cancel" type="button">取消</button>
+      <button class="confirm-btn primary" id="confirm-btn-ok" type="button">确定执行</button>
+    </div>
+  </div>
+</div>
+<div class="toast-container" id="toast-container" role="status" aria-live="polite"></div>
+
+<!-- 专属用户连接模态框 -->
+<div class="modal-backdrop" id="user-modal" role="dialog" aria-modal="true" aria-labelledby="um-title">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div>
+        <h2 id="um-title">专属用户连接</h2>
+        <p id="um-sub"></p>
+      </div>
+      <button class="modal-close" type="button" id="um-close" aria-label="关闭">&times;</button>
+    </div>
+    <div id="um-body"></div>
+  </div>
+</div>
+
+</main></div><script>{THEME_SCRIPT}</script><script>{SCRIPT}</script></body></html>"""
+
+
+# 纯静态分区在模块加载时组合一次，不随每次用户列表刷新反复格式化。
+ADMIN_SERVICES = ''.join((PROXIES_NAV, INGRESS_PANEL, WARP_PANEL, OUTBOUND_PANEL, AWG_PANEL))
+ADMIN_CHANNELS = ''.join((CHANNELS_NAV, REALITY_PANEL, VMESS_PANEL, VLESSENC_PANEL,
+                          ANYTLS_PANEL, TUIC_PANEL, CERT_PANEL, BBR_PANEL))

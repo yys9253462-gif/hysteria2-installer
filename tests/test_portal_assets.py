@@ -636,6 +636,29 @@ def _literal_body(segment):
 
 
 class PortalAppearanceTests(unittest.TestCase):
+    def test_each_page_sends_its_own_styles_and_is_covered_by_csp(self):
+        """登录、订阅、错误说明页不再携带后台样式，所有实际输出都必须有 CSP 哈希。"""
+        import base64
+        import hashlib
+        pages = (
+            (portal.login_html('demo'), portal.LOGIN_STYLE),
+            (portal.share_unavailable_html('expired'), portal.UNAVAILABLE_STYLE),
+            (portal.user_page_html('example.com', 'example.com', 443, 'TLS', 'demo',
+                                   {}, 'uri', 'yaml', 'json', '', 'token', 'key'), portal.USER_STYLE),
+            (portal.page_html({}, 'uri', 'sub', 'yaml', 'json'), portal.STYLE),
+        )
+        policy = portal.content_policy()
+        style_src = policy.split('style-src ', 1)[1].split(';', 1)[0].split()
+        self.assertNotIn("'unsafe-inline'", style_src)
+        for page, expected in pages:
+            with self.subTest(style_length=len(expected)):
+                self.assertEqual(re.findall('<style>(.*?)</style>', page, re.S), [expected])
+                digest = base64.b64encode(hashlib.sha256(expected.encode()).digest()).decode()
+                self.assertIn("'sha256-" + digest + "'", style_src)
+                if expected != portal.STYLE:
+                    self.assertNotIn('.user-table-scroll', expected)
+                    self.assertLess(len(expected), len(portal.STYLE) // 2)
+
     @unittest.skipUnless(NODE, 'requires node')
     def test_speed_trace_uses_recent_samples_only(self):
         """趋势图必须等待第二个采样，不能把离开页面前后的样本连起来。"""

@@ -316,6 +316,7 @@ class ContentPolicyTests(unittest.TestCase):
         fn = exec_function('content_policy', {
             'base64': __import__('base64'), 'hashlib': __import__('hashlib'),
             'SCRIPT': 'a', 'LOGIN_SCRIPT': 'b', 'USER_SCRIPT': 'c', 'STYLE': 'd', 'THEME_SCRIPT': 'e',
+            'LOGIN_STYLE': 'f', 'USER_STYLE': 'g', 'UNAVAILABLE_STYLE': 'h',
         })
         policy = fn()
         self.assertIn('upgrade-insecure-requests', policy)
