@@ -156,10 +156,7 @@ class RestartWhileSuspendedTest(unittest.TestCase):
 
 class LiveIpLimitTest(unittest.TestCase):
     def auth(self, addr, live_ips, reality_ips=()):
-        auth_if = next(n for n in ast.walk(TREE) if isinstance(n, ast.If)
-                       and ast.unparse(n.test) == "self.path == '/auth'")
-        fn = ast.parse('def handle(self):\n    pass').body[0]
-        fn.body = [auth_if]
+        fn = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == 'do_POST')
         data = {'users': {'u1': {'password': 'pw', 'status': 'active', 'expires_at': 9999999999,
                                  'ip_limit': 1}}}
         env = {'json': json, 'time': time, 'hmac': __import__('hmac'),
@@ -174,7 +171,8 @@ class LiveIpLimitTest(unittest.TestCase):
                    if isinstance(data.get('users'), dict) else {}),
                'live_online_ips': lambda uid: set(live_ips),
                'reality_live_ips': lambda uid: set(reality_ips)}
-        exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), 'auth', 'exec'), env)
+        env['_parse_request_body_length'] = portal._parse_request_body_length
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), 'auth', 'exec'), env)
         body = json.dumps({'auth': 'pw', 'addr': addr}).encode()
 
         class Handler:
@@ -191,7 +189,7 @@ class LiveIpLimitTest(unittest.TestCase):
 
             def reply_json(self, code, payload):
                 return payload
-        return env['handle'](Handler())
+        return env['do_POST'](Handler())
 
     def test_second_device_rejected_while_first_still_connected(self):
         """第一台设备早已过了 180 秒的鉴权记忆，但核心报告它仍在线 → 第二台要被拒。"""

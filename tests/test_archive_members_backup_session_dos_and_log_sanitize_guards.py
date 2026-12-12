@@ -1,7 +1,6 @@
 import ast
 import importlib.util
 import io
-import os
 import sys
 import tempfile
 import threading
@@ -119,8 +118,10 @@ class ArchiveMembersBackupSessionDosAndLogSanitizeGuardTests(unittest.TestCase):
         self.assertNotIn('\r', logged)
         self.assertEqual(logged.count('\n'), 1, f'异常日志不应被换行注入拆成多行: {logged!r}')
 
-        post_src = _extract_handler_method('do_POST')
-        self.assertIn('len(_raw_cl_s) > 10', post_src)
+        module = _load_portal_module()
+        length, code, _ = module._parse_request_body_length({'Content-Length': '1' * 5000})
+        self.assertIsNone(length)
+        self.assertEqual(code, 413)
 
 
 if __name__ == '__main__':

@@ -34,10 +34,7 @@ TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
 
 class ForwardedAuthTest(unittest.TestCase):
     def handle(self, headers):
-        auth_if = next(n for n in ast.walk(TREE) if isinstance(n, ast.If)
-                       and ast.unparse(n.test) == "self.path == '/auth'")
-        fn = ast.parse('def handle(self):\n    pass').body[0]
-        fn.body = [auth_if]
+        fn = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == 'do_POST')
         data = {'users': {'u1': {'password': 'pw', 'status': 'active'}}}
         env = {'json': json, 'time': time, 'hmac': hmac, 'ipaddress': __import__('ipaddress'),
                'data_lock': threading.RLock(), 'data': data, 'ip_tracker': {},
@@ -46,7 +43,8 @@ class ForwardedAuthTest(unittest.TestCase):
                'auth_rate_key': portal.auth_rate_key,
                'user_table': lambda data: (data.get('users')
                    if isinstance(data.get('users'), dict) else {})}
-        exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), 'auth', 'exec'), env)
+        env['_parse_request_body_length'] = portal._parse_request_body_length
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), 'auth', 'exec'), env)
         body = json.dumps({'auth': 'wrong', 'addr': '203.0.113.9:1'}).encode()
         handler = mock.Mock()
         handler.path = '/auth'
@@ -55,7 +53,7 @@ class ForwardedAuthTest(unittest.TestCase):
         handler.rfile = io.BytesIO(body)
         handler.auth_rate_limited.return_value = False
         handler.reply_json.side_effect = lambda code, payload: payload
-        return env['handle'](handler), handler
+        return env['do_POST'](handler), handler
 
     def test_proxied_auth_is_rejected_without_touching_the_failure_bucket(self):
         response, handler = self.handle({'X-Forwarded-For': '198.51.100.7'})

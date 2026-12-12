@@ -13,7 +13,6 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlencode
 
@@ -31,6 +30,8 @@ def _extract_method(name, extra_ns):
             src = ast.get_source_segment(PORTAL_SRC, node)
             dedented = '\n'.join(line[8:] if line.startswith('        ') else line for line in src.splitlines())
             ns = {
+                '_read_admin_body': portal._read_admin_body,
+                '_reject_admin_request': portal._reject_admin_request,
                 'os': os,
                 're': re,
                 'sys': sys,

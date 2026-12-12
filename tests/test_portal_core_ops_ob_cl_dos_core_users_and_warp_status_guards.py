@@ -22,6 +22,8 @@ TREE = ast.parse(SRC)
 
 
 def _load_method(name: str, env: dict):
+    env.setdefault('_read_admin_body', portal._read_admin_body)
+    env.setdefault('_reject_admin_request', portal._reject_admin_request)
     for node in ast.walk(TREE):
         if isinstance(node, ast.FunctionDef) and node.name == name:
             fn = copy.deepcopy(node)

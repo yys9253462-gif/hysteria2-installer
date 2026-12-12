@@ -1,11 +1,14 @@
 """回归测试：/auth 与 /api/v1/* 的 Content-Length/端口超长数字防 DoS、node/suspend 落盘异常返回 503、POST proxy-services/list 锁内拷贝、users/renew 拒小数限额及 ip-deny 硬容量上限。"""
 
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+import ast
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from portal_handler_fixture import handler_source  # noqa: E402
+from portal_handler_fixture import handler_node, handler_source, request_helpers  # noqa: E402
 
 
 class TestPortalAuthAndRestV1Batch60Guards(unittest.TestCase):
@@ -27,13 +30,21 @@ class TestPortalAuthAndRestV1Batch60Guards(unittest.TestCase):
         auth_start = post.index("if self.path == '/auth':")
         auth_end = post.index("if self.path.startswith('/api/v1/'):", auth_start)
         auth_block = post[auth_start:auth_end]
-        self.assertIn('len(_raw_cl_s) > 10', auth_block)
+        ns = request_helpers()
+        exec(compile(ast.Module(body=[handler_node('do_POST')], type_ignores=[]), 'handler', 'exec'), ns)
+        for path in ('/auth', '/api/v1/users/create'):
+            with self.subTest(path=path):
+                h = SimpleNamespace(path=path, headers={'Content-Length': '1' * 5000},
+                                    reply_json=Mock(), rfile=Mock())
+                ns['do_POST'](h)
+                self.assertEqual(h.reply_json.call_args.args[0], 413)
+                self.assertTrue(h.close_connection)
+                h.rfile.read.assert_not_called()
         self.assertIn('len(_port_s) > 5', auth_block)
 
         api_start = auth_end
         api_end = post.index("if sub == 'users/create':", api_start)
         api_block = post[api_start:api_end]
-        self.assertIn('len(_raw_cl_s) > 10', api_block)
         self.assertIn('len(sval) > 24', api_block)
 
     def test_users_renew_rejects_fractional_stored_limit_and_expiry(self):

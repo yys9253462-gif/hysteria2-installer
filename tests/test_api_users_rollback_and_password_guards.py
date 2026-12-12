@@ -18,11 +18,6 @@ from portal_handler_fixture import handler_node, with_routes  # noqa: E402
 
 def _extract_api_post(data, save_data):
     fn = handler_node('do_POST')
-    branch = next(
-        n for n in ast.walk(fn)
-        if isinstance(n, ast.If) and ast.unparse(n.test) == "self.path.startswith('/api/v1/')"
-    )
-    fn.body = [branch]
     env = dict(
         portal.__dict__,
         data=data,

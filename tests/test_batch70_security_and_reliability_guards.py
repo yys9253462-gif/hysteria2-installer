@@ -127,8 +127,6 @@ class Batch70SecurityAndReliabilityGuardsTests(unittest.TestCase):
     def test_70_1_basic_auth_bruteforce_lock_and_api_v1_failure_window(self):
         """#70-1：管理端点基础认证接入登录锁与失败计数，匿名不误锁且 /api/v1/ 具独立按来源失败滑窗。"""
         # 1) 静态全量核查全部 is_authenticated() 调用点均带 429 锁定返回与失败计数
-        lines = PORTAL_SRC.splitlines()
-        call_lines = [i for i, ln in enumerate(lines, 1) if 'self.is_authenticated()' in ln]
         # 两个 sing-box 协议共享处理器，按受保护的入口逐一校验，不能只统计字符串次数。
         handler = next(n for n in ast.walk(PORTAL_TREE) if isinstance(n, ast.ClassDef) and n.name == 'Handler')
         methods = {m.name: m for m in handler.body if isinstance(m, ast.FunctionDef)}
@@ -157,11 +155,17 @@ class Batch70SecurityAndReliabilityGuardsTests(unittest.TestCase):
             _h_post_node_traffic_quota _h_get_proxy_services _h_get_check_version _h_get_reality_status
             _h_get_bbr_status _ob_list _ob_probe _ob_manage _h_get_warp_status _h_get_cert_status _h_get_awg_state
         """.split()).issubset(protected))
-        for lineno in call_lines:
-            win = 42 if 'authed = self.is_authenticated()' in lines[lineno - 1] else 6
-            snippet = '\n'.join(lines[lineno - 1:lineno + win])
-            self.assertIn('_auth_rate_limited', snippet, f'第 {lineno} 行缺少登录锁 429 分支')
-            self.assertIn('record_failure', snippet, f'第 {lineno} 行缺少未鉴权失败计数')
+        # 请求分支可以委托统一的拒绝响应，也可以为 HTML 和分享链接提供专用处理。
+        for name, method in methods.items():
+            if not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                       and n.func.attr == 'is_authenticated' for n in ast.walk(method)):
+                continue
+            if any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                   and n.func.id == '_reject_admin_request' for n in ast.walk(method)):
+                continue
+            snippet = ast.unparse(method)
+            self.assertIn('_auth_rate_limited', snippet, name)
+            self.assertIn('record_failure', snippet, name)
 
         # 2) 启动真实门户子进程做端到端行为验证
         with tempfile.TemporaryDirectory() as td:

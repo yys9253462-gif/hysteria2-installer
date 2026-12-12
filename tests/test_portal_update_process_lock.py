@@ -120,6 +120,8 @@ class PortalUpdateFixture(unittest.TestCase):
             'parse_qs': parse_qs, 're': re, 'shutil': shutil,
             'PORTAL_SELF': self.base / 'portal.py',
             'data_lock': threading.RLock(),
+            '_read_admin_body': portal._read_admin_body,
+            '_reject_admin_request': portal._reject_admin_request,
             'PortalBundleTransaction': portal.PortalBundleTransaction,
             'PORTAL_BUNDLE_FILES': BUNDLE,
             'portal_upgrade_lock': self.lock, 'data': {'port': 18080},

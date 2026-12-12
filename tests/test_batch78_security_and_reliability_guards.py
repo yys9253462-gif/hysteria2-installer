@@ -975,7 +975,6 @@ console.log('OB_FILL_OK');
         """#78-7：do_POST 与公共长度解析器拦截 TE+CL 返回 400、纯 Transfer-Encoding 返回 501，并经真实套接字验证。"""
         # 1) 单元级验证（同时覆盖 dict 大小写变体与 email.message.Message.get_all）
         do_post, _ = _load_serve_nested('do_POST', {})
-        read_len, _ = _load_serve_nested('_read_request_body_length', {})
 
         class _StubHandler:
             def __init__(self, headers):
@@ -985,9 +984,6 @@ console.log('OB_FILL_OK');
                 self.rfile = io.BytesIO(b'')
                 self.close_connection = False
                 self.resp = None
-
-            def _read_request_body_length(self, *a, **kw):
-                return read_len(self, *a, **kw)
 
             def reply_json(self, code, payload):
                 self.resp = (code, payload)
@@ -1036,11 +1032,8 @@ console.log('OB_FILL_OK');
                 self.end_headers()
                 self.wfile.write(raw)
 
-            def _read_request_body_length(self, *a, **kw):
-                return read_len(self, *a, **kw)
-
             def do_POST(self):
-                length, code, msg = self._read_request_body_length()
+                length, code, msg = portal._parse_request_body_length(self.headers)
                 if code is not None:
                     self.close_connection = True
                     return self.reply_json(code, {'ok': False, 'error': msg})

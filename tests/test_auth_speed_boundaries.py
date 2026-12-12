@@ -1,6 +1,5 @@
 """鉴权与速率缓存的边界回归；不启动服务或修改节点。"""
 import ast
-import copy
 import io
 import json
 import sys
@@ -19,10 +18,7 @@ TREE = ast.parse(Path(portal.__file__).read_text(encoding='utf-8'))
 
 class AuthBoundaryTests(unittest.TestCase):
     def auth(self, users, password='pw', now=100.5):
-        branch = next(n for n in ast.walk(TREE) if isinstance(n, ast.If)
-                      and ast.unparse(n.test) == "self.path == '/auth'")
-        fn = ast.parse('def handle(self):\n    pass').body[0]
-        fn.body = [copy.deepcopy(branch)]
+        fn = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == 'do_POST')
         env = dict(portal.__dict__, data={'users': users}, data_lock=threading.RLock(),
                    ip_tracker={}, global_ip_deny={}, live_online_ips=lambda uid: set(),
                    reality_live_ips=lambda uid: set())
@@ -34,7 +30,7 @@ class AuthBoundaryTests(unittest.TestCase):
             auth_rate_limited=lambda: False, record_auth_failure=Mock(),
             reply_json=lambda status, payload: payload)
         with patch.object(time, 'time', return_value=now):
-            return env['handle'](handler)
+            return env['do_POST'](handler)
 
     def test_corrupt_unrelated_user_does_not_break_valid_auth(self):
         for corrupt in (None, [], 'broken', 7):

@@ -37,8 +37,18 @@ def _route_code():
     return compile(ast.Module(body=methods, type_ignores=[]), '<portal-routes>', 'exec')
 
 
+def request_helpers():
+    """只为独立编译的处理器提供生产请求校验函数，业务依赖仍由测试指定。"""
+    import portal
+
+    return {name: getattr(portal, name) for name in
+            ('_parse_request_body_length', '_read_admin_body', '_reject_admin_request')}
+
+
 def with_routes(fn, namespace):
     """将分发器调用的路由方法绑定到请求桩，共享原测试的可变状态和替身。"""
+    for key, helper in request_helpers().items():
+        namespace.setdefault(key, helper)
     routes = {}
     exec(_route_code(), namespace, routes)
 

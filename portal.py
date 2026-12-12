@@ -1170,6 +1170,28 @@ def _parse_request_body_length(
     return body_length, None, None
 
 
+def _reject_admin_request(handler):
+    """JSON 管理接口统一响应。基础认证已计数时不能再次计入匿名失败桶。"""
+    if getattr(handler, '_auth_rate_limited', False):
+        return handler.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
+    if not getattr(handler, '_auth_failed_counted', False) and hasattr(handler, 'record_failure'):
+        handler.record_failure()
+    return handler.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+
+
+def _read_admin_body(handler, *, over_limit_code=400, over_limit_msg='请求体长度不合法'):
+    """管理表单上限为 64 KiB。保留各接口的超限文案，拒绝时不消费请求体。"""
+    length, code, message = _parse_request_body_length(
+        handler.headers, max_bytes=65536, invalid_msg='请求体长度不合法',
+        over_limit_code=over_limit_code, over_limit_msg=over_limit_msg,
+    )
+    if code is not None:
+        # 超过十位的长度值由公共解析器直接拒绝，历史响应固定使用 413。
+        return None, code, '请求体过大' if code == 413 else message
+    body = handler.rfile.read(length).decode('utf-8', errors='replace') if length else ''
+    return body, None, None
+
+
 def render_outbound_yaml(entry):
     """把一条出站配置渲染成 YAML 片段（缩进与 config.yaml 风格一致）。"""
     otype = entry['type']
@@ -13976,65 +13998,9 @@ if __name__ == '__main__':
                 except Exception:
                     self.close_connection = True
 
-        def _read_request_body_length(
-            self,
-            max_bytes=1024 * 1024,
-            over_limit_code=413,
-            over_limit_msg='Request body exceeds 1 MiB',
-            invalid_msg='Invalid Content-Length',
-        ):
-            """校验请求头传输编码与内容长度：拒收 TE+CL 组合（400）与分块传输编码（501）。"""
-            return _parse_request_body_length(
-                getattr(self, 'headers', None),
-                max_bytes=max_bytes,
-                over_limit_code=over_limit_code,
-                over_limit_msg=over_limit_msg,
-                invalid_msg=invalid_msg,
-            )
-
         def do_POST(self):
-            _len_reader = getattr(self, '_read_request_body_length', None)
-            _len_parser = globals().get('_parse_request_body_length')
-            if callable(_len_reader):
-                body_length, _len_err_code, _len_err_msg = _len_reader()
-            elif callable(_len_parser):
-                body_length, _len_err_code, _len_err_msg = _len_parser(getattr(self, 'headers', None))
-            else:
-                _hdrs = getattr(self, 'headers', None)
-                if hasattr(_hdrs, 'get_all'):
-                    _te_vals = list(_hdrs.get_all('Transfer-Encoding') or [])
-                    _cl_vals = list(_hdrs.get_all('Content-Length') or [])
-                elif isinstance(_hdrs, dict):
-                    _te_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'transfer-encoding']
-                    _cl_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'content-length']
-                else:
-                    _te_vals, _cl_vals = [], []
-                _has_te = any(
-                    (isinstance(v, str) and v.strip() != '')
-                    or (v is not None and not isinstance(v, str) and str(v).strip() != '')
-                    for v in _te_vals
-                )
-                if _has_te:
-                    if _cl_vals:
-                        body_length, _len_err_code, _len_err_msg = None, 400, 'Transfer-Encoding and Content-Length cannot both be present'
-                    else:
-                        body_length, _len_err_code, _len_err_msg = None, 501, 'Transfer-Encoding is not supported'
-                elif len(_cl_vals) > 1:
-                    body_length, _len_err_code, _len_err_msg = None, 400, 'Invalid Content-Length'
-                else:
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                    if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                        _raw_cl = str(_raw_cl)
-                    if not isinstance(_raw_cl, str):
-                        body_length, _len_err_code, _len_err_msg = None, 400, 'Invalid Content-Length'
-                    else:
-                        _raw_cl_s = _raw_cl.strip()
-                        if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                            body_length, _len_err_code, _len_err_msg = None, 400, 'Invalid Content-Length'
-                        elif len(_raw_cl_s) > 10 or int(_raw_cl_s) > 1024 * 1024:
-                            body_length, _len_err_code, _len_err_msg = None, 413, 'Request body exceeds 1 MiB'
-                        else:
-                            body_length, _len_err_code, _len_err_msg = int(_raw_cl_s), None, None
+            # 整个 HTTP 请求只在分发前检查传输编码和全局上限。表单另有更小的限制。
+            body_length, _len_err_code, _len_err_msg = _parse_request_body_length(self.headers)
             if _len_err_code is not None:
                 self.close_connection = True
                 return self.reply_json(_len_err_code, {'ok': False, 'error': _len_err_msg})
@@ -14057,35 +14023,9 @@ if __name__ == '__main__':
                     return self.reply_json(200, {'ok': False, 'msg': 'Forbidden'})
                 # 先解析出客户端地址再限流：限流按来源分桶（H4，2026-11-02）。
                 try:
-                    _auth_reader = getattr(self, '_read_request_body_length', None)
-                    _auth_parser = globals().get('_parse_request_body_length')
-                    if callable(_auth_reader):
-                        length, _auth_len_err, _ = _auth_reader(max_bytes=65536)
-                        if _auth_len_err is not None or length is None:
-                            raise ValueError('invalid auth content-length')
-                    elif callable(_auth_parser):
-                        length, _auth_len_err, _ = _auth_parser(getattr(self, 'headers', None), max_bytes=65536)
-                        if _auth_len_err is not None or length is None:
-                            raise ValueError('invalid auth content-length')
-                    else:
-                        _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                        if _cl_vals is not None:
-                            if len(_cl_vals) > 1:
-                                raise ValueError('duplicate auth content-length')
-                            _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                        else:
-                            _raw_cl = self.headers.get('Content-Length', '0')
-                        if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                            _raw_cl = str(_raw_cl)
-                        if not isinstance(_raw_cl, str):
-                            raise ValueError('invalid auth content-length')
-                        _raw_cl_s = _raw_cl.strip()
-                        if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit() or len(_raw_cl_s) > 10:
-                            raise ValueError('invalid auth content-length')
-                        length = int(_raw_cl_s)
-                        if length > 65536:
-                            raise ValueError('invalid auth content-length')
-                    body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
+                    if body_length > 65536:
+                        raise ValueError('invalid auth content-length')
+                    body = self.rfile.read(body_length).decode('utf-8', errors='replace') if body_length else ''
                     req_data = json.loads(body)
                     if not isinstance(req_data, dict):
                         raise ValueError('auth payload must be an object')
@@ -14211,24 +14151,7 @@ if __name__ == '__main__':
                     return self.reply_json(401, {'ok': False, 'error': 'Unauthorized API key'})
 
                 try:
-                    _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                    if _cl_vals is not None:
-                        if len(_cl_vals) > 1:
-                            return self.reply_json(400, {'ok': False, 'error': 'Invalid Content-Length'})
-                        _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                    else:
-                        _raw_cl = self.headers.get('Content-Length', '0')
-                    if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                        _raw_cl = str(_raw_cl)
-                    if not isinstance(_raw_cl, str):
-                        return self.reply_json(400, {'ok': False, 'error': 'Invalid Content-Length'})
-                    _raw_cl_s = _raw_cl.strip()
-                    if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit() or len(_raw_cl_s) > 10:
-                        return self.reply_json(400, {'ok': False, 'error': 'Invalid Content-Length'})
-                    length = int(_raw_cl_s)
-                    if length > 1048576:
-                        return self.reply_json(400, {'ok': False, 'error': 'Invalid Content-Length'})
-                    body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else '{}'
+                    body = self.rfile.read(body_length).decode('utf-8', errors='replace') if body_length else '{}'
                     params = json.loads(body)
                 except Exception:
                     return self.reply_json(400, {'ok': False, 'error': 'Invalid JSON body'})
@@ -15406,11 +15329,7 @@ if __name__ == '__main__':
 
         def _h_post_do_upgrade(self, prefix):
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             if not portal_upgrade_lock.acquire(blocking=False):
                 return self.reply_json(409, {'ok': False, 'error': '已有门户更新在执行，请等待核验'})
             try:
@@ -15421,36 +15340,15 @@ if __name__ == '__main__':
         def _h_post_do_upgrade_impl(self, prefix):
             """POST /do-upgrade 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             update_lock_fd = None
             _heavy_slots = None
             _core_slot_claimed = False
             _slot_handed_off = False
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
                 form = parse_qs(body)
                 target = form.get('target', [''])[0]
                 if target not in ('core', 'portal', 'awg', 'reality-online'):
@@ -16000,32 +15898,12 @@ if __name__ == '__main__':
 
         def _h_post_manage_proxy(self, prefix):
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                form = parse_qs(self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else '')
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                form = parse_qs(body)
                 params = {key: values[0] for key, values in form.items()}
                 status, payload = self._manage_proxy_operation(params.pop('action', ''), params)
                 return self.reply_json(status, payload)
@@ -16035,11 +15913,7 @@ if __name__ == '__main__':
         def _h_post_install_gost(self, prefix):
             """POST /install-gost 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             gost_lock_held = False
             try:
                 # 下载走多源回退、单源 180 秒超时：默认 30 秒连接死线
@@ -16444,32 +16318,11 @@ if __name__ == '__main__':
         def _h_post_install_amneziawg(self, prefix):
             """POST /install-amneziawg 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
                 form = parse_qs(body)
                 # 先去空白再取默认值：写成 (value or '3').strip() 的话，
                 # 纯空格能通过 or 判定、再被 strip 成空串，导致误判为非法协议线。
@@ -16551,32 +16404,11 @@ if __name__ == '__main__':
         def _h_post_manage_amneziawg(self, prefix):
             """POST /manage-amneziawg 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
                 form = parse_qs(body)
                 action = (form.get('action', [''])[0] or '').strip()
 
@@ -16784,64 +16616,12 @@ if __name__ == '__main__':
         def _h_post_manage_warp(self, prefix):
             """POST /manage-warp 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             try:
-                _len_reader = getattr(self, '_read_request_body_length', None)
-                _len_parser = globals().get('_parse_request_body_length')
-                if callable(_len_reader):
-                    length, _len_err_code, _len_err_msg = _len_reader(
-                        max_bytes=65536, over_limit_code=400,
-                        over_limit_msg='请求体过大', invalid_msg='请求体长度不合法')
-                elif callable(_len_parser):
-                    length, _len_err_code, _len_err_msg = _len_parser(
-                        getattr(self, 'headers', None), max_bytes=65536, over_limit_code=400,
-                        over_limit_msg='请求体过大', invalid_msg='请求体长度不合法')
-                else:
-                    _hdrs = getattr(self, 'headers', None)
-                    if hasattr(_hdrs, 'get_all'):
-                        _te_vals = list(_hdrs.get_all('Transfer-Encoding') or [])
-                        _cl_vals = list(_hdrs.get_all('Content-Length') or [])
-                    elif isinstance(_hdrs, dict):
-                        _te_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'transfer-encoding']
-                        _cl_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'content-length']
-                    else:
-                        _te_vals, _cl_vals = [], []
-                    _has_te = any(
-                        (isinstance(v, str) and v.strip() != '')
-                        or (v is not None and not isinstance(v, str) and str(v).strip() != '')
-                        for v in _te_vals
-                    )
-                    if _has_te:
-                        if _cl_vals:
-                            length, _len_err_code, _len_err_msg = None, 400, 'Transfer-Encoding and Content-Length cannot both be present'
-                        else:
-                            length, _len_err_code, _len_err_msg = None, 501, 'Transfer-Encoding is not supported'
-                    elif len(_cl_vals) > 1:
-                        length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
-                    else:
-                        _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                        if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                            _raw_cl = str(_raw_cl)
-                        if not isinstance(_raw_cl, str):
-                            length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
-                        else:
-                            _raw_cl_s = _raw_cl.strip()
-                            if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                                length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
-                            elif len(_raw_cl_s) > 10:
-                                length, _len_err_code, _len_err_msg = None, 413, '请求体过大'
-                            elif int(_raw_cl_s) > 65536:
-                                length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
-                            else:
-                                length, _len_err_code, _len_err_msg = int(_raw_cl_s), None, None
-                if _len_err_code is not None:
+                body, code, message = _read_admin_body(self, over_limit_msg='请求体过大')
+                if code is not None:
                     self.close_connection = True
-                    return self.reply_json(_len_err_code, {'ok': False, 'error': _len_err_msg})
-                body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
+                    return self.reply_json(code, {'ok': False, 'error': message})
                 form = parse_qs(body)
                 action = form.get('action', ['toggle'])[0]
                 if action not in ('toggle', 'enable', 'disable', 'apply',
@@ -16954,11 +16734,7 @@ if __name__ == '__main__':
         def _h_post_install_xray(self, prefix):
             """POST /install-xray 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             binary_replaced = False
             try:
                 if unit_suspended('xray'):
@@ -17034,32 +16810,11 @@ if __name__ == '__main__':
         def _h_post_manage_reality(self, prefix):
             """POST /manage-reality 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
                 form = parse_qs(body)
                 action = form.get('action', ['toggle'])[0]
 
@@ -17670,32 +17425,11 @@ if __name__ == '__main__':
             这样 Reality 的用户只会短暂重连，不会被整体停掉。
             """
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
                 form = parse_qs(body)
                 action = form.get('action', ['toggle'])[0]
                 if action not in ('toggle', 'enable', 'disable'):
@@ -17792,11 +17526,7 @@ if __name__ == '__main__':
         def _h_get_vmess_status(self, subpath):
             """GET /vmess-status —— 状态以**实际入站**为准，不看 data 里的残留配置。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             self._extend_deadline(30)
             installed = Path('/usr/local/bin/xray').exists()
             xray_path = Path('/etc/hysteria/xray.json')
@@ -17850,11 +17580,7 @@ if __name__ == '__main__':
         def _h_get_cores_status(self, subpath):
             """GET /cores-status —— 核心管理页：各核心装没装、版本、服务状态、被谁依赖。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             self._extend_deadline(45)
 
             def version_of(binary, args, pattern):
@@ -17923,32 +17649,11 @@ if __name__ == '__main__':
             GOST / WARP / AmneziaWG 的安装本身带配置，仍在各自页面完成。
             """
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
                 name = parse_qs(body).get('name', [''])[0]
                 if name not in ('xray', 'sing-box'):
                     return self.reply_json(400, {'ok': False, 'error': '不支持在这里安装该核心'})
@@ -18054,32 +17759,11 @@ if __name__ == '__main__':
             协议的配置（密钥、端口、secret）保留，重装核心后再开启即可沿用。
             """
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
                 name = parse_qs(body).get('name', [''])[0]
                 units = {'xray': (('xray',), '/usr/local/bin/xray'),
                          'sing-box': ((ANYTLS_SERVICE, TUIC_SERVICE), ANYTLS_BINARY)}
@@ -18494,32 +18178,11 @@ if __name__ == '__main__':
         def _route_manage_singbox(self, protocol):
             """保留独立的协议启用事务，共用请求校验、停用回滚和响应。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
                 action = parse_qs(body).get('action', ['toggle'])[0]
                 is_tuic = protocol == 'tuic'
                 label = 'TUIC' if is_tuic else 'AnyTLS'
@@ -18633,11 +18296,7 @@ if __name__ == '__main__':
         def _route_singbox_status(self, protocol):
             """已启用与正在运行分别上报，停用时隐藏连接材料。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             self._extend_deadline(30)
             _clean_text = lambda v: (
                 v.strip()
@@ -18703,32 +18362,11 @@ if __name__ == '__main__':
             （restart 而非 stop），Reality / VMess 的用户只会短暂重连。
             """
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
                 form = parse_qs(body)
                 action = form.get('action', ['toggle'])[0]
                 if action not in ('toggle', 'enable', 'disable'):
@@ -18823,11 +18461,7 @@ if __name__ == '__main__':
         def _h_get_vlessenc_status(self, subpath):
             """GET /vlessenc-status —— 与 VMess 一致，以实际入站为准。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             self._extend_deadline(30)
             installed = Path('/usr/local/bin/xray').exists()
             xray_path = Path('/etc/hysteria/xray.json')
@@ -18879,11 +18513,7 @@ if __name__ == '__main__':
         def _h_post_set_bbr(self, prefix):
             """Apply only an available kernel algorithm, verify it, and restore on failure."""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             # 串行化（2026-11-06 修）：两个请求同时改时，后一个把前一个写的文件当成「原状」快照，
             # 失败回滚就停在前一个的状态，文件与 bbr_target_version 对不上。
             if not bbr_apply_lock.acquire(blocking=False):
@@ -18895,26 +18525,10 @@ if __name__ == '__main__':
 
         def _set_bbr_locked(self):
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                form = parse_qs(self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else '')
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                form = parse_qs(body)
                 ver = form.get('version', ['v1'])[0].lower()
                 if ver not in ('v1', 'v2', 'v3'):
                     return self.reply_json(400, {'ok': False, 'error': '不支持的 BBR 版本（仅支持 v1、v2 或 v3）'})
@@ -19053,11 +18667,7 @@ if __name__ == '__main__':
         def _h_post_reboot_server(self, prefix):
             """POST /reboot-server 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             try:
                 # 🔴 2026-10-31：两处修正。
                 #  1) `Popen(...)` 没有 start_new_session —— 它挂在门户的
@@ -19110,26 +18720,9 @@ if __name__ == '__main__':
                     self.record_failure()
                 return self.reply(401, '登录已失效，请刷新页面重新登录'.encode('utf-8'))
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply(400, '请求体长度不合法'.encode('utf-8'))
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply(400, '请求体长度不合法'.encode('utf-8'))
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply(400, '请求体长度不合法'.encode('utf-8'))
-                if len(_raw_cl_s) > 10:
-                    return self.reply(413, '请求体过大'.encode('utf-8'))
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply(400, '请求体长度不合法'.encode('utf-8'))
-                body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply(code, message.encode('utf-8'))
                 form = parse_qs(body)
                 action = form.get('action', [''])[0]
                 user_id = form.get('user_id', [''])[0].strip()
@@ -19407,21 +19000,9 @@ if __name__ == '__main__':
 
         def _parse_login_form_body(self):
             """解析登录表单请求体并校验内容长度上限与多重头冲突。"""
-            _hdrs = getattr(self, 'headers', None)
-            _cl_vals = _hdrs.get_all('Content-Length') if hasattr(_hdrs, 'get_all') else None
-            _raw_cl = (_cl_vals[0] if _cl_vals else '0') if _cl_vals is not None else _hdrs.get('Content-Length', '0')
-            if _cl_vals is not None and len(_cl_vals) > 1:
-                return 400, b'Bad request', None
-            if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                _raw_cl = str(_raw_cl)
-            _raw_cl_s = _raw_cl.strip() if isinstance(_raw_cl, str) else ''
-            if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                return 400, b'Bad request', None
-            if len(_raw_cl_s) > 10:
-                return 413, b'Payload too large', None
-            length = int(_raw_cl_s)
-            if length > 4096:
-                return 400, b'Bad request', None
+            length, code, _ = _parse_request_body_length(self.headers, max_bytes=4096, over_limit_code=400)
+            if code is not None:
+                return code, b'Payload too large' if code == 413 else b'Bad request', None
             body = self.rfile.read(length).decode('utf-8', errors='ignore') if length > 0 else ''
             params = parse_qs(body)
             return None, None, (
@@ -19488,11 +19069,7 @@ if __name__ == '__main__':
         def _h_post_install_warp(self, prefix):
             """POST /install-warp 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             if not _warp_install_lock.acquire(blocking=False):
                 return self.reply_json(409, {'ok': False, 'error': 'WARP 正在安装中，请等待当前任务完成'})
             try:
@@ -20131,11 +19708,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
 
             if subpath == 'upgrade-status':
                 if not self.is_authenticated():
-                    if getattr(self, '_auth_rate_limited', False):
-                        return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                    if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                        self.record_failure()
-                    return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                    return _reject_admin_request(self)
                 with data_lock:
                     _job_now = data.get('core_upgrade')
                     job = dict(_job_now) if isinstance(_job_now, dict) else {}
@@ -20679,11 +20252,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
 
         def _route_user_config(self, subpath):
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             query = parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
             target_uid = query.get('user_id', [''])[0].strip()
             if not VALID_USER_ID_RE.match(target_uid):
@@ -20980,11 +20549,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_traffic_speed(self, subpath):
             """GET /traffic-speed 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             cur_mono = time.monotonic()
             total_rx_speed = 0.0
             total_tx_speed = 0.0
@@ -21081,11 +20646,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_node_traffic_quota(self, subpath):
             """GET <prefix>node-traffic-quota：返回节点总流量限额实时配置、用量与熔断状态（仅网页会话可访问）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             # 先在 data_lock 内拷贝限额与用户快照，再到锁外采样网卡计数（与 _h_get_traffic_speed 一致），
             # 防止先采旧计数、再读到并发清零后的新基线导致展示瞬间误判回绕。
             with data_lock:
@@ -21104,33 +20665,12 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_post_node_traffic_quota(self, prefix):
             """POST <prefix>node-traffic-quota：保存节点总流量限额配置或手动清零本周期已用（仅网页会话可访问）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             # 严格 Content-Length 守卫：拒绝重复头、非纯 ASCII 数字、负号/正号与超大位数防 DoS
             try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                raw_body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
+                raw_body, code, message = _read_admin_body(self, over_limit_code=413, over_limit_msg='请求体过大')
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
             except Exception:
                 return self.reply_json(400, {'ok': False, 'error': '读取请求内容失败'})
 
@@ -21462,11 +21002,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_proxy_services(self, subpath):
             """GET /proxy-services 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             with data_lock:
                 services = [dict(s) for s in proxy_services(data) if isinstance(s, dict)]
             m = read_meta_file(meta_path)
@@ -21484,11 +21020,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_check_version(self, subpath):
             """GET /check-version 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             if hasattr(self, '_extend_deadline'):
                 self._extend_deadline(45)
             query = parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
@@ -21605,11 +21137,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_reality_status(self, subpath):
             """GET /reality-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             # 🔴 2026-10-31：本端点在**认证之后**跑 `qrencode` 子进程（超时 3 秒）。
             # 默认连接死线只有 30 秒，本不该被误杀；但 qrencode 在多租户/低配机上
             # 偶发卡满 3 秒，叠加同时进行的其它慢端点（BoundedSemaphore(8) 限制
@@ -21838,11 +21366,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_bbr_status(self, subpath):
             """GET /bbr-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             try:
                 kernel_ver = platform.release()
                 def _sysctl_read(param):
@@ -21927,11 +21451,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _ob_list(self):
             """GET <prefix>outbounds/list —— 出站列表 + 模式 + 内建出站。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             with data_lock:
                 # 走 routing_state 的清洗（2026-11-04 修）：custom_outbounds / warp_rules 被写成
                 # null 或数字时 list() 抛 TypeError，连接被掐断，出口编辑器整块空白。
@@ -21996,17 +21516,10 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _read_ob_probe_params(self):
             """解析出站探测请求参数并按需加载已保存自定义出站凭据。"""
             try:
-                _len_reader = getattr(self, '_read_request_body_length', None)
-                if callable(_len_reader):
-                    length, _len_err_code, _len_err_msg = _len_reader(
-                        max_bytes=8192, over_limit_code=413,
-                        over_limit_msg='探测请求过大，请刷新页面后重试',
-                        invalid_msg='探测请求无效，请刷新页面后重试')
-                else:
-                    length, _len_err_code, _len_err_msg = _parse_request_body_length(
-                        getattr(self, 'headers', None), max_bytes=8192, over_limit_code=413,
-                        over_limit_msg='探测请求过大，请刷新页面后重试',
-                        invalid_msg='探测请求无效，请刷新页面后重试')
+                length, _len_err_code, _len_err_msg = _parse_request_body_length(
+                    self.headers, max_bytes=8192, over_limit_code=413,
+                    over_limit_msg='探测请求过大，请刷新页面后重试',
+                    invalid_msg='探测请求无效，请刷新页面后重试')
                 if _len_err_code is not None:
                     self.close_connection = True
                     return _len_err_code, _len_err_msg, None
@@ -22058,11 +21571,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _ob_probe(self):
             """探测真实出口地址：先经公网目标校验阻断内网与重绑定，再调用受限探测。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             err_code, err_msg, parsed_probe = self._read_ob_probe_params()
             if err_code is not None:
                 return self.reply_json(err_code, {'ok': False, 'error': err_msg})
@@ -22091,64 +21600,12 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _ob_manage(self):
             """POST <prefix>manage-outbounds —— 出站增删改 / 模式切换 / 规则增删。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             try:
-                _len_reader = getattr(self, '_read_request_body_length', None)
-                _len_parser = globals().get('_parse_request_body_length')
-                if callable(_len_reader):
-                    length, _len_err_code, _len_err_msg = _len_reader(
-                        max_bytes=65536, over_limit_code=400,
-                        over_limit_msg='请求体过大', invalid_msg='请求体长度不合法')
-                elif callable(_len_parser):
-                    length, _len_err_code, _len_err_msg = _len_parser(
-                        getattr(self, 'headers', None), max_bytes=65536, over_limit_code=400,
-                        over_limit_msg='请求体过大', invalid_msg='请求体长度不合法')
-                else:
-                    _hdrs = getattr(self, 'headers', None)
-                    if hasattr(_hdrs, 'get_all'):
-                        _te_vals = list(_hdrs.get_all('Transfer-Encoding') or [])
-                        _cl_vals = list(_hdrs.get_all('Content-Length') or [])
-                    elif isinstance(_hdrs, dict):
-                        _te_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'transfer-encoding']
-                        _cl_vals = [v for k, v in _hdrs.items() if isinstance(k, str) and k.lower() == 'content-length']
-                    else:
-                        _te_vals, _cl_vals = [], []
-                    _has_te = any(
-                        (isinstance(v, str) and v.strip() != '')
-                        or (v is not None and not isinstance(v, str) and str(v).strip() != '')
-                        for v in _te_vals
-                    )
-                    if _has_te:
-                        if _cl_vals:
-                            length, _len_err_code, _len_err_msg = None, 400, 'Transfer-Encoding and Content-Length cannot both be present'
-                        else:
-                            length, _len_err_code, _len_err_msg = None, 501, 'Transfer-Encoding is not supported'
-                    elif len(_cl_vals) > 1:
-                        length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
-                    else:
-                        _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                        if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                            _raw_cl = str(_raw_cl)
-                        if not isinstance(_raw_cl, str):
-                            length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
-                        else:
-                            _raw_cl_s = _raw_cl.strip()
-                            if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                                length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
-                            elif len(_raw_cl_s) > 10:
-                                length, _len_err_code, _len_err_msg = None, 413, '请求体过大'
-                            elif int(_raw_cl_s) > 65536:
-                                length, _len_err_code, _len_err_msg = None, 400, '请求体长度不合法'
-                            else:
-                                length, _len_err_code, _len_err_msg = int(_raw_cl_s), None, None
-                if _len_err_code is not None:
+                body, code, message = _read_admin_body(self, over_limit_msg='请求体过大')
+                if code is not None:
                     self.close_connection = True
-                    return self.reply_json(_len_err_code, {'ok': False, 'error': _len_err_msg})
-                body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
+                    return self.reply_json(code, {'ok': False, 'error': message})
                 form = parse_qs(body)
             except Exception:
                 return self.reply_json(400, {'ok': False, 'error': '请求格式无效，请刷新页面后重试'})
@@ -22360,11 +21817,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_warp_status(self, subpath):
             """GET /warp-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             if hasattr(self, '_extend_deadline'):
                 self._extend_deadline(30)
             with data_lock:
@@ -22437,11 +21890,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             把剩余天数摆到界面上，是让这类故障在到期前而不是掉线后被看见的唯一办法。
             """
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             if hasattr(self, '_extend_deadline'):
                 self._extend_deadline(30)
             try:
@@ -22484,11 +21933,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
         def _h_get_awg_state(self, subpath):
             """GET /awg-state 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
+                return _reject_admin_request(self)
             if hasattr(self, '_extend_deadline'):
                 self._extend_deadline(30)
             return self.reply_json(200, awg_state())

@@ -27,6 +27,8 @@ def _extract_handler_method(name, extra_ns=None):
         if isinstance(node, ast.FunctionDef) and node.name == name:
             src = textwrap.dedent(ast.get_source_segment(PORTAL_SRC, node))
             ns = {
+                '_read_admin_body': portal._read_admin_body,
+                '_parse_request_body_length': portal._parse_request_body_length,
                 'json': json,
                 're': re,
                 'Path': Path,
@@ -70,15 +72,14 @@ class _DummyHandler:
 
 class TestPortalRemainingClDosSvgXssAndTuicPortGuards(unittest.TestCase):
     def test_every_content_length_parse_has_digit_length_cap(self):
-        """portal.py 全文件所有 int(_raw_cl_s) 前必须存在 len(_raw_cl_s) 上限检查，无任何遗漏。"""
-        lines = PORTAL_SRC.splitlines()
-        missing = []
-        for idx, line in enumerate(lines, 1):
-            if 'int(_raw_cl_s)' in line:
-                window = '\n'.join(lines[max(0, idx - 6):idx])
-                if 'len(_raw_cl_s)' not in window:
-                    missing.append(f'L{idx}: {line.strip()}')
-        self.assertEqual(missing, [], f'以下 Content-Length 解析缺少位数上限守卫: {missing}')
+        """十位以内允许前导零；十一位即使值很小也必须拒绝。"""
+        for n in (11, 100, 5000):
+            with self.subTest(digits=n):
+                length, code, _ = portal._parse_request_body_length({'Content-Length': '0' * n})
+                self.assertIsNone(length)
+                self.assertEqual(code, 413)
+        self.assertEqual(portal._parse_request_body_length({'Content-Length': '0000000001'}),
+                         (1, None, None))
 
     def test_six_remaining_post_handlers_return_413_on_5000_digit_content_length(self):
         """残余 6 处 POST 入口遇到 5000 位 Content-Length 必须直接返回 413，不得因 int() 4300 位限制报 500/400。"""

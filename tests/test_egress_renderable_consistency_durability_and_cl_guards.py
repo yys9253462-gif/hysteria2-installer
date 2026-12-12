@@ -4,7 +4,6 @@ import ast
 import copy
 import email.message
 import io
-import os
 import sys
 import tempfile
 import threading
@@ -27,6 +26,8 @@ def _extract_method(name, extra_ns):
             src = ast.get_source_segment(PORTAL_SRC, node)
             dedented = '\n'.join(line[8:] if line.startswith('        ') else line for line in src.splitlines())
             ns = {
+                '_read_admin_body': portal._read_admin_body,
+                '_reject_admin_request': portal._reject_admin_request,
                 'copy': copy,
                 'time': __import__('time'),
                 'Path': Path,

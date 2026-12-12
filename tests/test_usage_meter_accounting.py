@@ -515,17 +515,15 @@ class MeterAccountingTest(unittest.TestCase):
         self.counters['hysteria']['admin_master']['tx'] = 3145728
         self.meter.poll()
         tree = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
-        auth = next(n for n in ast.walk(tree) if isinstance(n, ast.If)
-                    and ast.unparse(n.test) == "self.path == '/auth'")
-        fn = ast.parse('def handle(self):\n    pass').body[0]
-        fn.body = [auth]
+        fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'do_POST')
         env = {'json': json, 'time': time, 'hmac': __import__('hmac'), 'ipaddress': __import__('ipaddress'), 'live_online_ips': lambda uid: set(), 'data_lock': threading.RLock(), 'data': self.data,
                'user_table': lambda data: (data.get('users')
                    if isinstance(data.get('users'), dict) else {}),
                'user_access_denial': portal.user_access_denial,
                'user_ip_limit': portal.user_ip_limit,
                'auth_rate_key': portal.auth_rate_key}
-        exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), 'auth-quota', 'exec'), env)
+        env['_parse_request_body_length'] = portal._parse_request_body_length
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), 'auth-quota', 'exec'), env)
         body = json.dumps({'auth': 'unchanged', 'addr': '127.0.0.1:1234'}).encode()
         class Handler:
             client_address = ('127.0.0.1', 12345)
@@ -534,7 +532,7 @@ class MeterAccountingTest(unittest.TestCase):
             rfile = io.BytesIO(body)
             def auth_rate_limited(self): return False
             def reply_json(self, code, payload): return payload
-        response = env['handle'](Handler())
+        response = env['do_POST'](Handler())
         self.assertFalse(response['ok'])
         self.assertEqual(response['msg'], 'Traffic quota exceeded')
         meta = {'public_ip': '1.2.3.4', 'server_name': 'h.example.com',

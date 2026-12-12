@@ -30,10 +30,7 @@ class AuthEndToEndHarness:
     """把真实 /auth 分支 + 真实限流方法拼成一个可调用的处理器（不起服务）。"""
 
     def __init__(self, users):
-        branch = next(n for n in ast.walk(TREE) if isinstance(n, ast.If)
-                      and ast.unparse(n.test) == "self.path == '/auth'")
-        fn = ast.parse('def handle(self):\n    pass').body[0]
-        fn.body = [copy.deepcopy(branch)]
+        fn = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == 'do_POST')
         cls = ast.ClassDef(name='H', bases=[], keywords=[], decorator_list=[],
                            body=_handler_methods() + [fn])
         self.env = dict(portal.__dict__, data={'users': users}, data_lock=threading.RLock(),
@@ -54,7 +51,7 @@ class AuthEndToEndHarness:
         h.rfile = io.BytesIO(body)
         h.server = self.server
         h.reply_json = lambda status, payload: payload
-        return h.handle()
+        return h.do_POST()
 
 
 class PerIpAuthLimitTest(unittest.TestCase):

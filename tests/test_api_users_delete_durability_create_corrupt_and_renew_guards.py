@@ -22,13 +22,8 @@ import portal  # noqa: E402
 from portal_handler_fixture import handler_node, with_routes  # noqa: E402
 
 
-def _extract_api_v1_branch(extra_ns):
+def _extract_api_post(extra_ns):
     fn = handler_node('do_POST')
-    branch = next(
-        node for node in ast.walk(fn)
-        if isinstance(node, ast.If) and ast.unparse(node.test) == "self.path.startswith('/api/v1/')"
-    )
-    fn.body = [branch]
     ns = {
         'json': json,
         're': re,
@@ -102,7 +97,7 @@ class ApiUsersDeleteDurabilityCreateCorruptAndRenewGuardsTests(unittest.TestCase
         applied = []
         regen = Mock()
         data = {'users': {'u1': {'password': 'pw1', 'status': 'active'}}}
-        fn = _extract_api_v1_branch({
+        fn = _extract_api_post({
             'data': data,
             'data_lock': threading.Lock(),
             'ip_tracker': {},
@@ -131,7 +126,7 @@ class ApiUsersDeleteDurabilityCreateCorruptAndRenewGuardsTests(unittest.TestCase
                 }
             }
         }
-        fn = _extract_api_v1_branch({
+        fn = _extract_api_post({
             'data': data,
             'data_lock': threading.Lock(),
             'save_data': lambda: None,
@@ -155,7 +150,7 @@ class ApiUsersDeleteDurabilityCreateCorruptAndRenewGuardsTests(unittest.TestCase
     def test_users_renew_rejects_fullwidth_add_traffic_gb(self):
         """users/renew 必须拒绝全角数字字符串 add_traffic_gb 并返回 400。"""
         data = {'users': {'u1': {'password': 'pw1', 'status': 'active', 'expires_at': None, 'limit_bytes': 1024}}}
-        fn = _extract_api_v1_branch({
+        fn = _extract_api_post({
             'data': data,
             'data_lock': threading.Lock(),
             'save_data': lambda: None,
@@ -167,7 +162,7 @@ class ApiUsersDeleteDurabilityCreateCorruptAndRenewGuardsTests(unittest.TestCase
 
     def test_api_v1_rejects_duplicate_and_fullwidth_content_length(self):
         """POST /api/v1/* 入口须拒绝重复 Content-Length 与全角数字长度。"""
-        fn = _extract_api_v1_branch({'data': {}, 'data_lock': threading.Lock()})
+        fn = _extract_api_post({'data': {}, 'data_lock': threading.Lock()})
         dup_headers = email.message.Message()
         dup_headers.add_header('Content-Length', '2')
         dup_headers.add_header('Content-Length', '4')

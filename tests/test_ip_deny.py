@@ -1,6 +1,5 @@
 """跨节点统一设备上限：控制台下发的拦截 IP（2026-10-30）。"""
 import ast
-import copy
 import io
 import json
 import sys
@@ -56,10 +55,7 @@ class ParseTests(unittest.TestCase):
 
 class AuthDenyTests(unittest.TestCase):
     def auth(self, deny, client='198.51.100.2'):
-        branch = next(n for n in ast.walk(TREE) if isinstance(n, ast.If)
-                      and ast.unparse(n.test) == "self.path == '/auth'")
-        fn = ast.parse('def handle(self):\n    pass').body[0]
-        fn.body = [copy.deepcopy(branch)]
+        fn = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == 'do_POST')
         users = {'sub_a': {'password': 'pw', 'status': 'active', 'expires_at': 10**10, 'ip_limit': 3}}
         env = dict(portal.__dict__, data={'users': users}, data_lock=threading.RLock(),
                    ip_tracker={}, global_ip_deny=deny, live_online_ips=lambda uid: set(),
@@ -71,7 +67,7 @@ class AuthDenyTests(unittest.TestCase):
             auth_rate_limited=lambda: False, record_auth_failure=Mock(),
             reply_json=lambda status, payload: payload)
         with patch.object(time, 'time', return_value=1000):
-            return env['handle'](handler)
+            return env['do_POST'](handler)
 
     def test_ipv4_mapped_client_matches_a_plain_ipv4_deny(self):
         """双栈监听报来的 ::ffff:a.b.c.d 与纯 IPv4 拦截名单对得上（2026-11-06 修）。"""

@@ -29,6 +29,8 @@ TREE = ast.parse(SOURCE)
 
 
 def extract_method(name, namespace):
+    namespace.setdefault('_read_admin_body', portal._read_admin_body)
+    namespace.setdefault('_reject_admin_request', portal._reject_admin_request)
     node = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == name)
     module = ast.Module(body=[copy.deepcopy(node)], type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), '<isolated-web-handler>', 'exec'), namespace)

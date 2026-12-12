@@ -1,6 +1,5 @@
 """回归测试：/auth 与 /api/v1/* 请求体长度上下界防护、/auth 裸 IPv6 完整解析与全角数字拦截。"""
 import ast
-import copy
 import io
 import json
 import re
@@ -16,14 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import portal  # noqa: E402
 
 
-def _extract_if_branch(test_src: str, extra_env: dict):
+def _post(extra_env=None):
     tree = ast.parse(Path(portal.__file__).read_text(encoding='utf-8'))
-    branch = next(
-        n for n in ast.walk(tree)
-        if isinstance(n, ast.If) and ast.unparse(n.test) == test_src
-    )
-    fn = ast.parse('def handle(self):\n    pass').body[0]
-    fn.body = [copy.deepcopy(branch)]
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'do_POST')
     env = dict(
         portal.__dict__,
         data={'users': {'u1': {'password': 'pw', 'status': 'active'}}},
@@ -36,10 +30,10 @@ def _extract_if_branch(test_src: str, extra_env: dict):
         save_data=Mock(),
         regenerate_page=Mock(),
     )
-    env.update(extra_env)
+    env.update(extra_env or {})
     exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])),
                  '<auth-api-bounds>', 'exec'), env)
-    return env['handle']
+    return env['do_POST']
 
 
 class _SpyRfile:
@@ -54,9 +48,9 @@ class _SpyRfile:
 
 class AuthAndApiBodyBoundsAndIpv6Tests(unittest.TestCase):
     def test_auth_rejects_negative_and_oversized_content_length_without_reading(self):
-        """/auth 遇到负值或超大 Content-Length 时不得调用 rfile.read，直接按 Bad auth request 拒绝。"""
-        fn = _extract_if_branch("self.path == '/auth'", {})
-        for cl in ('-1', '65537', '100000000'):
+        """/auth 区分全局长度拒绝和鉴权自身的 64 KiB 上限，两者都不能读取正文。"""
+        fn = _post()
+        for cl, expected in (('-1', 400), ('65537', 200), ('100000000', 413)):
             rfile = _SpyRfile(b'{"auth":"pw","addr":"1.2.3.4:1234"}')
             h = SimpleNamespace(
                 path='/auth',
@@ -68,14 +62,17 @@ class AuthAndApiBodyBoundsAndIpv6Tests(unittest.TestCase):
                 reply_json=lambda status, payload: (status, payload),
             )
             status, payload = fn(h)
-            self.assertEqual(status, 200)
-            self.assertEqual(payload, {'ok': False, 'msg': 'Bad auth request'})
+            self.assertEqual(status, expected)
+            if expected == 200:
+                self.assertEqual(payload, {'ok': False, 'msg': 'Bad auth request'})
+            else:
+                self.assertFalse(payload['ok'])
+                self.assertTrue(h.close_connection)
             self.assertEqual(rfile.read_calls, [], f'Content-Length={cl} 时不应调用 rfile.read')
 
     def test_auth_parses_bare_ipv6_without_truncating_last_hextet(self):
         """/auth 收到不带端口的裸 IPv6 地址（如 2001:db8::1）时不得被 rsplit(':') 截断绕过设备黑名单。"""
-        fn = _extract_if_branch(
-            "self.path == '/auth'",
+        fn = _post(
             {'global_ip_deny': {'u1': {'2001:db8::1': 9999999999}}},
         )
         body = json.dumps({'auth': 'pw', 'addr': '2001:db8::1'}).encode('utf-8')
@@ -95,9 +92,9 @@ class AuthAndApiBodyBoundsAndIpv6Tests(unittest.TestCase):
         self.assertEqual(payload['msg'], 'Device limit exceeded across nodes')
 
     def test_api_v1_rejects_negative_and_oversized_content_length_without_reading(self):
-        """POST /api/v1/* 遇到负值或超限 Content-Length 必须直接返回 400 且不读取 rfile。"""
-        fn = _extract_if_branch("self.path.startswith('/api/v1/')", {})
-        for cl in ('-1', '1048577', '999999999'):
+        """POST /api/v1/* 遇到负值或超限 Content-Length 必须分别返回 400 和 413，且不读取 rfile。"""
+        fn = _post()
+        for cl, expected in (('-1', 400), ('1048577', 413), ('999999999', 413)):
             rfile = _SpyRfile(b'{}')
             h = SimpleNamespace(
                 path='/api/v1/users/create',
@@ -109,12 +106,13 @@ class AuthAndApiBodyBoundsAndIpv6Tests(unittest.TestCase):
                 reply_json=lambda status, payload: (status, payload),
             )
             status, payload = fn(h)
-            self.assertEqual(status, 400, f'Content-Length={cl} 应直接返回 400')
+            self.assertEqual(status, expected, cl)
+            self.assertTrue(h.close_connection)
             self.assertEqual(rfile.read_calls, [], f'Content-Length={cl} 不得调用 rfile.read')
 
     def test_api_v1_users_rejects_fullwidth_numeric_strings(self):
         """POST /api/v1/users/create 的整数字段必须拒绝全角数字字符串。"""
-        fn = _extract_if_branch("self.path.startswith('/api/v1/')", {})
+        fn = _post()
         body = json.dumps({
             'user_id': 'fw_user',
             'duration_days': '\uff13\uff10',
