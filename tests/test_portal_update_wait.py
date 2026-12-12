@@ -57,6 +57,31 @@ CHECKS = r"""
 
 @unittest.skipUnless(NODE, 'requires node')
 class PortalUpdateWaitTests(unittest.TestCase):
+    def test_interrupted_portal_update_keeps_result_unconfirmed(self):
+        """网关断开时只显示待核验提示，不能误报成功、自动刷新或重复提交。"""
+        s = portal.SCRIPT
+        start = s.index('async function doUpgrade(target) {')
+        block = s[start:s.index('\n}\n', start) + 3]
+        checks = r"""
+Object.assign(updateStatusMsg, {dataset:{}, scrollIntoView() {}});
+(async () => {
+  for (const code of [502, 503, 504]) {
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return new Response('', {status:code}); };
+    await doUpgrade('portal');
+    assert.strictEqual(calls, 1);
+    assert.strictEqual(updateStatusMsg.dataset.tone, 'error');
+    assert(updateStatusMsg.textContent.includes(String(code)));
+    assert(updateStatusMsg.textContent.includes('尚未确认'));
+    assert.strictEqual(btnUpdatePortal.disabled, false);
+    assert.deepStrictEqual(events, []);
+  }
+})().catch(e => { console.error(e); process.exitCode=1; });
+"""
+        result = subprocess.run([NODE, '-e', HARNESS + block + checks], text=True,
+                                capture_output=True, encoding='utf-8', timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_portal_update_reloads_only_after_the_portal_answers_again(self):
         s = portal.SCRIPT
         start = s.index('async function doUpgrade(target) {')

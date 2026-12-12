@@ -637,6 +637,40 @@ def _literal_body(segment):
 
 class PortalAppearanceTests(unittest.TestCase):
     @unittest.skipUnless(NODE, 'requires node')
+    def test_speed_trace_uses_recent_samples_only(self):
+        """趋势图必须等待第二个采样，不能把离开页面前后的样本连起来。"""
+        start = portal.SCRIPT.index('const speedSamples =')
+        end = portal.SCRIPT.index('function renderUserSpeed(', start)
+        harness = r"""
+const assert = require('assert');
+let now = 0;
+Date.now = () => now;
+const lines = {};
+const document = {getElementById(id) {return {
+  setAttribute(key,value) { assert.strictEqual(key, 'points'); lines[id] = value; }
+}}};
+"""
+        checks = r"""
+drawSpeedTrace('rx', 0);
+assert.strictEqual(lines['rx-trace'], '');
+now += 2000;
+drawSpeedTrace('rx', 314);
+assert.strictEqual(lines['rx-trace'].split(' ').length, 2);
+for(let i=0;i<40;i++) { now+=2000; drawSpeedTrace('rx', i); }
+assert.strictEqual(lines['rx-trace'].split(' ').length, 24);
+now += 9000;
+drawSpeedTrace('rx', 50);
+assert.strictEqual(lines['rx-trace'], '');
+drawSpeedTrace('rx', NaN);
+drawSpeedTrace('rx', 10);
+assert.strictEqual(lines['rx-trace'], '');
+assert.strictEqual(lines['tx-trace'], undefined);
+"""
+        run = subprocess.run([NODE, '-e', harness + portal.SCRIPT[start:end] + checks],
+                             text=True, capture_output=True, encoding='utf-8', timeout=15)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    @unittest.skipUnless(NODE, 'requires node')
     def test_theme_restores_preference_and_works_without_storage(self):
         """无痕窗口禁用存储时，主题按钮仍能工作，且不会阻断页面初始化。"""
         code = r"""
