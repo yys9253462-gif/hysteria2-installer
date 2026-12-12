@@ -533,11 +533,6 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
 PORTAL_VERSION = '2.98'
 
-# 记录模块初始标准库引用，用于区分真实系统运行态与单测替换桩
-_ORIG_SUBPROCESS_RUN = subprocess.run
-_ORIG_PATH = Path
-_ORIG_PATH_EXISTS = Path.exists
-
 
 def _read_regular_file_bytes(path, max_bytes=4 * 1024 * 1024, follow_symlinks=False):
     """安全读取常规文件字节：默认拒绝符号链接、命名管道及超体积文件；类 Unix 系统用非阻塞无跟随打开消除竞态与阻塞。"""
@@ -6507,13 +6502,21 @@ def users_list_rows(users):
 IP_TIMEOUT_SECONDS = 180
 
 
-def recent_ip_entries(row, now, timeout):
-    """内存中的鉴权记录用秒级浮点时间。先比较原始时间，绝不把同秒连接误判成未来。"""
+def recent_ip_entries(row, now, timeout, *, allow_legacy_strings=False):
+    """按原始精度筛选 (now - timeout, now]。仅列表接口兼容旧的整数字符串。"""
     if not isinstance(row, dict):
         return {}
-    return {ip: seen for ip, seen in row.items()
-            if isinstance(seen, (int, float)) and not isinstance(seen, bool)
-            and now - timeout < seen <= now}
+    cutoff = now - timeout
+    current = {}
+    for ip, seen in row.items():
+        if allow_legacy_strings and isinstance(seen, str):
+            try:
+                seen = int(seen)
+            except (ValueError, OverflowError):
+                continue
+        if isinstance(seen, (int, float)) and not isinstance(seen, bool) and cutoff < seen <= now:
+            current[ip] = seen
+    return current
 
 
 def display_user_snapshot(data, tracker, now, timeout, *, prune=False):
@@ -6531,20 +6534,10 @@ def display_user_snapshot(data, tracker, now, timeout, *, prune=False):
 
 
 def active_online_ips(tracker, uid, now_ts, timeout):
-    """某用户的在线 IP 列表；traker 条目损坏时返回空表而不是让整个列表接口 500。"""
+    """控制台接收整数秒，必须在判定在线状态之后再截断。"""
     row = tracker.get(uid) if isinstance(tracker, dict) else None
-    if not isinstance(row, dict):
-        return []
-    rows = []
-    for ip, seen in row.items():
-        if isinstance(seen, bool):
-            continue
-        try:
-            seen = int(seen)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if now_ts - seen < timeout:
-            rows.append({'ip': str(ip), 'last_seen': seen})
+    current = recent_ip_entries(row, now_ts, timeout, allow_legacy_strings=True)
+    rows = [{'ip': str(ip), 'last_seen': int(seen)} for ip, seen in current.items()]
     return sorted(rows, key=lambda row: row['ip'])
 
 
@@ -7455,8 +7448,7 @@ def singbox_unit_foreign(
 def _unit_owned_for_suspend(unit_name, path_cls=None):
     """判定待停服系统服务单元是否归本工具托管，避免整机熔断误杀宿主机第三方服务。
 
-    仅当宿主机或虚拟文件系统存在对应单元文件且明确属于第三方时返回 False；
-    单元文件未落盘的纯内存单测桩默认按托管放行，保障既有单测兼容。
+    保持无本地单元文件的旧部署兼容。存在文件时检查归属，读取失败按非托管处理。
     """
     _pcls = path_cls if path_cls is not None else Path
     try:
@@ -7507,6 +7499,92 @@ def _unit_owned_for_suspend(unit_name, path_cls=None):
     except (OSError, UnicodeDecodeError):
         return False
     return True
+
+
+TRAFFIC_SUSPEND_UNITS = ('hysteria-server', 'xray', 'gost', 'amneziawg-server',
+                         ANYTLS_SERVICE, TUIC_SERVICE)
+
+
+def disabled_traffic_units(data):
+    """在 data_lock 内判断配置明确停用的服务。旧数据缺字段时保留原有恢复规则。"""
+    def enabled(key):
+        return isinstance(data.get(key), dict) and data[key].get('enabled') is True
+
+    retired = {name for name, key in ((ANYTLS_SERVICE, 'anytls_config'),
+                                     (TUIC_SERVICE, 'tuic_config')) if not enabled(key)}
+    xray_keys = ('reality_config', 'vmess_config', 'vlessenc_config')
+    if any(k in data for k in xray_keys) and not any(enabled(k) for k in xray_keys):
+        retired.add('xray')
+    if 'proxy_services' in data and not any(s.get('enabled', True) is not False
+                                             for s in proxy_services(data)):
+        retired.add('gost')
+    return retired
+
+
+class TrafficServices:
+    """整机停用涉及的文件探测和服务操作。调用者负责状态锁、持久化和失败补偿。"""
+
+    _assets = {
+        'xray': (XRAY_UNIT_PATH, '/usr/local/bin/xray'),
+        'gost': ('/etc/systemd/system/gost.service', '/usr/local/bin/gost'),
+        'amneziawg-server': ('/etc/systemd/system/amneziawg-server.service', '/usr/local/bin/amneziawg-go'),
+        ANYTLS_SERVICE: (SINGBOX_ANYTLS_UNIT_PATH, '/usr/local/bin/sing-box'),
+        TUIC_SERVICE: (SINGBOX_TUIC_UNIT_PATH, '/usr/local/bin/sing-box'),
+    }
+
+    def __init__(self, path, run):
+        self.path = path
+        self.run = run
+
+    def owned(self, unit):
+        return _unit_owned_for_suspend(unit, self.path)
+
+    def assets_missing(self, unit):
+        if unit not in self._assets:
+            return False
+        try:
+            missing = (not self.path(p).exists() for p in self._assets[unit])
+            # 旧版 Xray 允许仅有二进制或服务文件时尝试恢复。
+            return all(missing) if unit == 'xray' else any(missing)
+        except OSError:
+            return False
+
+    def uninstalled(self, units):
+        try:
+            if self.path('/etc/systemd/system').exists():
+                return {unit for unit in units if self.assets_missing(unit)}
+        except OSError:
+            pass
+        return set()
+
+    def stop(self, unit):
+        try:
+            return self.run(['systemctl', 'stop', unit], capture_output=True, timeout=20).returncode == 0
+        except Exception:
+            return False
+
+    def start(self, unit, *, compensate=False):
+        """返回 (已处理, 已卸载)。启动失败必须可重试，只对确实缺少文件的已卸载服务豁免。"""
+        try:
+            self.run(['systemctl', 'reset-failed', unit], capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError) as exc:
+            _log_ignored('traffic_compensate_reset_failed' if compensate else 'traffic_resume_reset_failed', exc)
+        try:
+            result = self.run(['systemctl', 'start', unit], capture_output=True, timeout=20)
+            if result.returncode == 0:
+                return True, False
+            error = getattr(result, 'stderr', '') or ''
+            if isinstance(error, bytes):
+                error = error.decode('utf-8', errors='replace')
+            text = str(error).lower()
+            not_found = result.returncode == 5 or any(part in text for part in
+                                                       ('not found', 'could not be found', 'no such file'))
+            if not compensate and not_found and self.assets_missing(unit):
+                return True, True
+        except Exception:
+            # 单个服务超时不能阻断其余服务的恢复或补偿。
+            pass
+        return False, False
 
 
 def write_xray_unit():
@@ -11390,8 +11468,6 @@ def serve(path):
     # 超额停用只停**对外提供代理**的服务，portal 自己不停 —— 否则控制台
     # 下个周期就没法远程恢复。停之前记下哪些本来是开着的，恢复时只启动它们，
     # 不会把机主有意关掉的服务顺手拉起来。
-    TRAFFIC_SUSPEND_UNITS = ('hysteria-server', 'xray', 'gost', 'amneziawg-server', ANYTLS_SERVICE,
-                             TUIC_SERVICE)
 
     def _unit_active(unit):
         if not isinstance(unit, str) or not unit or unit.startswith('-'):
@@ -11415,204 +11491,79 @@ def serve(path):
         """
         with data_lock:
             state = suspend_state(data)
-        try:
-            managed_units = TRAFFIC_SUSPEND_UNITS
-        except NameError:
-            managed_units = ('hysteria-server', 'xray', 'gost', 'amneziawg-server', 'hy2-anytls', 'hy2-tuic')
-        return state.get('suspended') is True and (unit in state['units'] or unit in managed_units)
+        return state.get('suspended') is True and (unit in state['units'] or unit in TRAFFIC_SUSPEND_UNITS)
 
     global _unit_suspended
     _unit_suspended = unit_suspended
 
-    _suspend_call_ctx = {'reason': 'controller'}
-
     def set_traffic_suspension(suspend, reason='controller'):
-        use_reason = reason if reason in ('controller', 'local_quota') else 'controller'
         with traffic_suspend_lock:
-            prev_reason = _suspend_call_ctx['reason']
-            _suspend_call_ctx['reason'] = use_reason
-            try:
-                return _set_traffic_suspension(suspend)
-            finally:
-                _suspend_call_ctx['reason'] = prev_reason
+            return _set_traffic_suspension(suspend, reason)
 
-    def _set_traffic_suspension(suspend):
-        try:
-            _reason = _suspend_call_ctx['reason']
-        except NameError:
-            _reason = 'controller'
-        if _reason not in ('controller', 'local_quota'):
-            _reason = 'controller'
+    def _set_traffic_suspension(suspend, reason='controller'):
+        if reason not in TRAFFIC_SUSPEND_REASONS:
+            reason = 'controller'
         with data_lock:
-            # 状态被写成 7 / 字符串时 `dict(...)` 抛异常，超额停用直接 500，
-            # 一台服务都没停。这里统一走 suspend_state 的清洗规则。
             state = suspend_state(data)
-        if state.get('suspended') is True:
-            _raw_reasons = state.get('reasons')
-            _cur_reasons = []
-            if isinstance(_raw_reasons, list):
-                for _r in _raw_reasons:
-                    if _r in ('controller', 'local_quota') and _r not in _cur_reasons:
-                        _cur_reasons.append(_r)
-            if not _cur_reasons:
-                _cur_reasons = ['controller']
-        else:
-            _cur_reasons = []
+        cur_reasons = suspend_reasons(state)
+        services = TrafficServices(Path, subprocess.run)
         results = {}
-        _retired = set()
-        _active_before_stop = set()
-        _path_cls = globals().get('Path')
-        _owned_fn = globals().get('_unit_owned_for_suspend')
-        _unit_is_owned = (lambda _n: _owned_fn(_n, _path_cls)) if callable(_owned_fn) else (lambda _n: True)
+        retired = set()
+        active_before_stop = set()
         if suspend:
-            _next_reasons = list(_cur_reasons)
-            if _reason not in _next_reasons:
-                _next_reasons.append(_reason)
+            next_reasons = list(cur_reasons)
+            if reason not in next_reasons:
+                next_reasons.append(reason)
             units = state.get('units') if state.get('suspended') else None
             if units is None:
-                units = [u for u in TRAFFIC_SUSPEND_UNITS if _unit_is_owned(u) and _unit_active(u)]
-                _active_before_stop = set(units)
+                units = [u for u in TRAFFIC_SUSPEND_UNITS if services.owned(u) and _unit_active(u)]
+                active_before_stop = set(units)
             else:
                 # 剔除宿主机第三方服务单元，绝不因历史记录或重放误杀非本工具管理的服务。
-                units = [u for u in units if _unit_is_owned(u)]
+                units = [u for u in units if services.owned(u)]
                 # 已处于停用状态时也要复核一遍：停用期间有人手动
                 # systemctl start 起来的服务，必须重新停掉，否则整机超额
                 # 状态形同虚设（2026-10-29 修）。同时只记下原本确实运行的服务，
                 # 防止后续落盘失败补偿分支把原本早已停用的服务误重新拉起。
-                _active_before_stop = {u for u in units if _unit_active(u)}
+                active_before_stop = {u for u in units if _unit_active(u)}
                 for _u in TRAFFIC_SUSPEND_UNITS:
-                    if _u not in units and _unit_is_owned(_u) and _unit_active(_u):
+                    if _u not in units and services.owned(_u) and _unit_active(_u):
                         units.append(_u)
-                        _active_before_stop.add(_u)
-            for u in units:
-                try:
-                    r = subprocess.run(['systemctl', 'stop', u], capture_output=True, timeout=20)
-                    results[u] = r.returncode == 0
-                except Exception:
-                    results[u] = False
+                        active_before_stop.add(_u)
+            results = {u: services.stop(u) for u in units}
             # 保留所有被选中停用的服务名，便于后续恢复时按原状拉起；
             # 停服失败的服务会在 results 中单独反馈并由外层或守护线程重试。
             new_state = {'suspended': True, 'units': list(units),
                          'since': state.get('since') or int(time.time()),
-                         'reasons': _next_reasons}
+                         'reasons': next_reasons}
         else:
-            _next_reasons = [_r for _r in _cur_reasons if _r != _reason]
-            if _next_reasons:
+            next_reasons = [_r for _r in cur_reasons if _r != reason]
+            if next_reasons:
                 # 仍有其它原因要求保持整机停用（例如外部主控解除但本机总限额仍在熔断，
                 # 或本机解除但外部主控仍未恢复）：绝不越权启动任何代理服务。
                 new_state = {'suspended': True, 'units': list(state.get('units') or []),
                              'since': state.get('since') or int(time.time()),
-                             'reasons': _next_reasons}
+                             'reasons': next_reasons}
             else:
-                # 停用期间被管理员停用或卸载的服务不再拉起，避免恢复流量时永久卡死熔断态并高频刷盘。
-                # 严格区分「配置明确停用 / 真实主机或文件系统桩已卸载」与「单测桩中在役服务启动失败」。
+                units = state.get('units') or []
                 with data_lock:
-                    _retired = {name for name, key in ((ANYTLS_SERVICE, 'anytls_config'),
-                                                       (TUIC_SERVICE, 'tuic_config'))
-                                if not (isinstance(data.get(key), dict) and data[key].get('enabled') is True)}
-                    _xray_keys = ('reality_config', 'vmess_config', 'vlessenc_config')
-                    if any(k in data for k in _xray_keys) and not any(
-                        isinstance(data.get(k), dict) and data[k].get('enabled') is True
-                        for k in _xray_keys
-                    ):
-                        _retired.add('xray')
-                    if 'proxy_services' in data:
-                        _raw_proxies = data.get('proxy_services')
-                        _enabled_proxies = [
-                            s for s in (_raw_proxies if isinstance(_raw_proxies, list) else [])
-                            if isinstance(s, dict) and s.get('enabled', True) is not False
-                        ]
-                        if not _enabled_proxies:
-                            _retired.add('gost')
-
-                _orig_path = globals().get('_ORIG_PATH')
-                _orig_path_exists = globals().get('_ORIG_PATH_EXISTS')
-                _orig_sp_run = globals().get('_ORIG_SUBPROCESS_RUN')
-
-                def _unit_assets_missing(unit_name):
-                    if _path_cls is None:
-                        return False
-                    try:
-                        if unit_name == 'xray':
-                            return (not _path_cls('/etc/systemd/system/xray.service').exists()
-                                    and not _path_cls('/usr/local/bin/xray').exists())
-                        if unit_name == 'gost':
-                            return (not _path_cls('/usr/local/bin/gost').exists()
-                                    or not _path_cls('/etc/systemd/system/gost.service').exists())
-                        if unit_name == 'amneziawg-server':
-                            return (not _path_cls('/etc/systemd/system/amneziawg-server.service').exists()
-                                    or not _path_cls('/usr/local/bin/amneziawg-go').exists())
-                        if unit_name == ANYTLS_SERVICE:
-                            return (not _path_cls('/etc/systemd/system/hy2-anytls.service').exists()
-                                    or not _path_cls('/usr/local/bin/sing-box').exists())
-                        if unit_name == TUIC_SERVICE:
-                            return (not _path_cls('/etc/systemd/system/hy2-tuic.service').exists()
-                                    or not _path_cls('/usr/local/bin/sing-box').exists())
-                    except OSError:
-                        return False
-                    return False
-
-                _path_patched = (
-                    _path_cls is not None
-                    and (
-                        (_orig_path is not None and _path_cls is not _orig_path)
-                        or (_orig_path_exists is not None and getattr(_path_cls, 'exists', None) is not _orig_path_exists)
-                    )
-                )
-                _real_systemd_host = False
-                if (_path_cls is not None and _orig_sp_run is not None
-                        and getattr(subprocess, 'run', None) is _orig_sp_run):
-                    try:
-                        _real_systemd_host = _path_cls('/etc/systemd/system').exists()
-                    except OSError:
-                        _real_systemd_host = False
-
-                _retire_check_units = ('xray', 'gost', 'amneziawg-server', ANYTLS_SERVICE, TUIC_SERVICE)
-                if _path_patched or _real_systemd_host:
-                    for _cand in _retire_check_units:
-                        if _unit_assets_missing(_cand):
-                            _retired.add(_cand)
-
-                for u in state.get('units') or []:
-                    if u in _retired:
+                    retired = disabled_traffic_units(data)
+                retired.update(services.uninstalled(units))
+                for u in units:
+                    if u in retired:
                         results[u] = True
                         continue
-                    try:
-                        subprocess.run(['systemctl', 'reset-failed', u], capture_output=True, timeout=5)
-                    except (OSError, subprocess.SubprocessError) as rf_exc:
-                        _log_ignored('traffic_resume_reset_failed', rf_exc)
-                    try:
-                        r = subprocess.run(['systemctl', 'start', u], capture_output=True, timeout=20)
-                        if r.returncode == 0:
-                            results[u] = True
-                        else:
-                            _err_raw = getattr(r, 'stderr', b'') or b''
-                            if isinstance(_err_raw, bytes):
-                                _err_txt = _err_raw.decode('utf-8', errors='replace').lower()
-                            else:
-                                _err_txt = str(_err_raw).lower()
-                            _not_found_err = (
-                                r.returncode == 5
-                                or 'not found' in _err_txt
-                                or 'could not be found' in _err_txt
-                                or 'no such file' in _err_txt
-                            )
-                            if (u in _retire_check_units
-                                    and _not_found_err and _unit_assets_missing(u)):
-                                _retired.add(u)
-                                results[u] = True
-                            else:
-                                results[u] = False
-                    except Exception:
-                        results[u] = False
+                    results[u], removed = services.start(u)
+                    if removed:
+                        retired.add(u)
                 # 没启动成功的服务必须留在停用记录里：原来一律清空，控制台下一轮重试
                 # 时已无服务可启、直接回成功，该服务就一直停着而控制台以为已恢复。
                 remaining = [u for u, ok in results.items() if not ok]
                 if remaining:
                     new_state = {'suspended': True, 'units': remaining,
                                  'since': state.get('since') or int(time.time())}
-                    if 'reasons' in state or _reason != 'controller':
-                        new_state['reasons'] = [_reason]
+                    if 'reasons' in state or reason != 'controller':
+                        new_state['reasons'] = [reason]
                 else:
                     new_state = {'suspended': False}
         with data_lock:
@@ -11630,22 +11581,14 @@ def serve(path):
                 else:
                     data.pop('traffic_suspend', None)
             for unit, succeeded in results.items():
-                if not succeeded or (not suspend and unit in _retired):
+                if not succeeded or (not suspend and unit in retired):
                     continue
-                if suspend and unit not in _active_before_stop:
+                if suspend and unit not in active_before_stop:
                     continue
-                compensate = 'start' if suspend else 'stop'
-                if compensate == 'start':
-                    try:
-                        subprocess.run(['systemctl', 'reset-failed', unit],
-                                       capture_output=True, timeout=5)
-                    except (OSError, subprocess.SubprocessError) as rf_exc:
-                        _log_ignored('traffic_compensate_reset_failed', rf_exc)
-                try:
-                    subprocess.run(['systemctl', compensate, unit],
-                                   capture_output=True, timeout=20)
-                except Exception:
-                    pass
+                if suspend:
+                    services.start(unit, compensate=True)
+                else:
+                    services.stop(unit)
             raise
         return new_state, results
 
@@ -15319,11 +15262,12 @@ if __name__ == '__main__':
 
         def _route_users_list(self):
             # BUGFIX #10: 商城节点对账用, 列出所有动态用户 (脱敏不返回 password)
-            now_ts = int(time.time())
             users_out = []
             node_gaps = []
             node_sources = {}
             with data_lock:
+                # 和 /auth 在锁内用同一精度取时，整张用户表共用一次快照。
+                now_ts = time.time()
                 for uid, info in users_list_rows(data.get('users')):
                     summary, node_gaps, node_sources = usage_list_summary(uid)
                     entry = users_list_entry(uid, info, ip_tracker, now_ts,

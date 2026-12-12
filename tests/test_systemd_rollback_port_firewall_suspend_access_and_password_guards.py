@@ -19,14 +19,8 @@ if str(ROOT) not in sys.path:
 import portal  # noqa: E402
 
 
-def _extract_set_traffic_suspension(ns):
-    src = (ROOT / "portal.py").read_text(encoding="utf-8")
-    start = src.index("    def _set_traffic_suspension(suspend):")
-    end = src.index("    # 计量每 5 秒对每个来源采样一次", start)
-    lines = src[start:end].splitlines()
-    dedented = "\n".join(ln[4:] if ln.startswith("    ") else ln for ln in lines)
-    exec(compile(dedented, "<_set_traffic_suspension>", "exec"), ns)
-    return ns["_set_traffic_suspension"]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import load_suspension  # noqa: E402
 
 
 class SystemdPortSuspendAccessAndPasswordGuardTests(unittest.TestCase):
@@ -112,7 +106,6 @@ class SystemdPortSuspendAccessAndPasswordGuardTests(unittest.TestCase):
             }
         }
         ns = dict(
-            portal.__dict__,
             data=data,
             data_lock=threading.RLock(),
             TRAFFIC_SUSPEND_UNITS=("hysteria-server", "xray"),
@@ -128,7 +121,7 @@ class SystemdPortSuspendAccessAndPasswordGuardTests(unittest.TestCase):
             copy=copy,
             time=time,
         )
-        fn = _extract_set_traffic_suspension(ns)
+        fn = load_suspension(**ns)['_set_traffic_suspension']
         with self.assertRaises(OSError):
             fn(True)
 

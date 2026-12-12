@@ -1,6 +1,4 @@
 """回归测试：整机停用恢复 reset-failed 超时隔离、自更新脚本端口/等待界限校验及出站纯 ASCII 端口校验。"""
-import ast
-import copy
 import subprocess
 import sys
 import threading
@@ -13,23 +11,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import portal  # noqa: E402
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import load_suspension  # noqa: E402
+
+
 def _extract_set_traffic_suspension(data, save_data):
-    tree = ast.parse(Path(portal.__file__).read_text(encoding='utf-8'))
-    fn_node = next(
-        n for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef) and n.name == '_set_traffic_suspension'
-    )
-    env = dict(
-        portal.__dict__,
-        data=data,
-        data_lock=threading.RLock(),
-        save_data=save_data,
-        TRAFFIC_SUSPEND_UNITS=('hysteria-server', 'xray'),
-        _unit_active=lambda u: True,
-    )
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[copy.deepcopy(fn_node)], type_ignores=[])),
-                 '<suspend-test>', 'exec'), env)
-    return env['_set_traffic_suspension']
+    return load_suspension(
+        data=data, data_lock=threading.RLock(), save_data=save_data, subprocess=portal.subprocess,
+        TRAFFIC_SUSPEND_UNITS=('hysteria-server', 'xray'), _unit_active=lambda u: True,
+    )['_set_traffic_suspension']
 
 
 class SuspendResetFailedUpdateBoundsAndOutboundAsciiTests(unittest.TestCase):

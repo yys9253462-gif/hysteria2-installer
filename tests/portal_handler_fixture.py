@@ -7,11 +7,17 @@ from pathlib import Path
 
 
 @functools.lru_cache(maxsize=1)
-def _handler():
+def _serve():
     path = Path(__file__).resolve().parents[1] / 'portal.py'
     source = path.read_text(encoding='utf-8')
     tree = ast.parse(source)
     serve = next(f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name == 'serve')
+    return source, serve
+
+
+@functools.lru_cache(maxsize=1)
+def _handler():
+    source, serve = _serve()
     cls = next(c for c in serve.body if isinstance(c, ast.ClassDef) and c.name == 'Handler')
     return source, {n.name: n for n in cls.body if isinstance(n, ast.FunctionDef)}
 
@@ -43,3 +49,19 @@ def with_routes(fn, namespace):
         return fn(handler, *args, **kwargs)
 
     return invoke
+
+
+def empty_service_path(_path):
+    """无本地安装记录的服务环境，避免读取测试宿主机的真实 systemd 配置。"""
+    return types.SimpleNamespace(exists=lambda: False, is_symlink=lambda: False)
+
+
+def load_suspension(*, subprocess, **overrides):
+    """加载停用和恢复逻辑。命令执行器由调用方显式注入。"""
+    import portal
+
+    namespace = {**vars(portal), 'Path': empty_service_path, 'subprocess': subprocess, **overrides}
+    names = ('_set_traffic_suspension', 'set_traffic_suspension', 'unit_suspended')
+    functions = [n for n in _serve()[1].body if isinstance(n, ast.FunctionDef) and n.name in names]
+    exec(compile(ast.Module(body=functions, type_ignores=[]), '<traffic-suspension>', 'exec'), namespace)
+    return namespace

@@ -5,34 +5,21 @@
 没停，用户继续超量使用；units 被写成字符串时逐字符 systemctl stop，
 既停不掉服务又留下错误的停用记录。
 """
-import ast
-import copy
-from pathlib import Path
-import re
+import subprocess
+import sys
 import threading
 import unittest
+from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
-NAMES = {'suspend_state', 'unit_suspended'}
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
+from portal_handler_fixture import load_suspension  # noqa: E402
 
 
 def load():
-    # suspend_state 在模块级；unit_suspended 是 serve() 内的闭包。
-    body = [copy.deepcopy(n) for n in TREE.body
-            if isinstance(n, ast.FunctionDef) and n.name == 'suspend_state']
-    unit = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef)
-                and n.name == 'unit_suspended')
-    unit = copy.deepcopy(unit)
-    env = {'re': re}
-    pattern = next(n for n in TREE.body if isinstance(n, ast.Assign)
-                   and any(isinstance(t, ast.Name) and t.id == 'TRAFFIC_SUSPEND_UNIT_RE'
-                           for t in n.targets))
-    exec(compile(ast.Module(body=[copy.deepcopy(pattern)], type_ignores=[]),
-                 '<suspend-re>', 'exec'), env)
-    exec(compile(ast.fix_missing_locations(ast.Module(body=body + [unit], type_ignores=[])),
-                 '<suspend>', 'exec'), env)
-    return env
+    return load_suspension(subprocess=mock.Mock())
 
 
 class TrafficSuspendStateTests(unittest.TestCase):
@@ -66,31 +53,57 @@ class TrafficSuspendStateTests(unittest.TestCase):
         env['data'] = {'traffic_suspend': {'suspended': True, 'units': 'xray'}}
         self.assertFalse(env['unit_suspended']('x'))
 
+    def test_controller_and_local_quota_require_both_releases_in_either_order(self):
+        for first, other in [('controller', 'local_quota'), ('local_quota', 'controller')]:
+            with self.subTest(first=first):
+                data = {}
+                run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+                env = load_suspension(
+                    data=data, data_lock=threading.RLock(), traffic_suspend_lock=threading.Lock(),
+                    subprocess=mock.Mock(run=run), save_data=mock.Mock(),
+                    _unit_active=lambda unit: unit == 'hysteria-server',
+                )
+                suspend = env['set_traffic_suspension']
+                suspend(True, first)
+                suspend(True, other)
+                self.assertEqual(data['traffic_suspend']['reasons'], [first, other])
+                run.reset_mock()
+                for _ in range(2):
+                    state, results = suspend(False, first)
+                    self.assertEqual(state['reasons'], [other])
+                    self.assertTrue(state['suspended'])
+                    self.assertEqual(results, {})
+                run.assert_not_called()
+                state, results = suspend(False, other)
+                self.assertEqual(state, {'suspended': False})
+                self.assertEqual(results, {'hysteria-server': True})
+                self.assertEqual([c.args[0][1] for c in run.call_args_list], ['reset-failed', 'start'])
+
+    def test_unreadable_service_files_do_not_turn_a_failed_start_into_success(self):
+        data = {'traffic_suspend': {'suspended': True, 'units': ['xray']}}
+        env = load_suspension(
+            data=data, data_lock=threading.RLock(), save_data=mock.Mock(),
+            Path=mock.Mock(side_effect=PermissionError('denied')),
+            subprocess=mock.Mock(run=mock.Mock(return_value=subprocess.CompletedProcess([], 5))),
+        )
+        state, results = env['_set_traffic_suspension'](False)
+        self.assertEqual(results, {'xray': False})
+        self.assertTrue(state['suspended'])
+        self.assertEqual(state['units'], ['xray'])
 
 
 class ResumeSkipsRetiredProtocolsTests(unittest.TestCase):
     """停用期间关掉的 AnyTLS / TUIC 不能让恢复永远失败（2026-11-04 修）。"""
     def run_resume(self, data):
-        import subprocess as sp
-        from unittest import mock
-        node = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef)
-                    and n.name == '_set_traffic_suspension')
         calls = []
 
         def fake_run(cmd, **kw):
             calls.append(cmd)
             ok = not (cmd[1] == 'start' and cmd[2] == 'hy2-anytls')  # 配置已删，起不来
-            return sp.CompletedProcess(cmd, 0 if ok else 1)
-        env = load()
-        env.update(data=data, data_lock=threading.RLock(), copy=copy, time=__import__('time'),
-                   subprocess=mock.Mock(run=fake_run), save_data=lambda: None,
-                   AtomicWriteDurabilityError=type('E', (Exception,), {}),
-                   ANYTLS_SERVICE='hy2-anytls', TUIC_SERVICE='hy2-tuic',
-                   TRAFFIC_SUSPEND_UNITS=('hysteria-server', 'hy2-anytls', 'hy2-tuic'),
-                   _unit_active=lambda u: False)
-        exec(compile(ast.fix_missing_locations(ast.Module(body=[copy.deepcopy(node)], type_ignores=[])),
-                     '<resume>', 'exec'), env)
-        env['_set_traffic_suspension'](False)
+            return subprocess.CompletedProcess(cmd, 0 if ok else 1)
+        resume = load_suspension(data=data, data_lock=threading.RLock(), save_data=lambda: None,
+                                 subprocess=mock.Mock(run=fake_run))
+        resume['_set_traffic_suspension'](False)
         return data, calls
 
     def test_disabled_anytls_is_not_restarted_and_resume_completes(self):

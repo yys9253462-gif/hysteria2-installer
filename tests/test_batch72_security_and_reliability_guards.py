@@ -258,6 +258,7 @@ class Batch72SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     return vroot / s.lstrip('/')
                 return Path(s)
 
+            (vroot / 'etc/systemd/system').mkdir(parents=True)
             # 仅保留 hysteria-server，xray/gost/amneziawg-server 二进制与单元均不存在（已卸载）
             calls_un = []
             data_un = {

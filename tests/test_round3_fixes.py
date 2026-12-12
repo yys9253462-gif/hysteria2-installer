@@ -8,11 +8,9 @@
 - awgctl 修改类命令互斥
 """
 import ast
-import copy
 import io
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -27,12 +25,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import load_suspension  # noqa: E402
 
 TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
-
-
-def nested_function(name):
-    return next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == name)
 
 
 def extract_shell_function(name):
@@ -60,26 +56,12 @@ class SuspensionResumeTest(unittest.TestCase):
                 raise subprocess.TimeoutExpired(cmd, 20)
             ok = not (cmd[1] == 'start' and cmd[2] in failing)
             return SimpleNamespace(returncode=0 if ok else 1, stdout='active\n')
-        env = {'data': data, 'data_lock': threading.RLock(), 'save_data': mock.Mock(),
-               're': re, 'subprocess': SimpleNamespace(run=run), 'time': time,
-               'copy': copy, 'AtomicWriteDurabilityError': portal.AtomicWriteDurabilityError,
-               'TRAFFIC_SUSPEND_UNITS': ('hysteria-server', 'xray', 'gost', 'amneziawg-server'),
-               '_unit_active': lambda unit: True,
-               'ANYTLS_SERVICE': portal.ANYTLS_SERVICE, 'TUIC_SERVICE': portal.TUIC_SERVICE}
-        # 生产代码现在用模块级 suspend_state + 服务名正则清洗状态，
-        # 提取闭包时要把这两个名字一并带进命名空间。
-        for node in TREE.body:
-            if isinstance(node, ast.FunctionDef) and node.name == 'suspend_state':
-                exec(compile(ast.Module(body=[copy.deepcopy(node)], type_ignores=[]),
-                             'suspend-state', 'exec'), env)
-            if isinstance(node, ast.Assign) and any(
-                    isinstance(t, ast.Name) and t.id == 'TRAFFIC_SUSPEND_UNIT_RE'
-                    for t in node.targets):
-                exec(compile(ast.Module(body=[copy.deepcopy(node)], type_ignores=[]),
-                             'suspend-re', 'exec'), env)
-        fn = nested_function('_set_traffic_suspension')
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), 'suspend', 'exec'), env)
-        return env['_set_traffic_suspension'], calls
+        fn = load_suspension(
+            data=data, data_lock=threading.RLock(), save_data=mock.Mock(),
+            subprocess=SimpleNamespace(run=run), _unit_active=lambda unit: True,
+            TRAFFIC_SUSPEND_UNITS=('hysteria-server', 'xray', 'gost', 'amneziawg-server'),
+        )
+        return fn['_set_traffic_suspension'], calls
 
     def test_failed_unit_stays_suspended_and_is_retried(self):
         data = {'traffic_suspend': {'suspended': True, 'units': ['hysteria-server', 'xray'], 'since': 1}}
