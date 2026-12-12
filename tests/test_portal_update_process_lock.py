@@ -24,6 +24,9 @@ except ImportError:
     fcntl = None
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import portal  # noqa: E402
+
 TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
 NAMES = {'portal_update_process_lock', 'portal_update_restart_prefix', 'portal_start_update',
          '_h_post_do_upgrade', '_h_post_do_upgrade_impl',
@@ -79,6 +82,8 @@ class PortalUpdateFixture(unittest.TestCase):
             'time': time, 'shlex': shlex,
             'parse_qs': parse_qs, 're': re, 'shutil': shutil,
             'PORTAL_SELF': self.base / 'portal.py',
+            'data_lock': threading.RLock(),
+            'PortalBundleTransaction': portal.PortalBundleTransaction,
             'PORTAL_BUNDLE_FILES': BUNDLE,
             'portal_upgrade_lock': self.lock, 'data': {'port': 18080},
             'resolve_update_ref': lambda ref: 'a' * 40,
@@ -256,6 +261,24 @@ class PortalUpdateProcessLockTests(PortalUpdateFixture):
         self.popen.side_effect = OSError('spawn failed')
         self.assertEqual(self.update()[0], 500)
         self.assert_original_bundle()
+        self.assertEqual(self.probe(), 0)
+        self.assertFalse(self.lock.locked())
+
+    def test_unreadable_backup_is_reported_and_other_files_are_restored(self):
+        def fail_handoff(*_):
+            next(self.base.glob("portal_assets.py.bak-*")).unlink()
+            raise OSError('handoff failed')
+
+        self.env['portal_start_update'] = fail_handoff
+        status, payload = self.update()
+        self.assertEqual(status, 500)
+        self.assertFalse(payload['ok'])
+        self.assertIn('回滚不完整', payload['error'])
+        self.assertIn('portal_assets.py', payload['error'])
+        self.assertNotIn('已回滚到原版本', payload['error'])
+        for name in BUNDLE:
+            expected = b'# new\n' if name == 'portal_assets.py' else b'# old\n'
+            self.assertEqual((self.base / name).read_bytes(), expected)
         self.assertEqual(self.probe(), 0)
         self.assertFalse(self.lock.locked())
 

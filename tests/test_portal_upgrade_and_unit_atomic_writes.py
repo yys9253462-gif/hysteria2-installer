@@ -29,12 +29,27 @@ def _load_portal_fns(env, names):
 class PortalUpgradeAndUnitAtomicWritesTests(unittest.TestCase):
     def test_portal_self_upgrade_backup_and_rollback_avoid_direct_copy2_and_isolate_unlink(self):
         """do-upgrade 的备份、回滚与新建文件清理必须原子化且隔离 unlink 异常。"""
-        start = PORTAL_SRC.index('                    backups = []')
-        end = PORTAL_SRC.index('                    if not changed:', start)
-        block = PORTAL_SRC[start:end]
-        self.assertNotIn('shutil.copy2(str(dest), str(bak))', block, '备份仍直接 shutil.copy2 写目标备份文件')
-        self.assertNotIn('shutil.copy2(str(bak), str(dest))', block, '回滚仍直接 shutil.copy2 覆写门户源码')
-        self.assertIn('portal_update.rollback_unlink', block, '清理 created 文件缺少 OSError 异常隔离')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / 'portal.py'
+            dest.write_bytes(b'old')
+            first, second = root / 'portal_assets.py', root / 'meter.py'
+            tx = portal.PortalBundleTransaction(root)
+            real_replace, real_unlink = os.replace, Path.unlink
+            def unlink(path, **kwargs):
+                if path == first:
+                    raise PermissionError('simulated')
+                return real_unlink(path, **kwargs)
+            with mock.patch.object(os, 'replace', wraps=real_replace) as replacements:
+                tx.publish([(p.name, b'new') for p in (dest, first, second)])
+                with mock.patch.object(Path, 'unlink', unlink):
+                    self.assertEqual(tx.rollback(), [first.name])
+            targets = [Path(call.args[1]) for call in replacements.call_args_list]
+            self.assertEqual(targets, [tx.backups[0][1], dest, first, second, dest])
+            self.assertEqual(dest.read_bytes(), b'old')
+            self.assertEqual(tx.backups[0][1].read_bytes(), b'old')
+            self.assertTrue(first.exists())
+            self.assertFalse(second.exists())
 
     def test_write_xray_unit_writes_atomically_without_bare_write_text(self):
         """write_xray_unit 必须使用同目录临时文件 + os.replace 原子落盘。"""

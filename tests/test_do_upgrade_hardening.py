@@ -4,6 +4,7 @@ import ast
 import copy
 import io
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -100,14 +101,32 @@ class DoUpgradeHardeningTests(unittest.TestCase):
             tmp.rmdir()
 
     def test_portal_restart_script_reads_port_under_data_lock(self):
-        src = PORTAL.read_text(encoding='utf-8')
-        start = src.index('def _h_post_do_upgrade_impl(self, prefix):')
-        end = src.index('def _manage_proxy_operation(self, action, params):', start)
-        block = src[start:end]
-        p_start = block.index("if target == 'portal':")
-        p_end = block.index("if target == 'awg':", p_start)
-        p_block = block[p_start:p_end]
-        self.assertIn('with data_lock:\n                                    restart_script = portal_update_restart_script(', p_block)
+        lock = threading.Lock()
+        reads, launches = [], []
+
+        class Data(dict):
+            def __getitem__(self, key):
+                if key == 'port':
+                    reads.append(lock.locked())
+                return super().__getitem__(key)
+
+        with tempfile.TemporaryDirectory() as td:
+            handler = _extract_do_upgrade_impl({
+                'PORTAL_SELF': Path(td) / 'portal.py',
+                'data': Data(port=18080), 'data_lock': lock,
+                'portal_update_process_lock': lambda _: None,
+                'portal_update_restart_prefix': lambda: [],
+                'resolve_update_ref': lambda ref: 'a' * 40,
+                '_remote_blob_sha': lambda *args, **kw: 'b' * 40,
+                '_fetch_repo_file': lambda *args, **kw: b'# updated\n',
+                'portal_start_update': lambda prefix, script, fd: launches.append((lock.locked(), script)),
+            })
+            status, payload = handler(_FakeHandler(b'target=portal'), '/tok/')
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(reads, [True])
+            self.assertEqual(len(launches), 1)
+            self.assertFalse(launches[0][0])
+            self.assertIn('127.0.0.1:18080/api/health', launches[0][1])
 
 
 if __name__ == '__main__':

@@ -2522,6 +2522,104 @@ def _prune_portal_backups(directory, keep=3, protected=()):
                 continue
 
 
+def _sync_portal_directory(base_dir):
+    if os.name == 'nt':
+        return
+    fd = os.open(str(base_dir), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(fd)
+    finally:
+        try:
+            os.close(fd)
+        except OSError as exc:
+            _log_ignored('portal_update.directory_close', exc)
+
+
+def _replace_portal_file(dest, payload, mode):
+    """备份、发布、恢复共用相同的同目录写入契约。只清理自己创建的临时文件。"""
+    tmp = dest.with_name('.%s.%s.tmp' % (dest.name, os.urandom(8).hex()))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            fd = None
+            stream.write(payload)
+            stream.flush()
+            os.chmod(tmp, mode)
+            os.fsync(stream.fileno())
+        os.replace(tmp, dest)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError as exc:
+                _log_ignored('portal_update.close', exc)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError as exc:
+            _log_ignored('portal_update.cleanup', exc)
+
+
+class PortalBundleTransaction:
+    """调用方持有跨进程锁。先备齐旧版，写入成功后才登记对应的补偿动作。"""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.stamp = '%s-%s-%s' % (time.strftime('%Y%m%d-%H%M%S'), os.getpid(), os.urandom(4).hex())
+        self.backups = []
+        self.created = []
+
+    def publish(self, fetched):
+        pending = []
+        for name, content in fetched:
+            dest = self.directory / name
+            if dest.is_symlink():
+                raise OSError('目标门户文件不允许为符号链接: %s' % name)
+            backup = None
+            if dest.exists():
+                old = _read_regular_file_bytes(dest, max_bytes=16 * 1024 * 1024)
+                if old == content:
+                    continue
+                backup = dest.with_name('%s.bak-%s' % (name, self.stamp))
+                _replace_portal_file(backup, old, dest.lstat().st_mode & 0o777)
+            pending.append((dest, backup, content))
+        if not pending:
+            return False
+        _sync_portal_directory(self.directory)
+        for dest, backup, content in pending:
+            _replace_portal_file(dest, content, 0o644)
+            if backup is None:
+                self.created.append(dest)
+            else:
+                self.backups.append((dest, backup))
+        _sync_portal_directory(self.directory)
+        return True
+
+    def rollback(self):
+        """即使一个文件恢复失败，也要继续恢复其它文件，最后汇总失败项。"""
+        failed = []
+        for dest, backup in reversed(self.backups):
+            try:
+                payload = _read_regular_file_bytes(backup, max_bytes=16 * 1024 * 1024)
+                _replace_portal_file(dest, payload, backup.lstat().st_mode & 0o777)
+            except Exception as exc:
+                failed.append(dest.name)
+                _log_ignored('portal_update.rollback', exc)
+        for dest in self.created:
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError as exc:
+                failed.append(dest.name)
+                _log_ignored('portal_update.rollback_unlink', exc)
+        if self.backups or self.created:
+            try:
+                _sync_portal_directory(self.directory)
+            except OSError as exc:
+                failed.append('目录同步')
+                _log_ignored('portal_update.rollback_sync', exc)
+        return failed
+
+
 def portal_update_restart_script(port, backups, created, wait_seconds=20,
                                   marker_path='/etc/hysteria/portal-rollback-failed'):
     """面板自更新后的重启脚本：起不来就自动回滚到旧版本。
@@ -2550,7 +2648,7 @@ def portal_update_restart_script(port, backups, created, wait_seconds=20,
     wait_num = _strict_int_in_range(wait_seconds, 1, 600, 'invalid wait_seconds')
     # 环回健康探针以隔离模式 -I 运行，显式禁用环境代理、禁用 3xx 重定向、校验 200 状态码并限读 65536 字节。
     probe = (
-        "import sys, urllib.error, urllib.request\n"
+        "import json, sys, urllib.error, urllib.request\n"
         "class _NoRedir(urllib.request.HTTPRedirectHandler):\n"
         "    def redirect_request(self, req, fp, code, msg, headers, newurl):\n"
         "        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)\n"
@@ -2558,7 +2656,7 @@ def portal_update_restart_script(port, backups, created, wait_seconds=20,
         "with opener.open('http://127.0.0.1:%d/api/health', timeout=2) as resp:\n"
         "    status = getattr(resp, 'status', None) or resp.getcode()\n"
         "    body = resp.read(65537)\n"
-        "sys.exit(0 if status == 200 and len(body) <= 65536 else 1)"
+        "sys.exit(0 if status == 200 and len(body) <= 65536 and json.loads(body).get('ok') is True else 1)"
         % port_num
     )
 
@@ -2568,14 +2666,16 @@ def portal_update_restart_script(port, backups, created, wait_seconds=20,
         qt = shlex.quote(str(dest) + '.rb.XXXXXX')
         # 拒绝目标或备份符号链接；同目录 mktemp 创建临时文件并保留原权限后 mv -f 原子替换。
         return (
-            'if [ ! -L %s ] && [ ! -L %s ] && [ -f %s ]; then '
-            '_rb_tmp=$(mktemp %s) && { cp -p -f %s "$_rb_tmp" && mv -f "$_rb_tmp" %s || rm -f "$_rb_tmp"; }; '
-            'fi;'
-            % (qd, qb, qb, qt, qb, qd)
+            '_rb_tmp=; if [ ! -L %s ] && [ ! -L %s ] && [ -f %s ] && '
+            '_rb_tmp=$(mktemp %s) && cp -p -f %s "$_rb_tmp" && mv -fT "$_rb_tmp" %s; then :; '
+            'else _rb_failed=1; [ -z "$_rb_tmp" ] || rm -f "$_rb_tmp"; '
+            'logger -t hysteria-portal "恢复失败" %s; fi;'
+            % (qd, qb, qb, qt, qb, qd, qd)
         )
 
     restore = ' '.join(_atomic_restore_cmd(dest, bak) for dest, bak in backups)
-    remove = ' '.join('rm -f %s;' % shlex.quote(str(dest)) for dest in created)
+    remove = ' '.join('rm -f %s || { _rb_failed=1; logger -t hysteria-portal "清理失败" %s; };'
+                      % (shlex.quote(str(dest)), shlex.quote(str(dest))) for dest in created)
     marker = shlex.quote(str(marker_path))
     marker_tmp = shlex.quote(str(marker_path) + '.tmp.XXXXXX')
     write_marker = (
@@ -2593,17 +2693,19 @@ def portal_update_restart_script(port, backups, created, wait_seconds=20,
     # 升级重启与自动回滚重启前都先清理失败计数：若新版本反复崩溃触发 StartLimitBurst，
     # 不清理计数会导致自动回滚的那次 restart 同样被 systemd 拒绝，节点鉴权后端彻底离线。
     return ('sleep 1; systemctl reset-failed hysteria-portal >/dev/null 2>&1 || true; '
-            'systemctl restart hysteria-portal; '
-            'for i in $(seq 1 %d); do sleep 1; python3 -I -c %s && { rm -f %s; exit 0; }; done; '
-            'logger -t hysteria-portal "面板更新后未能启动，已自动回滚到旧版本"; '
-            '%s %s systemctl reset-failed hysteria-portal >/dev/null 2>&1 || true; '
-            'systemctl restart hysteria-portal; '
+            'if systemctl restart hysteria-portal; then '
+            'for i in $(seq 1 %d); do sleep 1; python3 -I -c %s && { rm -f %s; exit 0; }; done; fi; '
+            'logger -t hysteria-portal "面板更新后未能启动，正在恢复旧文件"; '
+            '_rb_failed=0; %s %s '
+            'if [ "$_rb_failed" != 0 ]; then logger -t hysteria-portal "回滚不完整，请检查备份"; '
+            'else systemctl reset-failed hysteria-portal >/dev/null 2>&1 || true; '
+            'if systemctl restart hysteria-portal; then '
             'for i in $(seq 1 10); do sleep 1; python3 -I -c %s && '
-            '{ logger -t hysteria-portal "回滚后已恢复"; exit 0; }; done; '
-            'logger -t hysteria-portal "回滚后仍未启动，需要人工介入"; '
-            '%s'
+            '{ rm -f %s; logger -t hysteria-portal "回滚后已恢复"; exit 0; }; done; fi; '
+            'logger -t hysteria-portal "回滚后仍未启动，需要人工介入"; fi; '
+            '%s; exit 1'
             % (wait_num, shlex.quote(probe), marker, restore, remove,
-               shlex.quote(probe), write_marker))
+               shlex.quote(probe), marker, write_marker))
 
 
 PORTAL_BUNDLE_FILES = (
@@ -16797,173 +16899,28 @@ if __name__ == '__main__':
                                 '%s 未通过 Python 语法校验（%s）—— 已放弃更新' % (fname, e)})
                         fetched.append((fname, content))
 
-                    base_dir = PORTAL_SELF.parent
-                    # 本轮更新的唯一标识：备份/临时文件名都带上它，见下面备份段的注释。
-                    stamp = '%s-%s' % (time.strftime('%Y%m%d-%H%M%S'), os.getpid())
-                    backups = []
-                    created = []
-                    changed = False
+                    transaction = PortalBundleTransaction(PORTAL_SELF.parent)
                     try:
-                        _nf_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
-                        for fname, content in fetched:
-                            dest = base_dir / fname
-                            if dest.is_symlink():
-                                raise OSError('目标门户文件不允许为符号链接: %s' % fname)
-                            try:
-                                if dest.read_bytes() == content:
-                                    continue          # 内容一致就不动它
-                            except Exception:
-                                pass
-                            if dest.exists():
-                                # 🔴 2026-10-31：备份名必须带时间戳。
-                                # 旧实现固定用 `<file>.bak`，而它是**跨轮次复用**的：
-                                #   第 1 次更新：好版本 A 被备份成 .bak ✓
-                                #   第 2 次更新：把 B 备份成 .bak，A 被覆盖 ✗
-                                #   若第 3 次更新的新版本起不来，回滚脚本恢复的是 B ——
-                                #   而 B 也是坏的（正是它被换掉的原因），于是
-                                #   「回滚成功」却仍然打不开。
-                                # 回滚脚本 portal_update_restart_script 拿的是
-                                # backups 列表里的具体路径，改名字不影响它。
-                                _stat = globals().get('stat')
-                                _dst_st = dest.lstat()
-                                _dst_is_reg = _stat.S_ISREG(_dst_st.st_mode) if _stat is not None else ((_dst_st.st_mode & 0o170000) == 0o100000)
-                                if not _dst_is_reg or _dst_st.st_size > 16 * 1024 * 1024:
-                                    raise OSError('目标门户文件非常规文件或体积异常: %s' % fname)
-                                bak = dest.with_name('%s.bak-%s' % (dest.name, stamp))
-                                old_bytes = dest.read_bytes()
-                                old_mode = _dst_st.st_mode & 0o777
-                                bak_tmp = dest.with_name('%s.bak-tmp-%s' % (dest.name, os.urandom(4).hex()))
-                                _bfd = None
-                                try:
-                                    _bfd = os.open(str(bak_tmp), _nf_flags, old_mode or 0o600)
-                                    with os.fdopen(_bfd, 'wb') as bfh:
-                                        _bfd = None
-                                        bfh.write(old_bytes)
-                                        bfh.flush()
-                                        os.fsync(bfh.fileno())
-                                    os.chmod(bak_tmp, old_mode)
-                                    os.replace(bak_tmp, str(bak))
-                                finally:
-                                    if _bfd is not None:
-                                        try:
-                                            os.close(_bfd)
-                                        except OSError:
-                                            pass
-                                    try:
-                                        if bak_tmp.exists():
-                                            bak_tmp.unlink(missing_ok=True)
-                                    except OSError:
-                                        pass
-                                backups.append((dest, bak))
-                            else:
-                                created.append(dest)
-                            # 临时文件同样不能用固定名 `.new`：两个更新请求
-                            # （或一次更新 + 一次手工 cp）会互相写坏同一个文件，
-                            # 随后 os.replace 把半截内容变成 root 运行的面板代码。
-                            tmp = dest.with_name('%s.new-%s' % (dest.name, stamp))
-                            _tfd = None
-                            try:
-                                _tfd = os.open(str(tmp), _nf_flags, 0o644)
-                                with os.fdopen(_tfd, 'wb') as fh:
-                                    _tfd = None
-                                    fh.write(content)
-                                    fh.flush()
-                                    os.fsync(fh.fileno())
-                                os.chmod(tmp, 0o644)
-                                os.replace(tmp, str(dest))
-                            finally:
-                                if _tfd is not None:
-                                    try:
-                                        os.close(_tfd)
-                                    except OSError:
-                                        pass
-                                try:
-                                    if tmp.exists():
-                                        tmp.unlink(missing_ok=True)
-                                except OSError:
-                                    pass
-                            changed = True
+                        changed = transaction.publish(fetched)
                         if changed:
-                            try:
-                                _dfd = os.open(str(base_dir), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
-                                try:
-                                    os.fsync(_dfd)
-                                finally:
-                                    try:
-                                        os.close(_dfd)
-                                    except OSError:
-                                        pass
-                            except OSError:
-                                pass
-                            # 只保留最近 3 **轮**更新留下的备份；本轮的必须护住
-                            # （protected），否则回滚时找不到上一版。
-                            _prune_portal_backups(base_dir,
+                            backups, created = transaction.backups, transaction.created
+                            _prune_portal_backups(transaction.directory,
                                                   protected=[str(b) for _, b in backups])
-                            # scope 内脚本 ready/go 握手完成才交接；失败也走整包回滚。
-                            try:
-                                with data_lock:
-                                    restart_script = portal_update_restart_script(data['port'], backups, created)
-                            except NameError:
+                            # 全部文件就绪后才交给持锁子进程，交接失败时本进程负责还原。
+                            with data_lock:
                                 restart_script = portal_update_restart_script(data['port'], backups, created)
                             portal_start_update(restart_prefix, restart_script, update_lock_fd)
-                    except Exception as e:
-                        # 出错就把已替换的经同目录临时文件原子恢复回去，绝不留下半新半旧或半截文件
-                        _rb_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
-                        for dest, bak in backups:
-                            rb_tmp = None
-                            _rfd = None
-                            try:
-                                _stat = globals().get('stat')
-                                bak_path = Path(bak)
-                                if bak_path.is_symlink():
-                                    raise OSError('回滚备份不允许为符号链接: %s' % bak_path.name)
-                                _bak_st = bak_path.lstat()
-                                _bak_is_reg = _stat.S_ISREG(_bak_st.st_mode) if _stat is not None else ((_bak_st.st_mode & 0o170000) == 0o100000)
-                                if not _bak_is_reg or _bak_st.st_size > 16 * 1024 * 1024:
-                                    raise OSError('回滚备份非常规文件或体积异常: %s' % bak_path.name)
-                                bak_bytes = bak_path.read_bytes()
-                                bak_mode = _bak_st.st_mode & 0o777
-                                rb_tmp = Path(dest).with_name(
-                                    '%s.rb-%s' % (Path(dest).name, os.urandom(4).hex()))
-                                _rfd = os.open(str(rb_tmp), _rb_flags, bak_mode or 0o600)
-                                with os.fdopen(_rfd, 'wb') as rfh:
-                                    _rfd = None
-                                    rfh.write(bak_bytes)
-                                    rfh.flush()
-                                    os.fsync(rfh.fileno())
-                                os.chmod(rb_tmp, bak_mode)
-                                os.replace(rb_tmp, str(dest))
-                                rb_tmp = None
-                            except Exception as exc:
-                                if _rfd is not None:
-                                    try:
-                                        os.close(_rfd)
-                                    except OSError:
-                                        pass
-                                if rb_tmp is not None:
-                                    try:
-                                        rb_tmp.unlink(missing_ok=True)
-                                    except OSError:
-                                        pass
-                                _log_ignored('portal_update.rollback', exc)
-                        for dest in created:
-                            try:
-                                Path(dest).unlink(missing_ok=True)
-                            except OSError as exc:
-                                _log_ignored('portal_update.rollback_unlink', exc)
-                        try:
-                            _rb_dfd = os.open(str(base_dir), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
-                            try:
-                                os.fsync(_rb_dfd)
-                            finally:
-                                try:
-                                    os.close(_rb_dfd)
-                                except OSError:
-                                    pass
-                        except OSError:
-                            pass
+                    except Exception as exc:
+                        failures = transaction.rollback()
+                        if failures:
+                            message = '回滚不完整（%s），请检查本轮备份 .bak-%s' % (
+                                '、'.join(failures), transaction.stamp)
+                        elif transaction.backups or transaction.created:
+                            message = '已回滚到原版本'
+                        else:
+                            message = '原文件未改动'
                         return self.reply_json(500, {'ok': False, 'error':
-                            '更新过程中出错，已回滚到原版本：%s' % e})
+                            '更新过程中出错，%s：%s' % (message, exc)})
 
                     if not changed:
                         return self.reply_json(200, {'ok': True, 'target': target,

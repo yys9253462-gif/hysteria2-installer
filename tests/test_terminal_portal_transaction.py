@@ -82,7 +82,7 @@ def urlopen(url, **kwargs):
     assert str(url).startswith("http://127.0.0.1:18080/api/health"), url
     current = version()
     log({"health": current})
-    if case in ("health_failure", "old_unhealthy") and "new" in current:
+    if case in ("health_failure", "old_unhealthy", "restore_failure") and "new" in current:
         raise OSError("new portal unhealthy")
     if case == "old_unhealthy": raise OSError("old portal unhealthy")
     return Response()
@@ -96,6 +96,11 @@ def replace(src, dst):
         count += 1
         if case == "write_failure" and count == int(os.environ["FAIL_AT"]):
             raise OSError("injected publication failure")
+        if case == "restore_failure" and count == len(files) + 1:
+            # All new files reached disk. Block only the first old file's rename.
+            assert pathlib.Path(src).read_bytes().startswith(b'VERSION = "old"')
+            log({"failed_restore": pathlib.Path(dst).name})
+            raise OSError("injected restore failure")
     return real_replace(src, dst)
 def copy2(src, dst, *args, **kwargs):
     if case == "backup_failure" and "backups" in pathlib.Path(dst).parts:
@@ -234,6 +239,28 @@ curl(){
 
     def test_successful_restart_but_failed_health_rolls_back(self):
         self.check_failed_start("health_failure")
+
+    def test_restore_failure_recovers_other_files_without_restarting_mixed_bundle(self):
+        rc, text = self.finish(self.launch("restore_failure"))
+        self.assertNotEqual(rc, 0, text)
+        events = self.events()
+        blocked = [e["failed_restore"] for e in events if "failed_restore" in e]
+        self.assertEqual(len(blocked), 1, text)
+        failed = blocked[0]
+        self.assertIn(failed, FILES)
+        self.assertEqual((self.dest / failed).read_bytes(), (self.fixture / failed).read_bytes())
+        for name, (data, mode) in self.before.items():
+            if name != failed:
+                self.assertEqual((self.dest / name).read_bytes(), data, name)
+                self.assertEqual(stat.S_IMODE((self.dest / name).stat().st_mode), mode, name)
+        self.assert_backup()
+        self.assertEqual(json.loads((self.dest / "portal.json").read_text()), self.data)
+        self.assertEqual(sum(e.get("service") == ["restart", "hysteria-portal"] for e in events), 1)
+        after_failure = events[events.index({"failed_restore": failed}) + 1:]
+        self.assertFalse(any("health" in e or "service" in e for e in after_failure), after_failure)
+        self.assertRegex(text, "回滚不完整|恢复失败")
+        self.assertIn(failed, text)
+        self.assertNotIn("旧门户已恢复", text)
 
     def test_old_portal_failure_is_reported(self):
         text = self.check_failed_start("old_unhealthy")

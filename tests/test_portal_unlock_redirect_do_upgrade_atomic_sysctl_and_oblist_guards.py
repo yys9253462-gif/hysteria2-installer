@@ -63,9 +63,20 @@ class TestPortalUnlockRedirectDoUpgradeAtomicSysctlAndOblistGuards(unittest.Test
         src = _method_src('_h_post_do_upgrade_impl')
         self.assertIn('cfg_path.is_symlink()', src, 'reality-online 读 usage-meter-config.json 须拒符号链接')
         self.assertIn('1024 * 1024', src, 'reality-online 读 usage-meter-config.json 须限 1 MiB')
-        self.assertIn("getattr(os, 'O_NOFOLLOW', 0)", src,
-                      '门户自更新写备份/新文件/回滚临时文件必须叠加 O_NOFOLLOW 与 O_EXCL')
-        self.assertIn('dest.is_symlink()', src, '门户自更新目标文件不允许为符号链接')
+        with tempfile.TemporaryDirectory() as td:
+            real_open = portal.os.open
+            with mock.patch.object(portal.os, 'open', wraps=real_open) as opened:
+                portal._replace_portal_file(Path(td) / 'portal.py', b'test', 0o644)
+            flags = opened.call_args.args[1]
+            self.assertTrue(flags & portal.os.O_EXCL)
+            if hasattr(portal.os, 'O_NOFOLLOW'):
+                self.assertTrue(flags & portal.os.O_NOFOLLOW)
+            if portal.os.name == 'posix':
+                link = Path(td) / 'portal_assets.py'
+                link.symlink_to('portal.py')
+                with self.assertRaises(OSError):
+                    portal.PortalBundleTransaction(td).publish([(link.name, b'new')])
+                self.assertEqual(link.read_bytes(), b'test')
 
     def test_ob_list_sanitizes_non_string_apply_error(self):
         """_ob_list 必须清洗非字符串/含控制字符的 apply_error 防 NaN/对象破坏 JSON 响应。"""

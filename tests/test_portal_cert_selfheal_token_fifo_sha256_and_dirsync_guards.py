@@ -129,7 +129,7 @@ class PortalCertSelfhealTokenFifoSha256AndDirsyncGuardsTests(unittest.TestCase):
         """atomic_write_private Windows 回落须拒符号链接，升级与 BBR 目录 fsync 须带 O_DIRECTORY。"""
         src_aw = _fn_source('atomic_write_private')
         self.assertIn('if path.is_symlink():', src_aw)
-        src_upg = _fn_source('_h_post_do_upgrade_impl')
+        src_upg = _fn_source('_sync_portal_directory')
         self.assertIn("os.open(str(base_dir), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))", src_upg)
         src_bbr = _fn_source('_set_bbr_locked')
         self.assertIn("os.open(str(target_path.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))", src_bbr)

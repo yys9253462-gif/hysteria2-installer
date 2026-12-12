@@ -4799,15 +4799,19 @@ with tempfile.TemporaryDirectory(prefix='.portal-bundle-', dir=dest) as stage_di
             raise RuntimeError('新门户启动或健康检查失败')
     except Exception as exc:
         print(str(exc) + '，恢复本次旧门户整包', file=sys.stderr)
-        try:
-            for f in reversed(written):
+        failures = []
+        for f in reversed(written):
+            try:
                 if existing[f]:
                     shutil.copy2(backup / f, stage / f)
                     os.replace(stage / f, dest / f)
                 else:
-                    (dest / f).unlink()
-        except Exception as restore_error:
-            sys.exit('恢复旧门户整包失败；备份保留在 %s: %s' % (backup, restore_error))
+                    (dest / f).unlink(missing_ok=True)
+            except OSError as restore_error:
+                failures.append(f)
+                print(f'恢复失败 {f}: {restore_error}', file=sys.stderr)
+        if failures:
+            sys.exit('回滚不完整（%s），未重启混装版本，备份保留在 %s' % ('、'.join(failures), backup))
         if written and not restart_and_verify():
             sys.exit('旧门户已恢复但启动验证失败；备份保留在 ' + str(backup))
         sys.exit('更新失败；旧门户已恢复' + ('并通过健康检查' if written else '，文件未改动'))
@@ -5634,7 +5638,8 @@ try:
             os.close(dir_fd)
     except OSError:
         pass
-except Exception:
+except Exception as publish_error:
+    failures = []
     for f in reversed(written):
         try:
             if existing[f]:
@@ -5644,7 +5649,11 @@ except Exception:
             else:
                 (dest / f).unlink(missing_ok=True)
         except OSError as rb_exc:
-            print(f'回滚 {f} 失败: {rb_exc}', file=sys.stderr)
+            failures.append(f)
+            print(f'恢复失败 {f}: {rb_exc}', file=sys.stderr)
+    if failures:
+        sys.exit('发布失败（%s），回滚不完整（%s），备份保留在 %s' %
+                 (publish_error, '、'.join(failures), backup))
     raise
 print('门户整包备份: ' + str(backup))
 PYINSTALLBUNDLE

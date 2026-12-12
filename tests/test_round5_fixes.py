@@ -80,34 +80,65 @@ class HealthEndpointTest(PortalServer):
 
 @unittest.skipIf(os.name != 'posix', '需要 POSIX shell 与可执行桩')
 class SelfUpdateRollbackTest(unittest.TestCase):
-    def run_script(self, healthy):
-        td = Path(tempfile.mkdtemp())
+    def run_script(self, healthy, *, recovered=False, fail_restore=False):
+        temp = tempfile.TemporaryDirectory(prefix='hy2-self-update-')
+        self.addCleanup(temp.cleanup)
+        td = Path(temp.name)
         bindir = td / 'bin'
         bindir.mkdir()
         log = td / 'calls.log'
         for name in ('systemctl', 'logger'):
             stub = bindir / name
-            stub.write_text('#!/bin/sh\necho "%s $*" >> %s\n' % (name, log))
+            stub.write_text('#!/bin/sh\necho "%s $*" >> "$TEST_LOG"\n' % name)
             stub.chmod(0o755)
         py = bindir / 'python3'
-        py.write_text('#!/bin/sh\nexit %d\n' % (0 if healthy else 1))
+        # A probe against a mixed bundle could still appear healthy. In that
+        # case the updater must never restart or trust the probe at all.
+        py.write_text('''#!/bin/sh
+version=$(cat "$TEST_DIR/portal.py")
+echo "probe $version" >> "$TEST_LOG"
+if [ -f "$TEST_DIR/blocked" ]; then exit 0; fi
+if [ "$version" = old ]; then exit "$OLD_PROBE_RC"; fi
+exit "$NEW_PROBE_RC"
+''')
         py.chmod(0o755)
+        if fail_restore:
+            move = bindir / 'mv'
+            move.write_text('''#!/bin/sh
+for dst in "$@"; do :; done
+case "$dst" in
+  "$TEST_DIR"/*.py)
+    if [ ! -f "$TEST_DIR/blocked" ]; then
+      echo "$dst" > "$TEST_DIR/blocked"
+      exit 1
+    fi ;;
+esac
+exec /bin/mv "$@"
+''')
+            move.chmod(0o755)
+        self.backups = []
+        for filename in portal.PORTAL_BUNDLE_FILES:
+            dest = td / filename
+            dest.write_text('new')
+            dest.chmod(0o644)
+            bak = td / (filename + '.bak')
+            bak.write_text('old')
+            bak.chmod(0o600)
+            self.backups.append((dest, bak))
         dest = td / 'portal.py'
-        dest.write_text('new')
-        dest.chmod(0o644)
-        bak = td / 'portal.py.bak'
-        bak.write_text('old')
-        bak.chmod(0o600)
         added = td / 'added.py'
         added.write_text('new file')
         self.marker = td / 'portal-rollback-failed'
         if getattr(self, 'stale_marker', False):
             self.marker.write_text('portal rollback failed at 2026-10-01\n')
-        script = portal.portal_update_restart_script(1, [(dest, bak)], [added], wait_seconds=2,
+        script = portal.portal_update_restart_script(1, self.backups, [added], wait_seconds=2,
                                                      marker_path=self.marker)
         script = script.replace('sleep 1', 'sleep 0')
-        env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'])
-        subprocess.run(['bash', '-c', script], env=env, timeout=30, check=False)
+        env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'],
+                   TEST_DIR=str(td), TEST_LOG=str(log), NEW_PROBE_RC='0' if healthy else '1',
+                   OLD_PROBE_RC='0' if recovered else '1')
+        self.result = subprocess.run(['bash', '-c', script], env=env, cwd=td, timeout=30,
+                                     capture_output=True, text=True, encoding='utf-8')
         return dest.read_text(), added.exists(), log.read_text(), dest.stat().st_mode & 0o777
 
     def test_unhealthy_update_rolls_back_and_restarts(self):
@@ -147,6 +178,42 @@ class RollbackMarkerTest(SelfUpdateRollbackTest):
     def test_double_failure_writes_marker(self):
         self.run_script(healthy=False)
         self.assertIn('portal rollback failed', self.marker.read_text())
+
+    def test_verified_recovery_clears_stale_marker(self):
+        _, added_exists, calls, _ = self.run_script(healthy=False, recovered=True)
+        self.assertEqual(self.result.returncode, 0, self.result.stderr)
+        self.assertFalse(added_exists)
+        for dest, _ in self.backups:
+            self.assertEqual(dest.read_text(), 'old', dest.name)
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o600, dest.name)
+        restart = 'systemctl restart hysteria-portal'
+        self.assertEqual(calls.count(restart), 2, calls)
+        self.assertIn('probe new', calls)
+        self.assertIn('probe old', calls)
+        self.assertLess(calls.rindex(restart), calls.index('probe old'))
+        self.assertFalse(self.marker.exists(), '旧门户通过健康检查后应清除上次失败标记')
+
+    def test_failed_restore_leaves_marker_and_never_restarts_mixed_bundle(self):
+        self.stale_marker = False
+        _, added_exists, calls, _ = self.run_script(healthy=False, fail_restore=True)
+        report = calls + self.result.stdout + self.result.stderr
+        blocked = self.marker.parent / 'blocked'
+        self.assertTrue(blocked.is_file(), report)
+        failed = Path(blocked.read_text().strip())
+        self.assertIn(failed, [dest for dest, _ in self.backups])
+        for dest, bak in self.backups:
+            self.assertEqual(dest.read_text(), 'new' if dest == failed else 'old', dest.name)
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o644 if dest == failed else 0o600, dest.name)
+            self.assertEqual(bak.read_text(), 'old', dest.name)
+        self.assertFalse(added_exists)
+        self.assertNotEqual(self.result.returncode, 0, report)
+        self.assertEqual(calls.count('systemctl restart hysteria-portal'), 1, calls)
+        self.assertNotIn('回滚后已恢复', report)
+        self.assertTrue(self.marker.is_file(), report)
+        marker = self.marker.read_text(encoding='utf-8')
+        self.assertIn('portal rollback failed', marker)
+        self.assertRegex(report + marker, '回滚不完整|恢复失败')
+        self.assertIn(failed.name, report + marker)
 
     test_unhealthy_update_rolls_back_and_restarts = None
     test_healthy_update_is_kept = None

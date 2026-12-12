@@ -68,6 +68,8 @@ class InstallBundleTransactionTests(unittest.TestCase):
             # All bytes still copy/rename on a temporary filesystem; no services run.
             injector = base / "inject.py"
             injector.write_text('''import os, shutil, sys
+from pathlib import Path
+sys.stderr.reconfigure(encoding="utf-8")
 if os.name == "nt":
     import msvcrt, types
     def flock(fd, operation):
@@ -82,8 +84,13 @@ def replace(src, dst):
     global count
     if os.path.basename(str(dst)) in os.environ["BUNDLE_FILES"].split():
         count += 1
-        if kind == "replace" and count == fail_at:
+        if kind in ("replace", "restore") and count == fail_at:
             raise OSError("injected publication failure")
+        if kind == "restore" and count == fail_at + 1:
+            # The first rollback replacement must be an old file, not a publication.
+            assert Path(src).read_bytes().startswith(b'VERSION = "old-')
+            (Path(os.environ["DEST"]) / "failed-restore").write_text(Path(dst).name)
+            raise OSError("injected restore failure")
     return real_replace(src, dst)
 os.replace = replace
 real_copy2 = shutil.copy2
@@ -134,7 +141,19 @@ exec(compile(code, "bundle-transaction", "exec"))
             failed = bool(fail_at or corrupt_stage)
             if failed:
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(snapshot(dest), before, result.stdout + result.stderr)
+                if fail_kind == "restore":
+                    report = result.stdout + result.stderr
+                    blocked = dest / "failed-restore"
+                    self.assertTrue(blocked.is_file(), report)
+                    name = blocked.read_text()
+                    self.assertIn(name, before)
+                    after = snapshot(dest)
+                    self.assertEqual(after.pop(name)[0], expected[name], name)
+                    self.assertEqual(after, {k: v for k, v in before.items() if k != name})
+                    self.assertRegex(report, "回滚不完整|恢复失败")
+                    self.assertIn(name, report)
+                else:
+                    self.assertEqual(snapshot(dest), before, result.stdout + result.stderr)
                 self.assertEqual(meter_config.read_text(), "original-config")
             else:
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -142,7 +161,7 @@ exec(compile(code, "bundle-transaction", "exec"))
                 if os.name != "nt":
                     self.assertTrue(all(mode == 0o644 for _, mode in snapshot(dest).values()))
             self.assertEqual(config.read_bytes(), config_before)
-            if fail_kind == "replace" or not failed:
+            if fail_kind in ("replace", "restore") or not failed:
                 backups = list((dest / "backups").glob("portal-bundle-*"))
                 self.assertEqual(len(backups), 1)
                 self.assertEqual(snapshot(backups[0]), before)
@@ -155,6 +174,10 @@ exec(compile(code, "bundle-transaction", "exec"))
         for index in range(1, len(FILES) + 1):
             with self.subTest(file=FILES[index - 1]):
                 self.probe("replace", index)
+
+    def test_restore_failure_reports_file_and_recovers_other_published_modules(self):
+        # Leave all but the last file published, then fail the first rollback.
+        self.probe("restore", len(FILES))
 
     def test_backup_failure_does_not_start_publication(self):
         self.probe("backup", 3)
