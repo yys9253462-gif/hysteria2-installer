@@ -2606,6 +2606,14 @@ class PortalBundleTransaction:
         self.backups = []
         self.created = []
 
+    def matches_installed(self, name, content):
+        """远端内容已通过固定提交的 blob 校验。只有本地常规文件逐字节相同时才可跳过。"""
+        try:
+            return _read_regular_file_bytes(self.directory / name, max_bytes=len(content)) == content
+        except (OSError, ValueError):
+            # 文件缺失、不可读或长度超限时，继续正常的编译和发布检查。
+            return False
+
     @staticmethod
     def validate_source(name, content):
         # 原生 Python 3.12 门户编译当前约 1.2 MiB 的主程序时会额外占用约 75 MiB。
@@ -15517,15 +15525,14 @@ if __name__ == '__main__':
                         return self.reply_json(409, {'ok': False, 'error':
                             '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
                     # 门户前后端与四个计量模块必须一起更新，避免新旧回调接口不兼容。
-                    # 🔴 必须成对更新 —— 门户同时是 Hysteria 的鉴权后端，
-                    # 只换其中一个会让它起不来、所有客户端连不上。
-                    # 所以流程是：两个都取回 → 都做语法校验 → 再一起原子替换；
-                    # 任一环节失败就整体放弃，磁盘上不留下任何改动。
+                    # Teyir 会下发两轮。每轮都核对六份内容，只编译、备份和替换变化的文件。
+                    # 即便主程序相同也要继续验证其余文件，全部通过后才允许写盘。
                     #
                     # 自更新不走 do_upgrade.sh：那个脚本从 raw.githubusercontent.com
                     # 拉文件，会踩 raw 的 CDN 缓存（实测 push 后数分钟仍返回旧内容），
                     # 表现为"更新完还是旧版"。这里用多源回退直接取。
                     ref = resolve_update_ref(ref)
+                    transaction = PortalBundleTransaction(PORTAL_SELF.parent)
                     fetched = []
                     # 标记必须按文件各选各的 —— 踩过：给 portal_assets.py 用了
                     # b'hysteria2-installer'，但那个字符串只存在于 portal.py 里，
@@ -15554,6 +15561,8 @@ if __name__ == '__main__':
                             return self.reply_json(500, {'ok': False, 'error':
                                 '取不到 %s（三个源均失败或内容与 %s 不符）—— 已放弃更新，面板保持原样'
                                 % (fname, ref[:7])})
+                        if transaction.matches_installed(fname, content):
+                            continue
                         try:
                             PortalBundleTransaction.validate_source(fname, content)
                         except MemoryError:
@@ -15565,7 +15574,6 @@ if __name__ == '__main__':
                                 '%s 未通过 Python 语法校验（%s）—— 已放弃更新' % (fname, e)})
                         fetched.append((fname, content))
 
-                    transaction = PortalBundleTransaction(PORTAL_SELF.parent)
                     try:
                         changed = transaction.publish(fetched)
                         if changed:

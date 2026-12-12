@@ -411,6 +411,30 @@ class PortalUpdateProcessLockTests(PortalUpdateFixture):
         self.assertTrue(self.lock_path.exists())
         self.assertEqual(self.probe(), 0)
 
+    def test_low_memory_second_round_still_verifies_every_unchanged_file(self):
+        self.fetch.return_value = b'# old\n'
+        with patch.object(portal, '_portal_update_headroom', return_value=0), \
+             patch.object(portal.PortalBundleTransaction, 'validate_source',
+                          side_effect=AssertionError('unchanged file recompiled')) as validate:
+            status, payload = self.update()
+        self.assertEqual(status, 200, payload)
+        self.assertIs(payload['ok'], True)
+        self.assertEqual([call.args[0] for call in self.fetch.call_args_list], list(BUNDLE))
+        validate.assert_not_called()
+        self.popen.assert_not_called()
+        self.assertFalse(list(self.base.glob('*.bak-*')))
+        self.assertEqual(self.probe(), 0)
+
+    def test_unchanged_entrypoint_does_not_hide_corrupt_last_module(self):
+        self.fetch.side_effect = [b'# old\n'] * (len(BUNDLE) - 1) + [b'return 1']
+        with patch.object(portal, '_portal_update_headroom', return_value=0):
+            status, payload = self.update()
+        self.assertEqual(status, 500)
+        self.assertIn(BUNDLE[-1], payload['error'])
+        self.assert_original_bundle()
+        self.assertFalse(list(self.base.glob('*.bak-*')))
+        self.popen.assert_not_called()
+
     def test_failed_acquisition_closes_its_fd(self):
         acquire = self.env['portal_update_process_lock']
         original_open = os.open
