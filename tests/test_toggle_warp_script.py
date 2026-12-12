@@ -4,17 +4,18 @@
 它们永远不生效；切换时直接 systemctl restart，流量超额停用期间也会把服务拉起来。
 从 install.sh 里摘出真实脚本内容，配置路径与 systemctl / jq 换成临时文件和桩。
 """
-import re
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import generated_tool
+
 ROOT = Path(__file__).resolve().parents[1]
 BASH = shutil.which('bash')
 SRC = (ROOT / 'install.sh').read_text(encoding='utf-8').replace('\r\n', '\n')
-TOGGLE = re.search(r"cat > \"\$HY2_DIR/toggle_warp.sh\" <<'EOTW'\n(.*?)\nEOTW\n", SRC, re.S).group(1)
+TOGGLE = generated_tool(SRC, 'toggle_warp.sh')
 
 BASE = """listen: :443
 outbounds:

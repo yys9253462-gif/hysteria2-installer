@@ -10,10 +10,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import generated_tool
+
 ROOT = Path(__file__).resolve().parents[1]
 BASH = shutil.which('bash')
 SRC = (ROOT / 'install.sh').read_text(encoding='utf-8').replace('\r\n', '\n')
-UPGRADE = re.search(r"cat > \"\$HY2_DIR/do_upgrade.sh\" <<'EOUG'\n(.*?)\nEOUG\n", SRC, re.S).group(1)
+UPGRADE = generated_tool(SRC, 'do_upgrade.sh')
 
 
 @unittest.skipUnless(BASH, 'requires bash')

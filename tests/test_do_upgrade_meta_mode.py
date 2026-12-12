@@ -8,8 +8,6 @@ mv 覆盖原来的 0600 文件后，任何本地用户都能读到节点主密�
 跑它的证书信任模型自愈，HY2_DIR 指向临时目录；不碰 systemd、不联网。
 """
 import json
-import os
-import re
 import shutil
 import stat
 import subprocess
@@ -17,12 +15,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import generated_tool
+
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = (ROOT / 'install.sh').read_text(encoding='utf-8')
 
 
 def generated_script():
-    return INSTALL.split('cat > "$HY2_DIR/do_upgrade.sh" <<\'EOUG\'\n', 1)[1].split('\nEOUG\n', 1)[0]
+    return generated_tool(INSTALL, 'do_upgrade.sh')
 
 
 def trust_heal_block():

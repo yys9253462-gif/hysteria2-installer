@@ -1,7 +1,6 @@
 import re
 import shutil
 import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -48,7 +47,8 @@ class InstallHopLeadingZeroSyncCertMetaAndLockRearmGuardTests(unittest.TestCase)
     def test_generate_server_config_cleans_cfg_tmp_and_guards_toggle_warp_symlink(self):
         fn = _extract_fn(self.src, 'generate_server_config')
         self.assertIn('trap - RETURN', fn)
-        self.assertIn('[[ ! -L "$HY2_DIR/toggle_warp.sh" ]]', fn)
+        self.assertIn('_write_toggle_warp_script', fn)
+        self.assertIn('_publish_portal_helper toggle_warp.sh', self.src)
 
     def test_lock_release_does_not_redirect_later_errors(self):
         """在原 shell 中释放锁以后仍能向调用者输出故障原因。"""

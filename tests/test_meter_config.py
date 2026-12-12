@@ -45,6 +45,8 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import generated_tool
+
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / 'install.sh'
@@ -237,12 +239,7 @@ class SelfHealHarnessTest(unittest.TestCase):
         而整段不去缩进，拼进 bash 后立刻语法错。
         """
         src = _read_install()
-        m = re.search(
-            r"cat > \"\$HY2_DIR/do_upgrade\.sh\" <<'EOUG'\n(.*?)\nEOUG\n",
-            src, re.S,
-        )
-        self.assertIsNotNone(m, '未找到 do_upgrade.sh 的 heredoc')
-        body = m.group(1)
+        body = generated_tool(src, 'do_upgrade.sh')
         i = body.index('# 计量配置自愈')
         # 从注释块之后的第一个 `if [[ -f` 开始切，跳过顶格注释
         start = body.index('if [[ -f "$HY2_DIR/config.yaml" ]]', i)

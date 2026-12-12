@@ -19,6 +19,8 @@ from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import parse_qs, urlencode
 
+from installer_script_fixture import generated_tool
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -153,10 +155,8 @@ class Batch75SecurityAndReliabilityGuardsTests(unittest.TestCase):
 
         # 定位 generate_server_config 与 toggle_warp.sh 中的三段内联 ACL
         gen_start = INSTALL_SRC.index('generate_server_config() {')
-        tw_marker = INSTALL_SRC.index('cat > "$HY2_DIR/toggle_warp.sh" <<\'EOTW\'', gen_start)
-        tw_end = INSTALL_SRC.index('\nEOTW\n', tw_marker)
-        gen_block = INSTALL_SRC[gen_start:tw_marker]
-        tw_script = INSTALL_SRC[tw_marker:tw_end]
+        gen_block = INSTALL_SRC[gen_start:INSTALL_SRC.index('\n}', gen_start)]
+        tw_script = generated_tool(INSTALL_SRC, 'toggle_warp.sh')
 
         acl_blocks = [
             ('generate_server_config', re.search(r'acl:\n  inline:\n(.*?)\nEOF', gen_block, re.S)),
@@ -186,7 +186,7 @@ class Batch75SecurityAndReliabilityGuardsTests(unittest.TestCase):
 
         # 真 Bash 运行 toggle_warp.sh 1 与 0，验证旧 10 条配置会被无损升级到完整 20 条且不丢 obfs
         if BASH_BIN:
-            raw_tw = re.search(r"cat > \"\$HY2_DIR/toggle_warp\.sh\" <<'EOTW'\n(.*?)\nEOTW\n", INSTALL_SRC, re.S).group(1)
+            raw_tw = generated_tool(INSTALL_SRC, 'toggle_warp.sh')
             for action in ('1', '0'):
                 with self.subTest(exec_action=action), tempfile.TemporaryDirectory(prefix='hy2-b75-tw-') as td:
                     t = Path(td)
@@ -1116,7 +1116,7 @@ globalThis.fetch = async (url, opts) => {{
             self.assertNotIn('--max-filesize=', ln, ln)
 
         # 2) 三处 WARP / Watchdog 探活
-        tw = re.search(r"cat > \"\$HY2_DIR/toggle_warp\.sh\" <<'EOTW'\n(.*?)\nEOTW\n", INSTALL_SRC, re.S).group(1)
+        tw = generated_tool(INSTALL_SRC, 'toggle_warp.sh')
         tw_probe = next(ln for ln in tw.splitlines() if 'api4.ipify.org' in ln)
         self.assertIn("--proto '=https' --proto-redir '=https'", tw_probe)
         self.assertLess(tw_probe.index("--proto '=https'"), tw_probe.index('--proxy'))

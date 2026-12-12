@@ -1,11 +1,12 @@
 """回归测试：install.sh generate_server_config / toggle_warp.sh / sync_cert_meta / refresh_portal 符号链接、端口与写盘返回值守卫。"""
 
-import re
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+from installer_script_fixture import generated_tool
 
 REPO = Path(__file__).resolve().parents[1]
 INSTALL_SH = (REPO / 'install.sh').read_text(encoding='utf-8')
@@ -38,9 +39,7 @@ class InstallGenerateConfigToggleWarpSyncCertAndRefreshGuardsTests(unittest.Test
         self.assertIn('for _vp in "${LISTEN_PORT:-}" "${PORTAL_LOCAL_PORT:-}" "${HY2_SUB_PORT:-}"; do', fn)
         self.assertIn('10#$_vp < 1 || 10#$_vp > 65535', fn)
 
-        m = re.search(r"cat > \"\$HY2_DIR/toggle_warp\.sh\" <<'EOTW'\n(.*?)\nEOTW", INSTALL_SH, re.S)
-        self.assertIsNotNone(m)
-        tw = m.group(1)
+        tw = generated_tool(INSTALL_SH, 'toggle_warp.sh')
         self.assertIn('[[ ! -L "$CONFIG" && -f "$CONFIG" ]] || exit 1', tw)
         self.assertIn('--max-filesize 65536', tw)
         self.assertIn('[[ ! -L /etc/hysteria/portal.json ]]', tw)

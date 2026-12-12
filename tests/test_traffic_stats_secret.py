@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import generated_tool
+
 ROOT = Path(__file__).resolve().parents[1]
 BASH = shutil.which('bash')
 SRC = (ROOT / 'install.sh').read_text(encoding='utf-8').replace('\r\n', '\n')
@@ -50,17 +52,17 @@ class TrafficStatsSecretTests(unittest.TestCase):
                                      capture_output=True, text=True, encoding='utf-8', timeout=20).stdout.strip()
                 self.assertEqual(out, want)
 
-    def test_do_upgrade_inline_copy_matches(self):
-        body = SRC.split('cat > "$HY2_DIR/do_upgrade.sh" <<\'EOUG\'\n', 1)[1].split('\nEOUG\n', 1)[0]
-        snippet = re.search(r'(_upd_secret="\$\(python3 -I - "\$HY2_DIR/config\.yaml" .*?\n\)" \|\| _upd_secret="")',
-                            body, re.S).group(1)
+    def test_generated_reader_matches_install_helper(self):
+        body = generated_tool(SRC, 'do_upgrade.sh')
+        reader = re.search(r'^ +_read_update_meter_secret\(\) \{\n.*?^ +\}', body, re.M | re.S).group()
         for line, want in CASES.items():
             with self.subTest(line=line), tempfile.TemporaryDirectory() as td:
                 self.config(td, line)
-                script = 'HY2_DIR="%s"\n%s\nprintf %%s "$_upd_secret"' % (bash_path(td), snippet)
-                out = subprocess.run([BASH, '-c', script], capture_output=True, text=True,
-                                     encoding='utf-8', timeout=20).stdout
-                self.assertEqual(out, want)
+                script = 'HY2_DIR="%s"\n%s\n_read_update_meter_secret' % (bash_path(td), reader)
+                result = subprocess.run([BASH, '-c', script], capture_output=True, text=True,
+                                        encoding='utf-8', timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), want)
 
 
 if __name__ == '__main__':

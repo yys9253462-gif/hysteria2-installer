@@ -7,7 +7,6 @@ import base64
 import copy
 import hashlib
 import io
-import json
 import os
 import re
 import shutil
@@ -22,6 +21,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import parse_qs
+
+from installer_script_fixture import generated_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -57,10 +58,7 @@ def _extract_install_fn(src: str, name: str) -> str:
 
 
 def _extract_do_upgrade(src: str) -> str:
-    m = re.search(r"cat > \"\$HY2_DIR/do_upgrade\.sh\" <<'EOUG'\n(.*?)\nEOUG\n", src, re.S)
-    if not m:
-        raise AssertionError('安装脚本中未找到内嵌 do_upgrade.sh')
-    return m.group(1)
+    return generated_tool(src, 'do_upgrade.sh')
 
 
 def _run_bash_file(script: str, cwd: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:

@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import generated_tool
+
 ROOT = Path(__file__).resolve().parents[1]
 BASH = (r'C:\Program Files\Git\bin\bash.exe' if os.name == 'nt' else shutil.which('bash'))
 FILES = ['portal.py', 'portal_assets.py'] + [p.name for p in ROOT.glob('usage-meter-*-v1.py')]
@@ -160,7 +162,7 @@ portal_verify_blobs() { return 0; }
 
     def test_generated_upgrade_script_syntax(self):
         source = (ROOT / 'install.sh').read_text(encoding='utf-8')
-        body = source.split("<<'EOUG'\n", 1)[1].split('\nEOUG', 1)[0]
+        body = generated_tool(source, 'do_upgrade.sh')
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / 'upgrade.sh'
             path.write_text(body, encoding='utf-8', newline='\n')

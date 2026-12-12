@@ -1,7 +1,6 @@
 """第六十七批十项高危安全与可靠性修复回归测试（门户 2.80）。"""
 
 import hashlib
-import io
 import json
 import os
 import re
@@ -16,6 +15,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
+
+from installer_script_fixture import generated_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -120,10 +121,7 @@ def _extract_fn(src: str, name: str) -> str:
 
 
 def _extract_do_upgrade(src: str) -> str:
-    m = re.search(r'cat > "\$HY2_DIR/do_upgrade\.sh" <<\'EOUG\'\n(.*?)\nEOUG\n', src, re.S)
-    if not m:
-        raise AssertionError('install.sh 中未找到 do_upgrade.sh 内嵌块')
-    return m.group(1)
+    return generated_tool(src, 'do_upgrade.sh')
 
 
 def _extract_repair_config(src: str) -> str:
@@ -143,10 +141,7 @@ def _extract_pybundle(src: str) -> str:
 
 
 def _extract_toggle_warp(src: str) -> str:
-    m = re.search(r"cat > \"\$HY2_DIR/toggle_warp\.sh\" <<'EOTW'\n(.*?)\nEOTW\n", src, re.S)
-    if not m:
-        raise AssertionError('install.sh 中未找到 toggle_warp.sh 内嵌块')
-    return m.group(1)
+    return generated_tool(src, 'toggle_warp.sh')
 
 
 BASH_BIN = _find_posix_bash()

@@ -3,11 +3,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
 import unittest
+
+from installer_script_fixture import generated_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 OLD = b'#!/bin/sh\necho old\n'
@@ -68,9 +69,7 @@ case "$url" in
 esac
 ''')
         source = (ROOT / 'install.sh').read_text(encoding='utf-8')
-        match = re.search(r'cat > "\$HY2_DIR/do_upgrade\.sh" <<\'EOUG\'\n(.*?)\nEOUG\n', source, re.S)
-        self.assertIsNotNone(match)
-        code = match.group(1).replace('/etc/hysteria', str(self.hy)).replace('/usr/local/bin/hysteria', str(self.binary))
+        code = generated_tool(source, 'do_upgrade.sh').replace('/etc/hysteria', str(self.hy)).replace('/usr/local/bin/hysteria', str(self.binary))
         self.script = self.root / 'upgrade.sh'
         self.script.write_text(code, encoding='utf-8')
         self.bash = shutil.which('bash')

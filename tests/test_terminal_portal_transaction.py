@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import subprocess
@@ -11,6 +10,8 @@ import sys
 import tempfile
 import time
 import unittest
+
+from installer_script_fixture import generated_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 BASH = shutil.which("bash")
@@ -158,8 +159,7 @@ class TerminalPortalTransactionTests(unittest.TestCase):
         self.injector = self.base / "inject.py"
         self.injector.write_text(INJECTOR, encoding="utf-8")
         source = (ROOT / "install.sh").read_text(encoding="utf-8")
-        body = re.search(r"cat > \"\$HY2_DIR/do_upgrade\.sh\" <<'EOUG'\n(.*?)\nEOUG\n",
-                         source, re.S).group(1)
+        body = generated_tool(source, 'do_upgrade.sh')
         body = body.replace('/etc/hysteria', self.dest.as_posix())
         body = body.replace('/usr/local/bin', (self.base / 'bin').as_posix())
         body = body.replace('/etc/systemd/system', (self.base / 'units').as_posix())

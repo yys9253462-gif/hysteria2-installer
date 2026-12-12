@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import generated_tool
 from test_download_integrity import BASH, INSTALL, INSTALL_HELPERS, extract_install_fn
 
 
@@ -136,7 +137,7 @@ mv() {{
 '''
             if route == 'generated':
                 source = INSTALL.read_text(encoding='utf-8')
-                body = source.split('cat > "$HY2_DIR/do_upgrade.sh" <<\'EOUG\'\n', 1)[1].split('\nEOUG\n', 1)[0]
+                body = generated_tool(source, 'do_upgrade.sh')
                 # 只重定向生成脚本的常量，执行完整 core 分支；portal 分支不会进入。
                 body = body.replace('HY2_DIR="/etc/hysteria"', 'HY2_DIR=' + quote(data))
                 body = body.replace('HY2_BIN="/usr/local/bin/hysteria"', 'HY2_BIN=' + quote(binary))

@@ -7,23 +7,22 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import generated_tool
+
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SH = (ROOT / 'install.sh').read_text(encoding='utf-8')
 BASH = shutil.which('bash')
 
 
 def _extract_do_upgrade() -> str:
-    m = re.search(r"cat > \"\$HY2_DIR/do_upgrade\.sh\" <<'EOUG'\n(.*?)\nEOUG\n", INSTALL_SH, re.S)
-    assert m, 'install.sh 中未找到 do_upgrade.sh heredoc'
-    return m.group(1)
+    return generated_tool(INSTALL_SH, 'do_upgrade.sh')
 
 
 class TestInstallDoUpgradeGuardsBatch60(unittest.TestCase):
-    def test_write_do_upgrade_sh_clears_symlink_first(self):
-        """generate_server_config 写 do_upgrade.sh 前必须先移除符号链接防劫持。"""
-        idx = INSTALL_SH.index('cat > "$HY2_DIR/do_upgrade.sh"')
-        before = INSTALL_SH[max(0, idx - 200):idx]
-        self.assertIn('[[ ! -L "$HY2_DIR/do_upgrade.sh" ]] || rm -f "$HY2_DIR/do_upgrade.sh"', before)
+    def test_upgrade_script_uses_safe_publication(self):
+        """确认升级工具和原子发布器相连。真实链接及失败场景见 test_installer_helper_publication。"""
+        self.assertIn('_publish_portal_helper do_upgrade.sh', INSTALL_SH)
+        self.assertNotIn('cat > "$HY2_DIR/do_upgrade.sh"', INSTALL_SH)
 
     def test_do_upgrade_core_lock_rejects_symlink_and_uses_append(self):
         """do_upgrade.sh core 打开核心锁前必须拒符号链接并改用追加重定向 exec 9>>。"""

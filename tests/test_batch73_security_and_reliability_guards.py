@@ -1,7 +1,6 @@
 """第七十三批十项外壳安全与计量核心高危修复回归测试（门户 2.86）。"""
 
 import ast
-import copy
 import errno
 import importlib.util
 import io
@@ -16,10 +15,11 @@ import tempfile
 import threading
 import time
 import unittest
-import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+
+from installer_script_fixture import generated_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -141,10 +141,7 @@ def _extract_fn(src: str, name: str) -> str:
 
 
 def _extract_do_upgrade(src: str) -> str:
-    m = re.search(r'cat > "\$HY2_DIR/do_upgrade\.sh" <<\'EOUG\'\n(.*?)\nEOUG\n', src, re.S)
-    if not m:
-        raise AssertionError('install.sh 中未找到 do_upgrade.sh 内嵌块')
-    return m.group(1)
+    return generated_tool(src, 'do_upgrade.sh')
 
 
 def _extract_repair_config(src: str) -> str:

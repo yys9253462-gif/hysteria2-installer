@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import generated_tool
+
 ROOT = Path(__file__).resolve().parents[1]
 PORTAL_TEXT = (ROOT / 'portal.py').read_text(encoding='utf-8')
 INSTALL_TEXT = (ROOT / 'install.sh').read_text(encoding='utf-8')
@@ -22,9 +24,7 @@ def _extract_portal_warp_script():
 
 
 def _extract_toggle_warp_script():
-    m = re.search(r"cat > \"\$HY2_DIR/toggle_warp\.sh\" <<'EOTW'\n(.*?)\nEOTW", INSTALL_TEXT, re.S)
-    assert m, '未在 install.sh 中找到 toggle_warp.sh 模板'
-    return m.group(1)
+    return generated_tool(INSTALL_TEXT, 'toggle_warp.sh')
 
 
 class WarpScriptHardeningTests(unittest.TestCase):

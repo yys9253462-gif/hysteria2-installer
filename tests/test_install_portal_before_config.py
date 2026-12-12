@@ -6,7 +6,6 @@
 
 这里真跑 install.sh 里的 generate_server_config，外部依赖全部打桩、文件都在临时目录。
 """
-import os
 import re
 import shutil
 import subprocess
@@ -49,6 +48,9 @@ class InstallOrderTests(unittest.TestCase):
                 % (calls, 0 if fetch_ok else 1),
                 'setup_portal(){ echo "setup_portal PLACED=${PORTAL_BUNDLE_PLACED:-0}" >> %s; }' % calls,
                 function('require_systemd_247'),
+                function('_publish_portal_helper'),
+                function('_write_toggle_warp_script'),
+                function('_write_portal_upgrade_script'),
                 function('generate_server_config'),
                 'generate_server_config',
                 'echo "after PLACED=${PORTAL_BUNDLE_PLACED:-unset}" >> %s' % calls,

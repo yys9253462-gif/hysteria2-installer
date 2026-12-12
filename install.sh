@@ -3841,9 +3841,63 @@ EOF
     fi
     _cfg_tmp=""
 
-    # 写入 toggle_warp.sh 控制脚本，供 portal.py 或命令行无感知调用（先防符号链接劫持）
-    [[ ! -L "$HY2_DIR/toggle_warp.sh" ]] || rm -f "$HY2_DIR/toggle_warp.sh"
-    cat > "$HY2_DIR/toggle_warp.sh" <<'EOTW'
+    _write_toggle_warp_script || { log_err "写入 toggle_warp.sh 失败。"; return 1; }
+    _write_portal_upgrade_script || { log_err "写入 do_upgrade.sh 失败。"; return 1; }
+
+    # 提取证书 SHA-256 指纹：必须是【纯 HEX 64 位】—— 客户端(v2rayNG/v2rayN)会把它直接填进
+    # Xray 的 pinnedPeerCertSha256，写 base64 会触发 `encoding/hex: invalid byte`。
+    PIN_SHA256=""
+    if [[ -f "$CERT_FILE" ]]; then
+        PIN_SHA256=$(openssl x509 -in "$CERT_FILE" -outform DER 2>/dev/null | openssl dgst -sha256 2>/dev/null | awk '{print $NF}' | tr 'A-F' 'a-f' || true)
+        ( export LC_ALL=C; [[ "$PIN_SHA256" =~ ^[0-9a-f]{64}$ ]] ) || PIN_SHA256=""
+    fi
+
+    local _meta_tmp=""
+    _meta_tmp="$(umask 077; mktemp "${HY2_META_FILE}.XXXXXX")" || {
+        log_err "无法为 ${HY2_META_FILE} 创建临时文件。"
+        return 1
+    }
+    if ! jq -n --arg public_ip "$PUBLIC_IP" --arg server_name "$SERVER_NAME" \
+        --arg auth_password "$AUTH_PASSWORD" --arg obfs_password "$OBFS_PASSWORD" \
+        --arg hop_port_range "$HOP_PORT_RANGE" --arg cert_type "$CERT_TYPE" \
+        --arg pin_sha256 "$PIN_SHA256" \
+        --argjson listen_port "$LISTEN_PORT" --argjson is_insecure "$IS_INSECURE" \
+        --argjson subscription_port "$HY2_SUB_PORT" \
+        '$ARGS.named' > "$_meta_tmp" \
+        || ! chmod 600 "$_meta_tmp" \
+        || ! mv -f "$_meta_tmp" "$HY2_META_FILE"; then
+        rm -f "$_meta_tmp"
+        log_err "原子写入 ${HY2_META_FILE} 失败。"
+        return 1
+    fi
+    # PORTAL_BUNDLE_PLACED 只给这一次 setup_portal 用；菜单循环里下一次操作要重新取包。
+    local _portal_rc=0
+    setup_portal || _portal_rc=$?
+    unset PORTAL_BUNDLE_PLACED
+    (( _portal_rc == 0 )) || return "$_portal_rc"
+    log_info "配置文件写入完成。"
+}
+
+# 两个脚本均需脱离 install.sh 独立运行。完整写入并通过语法检查后再替换，
+# 保持旧文件在写入期间可用。重命名替换链接本身，绝不跟随目标链接写入。
+_publish_portal_helper() {
+    (
+        umask 077
+        local name="${1:-}" tmp
+        case "$name" in toggle_warp.sh|do_upgrade.sh) ;; *) exit 1 ;; esac
+        [[ -d "$HY2_DIR" && ! -L "$HY2_DIR" ]] || exit 1
+        tmp="$(mktemp "$HY2_DIR/.${name}.XXXXXX")" || exit 1
+        trap 'rm -f -- "$tmp"' EXIT
+        cat > "$tmp" || exit 1
+        [[ -s "$tmp" ]] && bash -n "$tmp" || exit 1
+        chmod 700 "$tmp" || exit 1
+        mv -fT -- "$tmp" "$HY2_DIR/$name" || exit 1
+        trap - EXIT
+    )
+}
+
+_write_toggle_warp_script() {
+    _publish_portal_helper toggle_warp.sh <<'EOTW'
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
@@ -3963,11 +4017,10 @@ if [[ "${BEFORE_ACL:-}" != "$(extract_acl "$CONFIG")" ]]; then
     fi
 fi
 EOTW
-    chmod +x "$HY2_DIR/toggle_warp.sh"
+}
 
-    # 写入 do_upgrade.sh 供 Web 控制台在线升级官方核心或面板（先防符号链接劫持）
-    [[ ! -L "$HY2_DIR/do_upgrade.sh" ]] || rm -f "$HY2_DIR/do_upgrade.sh"
-    cat > "$HY2_DIR/do_upgrade.sh" <<'EOUG'
+_write_portal_upgrade_script() {
+    _publish_portal_helper do_upgrade.sh <<'EOUG'
 #!/usr/bin/env bash
 # 与 install.sh 相同的 umask（2026-11-03 修）：本脚本由门户服务或手工 shell 调用，
 # 继承的 umask 通常是 022，自愈重写 client_meta.json（含 auth_password /
@@ -4278,10 +4331,9 @@ for it in items if isinstance(items, list) else []:
                 echo "配置目录或目标文件不允许为符号链接，拒绝计量配置自愈" >&2
                 exit 1
             fi
-            # 按 YAML 读 secret 原值，与 install.sh 的 traffic_stats_secret 同一规则
-            # （2026-11-04 修）。旧写法 gsub(/[^0-9a-f]/,"") 会把手工改过的 secret 截短。
-            # 本脚本是独立文件，不能调用 install.sh 的函数，所以保留内联读取并在补写后独立复读核验。
-            _upd_secret="$(python3 -I - "$HY2_DIR/config.yaml" 2>/dev/null <<'PYSECRET'
+            # 生成的终端脚本脱离安装器独立运行。复用同一读取器做首读和写后核验。
+            _read_update_meter_secret() {
+                python3 -I - "$HY2_DIR/config.yaml" 2>/dev/null <<'PYSECRET'
 import os, re, stat, sys
 p = sys.argv[1]
 if os.path.islink(p):
@@ -4317,7 +4369,8 @@ for line in raw.decode('utf-8', errors='replace').splitlines():
             print(v)
         break
 PYSECRET
-)" || _upd_secret=""
+            }
+            _upd_secret="$(_read_update_meter_secret)" || _upd_secret=""
             if [[ -z "$_upd_secret" ]]; then
                 _upd_secret="$(openssl rand -hex 16)"
                 python3 -I - "$HY2_DIR/config.yaml" "$_upd_secret" <<'PYEOF2'
@@ -4408,43 +4461,7 @@ except BaseException:
     raise
 PYEOF2
                 chmod 600 "$HY2_DIR/config.yaml"
-                _verified_secret="$(python3 -I - "$HY2_DIR/config.yaml" 2>/dev/null <<'PYSECRET_VERIFY'
-import os, re, stat, sys
-p = sys.argv[1]
-if os.path.islink(p):
-    sys.exit(1)
-fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-try:
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
-        sys.exit(1)
-    with os.fdopen(fd, 'rb') as fh:
-        fd = -1
-        raw = fh.read(4 * 1024 * 1024 + 1)
-finally:
-    if fd >= 0:
-        os.close(fd)
-if len(raw) > 4 * 1024 * 1024:
-    sys.exit(1)
-in_block = False
-for line in raw.decode('utf-8', errors='replace').splitlines():
-    if re.match(r'^trafficStats:\s*(#.*)?$', line):
-        in_block = True
-        continue
-    if in_block and line.strip() and not line[:1].isspace():
-        break
-    m = re.match(r'^\s+secret:\s*(.*?)\s*$', line) if in_block else None
-    if m:
-        v = m.group(1)
-        if v[:1] in ('"', "'") and v[-1:] == v[:1] and len(v) >= 2:
-            v = v[1:-1]
-        else:
-            v = re.sub(r'\s+#.*$', '', v)
-        if re.fullmatch(r'[A-Za-z0-9._~+/=-]{8,128}', v):
-            print(v)
-        break
-PYSECRET_VERIFY
-)" || _verified_secret=""
+                _verified_secret="$(_read_update_meter_secret)" || _verified_secret=""
                 if [[ -z "$_verified_secret" || "$_verified_secret" != "$_upd_secret" ]]; then
                     echo "回读 config.yaml 的 trafficStats.secret 与预期不一致，拒绝写入失配的 usage-meter-config.json" >&2
                     exit 1
@@ -4845,41 +4862,8 @@ else
     exit 2
 fi
 EOUG
-    chmod +x "$HY2_DIR/do_upgrade.sh"
-
-    # 提取证书 SHA-256 指纹：必须是【纯 HEX 64 位】—— 客户端(v2rayNG/v2rayN)会把它直接填进
-    # Xray 的 pinnedPeerCertSha256，写 base64 会触发 `encoding/hex: invalid byte`。
-    PIN_SHA256=""
-    if [[ -f "$CERT_FILE" ]]; then
-        PIN_SHA256=$(openssl x509 -in "$CERT_FILE" -outform DER 2>/dev/null | openssl dgst -sha256 2>/dev/null | awk '{print $NF}' | tr 'A-F' 'a-f' || true)
-        ( export LC_ALL=C; [[ "$PIN_SHA256" =~ ^[0-9a-f]{64}$ ]] ) || PIN_SHA256=""
-    fi
-
-    local _meta_tmp=""
-    _meta_tmp="$(umask 077; mktemp "${HY2_META_FILE}.XXXXXX")" || {
-        log_err "无法为 ${HY2_META_FILE} 创建临时文件。"
-        return 1
-    }
-    if ! jq -n --arg public_ip "$PUBLIC_IP" --arg server_name "$SERVER_NAME" \
-        --arg auth_password "$AUTH_PASSWORD" --arg obfs_password "$OBFS_PASSWORD" \
-        --arg hop_port_range "$HOP_PORT_RANGE" --arg cert_type "$CERT_TYPE" \
-        --arg pin_sha256 "$PIN_SHA256" \
-        --argjson listen_port "$LISTEN_PORT" --argjson is_insecure "$IS_INSECURE" \
-        --argjson subscription_port "$HY2_SUB_PORT" \
-        '$ARGS.named' > "$_meta_tmp" \
-        || ! chmod 600 "$_meta_tmp" \
-        || ! mv -f "$_meta_tmp" "$HY2_META_FILE"; then
-        rm -f "$_meta_tmp"
-        log_err "原子写入 ${HY2_META_FILE} 失败。"
-        return 1
-    fi
-    # PORTAL_BUNDLE_PLACED 只给这一次 setup_portal 用；菜单循环里下一次操作要重新取包。
-    local _portal_rc=0
-    setup_portal || _portal_rc=$?
-    unset PORTAL_BUNDLE_PLACED
-    (( _portal_rc == 0 )) || return "$_portal_rc"
-    log_info "配置文件写入完成。"
 }
+
 
 setup_systemd() {
     log_step "配置 systemd 系统守护服务: ${HY2_SERVICE}..."
