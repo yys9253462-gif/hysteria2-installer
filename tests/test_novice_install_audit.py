@@ -310,10 +310,10 @@ class TestBackupBeforeReconfigure(unittest.TestCase):
         source = INSTALL.read_text(encoding='utf-8')
         start = source.index('        install)\n', source.index('# 命令行直通参数'))
         branch = source[start:source.index('        update)', start)]
-        self.assertLess(branch.index('acquire_installer_core_lock || exit 1'),
-                        branch.index('backup_state_before_reconfigure || exit 1'))
-        self.assertLess(branch.index('backup_state_before_reconfigure || exit 1'),
-                        branch.index('install_dependencies'))
+        self.assertIn('_run_server_setup cli', branch)
+        setup = _extract_fn('_run_server_setup')
+        self.assertLess(setup.index('acquire_installer_core_lock'), setup.index('backup_state_before_reconfigure'))
+        self.assertLess(setup.index('backup_state_before_reconfigure'), setup.index('install_dependencies'))
 
     def test_snapshot_failure_keeps_previous_snapshot_with_same_timestamp(self):
         helper = _extract_fn('backup_state_before_reconfigure')
@@ -338,8 +338,6 @@ class TestBackupBeforeReconfigure(unittest.TestCase):
             self.assertEqual(previous.read_text(), 'last known good')
 
     def test_snapshot_failure_aborts_reconfiguration(self):
-        flow = INSTALL.read_text(encoding='utf-8')
-        self.assertIn('backup_state_before_reconfigure || return 1', flow)
         helper = _extract_fn('backup_state_before_reconfigure')
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
@@ -353,10 +351,15 @@ class TestBackupBeforeReconfigure(unittest.TestCase):
                 f'HY2_CERT_DIR="{td}/cert"\n'
                 'cp() { return 1; }\n'
                 'log_info(){ :; }; log_warn(){ :; }; log_err(){ echo "ERR:$*"; }\n'
-                + helper + '\nbackup_state_before_reconfigure\n'
+                'acquire_installer_core_lock() { :; }; release_installer_core_lock() { :; }\n'
+                'require_systemd_247() { echo CONTINUED; return 1; }\n'
+                + helper + '\n' + _extract_fn('_run_server_setup')
+                + '\n_run_server_setup reconfigure\n'
             )
             result = _run_shell(script)
             self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn('CONTINUED', result.stdout)
+            self.assertIn('ERR:', result.stdout)
             self.assertEqual(protected.read_text(), 'original')
 
     def test_menu4_warns_and_calls_backup(self):
@@ -369,11 +372,11 @@ class TestBackupBeforeReconfigure(unittest.TestCase):
                          "菜单 4 必须走 flow_reconfigure")
         start = text.index("flow_reconfigure() {")
         menu4 = text[start:text.index("\n}\n", start)]
-        self.assertIn("backup_state_before_reconfigure", menu4,
+        self.assertIn("backup_state_before_reconfigure", _extract_fn("_run_server_setup"),
                       "菜单 4 改配置前必须留快照")
         self.assertIn("确定继续吗？", menu4,
                       "菜单 4 必须显式告知后果并要求确认")
-        self.assertLess(menu4.index("确定继续吗？"), menu4.index("backup_state_before_reconfigure"),
+        self.assertLess(menu4.index("确定继续吗？"), menu4.index("_run_server_setup reconfigure"),
                         "必须先确认、再备份和改配置")
 
 

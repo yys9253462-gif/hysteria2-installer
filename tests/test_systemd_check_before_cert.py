@@ -23,7 +23,7 @@ def fn(name):
 class SystemdCheckBeforeCertTests(unittest.TestCase):
     def test_old_systemd_stops_before_any_certificate_work(self):
         stubs = '\n'.join('%s() { echo CALL %s; }' % (n, n) for n in (
-            'check_root', 'check_arch', 'acquire_installer_core_lock', 'install_dependencies',
+            'check_root', 'check_arch', 'acquire_installer_core_lock', 'release_installer_core_lock', 'install_dependencies',
             'get_public_ip', 'install_binary', 'setup_certificates', 'setup_ports_and_obfs',
             'generate_server_config', 'setup_system_firewall', 'setup_systemd', 'show_client_configs'))
         script = '\n'.join([
@@ -31,7 +31,7 @@ class SystemdCheckBeforeCertTests(unittest.TestCase):
             'refuse_if_suspended() { return 0; }',
             'HY2_CONFIG=/nonexistent/config.yaml',
             'systemctl() { [[ "$1" == --version ]] && echo "systemd 245 (245.4)"; }',
-            stubs, fn('require_systemd_247'), fn('flow_install'),
+            stubs, fn('require_systemd_247'), fn('_run_server_setup'), fn('flow_install'),
             'flow_install; echo "RC=$?"'])
         out = subprocess.run([BASH, '-c', script], capture_output=True, text=True,
                              encoding='utf-8', timeout=20).stdout

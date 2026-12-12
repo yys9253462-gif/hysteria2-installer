@@ -8623,7 +8623,7 @@ _INSTALLER_CORE_LOCK_FD=""
 
 release_installer_core_lock() {
     if [[ -n "${_INSTALLER_CORE_LOCK_FD:-}" ]]; then
-        exec {_INSTALLER_CORE_LOCK_FD}>&- 2>/dev/null || true
+        { exec {_INSTALLER_CORE_LOCK_FD}>&-; } 2>/dev/null || true
         _INSTALLER_CORE_LOCK_FD=""
     fi
 }
@@ -8649,7 +8649,7 @@ acquire_installer_core_lock() {
         log_err "无法创建核心操作锁。"; return 1; }
     umask "$_old_umask"
     if ! flock -n "$lock_fd"; then
-        exec {lock_fd}>&- 2>/dev/null || true
+        { exec {lock_fd}>&-; } 2>/dev/null || true
         log_err "门户正在修改节点核心，等待完成后重试。"
         return 1
     fi
@@ -8753,6 +8753,86 @@ _reconcile_skipped_port_hopping() {
     log_info "已回收降级取消的端口跳跃防火墙区间: UDP ${_lo}-${_hi}。"
 }
 
+# 菜单安装、重新配置和免交互安装共用一次持锁事务。子 shell 独占锁描述符，
+# 内部步骤即使重置 RETURN 陷阱，也不会影响 EXIT 时的释放，更不会污染菜单。
+_run_server_setup() {
+    (
+        set -e
+        local _setup_mode="$1" _old_listen="" _old_sub="" _old_hop=""
+        local _hop_applied=0 _planned_hop="" _step_rc=0
+        case "$_setup_mode" in install|reconfigure|cli) ;; *) exit 2 ;; esac
+        # 当调用者把整个流程放进 if 或 || 时，Bash 会抑制 errexit。
+        # 保留普通调用下的 set -e，并在这种上下文也传播每个步骤的返回值。
+        _setup_step() {
+            "$@"
+            local rc=$?
+            (( rc == 0 )) || exit "$rc"
+        }
+
+        acquire_installer_core_lock || exit 1
+        trap 'release_installer_core_lock' EXIT
+
+        # 重配一定要备份。命令行重装即使只剩元数据也需要可恢复的快照。
+        if [[ "$_setup_mode" == reconfigure || -f "$HY2_CONFIG" ||
+              ( "$_setup_mode" == cli && -f "$HY2_META_FILE" ) ]]; then
+            backup_state_before_reconfigure || exit 1
+        fi
+        if [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]]; then
+            _old_listen="$(jq -r '.listen_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+            _old_sub="$(jq -r '.subscription_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+            _old_hop="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+        fi
+
+        if [[ "$_setup_mode" == cli ]]; then
+            # 沿用现有登录、密钥、订阅与用户。显式 HY2_PRESERVE_PORTAL=0 才重建。
+            if [[ -L "$HY2_DIR/portal.json" ]]; then
+                log_err "${HY2_DIR}/portal.json 不允许为符号链接，已拒绝重装以保护现有门户数据。"
+                exit 1
+            fi
+            if [[ -f "$HY2_DIR/portal.json" ]]; then
+                PRESERVE_PORTAL="${HY2_PRESERVE_PORTAL:-1}"
+            fi
+        fi
+
+        require_systemd_247 || exit 1
+        _setup_step install_dependencies
+        get_public_ip || exit 1
+        if [[ "$_setup_mode" != reconfigure ]]; then
+            _setup_step install_binary
+        fi
+        if [[ "$_setup_mode" == cli && -z "${HY2_CERT_TYPE:-}" ]] && reuse_existing_cert_config; then
+            HY2_CERT_REUSE=1
+        fi
+
+        _setup_step setup_certificates
+        _setup_step setup_ports_and_obfs --defer-hopping
+        _setup_step generate_server_config
+        _setup_step setup_system_firewall "$LISTEN_PORT" "$HOP_START" "$HOP_END"
+        _planned_hop="${HOP_PORT_RANGE:-}"
+        if [[ -n "$_planned_hop" && -n "${HOP_START:-}" && -n "${HOP_END:-}" ]]; then
+            _setup_step setup_iptables_port_hopping "$LISTEN_PORT" "$HOP_START" "$HOP_END"
+            if [[ -n "${HOP_PORT_RANGE:-}" ]]; then
+                _hop_applied=1
+                log_info "端口跳跃已默认自动启用: UDP ${HOP_PORT_RANGE} -> ${LISTEN_PORT}"
+            else
+                _setup_step _reconcile_skipped_port_hopping "$_planned_hop"
+            fi
+        fi
+
+        setup_systemd || _step_rc=$?
+        if (( _step_rc != 0 )); then
+            if (( _hop_applied )); then
+                _rollback_port_hopping "$_old_listen" "$_old_hop" || true
+            fi
+            exit "$_step_rc"
+        fi
+        _setup_step close_replaced_ports "$_old_listen" "$_old_sub" "$_old_hop"
+        release_installer_core_lock
+        trap - EXIT
+        show_client_configs
+    )
+}
+
 flow_install() {
     check_root
     check_arch
@@ -8773,65 +8853,7 @@ flow_install() {
         fi
         ask_preserve_portal
     fi
-    acquire_installer_core_lock || return 1
-    local _lock_trap='trap - RETURN; if declare -F release_installer_core_lock >/dev/null 2>&1; then release_installer_core_lock; fi'
-    trap "$_lock_trap" RETURN
-    if [[ -f "$HY2_CONFIG" ]]; then
-        backup_state_before_reconfigure || return 1
-    fi
-    local _old_listen="" _old_sub="" _old_hop=""
-    if [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]]; then
-        _old_listen="$(jq -r '.listen_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
-        _old_sub="$(jq -r '.subscription_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
-        _old_hop="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
-    fi
-    require_systemd_247 || return 1
-    install_dependencies
-    get_public_ip
-    local _step_rc=0
-    install_binary || _step_rc=$?
-    trap "$_lock_trap" RETURN
-    [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
-    _step_rc=0
-    setup_certificates || _step_rc=$?
-    trap "$_lock_trap" RETURN
-    [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
-    _step_rc=0
-    setup_ports_and_obfs --defer-hopping || _step_rc=$?
-    trap "$_lock_trap" RETURN
-    [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
-    _step_rc=0
-    generate_server_config || _step_rc=$?
-    trap "$_lock_trap" RETURN
-    [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
-    setup_system_firewall "$LISTEN_PORT" "$HOP_START" "$HOP_END"
-    local _hop_applied=0 _planned_hop="${HOP_PORT_RANGE:-}"
-    if [[ -n "${HOP_PORT_RANGE:-}" && -n "${HOP_START:-}" && -n "${HOP_END:-}" ]]; then
-        _step_rc=0
-        setup_iptables_port_hopping "$LISTEN_PORT" "$HOP_START" "$HOP_END" || _step_rc=$?
-        trap "$_lock_trap" RETURN
-        [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
-        if [[ -n "${HOP_PORT_RANGE:-}" ]]; then
-            _hop_applied=1
-            log_info "端口跳跃已默认自动启用: UDP ${HOP_PORT_RANGE} -> ${LISTEN_PORT}"
-        elif [[ -n "$_planned_hop" ]]; then
-            _reconcile_skipped_port_hopping "$_planned_hop"
-            trap "$_lock_trap" RETURN
-        fi
-    fi
-    _step_rc=0
-    setup_systemd || _step_rc=$?
-    trap "$_lock_trap" RETURN
-    if [[ "$_step_rc" -ne 0 ]]; then
-        if [[ "$_hop_applied" == "1" ]]; then
-            _rollback_port_hopping "$_old_listen" "$_old_hop"
-            trap "$_lock_trap" RETURN
-        fi
-        return "$_step_rc"
-    fi
-    close_replaced_ports "$_old_listen" "$_old_sub" "$_old_hop"
-    if declare -F release_installer_core_lock >/dev/null 2>&1; then release_installer_core_lock; fi
-    show_client_configs
+    _run_server_setup install
 }
 
 flow_update_core() {
@@ -8929,60 +8951,7 @@ flow_reconfigure() {
         return 0
     fi
     ask_preserve_portal
-    acquire_installer_core_lock || return 1
-    local _lock_trap='trap - RETURN; if declare -F release_installer_core_lock >/dev/null 2>&1; then release_installer_core_lock; fi'
-    trap "$_lock_trap" RETURN
-    backup_state_before_reconfigure || return 1
-    # 先记下旧端口与跳跃区间：setup_ports_and_obfs 会重写 meta，之后就拿不到了。
-    local _old_listen="" _old_sub="" _old_hop=""
-    if [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]]; then
-        _old_listen="$(jq -r '.listen_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
-        _old_sub="$(jq -r '.subscription_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
-        _old_hop="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
-    fi
-    require_systemd_247 || return 1
-    install_dependencies
-    get_public_ip
-    local _step_rc=0
-    setup_certificates || _step_rc=$?
-    trap "$_lock_trap" RETURN
-    [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
-    _step_rc=0
-    setup_ports_and_obfs --defer-hopping || _step_rc=$?
-    trap "$_lock_trap" RETURN
-    [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
-    _step_rc=0
-    generate_server_config || _step_rc=$?
-    trap "$_lock_trap" RETURN
-    [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
-    setup_system_firewall "$LISTEN_PORT" "$HOP_START" "$HOP_END"
-    local _hop_applied=0 _planned_hop="${HOP_PORT_RANGE:-}"
-    if [[ -n "${HOP_PORT_RANGE:-}" && -n "${HOP_START:-}" && -n "${HOP_END:-}" ]]; then
-        _step_rc=0
-        setup_iptables_port_hopping "$LISTEN_PORT" "$HOP_START" "$HOP_END" || _step_rc=$?
-        trap "$_lock_trap" RETURN
-        [[ "$_step_rc" -eq 0 ]] || return "$_step_rc"
-        if [[ -n "${HOP_PORT_RANGE:-}" ]]; then
-            _hop_applied=1
-            log_info "端口跳跃已默认自动启用: UDP ${HOP_PORT_RANGE} -> ${LISTEN_PORT}"
-        elif [[ -n "$_planned_hop" ]]; then
-            _reconcile_skipped_port_hopping "$_planned_hop"
-            trap "$_lock_trap" RETURN
-        fi
-    fi
-    _step_rc=0
-    setup_systemd || _step_rc=$?
-    trap "$_lock_trap" RETURN
-    if [[ "$_step_rc" -ne 0 ]]; then
-        if [[ "$_hop_applied" == "1" ]]; then
-            _rollback_port_hopping "$_old_listen" "$_old_hop"
-            trap "$_lock_trap" RETURN
-        fi
-        return "$_step_rc"
-    fi
-    close_replaced_ports "$_old_listen" "$_old_sub" "$_old_hop"
-    if declare -F release_installer_core_lock >/dev/null 2>&1; then release_installer_core_lock; fi
-    show_client_configs
+    _run_server_setup reconfigure
 }
 
 # 改端口后收回旧端口的放行（2026-11-04 修）：setup_system_firewall 只加不删，
@@ -9325,65 +9294,7 @@ if [[ $# -gt 0 ]]; then
     case "$1" in
         install)
             refuse_if_suspended || exit 1
-            acquire_installer_core_lock || exit 1
-            # 免交互重装也要先留出与菜单安装相同的恢复快照。
-            if [[ -f "$HY2_DIR/config.yaml" || -f "$HY2_META_FILE" ]]; then
-                backup_state_before_reconfigure || exit 1
-            fi
-            _cli_old_listen=""
-            _cli_old_sub=""
-            _cli_old_hop=""
-            if [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]]; then
-                _cli_old_listen="$(jq -r '.listen_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
-                _cli_old_sub="$(jq -r '.subscription_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
-                _cli_old_hop="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
-            fi
-            # 免交互重装时默认沿用现有门户（凭据、API Key、订阅地址、用户），
-            # 要彻底重建请显式传 HY2_PRESERVE_PORTAL=0；遇符号链接直接中止保护门户数据。
-            if [[ -L "$HY2_DIR/portal.json" ]]; then
-                log_err "${HY2_DIR}/portal.json 不允许为符号链接，已拒绝重装以保护现有门户数据。"
-                release_installer_core_lock
-                exit 1
-            fi
-            if [[ ! -L "$HY2_DIR/portal.json" && -f "$HY2_DIR/portal.json" ]]; then
-                PRESERVE_PORTAL="${HY2_PRESERVE_PORTAL:-1}"
-            fi
-            require_systemd_247 || exit 1
-            install_dependencies
-            get_public_ip || exit 1
-            install_binary
-            # 已装机且没有显式指定证书方式时，沿用现有证书 —— 绝不在
-            # 「升级」里把正式证书降级成自签、或换掉端口（2026-10-29 修）。
-            if [[ -z "${HY2_CERT_TYPE:-}" ]] && reuse_existing_cert_config; then
-                HY2_CERT_REUSE=1
-            fi
-            setup_certificates
-            setup_ports_and_obfs --defer-hopping
-            generate_server_config
-            setup_system_firewall "$LISTEN_PORT" "$HOP_START" "$HOP_END"
-            _cli_hop_applied=0
-            _cli_planned_hop="${HOP_PORT_RANGE:-}"
-            if [[ -n "${HOP_PORT_RANGE:-}" && -n "${HOP_START:-}" && -n "${HOP_END:-}" ]]; then
-                setup_iptables_port_hopping "$LISTEN_PORT" "$HOP_START" "$HOP_END"
-                if [[ -n "${HOP_PORT_RANGE:-}" ]]; then
-                    _cli_hop_applied=1
-                    log_info "端口跳跃已默认自动启用: UDP ${HOP_PORT_RANGE} -> ${LISTEN_PORT}"
-                elif [[ -n "$_cli_planned_hop" ]]; then
-                    _reconcile_skipped_port_hopping "$_cli_planned_hop"
-                fi
-            fi
-            _cli_step_rc=0
-            setup_systemd || _cli_step_rc=$?
-            if [[ "$_cli_step_rc" -ne 0 ]]; then
-                if [[ "$_cli_hop_applied" == "1" ]]; then
-                    _rollback_port_hopping "$_cli_old_listen" "$_cli_old_hop"
-                fi
-                release_installer_core_lock
-                exit "$_cli_step_rc"
-            fi
-            close_replaced_ports "$_cli_old_listen" "$_cli_old_sub" "$_cli_old_hop"
-            release_installer_core_lock
-            show_client_configs
+            _run_server_setup cli
             ;;
         update)
             flow_update_core

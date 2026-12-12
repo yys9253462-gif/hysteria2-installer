@@ -50,13 +50,22 @@ class InstallHopLeadingZeroSyncCertMetaAndLockRearmGuardTests(unittest.TestCase)
         self.assertIn('trap - RETURN', fn)
         self.assertIn('[[ ! -L "$HY2_DIR/toggle_warp.sh" ]]', fn)
 
-    def test_flow_install_and_reconfigure_rearm_lock_trap_after_generate_server_config(self):
-        for name in ('flow_install', 'flow_reconfigure'):
-            fn = _extract_fn(self.src, name)
-            pos = fn.index('generate_server_config')
-            end = fn.index('setup_system_firewall', pos)
-            tail = fn[pos:end]
-            self.assertIn('trap "$_lock_trap" RETURN', tail, f'{name} 在 generate_server_config 后未重挂锁释放陷阱')
+    def test_lock_release_does_not_redirect_later_errors(self):
+        """在原 shell 中释放锁以后仍能向调用者输出故障原因。"""
+        import shutil
+        import subprocess
+
+        bash = shutil.which('bash')
+        if not bash:
+            self.skipTest('requires bash')
+        script = _extract_fn(self.src, 'release_installer_core_lock') + """
+exec {_INSTALLER_CORE_LOCK_FD}>/dev/null
+release_installer_core_lock
+echo after-release >&2
+"""
+        result = subprocess.run([bash, '-c', script], text=True, capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.strip(), 'after-release')
 
 
 if __name__ == '__main__':

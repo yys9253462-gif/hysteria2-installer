@@ -1265,7 +1265,7 @@ echo "DISK_GUARDS_OK"
         fn_ports = _extract_sh_func(INSTALL_SRC, 'setup_ports_and_obfs')
         fn_rb = _extract_sh_func(INSTALL_SRC, '_rollback_port_hopping')
         fn_rec = _extract_sh_func(INSTALL_SRC, 'flow_reconfigure')
-        fn_ins = _extract_sh_func(INSTALL_SRC, 'flow_install')
+        fn_setup = _extract_sh_func(INSTALL_SRC, '_run_server_setup')
 
         common_preamble = '''set -euo pipefail
 CYAN=""; GREEN=""; PLAIN=""
@@ -1321,7 +1321,7 @@ close_replaced_ports() {{ echo "close:$1:$2:$3" >> "$EV"; }}
 generate_server_config() {{ echo "gen" >> "$EV"; return {gen_rc}; }}
 setup_systemd() {{ echo "sysd" >> "$EV"; return {sysd_rc}; }}
 '''
-                    + fn_probe + fn_ports + fn_rb + fn_rec + fn_ins
+                    + fn_probe + fn_ports + fn_rb + fn_setup + fn_rec
                     + 'flow_reconfigure <<< "y\n\n"\n'
                 )
                 r = _run_shell(BASH_BIN, script)

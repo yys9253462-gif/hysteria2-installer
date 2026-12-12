@@ -74,13 +74,9 @@ portal_ensure_py || true
         self.assertIn('trap - RETURN', body[idx_acme:])
         self.assertGreater(idx_trap, 0)
 
-    def test_flow_install_reconfigure_and_uninstall_rearm_lock_trap(self):
-        """flow_install、flow_reconfigure 与 uninstall_all 调用子函数后须重挂锁释放 RETURN 陷阱。"""
-        fi = _extract_fn(INSTALL_SRC, 'flow_install')
-        fr = _extract_fn(INSTALL_SRC, 'flow_reconfigure')
+    def test_uninstall_rearms_lock_after_inner_return_traps(self):
+        """安装和重配由独立进程释放锁，卸载仍依赖 RETURN。"""
         un = _extract_fn(INSTALL_SRC, 'uninstall_all')
-        self.assertGreaterEqual(fi.count('trap "$_lock_trap" RETURN'), 3)
-        self.assertGreaterEqual(fr.count('trap "$_lock_trap" RETURN'), 2)
         self.assertGreaterEqual(un.count('release_installer_core_lock; fi; trap - RETURN'), 2)
 
     def test_awgctl_return_traps_self_clear(self):

@@ -342,17 +342,7 @@ class Batch78SecurityAndReliabilityGuardsTests(unittest.TestCase):
         fn_rb = _extract_shell_fn(INSTALL_SRC, '_rollback_port_hopping')
         fn_rec_skip = _extract_shell_fn(INSTALL_SRC, '_reconcile_skipped_port_hopping')
         fn_rec = _extract_shell_fn(INSTALL_SRC, 'flow_reconfigure')
-        fn_ins = _extract_shell_fn(INSTALL_SRC, 'flow_install')
-
-        # 确认三处主流程均记录计划跳跃区间并接入 _reconcile_skipped_port_hopping
-        self.assertIn('_planned_hop="${HOP_PORT_RANGE:-}"', fn_ins)
-        self.assertIn('_reconcile_skipped_port_hopping "$_planned_hop"', fn_ins)
-        self.assertIn('_planned_hop="${HOP_PORT_RANGE:-}"', fn_rec)
-        self.assertIn('_reconcile_skipped_port_hopping "$_planned_hop"', fn_rec)
-        cli_start = INSTALL_SRC.index('setup_ports_and_obfs --defer-hopping\n            generate_server_config')
-        cli_slice = INSTALL_SRC[cli_start:cli_start + 1200]
-        self.assertIn('_cli_planned_hop="${HOP_PORT_RANGE:-}"', cli_slice)
-        self.assertIn('_reconcile_skipped_port_hopping "$_cli_planned_hop"', cli_slice)
+        fn_setup = _extract_shell_fn(INSTALL_SRC, '_run_server_setup')
 
         # 活体验证：flow_reconfigure 中 setup_iptables_port_hopping 模拟 hop_skip 清空 HOP_PORT_RANGE 返回 0
         with tempfile.TemporaryDirectory(prefix='hy2-b78-hop-') as td:
@@ -427,6 +417,7 @@ class Batch78SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 fn_ports,
                 fn_rb,
                 fn_rec_skip,
+                fn_setup,
                 fn_rec,
                 'flow_reconfigure <<< "y\n\n"',
             ]) + '\n'
