@@ -79,6 +79,17 @@ if os.name == "nt":
     sys.modules["fcntl"] = types.SimpleNamespace(flock=flock, LOCK_EX=2, LOCK_NB=4)
 kind, fail_at = os.environ.get("FAIL_KIND"), int(os.environ.get("FAIL_AT", "0"))
 real_replace = os.replace
+real_sync = os.fsync
+synchronized = False
+def sync(fd):
+    global synchronized
+    if kind == "sync_persistent" and count >= fail_at:
+        raise OSError("injected storage failure")
+    if not synchronized and kind == "sync" and count == fail_at:
+        synchronized = True
+        raise OSError("injected directory sync failure")
+    return real_sync(fd)
+os.fsync = sync
 count = 0
 def replace(src, dst):
     global count
@@ -127,6 +138,7 @@ exec(compile(code, "bundle-transaction", "exec"))
                 "}\n"
                 + "\n".join(re.search(r'^' + name + r'=".*"$', SOURCE, re.M).group(0)
                               for name in ("PORTAL_FILES", "METER_FILES")) + "\n"
+                + function("_portal_bundle_program") + "\n"
                 + function("portal_files_ok") + "\n" + function("portal_ensure_py") + "\n"
                 + function("portal_write_meter_config") + "\n"
                 + function("traffic_stats_secret") + "\n"
@@ -141,7 +153,13 @@ exec(compile(code, "bundle-transaction", "exec"))
             failed = bool(fail_at or corrupt_stage)
             if failed:
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                if fail_kind == "restore":
+                if fail_kind == "sync_persistent":
+                    self.assertIn("回滚不完整", result.stderr)
+                    self.assertIn("门户目录同步", result.stderr)
+                    for name in FILES:
+                        self.assertIn(name, result.stderr)
+                    self.assertNotIn("旧门户文件已恢复", result.stderr)
+                elif fail_kind == "restore":
                     report = result.stdout + result.stderr
                     blocked = dest / "failed-restore"
                     self.assertTrue(blocked.is_file(), report)
@@ -161,11 +179,21 @@ exec(compile(code, "bundle-transaction", "exec"))
                 if os.name != "nt":
                     self.assertTrue(all(mode == 0o644 for _, mode in snapshot(dest).values()))
             self.assertEqual(config.read_bytes(), config_before)
-            if fail_kind in ("replace", "restore") or not failed:
+            if fail_kind == "sync":
+                self.assertIn("injected directory sync failure", result.stderr)
+            if fail_kind in ("replace", "restore", "sync", "sync_persistent") or not failed:
                 backups = list((dest / "backups").glob("portal-bundle-*"))
                 self.assertEqual(len(backups), 1)
                 self.assertEqual(snapshot(backups[0]), before)
             self.assertFalse(list(dest.glob(".portal-bundle-*")))
+
+    @unittest.skipUnless(os.name == "posix", "requires fsync and directory descriptors")
+    def test_directory_sync_failure_restores_the_entire_bundle(self):
+        self.probe("sync", len(FILES))
+
+    @unittest.skipUnless(os.name == "posix", "requires fsync and directory descriptors")
+    def test_persistent_sync_failure_preserves_backups_and_never_claims_recovery(self):
+        self.probe("sync_persistent", len(FILES))
 
     def test_preparation_failure_does_not_mix_installed_bundle(self):
         self.probe("install", 2)

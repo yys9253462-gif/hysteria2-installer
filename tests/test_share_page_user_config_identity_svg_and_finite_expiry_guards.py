@@ -1,13 +1,14 @@
 """回归测试：分享页脏身份防回落 localhost、提前 404、user-config 有限到期与备注清洗、extra_links SVG/标签防护与非字典 uinfo 容错。"""
 
 import ast
+from collections import OrderedDict
 import json
 import sys
 import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -150,10 +151,12 @@ class SharePageUserConfigIdentitySvgAndFiniteExpiryGuardsTests(unittest.TestCase
             '_active_tuic_config': lambda: None,
             '_served_singbox_config': lambda cfg, svc: None,
             'subprocess': SimpleNamespace(run=qrencode),
-            '_render_qr_svg_cached': None,  # 此用例覆盖无缓存助手时原有的 SVG 校验路径。
         })
         h = _FakeGetHandler('/tok1/user-config?user_id=u1', authed=True)
-        fn(h)
+        # 使用真实统一缓存入口，隔离其他用例的缓存命中。
+        with patch.object(portal, '_qr_svg_cache', OrderedDict()) as cache:
+            fn(h)
+            self.assertFalse(cache)
         qrencode.assert_called_once()
         status, payload = h.resp
         self.assertEqual(status, 200)

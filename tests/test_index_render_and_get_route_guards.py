@@ -79,10 +79,9 @@ class TestIndexRenderAndGetRouteGuards(unittest.TestCase):
         self.assertIn('online_ips', captured['users']['alice'])
         self.assertEqual(list(captured['users']['alice']['online_ips'].keys()), ['1.2.3.4'])
 
-    def test_do_get_guards_deepcopy_svg_and_non_string_awg_endpoint(self):
-        """do_GET 须深拷贝 users/get 快照、校验分享页/user-config 的 SVG 输出并清洗非字符串 AWG endpoint。"""
+    def test_do_get_guards_deepcopy_and_non_string_awg_endpoint(self):
+        """do_GET 须深拷贝 users/get 快照并清洗非字符串 AWG endpoint。"""
         self.assertIn("copy.deepcopy", handler_source('_route_user_get'))
-        self.assertIn("if '<svg' not in qr_svg:", handler_source('_route_user_config'))
         self.assertIn("isinstance(p.get('endpoint'), str)", handler_source('_route_awg_file'))
 
 

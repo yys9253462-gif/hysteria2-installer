@@ -1,5 +1,6 @@
 """回归测试：portal_ensure_py 事务回滚单文件失败不得中断其余文件恢复；install.sh curl() 跳过目录令牌；fix_cert_chain.sh 备份防撞名并清理残片。"""
 
+import os
 import re
 import shutil
 import subprocess
@@ -8,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import bundle_files, bundle_program
+
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / 'install.sh'
 FIX_CERT = ROOT / 'fix_cert_chain.sh'
@@ -15,17 +18,40 @@ BASH = shutil.which('bash')
 
 
 class PortalBundleRollbackAndCertChainTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix', '需要 flock')
     def test_portal_ensure_py_rollback_continues_remaining_files_on_single_error(self):
         """发布事务回滚时，即使某个文件恢复抛 OSError，也必须继续恢复其余已替换文件。"""
         src = INSTALL.read_text(encoding='utf-8').replace('\r\n', '\n')
-        m = re.search(r"cat <<'PYINSTALLBUNDLE'|<<'PYINSTALLBUNDLE'\n(.*?)\nPYINSTALLBUNDLE", src, re.S)
-        self.assertIsNotNone(m)
-        py_body = m.group(1)
-        # 确认回滚循环隔离单文件异常并使用 missing_ok=True
-        rb_idx = py_body.index('for f in reversed(written):')
-        rb_block = py_body[rb_idx:]
-        self.assertIn('missing_ok=True', rb_block, '新建文件回滚未使用 unlink(missing_ok=True)')
-        self.assertIn('except OSError', rb_block, '回滚循环未隔离单文件 OSError，单次失败会中断其余文件恢复')
+        # 首次安装中途失败，恢复时一个新文件被占用，其余新增文件仍应清掉。
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage, dest = root / 'staged', root / 'installed'
+            stage.mkdir()
+            dest.mkdir()
+            names = bundle_files(src)
+            for name in names:
+                (stage / name).write_bytes(b'fixture')
+            code = r"""
+import os, pathlib, sys
+original = os.replace
+def replace(src, dst):
+    if dst.name == sys.argv[-1]:
+        raise OSError('publication failed')
+    return original(src, dst)
+unlink = pathlib.Path.unlink
+def remove(path, **kwargs):
+    if path.name == sys.argv[-2]:
+        raise OSError('cannot remove')
+    return unlink(path, **kwargs)
+os.replace = replace
+pathlib.Path.unlink = remove
+""" + bundle_program(src)
+            result = subprocess.run([sys.executable, '-I', '-', 'install', str(dest), str(stage), *names],
+                                    input=code, capture_output=True, text=True, encoding='utf-8', timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('回滚不完整', result.stderr)
+            self.assertIn(names[-2], result.stderr)
+            self.assertEqual([p.name for p in dest.glob('*.py')], [names[-2]])
 
     def test_install_sh_curl_checks_regular_file_before_reading_token(self):
         """install.sh 的 curl() 必须检查 -f 常规文件，防止目录或特殊文件导致读取报错或阻塞。"""

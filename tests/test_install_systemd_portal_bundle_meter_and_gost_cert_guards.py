@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import bundle_program
+
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SH = (ROOT / 'install.sh').read_text(encoding='utf-8')
 BASH = shutil.which('bash')
@@ -31,7 +33,7 @@ class TestInstallSystemdPortalBundleMeterAndGostCertGuards(unittest.TestCase):
 
     def test_portal_ensure_py_uses_o_nofollow_lock_and_rejects_symlink_backup_root(self):
         """portal_ensure_py 的 PYINSTALLBUNDLE 锁必须用 O_NOFOLLOW 打开，并拒绝符号链接 backups 目录。"""
-        body = _extract_func('portal_ensure_py')
+        body = bundle_program(INSTALL_SH)
         self.assertIn("getattr(os, 'O_NOFOLLOW', 0)", body,
                       '打开 .portal-update.lock 必须叠加 O_NOFOLLOW 防符号链接跟随')
         self.assertIn('backup_root.is_symlink()', body,

@@ -50,6 +50,42 @@ def _load_apply_access(ns):
 
 
 class ApiUserDurabilityAndApplyAccessTests(unittest.TestCase):
+    def test_protocol_snapshot_excludes_failed_account_creation(self):
+        # 已经排队的其他协议同步必须等待开户回滚，且不占用鉴权的读取锁。
+        writer = threading.RLock()
+        waiting = threading.Event()
+
+        class ObservedWriter:
+            def __enter__(self):
+                waiting.set()
+                writer.acquire()
+
+            def __exit__(self, *exc):
+                writer.release()
+
+        data = {'users': {'failed': {'status': 'active'}}}
+        enforce = mock.Mock()
+        read_lock = threading.RLock()
+        sync = _load_apply_access(dict(
+            vars(portal), data=data, state_write_lock=ObservedWriter(), data_lock=read_lock,
+            portal_path=Path('/fixture/portal.json'), access_apply_lock=threading.RLock(),
+            reality_apply_lock=threading.RLock(), enforce_node_access=enforce, save_data=mock.Mock(),
+            blocked_user_ids=frozenset))
+        with writer:
+            worker = threading.Thread(target=sync, kwargs={'core_lock_fd': 1}, daemon=True)
+            worker.start()
+            self.assertTrue(waiting.wait(3))
+            self.assertTrue(read_lock.acquire(timeout=1))
+            try:
+                data['users'].pop('failed')
+            finally:
+                read_lock.release()
+            enforce.assert_not_called()
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        enforce.assert_called_once()
+        self.assertEqual(enforce.call_args.args[1]['users'], {})
+
     def test_apply_access_saves_pending_outside_data_lock_and_survives_save_error(self):
         """apply_access 在收回失败落盘待撤销队列时，不得在 data_lock 内写盘，且落盘失败不得抛穿。"""
         lock = _TrackableLock()
@@ -64,7 +100,7 @@ class ApiUserDurabilityAndApplyAccessTests(unittest.TestCase):
             portal.__dict__,
             data=data,
             data_lock=lock,
-            access_apply_lock=threading.RLock(),
+            access_apply_lock=threading.RLock(), state_write_lock=threading.RLock(),
             reality_apply_lock=threading.RLock(),
             portal_path=Path('/tmp/portal.json'),
             pending_revocations=portal.pending_revocations,
@@ -84,13 +120,21 @@ class ApiUserDurabilityAndApplyAccessTests(unittest.TestCase):
     def test_set_status_skips_regenerate_page_on_durability_uncertain(self):
         """users/set_status 遇到 AtomicWriteDurabilityError 时不得再调用 regenerate_page，应返回 503。"""
         fn = handler_node('_route_users_set_status')
-        refreshes = {n for n in ast.walk(fn) if isinstance(n, ast.Call)
-                     and isinstance(n.func, ast.Name) and n.func.id == 'regenerate_page'}
-        guarded = {stmt.value for n in ast.walk(fn) if isinstance(n, ast.If)
-                   and ast.unparse(n.test) == 'not durability_uncertain'
-                   for stmt in n.body if isinstance(stmt, ast.Expr)}
-        self.assertTrue(refreshes, 'users/set_status 缺少 regenerate_page()')
-        self.assertTrue(refreshes <= guarded, 'users/set_status 缺少 durability_uncertain 护栏')
+        data = {'users': {'alice': {'status': 'active'}}}
+        refresh = mock.Mock()
+        ns = dict(vars(portal), VALID_USER_ID_RE=portal.USER_ID_RE, data=data, data_lock=threading.RLock(),
+                  state_write_lock=threading.RLock(), regenerate_page=refresh,
+                  save_data=mock.Mock(side_effect=portal.AtomicWriteDurabilityError('directory fsync')))
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), '<status>', 'exec'), ns)
+        handler = SimpleNamespace(_kick_old_password_sessions=mock.Mock(return_value=True),
+                                  _sync_reality_clients=mock.Mock(return_value=True),
+                                  reply_json=lambda status, payload: (status, payload))
+        code, response = ns[fn.name](handler, {'user_id': 'alice', 'active': False})
+        self.assertEqual(code, 503, response)
+        self.assertEqual(data['users']['alice']['status'], 'disabled')
+        handler._kick_old_password_sessions.assert_called_once_with('alice')
+        handler._sync_reality_clients.assert_called_once_with()
+        refresh.assert_not_called()
 
     def test_users_create_and_renew_tolerate_none_used_bytes_and_limit_bytes(self):
         """已有用户的 used_bytes 或 limit_bytes 为 None/非数字时，users/create 与 users/renew 不得抛异常。"""

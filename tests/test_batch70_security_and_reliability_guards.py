@@ -338,7 +338,7 @@ class Batch70SecurityAndReliabilityGuardsTests(unittest.TestCase):
             env = {
                 'data': mem2, 'data_lock': threading.RLock(), 'json': json, 'hashlib': hashlib,
                 'portal_path': p, 'atomic_write_private': portal.atomic_write_private,
-                'portal_state_file_lock': lambda *_: contextlib.nullcontext(),
+                'state_write_lock': threading.RLock(), 'portal_state_file_lock': lambda *_: contextlib.nullcontext(),
                 'contextlib': contextlib, 'disk_state': {'digest': b'stale-digest'},
                 'merge_cli_owned_state': portal.merge_cli_owned_state,
             }

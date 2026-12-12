@@ -44,7 +44,7 @@ class EnforcementFailureTests(unittest.TestCase):
 
     def make(self, state, enforce):
         ns = dict(vars(portal))
-        ns.update(data=state, data_lock=threading.RLock(), access_apply_lock=threading.RLock(),
+        ns.update(data=state, data_lock=threading.RLock(), access_apply_lock=threading.RLock(), state_write_lock=threading.RLock(),
                   reality_apply_lock=threading.RLock(),
                   blocked_user_ids=lambda: frozenset(uid for uid, u in state['users'].items()
                                                      if not portal.user_access_allowed(u)),

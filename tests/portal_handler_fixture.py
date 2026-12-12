@@ -3,6 +3,7 @@ import ast
 import copy
 import functools
 import types
+import threading
 from pathlib import Path
 
 
@@ -79,13 +80,15 @@ def request_helpers():
     import portal
 
     return {name: getattr(portal, name) for name in
-            ('_parse_request_body_length', '_read_admin_body', '_reject_admin_request')}
+            ('_parse_request_body_length', '_read_admin_body', '_reject_admin_request',
+             '_user_meter_rollback', '_restore_user_fields', '_refresh_user_page')}
 
 
 def with_routes(fn, namespace):
     """将分发器调用的路由方法绑定到请求桩，共享原测试的可变状态和替身。"""
     for key, helper in request_helpers().items():
         namespace.setdefault(key, helper)
+    namespace.setdefault('state_write_lock', threading.RLock())
     routes = {}
     exec(_route_code(), namespace, routes)
 

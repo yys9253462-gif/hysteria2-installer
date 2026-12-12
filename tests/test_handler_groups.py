@@ -24,13 +24,13 @@ class HandlerGroupTests(unittest.TestCase):
             data = {'users': {name: {'status': 'active', 'password': 'hidden'}}}
             lock = threading.Lock()
 
-            def summary(uid):
+            def summary(uids):
                 self.assertTrue(lock.locked())
-                self.assertEqual(uid, name)
-                return {'measured_bytes': amount}, [], {}
+                self.assertEqual(uids, [name])
+                return [{'measured_bytes': amount}], [], {}
 
             routes = self.bind(portal._make_user_routes, data=data, data_lock=lock,
-                               usage_list_summary=summary, ip_tracker={})
+                               usage_list_summaries=summary, ip_tracker={})
             view = routes()
 
             def reply(code, payload):

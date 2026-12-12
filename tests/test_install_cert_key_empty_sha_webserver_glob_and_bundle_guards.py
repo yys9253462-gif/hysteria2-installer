@@ -4,7 +4,6 @@ import os
 import re
 import shutil
 import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -70,11 +69,10 @@ echo "REJECTED_OK"
         self.assertIn('[[ "$domain" =~ ^([a-zA-Z0-9]', fn)
 
     def test_portal_ensure_py_and_backup_reconfigure_hardening(self):
-        """portal_ensure_py 须对 stage 设 umask 077、挂 RETURN 清理与父目录 fsync；备份轮转须拒符号链接。"""
+        """portal_ensure_py 须对 stage 设 umask 077并挂 RETURN 清理；备份轮转须拒符号链接。"""
         ens = _extract_fn('portal_ensure_py')
         self.assertIn('umask 077; mktemp -d "${dest_dir}/.portal-bundle-XXXXXX"', ens)
         self.assertIn('RETURN', ens)
-        self.assertIn('os.fsync', ens)
 
         bak = _extract_fn('backup_state_before_reconfigure')
         self.assertIn('! -L "$_old"', bak)

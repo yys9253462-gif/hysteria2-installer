@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 
-from installer_script_fixture import generated_tool
+from installer_script_fixture import bundle_program, generated_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 BASH = shutil.which("bash")
@@ -33,7 +33,9 @@ def log(event):
         out.write(json.dumps(event) + "\n")
 def version():
     return (base / "portal.py").read_text(encoding="utf-8").splitlines()[0]
+restart_attempts = 0
 def service(args, timeout=None):
+    global restart_attempts
     log({"service": args, "version": version()})
     if args == ["stop", "hysteria-portal"]:
         assert timeout == 30, "stop must use a bounded synchronous call"
@@ -43,6 +45,8 @@ def service(args, timeout=None):
     if args == ["restart", "hysteria-server"]:
         (base / "server-state").write_text("running")
     if args == ["restart", "hysteria-portal"]:
+        restart_attempts += 1
+        if case == "restart_once" and restart_attempts == 1: return 1
         if os.environ.get("HOLD") == "1" and os.environ.get("HOLD_VERSION", "new") in version():
             (base / "entered").touch()
             deadline = time.monotonic() + 20
@@ -89,7 +93,8 @@ class Response:
 def urlopen(url, **kwargs):
     assert str(url).startswith("http://127.0.0.1:18080/api/health"), url
     current = version()
-    log({"health": current})
+    log({"health": current, "attempt": restart_attempts})
+    if case == "health_once" and restart_attempts == 1: raise OSError("not ready")
     if (case in ("health_failure", "old_unhealthy", "restore_failure") or case.startswith("stop_")) and "new" in current:
         raise OSError("new portal unhealthy")
     if case == "old_unhealthy": raise OSError("old portal unhealthy")
@@ -113,6 +118,7 @@ def replace(src, dst):
             raise OSError("injected restore failure")
     return real_replace(src, dst)
 def copy2(src, dst, *args, **kwargs):
+    if os.environ.get("SAME_BUNDLE") == "1": log({"unexpected_copy": pathlib.Path(dst).name})
     if case == "backup_failure" and "backups" in pathlib.Path(dst).parts:
         raise OSError("injected backup failure")
     return real_copy2(src, dst, *args, **kwargs)
@@ -231,6 +237,108 @@ curl(){
             elif event.get("service") in (["restart", "hysteria-portal"], ["stop", "hysteria-portal"]):
                 operations.append((event["service"][0], event["version"]))
         return operations
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX file modes')
+    def test_repeat_repairs_config_but_only_republishes_a_changed_module(self):
+        rc, text = self.finish(self.launch())
+        self.assertEqual(rc, 0, text)
+        inodes = {name: (self.dest / name).stat().st_ino for name in FILES}
+        lock_inode = (self.dest / '.portal-update.lock').stat().st_ino
+        meter = self.dest / 'usage-meter-config.json'
+        meter.unlink()
+        rc, text = self.finish(self.launch())
+        self.assertEqual(rc, 0, text)
+        self.assertTrue(meter.is_file())
+        self.assertEqual(sum('health' in event for event in self.events()), 2)
+        self.assert_backup()
+        for name in FILES:
+            self.assertEqual((self.dest / name).stat().st_ino, inodes[name])
+        changed = 'portal_assets.py'
+        # 相同长度的不同内容也要修复。
+        old = (self.dest / changed).read_bytes().replace(b'new', b'bad')
+        (self.dest / changed).write_bytes(old)
+        rc, text = self.finish(self.launch())
+        self.assertEqual(rc, 0, text)
+        backups = list((self.dest / 'backups').glob('portal-bundle-*'))
+        self.assertEqual(len(backups), 2)
+        self.assertTrue(any((d / changed).read_bytes() == old for d in backups))
+        for backup in backups:
+            self.assertEqual({p.name for p in backup.iterdir()}, set(FILES))
+        for name in FILES:
+            self.assertEqual((self.dest / name).read_bytes(), (self.fixture / name).read_bytes())
+            self.assertEqual((self.dest / name).stat().st_ino == inodes[name], name != changed)
+        self.assertEqual((self.dest / '.portal-update.lock').stat().st_ino, lock_inode)
+        self.assertEqual(json.loads((self.dest / "portal.json").read_text()), self.data)
+
+    @unittest.skipUnless(os.name == 'posix', 'requires symlinks')
+    def test_last_target_symlink_fails_before_first_backup_or_replacement(self):
+        target = self.dest / FILES[-1]
+        outside = self.base / 'other'
+        target.rename(outside)
+        target.symlink_to(outside)
+        before = outside.read_bytes()
+        rc, text = self.finish(self.launch())
+        self.assertNotEqual(rc, 0, text)
+        self.assertIn('符号链接', text)
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(outside.read_bytes(), before)
+        self.assert_original()
+        self.assertFalse((self.dest / 'backups').exists())
+        self.assertFalse(self.events())
+
+    @unittest.skipUnless(os.name == 'posix', 'requires FIFO')
+    def test_portal_or_module_fifo_cannot_block_publication(self):
+        code = bundle_program((ROOT / 'install.sh').read_text(encoding='utf-8'))
+        for name in ('portal.json', FILES[-1]):
+            with self.subTest(name=name):
+                path = self.dest / name
+                old = path.read_bytes()
+                path.unlink()
+                os.mkfifo(path)
+                result = subprocess.run([sys.executable, '-I', '-', 'upgrade', str(self.dest),
+                                         str(self.fixture), *FILES], input=code, text=True,
+                                        encoding='utf-8', capture_output=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('常规文件', result.stderr)
+                self.assertTrue(path.is_fifo())
+                self.assertFalse((self.dest / 'backups').exists())
+                self.assertFalse(list(self.dest.glob('.portal-bundle-*')))
+                path.unlink()
+                path.write_bytes(old)
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX file modes')
+    def test_unchanged_bundle_retries_only_a_failed_service_start_or_health_check(self):
+        for name in FILES:
+            path = self.dest / name
+            path.write_bytes((self.fixture / name).read_bytes())
+            path.chmod(0o644)
+
+        def snapshot():
+            paths = [self.dest / name for name in (*FILES, 'portal.json', 'config.yaml', 'usage-meter-config.json')]
+            return {p.name: (p.stat().st_ino, p.stat().st_mtime_ns, p.stat().st_mode, p.read_bytes()) for p in paths}
+
+        before = snapshot()
+        for case, probes, message in (
+            ('restart_once', {2}, '补救重启后已通过健康检查'),
+            ('health_once', {1, 2}, '补救重启后已通过健康检查'),
+            ('restart_timeout', set(), '补救重启后服务仍未通过健康检查'),
+            ('health_failure', {1, 2}, '补救重启后服务仍未通过健康检查'),
+            ('repair_failure', set(), '配置自愈失败'),
+        ):
+            with self.subTest(case=case):
+                (self.dest / 'calls').unlink(missing_ok=True)
+                rc, text = self.finish(self.launch(case, SAME_BUNDLE='1'))
+                self.assertNotEqual(rc, 0, text)
+                self.assertIn(message, text)
+                self.assertIn('未改动', text)
+                events = self.events()
+                self.assertFalse(any('unexpected_copy' in e or 'restore' in e for e in events))
+                expected = [] if case == 'repair_failure' else ['reset-failed', 'restart'] * 2
+                self.assertEqual([e['service'][0] for e in events if 'service' in e], expected)
+                self.assertEqual({e['attempt'] for e in events if 'health' in e}, probes)
+                self.assertEqual(snapshot(), before)
+                self.assertFalse((self.dest / 'backups').exists())
+                self.assertFalse(list(self.dest.glob('.portal-bundle-*')))
 
     def test_success_preserves_data_and_complete_backup(self):
         rc, text = self.finish(self.launch())
@@ -400,13 +508,14 @@ curl(){
             # The installer publisher must obey the very same inode, rather
             # than merely serializing terminal upgrades with one another.
             source = (ROOT / 'install.sh').read_text(encoding='utf-8')
-            installer = source.split("<<'PYINSTALLBUNDLE'\n", 1)[1].split('\nPYINSTALLBUNDLE', 1)[0]
+            installer = bundle_program(source)
             env = dict(os.environ, DEST=self.dest.as_posix(), FILES=json.dumps(FILES), CASE='success')
             result = subprocess.run([sys.executable, '-I', str(self.injector), '-',
-                                     str(self.dest), str(self.fixture), *FILES],
+                                     'install', str(self.dest), str(self.fixture), *FILES],
                                     input=installer.encode('utf-8'), env=env,
                                     capture_output=True, timeout=10)
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('另一个门户更新', result.stderr.decode('utf-8'))
             self.assertEqual(len(list((self.dest / "backups").glob("portal-bundle-*"))), 1)
         finally:
             (self.dest / "release").touch()

@@ -2,13 +2,11 @@
 import ast
 import copy
 import io
-import json
 from pathlib import Path
 import re
 import sys
 import threading
 import unittest
-from types import SimpleNamespace
 from urllib.parse import urlencode
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,7 +31,8 @@ def run_api_delete(usage_meter, user='probe', present=True):
         state['usage_meter'] = copy.deepcopy(usage_meter)
     calls = []
     global_denies = {user: {'198.51.100.10': 4102444800}}
-    env = dict(data=state, data_lock=threading.RLock(),
+    env = dict(data=state, data_lock=threading.RLock(), state_write_lock=threading.RLock(),
+               _refresh_user_page=portal._refresh_user_page,
                regenerate_page=lambda: calls.append('page'),
                reality_registry=lambda _: calls.append('registry'),
                VALID_USER_ID_RE=re.compile(r'^[a-z_]+$'),
@@ -64,7 +63,7 @@ def run_web_delete(usage_meter):
         state['usage_meter'] = copy.deepcopy(usage_meter)
     calls = []
     global_denies = {'probe': {'198.51.100.10': 4102444800}}
-    ns = dict(portal.__dict__, data=state, data_lock=threading.RLock(),
+    ns = dict(portal.__dict__, data=state, data_lock=threading.RLock(), state_write_lock=threading.RLock(),
               ip_tracker={'probe': {'1.1.1.1'}}, speed_tracker={'probe': [1]},
               global_ip_deny=global_denies,
               drop_meter_totals=portal.drop_meter_totals,

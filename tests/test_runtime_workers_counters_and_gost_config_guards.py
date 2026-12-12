@@ -107,6 +107,13 @@ class RuntimeWorkersCountersAndGostConfigGuardsTests(unittest.TestCase):
         ok_snap = {'users': {'u1': {'hysteria_ok': True, 'ips': [None, {'ip': 123}, {'ip': '1.2.3.4'}]}}}
         fn_ok = _load_serve_nested('live_online_ips', {'usage_meter': FakeMeter(ok_snap, now)})
         self.assertEqual(fn_ok('u1'), {'1.2.3.4'})
+        meter = FakeMeter(ok_snap, now + 120)
+        lookup = _load_serve_nested('live_online_ips', {'usage_meter': meter})
+        self.assertEqual(lookup('u1'), set())
+        meter.current_live_snapshot = lambda: ok_snap
+        self.assertEqual(lookup('u1'), {'1.2.3.4'})
+        meter.current_live_snapshot = lambda: None
+        self.assertEqual(lookup('u1'), set())
 
     def test_reality_iplimit_worker_guards_corrupt_cfg_and_missing_module_spec(self):
         """reality_iplimit_worker 必须隔离坏配置 JSON 并检查模块 spec 非空。"""

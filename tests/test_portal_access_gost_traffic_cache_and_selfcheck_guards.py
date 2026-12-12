@@ -5,7 +5,6 @@ import copy
 import io
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import threading
@@ -52,7 +51,7 @@ class TestPortalAccessGostTrafficCacheAndSelfcheckGuards(unittest.TestCase):
             raise RuntimeError('simulate-fail')
 
         env = {
-            'access_apply_lock': threading.Lock(),
+            'state_write_lock': threading.RLock(), 'access_apply_lock': threading.Lock(),
             'data_lock': threading.RLock(),
             'data': data,
             'pending_revocations': portal.pending_revocations,
@@ -146,7 +145,7 @@ class TestPortalAccessGostTrafficCacheAndSelfcheckGuards(unittest.TestCase):
         clock = [200.0]
         env = {
             'time': SimpleNamespace(monotonic=lambda: clock[0]),
-            '_meter_last_save': [500.0],
+            'state_write_lock': threading.RLock(), '_meter_last_save': [500.0],
             'METER_SAVE_INTERVAL': 60,
             'save_data': lambda: saves.append(clock[0]),
         }

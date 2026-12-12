@@ -4022,6 +4022,266 @@ fi
 EOTW
 }
 
+# 安装、重装和独立终端升级共用这份整包事务。安装器直接执行，
+# 生成 do_upgrade.sh 时嵌入相同的 Python 源码，升级时无需保留 install.sh。
+_portal_bundle_program() {
+    cat <<'PYPORTALBUNDLE'
+import contextlib, fcntl, filecmp, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.error, urllib.request
+
+NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+
+
+@contextlib.contextmanager
+def publication_lock(dest):
+    # 与 Web 门户共用一个长期存在的 inode。锁保持至新版验证或旧版恢复完毕。
+    path = dest / '.portal-update.lock'
+    if dest.is_symlink() or path.is_symlink():
+        sys.exit('门户目录和更新锁不得为符号链接')
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            sys.exit('门户更新锁必须为常规文件')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit('另一个门户更新正在发布或验证，请稍后重试')
+        if not os.path.samestat(info, path.lstat()):
+            sys.exit('更新锁已被替换，请稍后重试')
+        yield
+    finally:
+        os.close(fd)
+
+
+def sync_path(path):
+    if os.name == 'posix':
+        fd = os.open(str(path), os.O_RDONLY | NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def regular(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('门户文件必须为常规文件且不得为符号链接: ' + path.name)
+    return info
+
+
+class BundlePublication:
+    def __init__(self, dest, stage, files):
+        self.dest, self.stage = dest, stage
+        self.written = []
+        self.pending = []
+        self.backup = None
+        self.existing = set()
+        for name in files:
+            source, target = stage / name, dest / name
+            expected = regular(source)
+            try:
+                current = regular(target)
+            except FileNotFoundError:
+                pass
+            else:
+                self.existing.add(name)
+                # 文件模式或归属有变也需重新发布；同内容不能掩盖硬链接。
+                if (current.st_nlink == 1 and stat.S_IMODE(current.st_mode) == 0o644
+                        and (current.st_uid, current.st_gid) == (expected.st_uid, expected.st_gid)
+                        and filecmp.cmp(source, target, shallow=False)):
+                    continue
+            self.pending.append(name)
+
+        # 任何文件需要替换时仍为整包留存备份。所有备份和候选同步成功后才开始发布。
+        if not self.pending:
+            return
+        backup_root = dest / 'backups'
+        if backup_root.is_symlink():
+            sys.exit('门户备份目录不允许为符号链接')
+        backup_root.mkdir(mode=0o700, exist_ok=True)
+        if not stat.S_ISDIR(backup_root.lstat().st_mode):
+            sys.exit('门户备份路径不是常规目录')
+        self.backup = pathlib.Path(tempfile.mkdtemp(prefix='portal-bundle-', dir=backup_root))
+        for name in files:
+            if name in self.existing:
+                shutil.copy2(dest / name, self.backup / name)
+                sync_path(self.backup / name)
+        sync_path(self.backup)
+        sync_path(backup_root)
+        sync_path(dest)
+        for name in self.pending:
+            sync_path(stage / name)
+        print('门户整包备份: ' + str(self.backup), flush=True)
+
+    def publish(self):
+        for name in self.pending:
+            os.replace(self.stage / name, self.dest / name)
+            self.written.append(name)
+        if self.written:
+            sync_path(self.dest)
+
+    def rollback(self):
+        failures = []
+        for name in reversed(self.written):
+            try:
+                if name in self.existing:
+                    restore = self.stage / name
+                    shutil.copy2(self.backup / name, restore)
+                    sync_path(restore)
+                    os.replace(restore, self.dest / name)
+                else:
+                    (self.dest / name).unlink(missing_ok=True)
+            except OSError as exc:
+                failures.append(name)
+                print('恢复失败 %s: %s' % (name, exc), file=sys.stderr)
+        if self.written:
+            try:
+                sync_path(self.dest)
+            except OSError as exc:
+                failures.append('门户目录同步')
+                print('恢复后同步目录失败: %s' % exc, file=sys.stderr)
+        return failures
+
+
+def read_port(dest):
+    # O_NONBLOCK 必须在打开时指定，否则只检查 fstat 会在 FIFO 上一直等待。
+    path = dest / 'portal.json'
+    regular(path)
+    limit = 16 * 1024 * 1024
+    fd = os.open(str(path), os.O_RDONLY | NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            sys.exit('portal.json 非常规文件或超过 16 MiB 上限，保留全部旧文件')
+        with os.fdopen(fd, 'rb', closefd=False) as handle:
+            raw = handle.read(limit + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > limit:
+        sys.exit('portal.json 超过 16 MiB 上限，保留全部旧文件')
+    port = json.loads(raw.decode('utf-8'))['port']
+    if type(port) is not int or not 1 <= port <= 65535:
+        sys.exit('门户端口无效，保留全部旧文件')
+    return port
+
+
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, '禁止环回健康探针重定向', headers, fp)
+
+
+_LOOPBACK_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+def restart_and_verify(port):
+    try:
+        subprocess.run(['systemctl', 'reset-failed', 'hysteria-portal'], timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        result = subprocess.run(['systemctl', 'restart', 'hysteria-portal'], timeout=30)
+        if result.returncode:
+            return False
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    url = 'http://127.0.0.1:%d/api/health' % port
+    for _ in range(20):
+        try:
+            if (urllib.request.urlopen is not _ORIG_URLOPEN
+                    or getattr(urllib.request.urlopen, '__module__', '') != 'urllib.request'):
+                resp_ctx = urllib.request.urlopen(url, timeout=2)
+            else:
+                resp_ctx = _LOOPBACK_OPENER.open(url, timeout=2)
+            with resp_ctx as response:
+                if json.loads(response.read(65536)).get('ok') is True:
+                    return True
+        except Exception:
+            pass
+        time.sleep(1)
+    return False
+
+
+def stop_before_restore():
+    # Restart=always 的服务若仍在启动，不允许逐件还原正在加载的程序。
+    try:
+        stopped = subprocess.run(['systemctl', 'stop', 'hysteria-portal'], timeout=30)
+        if stopped.returncode:
+            return '停止门户失败（退出码 %d）' % stopped.returncode
+    except subprocess.TimeoutExpired:
+        return '停止门户超时（30 秒）'
+    except OSError as err:
+        return '无法执行门户停服命令：%s' % err
+
+
+def apply_bundle(dest, stage, files, download=None):
+    upgrade = download is not None
+    if upgrade:
+        port = read_port(dest)
+        for name in files:
+            regular(download / name)
+            shutil.copyfile(download / name, stage / name)
+            (stage / name).chmod(0o644)
+    tx = BundlePublication(dest, stage, files)
+    new_start_attempted = False
+    try:
+        tx.publish()
+        if not upgrade:
+            return
+        # 即便整包无变化也可能需要修复旧配置并验证服务。
+        result = subprocess.run(['bash', str(download / 'repair-config.sh')], timeout=120)
+        if result.returncode:
+            raise RuntimeError('门户配置自愈失败')
+        new_start_attempted = True
+        if not restart_and_verify(port):
+            raise RuntimeError('新门户启动或健康检查失败')
+    except Exception as exc:
+        if not tx.written:
+            if new_start_attempted:
+                # 无程序文件需要还原。沿用一次补救重启和探活，不停服、不复制旧文件。
+                if restart_and_verify(port):
+                    sys.exit('更新失败，门户程序文件未改动。首次启动或健康检查失败，补救重启后已通过健康检查。')
+                sys.exit('更新失败，门户程序文件未改动。补救重启后服务仍未通过健康检查，请检查门户服务日志。')
+            sys.exit('%s，门户文件未改动' % exc)
+        if new_start_attempted:
+            stop_error = stop_before_restore()
+            if stop_error:
+                sys.exit('%s；%s，未执行回滚或再次重启，保留完整新版文件。请检查服务状态，旧版备份位于 %s'
+                         % (exc, stop_error, tx.backup))
+        failures = tx.rollback()
+        if failures:
+            sys.exit('%s，回滚不完整（%s），未重启混装版本，备份保留在 %s' % (exc, '、'.join(failures), tx.backup))
+        if not new_start_attempted:
+            sys.exit('%s，未重启门户服务，旧门户文件已恢复' % exc)
+        if not restart_and_verify(port):
+            sys.exit('旧门户已恢复但启动验证失败；备份保留在 ' + str(tx.backup))
+        sys.exit('更新失败；旧门户已恢复并通过健康检查')
+    print('面板、前端与计量模块已整包更新并通过健康检查')
+
+
+def main(mode, destination, source, *files):
+    dest, source = pathlib.Path(destination), pathlib.Path(source)
+    if (mode not in ('install', 'upgrade') or len(files) != 6 or len(set(files)) != 6
+            or any(pathlib.Path(name).name != name or not name.endswith('.py') for name in files)):
+        sys.exit('门户发布参数不完整，保留全部旧文件')
+    with publication_lock(dest):
+        if mode == 'install':
+            apply_bundle(dest, source, files)
+        else:
+            # 下载目录不一定与门户同一文件系统，必须先完整复制到该目录下的私有暂存区。
+            with tempfile.TemporaryDirectory(prefix='.portal-bundle-', dir=dest) as stage:
+                apply_bundle(dest, pathlib.Path(stage), files, source)
+
+
+if __name__ == '__main__':
+    main(*sys.argv[1:])
+PYPORTALBUNDLE
+}
+
 _write_portal_upgrade_script() {
     _publish_portal_helper do_upgrade.sh _render_portal_upgrade
 }
@@ -4509,162 +4769,10 @@ PORTALREPAIR
         fi
         bash -n "$_bundle_dir/repair-config.sh" || exit 1
         export HY2_DIR
-        python3 -I - "$HY2_DIR" "$_bundle_dir" $_bundle_files <<'PYBUNDLE'
-import fcntl, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time, urllib.error, urllib.request
-
-_ORIG_URLOPEN = urllib.request.urlopen
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(req.full_url, code, '禁止环回健康探针重定向', headers, fp)
-
-
-_LOOPBACK_OPENER = urllib.request.build_opener(
-    urllib.request.ProxyHandler({}),
-    _NoRedirectHandler(),
-)
-
-dest, download = map(pathlib.Path, sys.argv[1:3])
-files = sys.argv[3:]
-if dest.is_symlink():
-    sys.exit('目标目录不允许为符号链接，保留全部旧文件')
-# 所有更新入口共用且保留同一 inode；锁持有到新版本验证或旧版本恢复验证结束，严禁跟随符号链接。
-lock_path = dest / '.portal-update.lock'
-if lock_path.is_symlink():
-    sys.exit('更新锁不允许为符号链接，保留全部旧文件')
-lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-try:
-    if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
-        sys.exit('更新锁非常规文件，保留全部旧文件')
-    lock = os.fdopen(lock_fd, 'a+b')
-    lock_fd = -1
-finally:
-    if lock_fd >= 0:
-        os.close(lock_fd)
-try:
-    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
-    sys.exit('另一个门户更新正在发布或验证，请稍后重试')
-
-# 校验端口失败必须发生在写入之前；portal.json 与客户数据从不参与回滚，读盘禁跟随符号链接并限体积上限。
-portal_path = dest / 'portal.json'
-if portal_path.is_symlink():
-    sys.exit('portal.json 不允许为符号链接，保留全部旧文件')
-pfd = os.open(str(portal_path), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-try:
-    pst = os.fstat(pfd)
-    if not stat.S_ISREG(pst.st_mode) or pst.st_size > 16 * 1024 * 1024:
-        sys.exit('portal.json 非常规文件或超过 16 MiB 上限，保留全部旧文件')
-    with os.fdopen(pfd, 'rb') as handle:
-        pfd = -1
-        raw_portal = handle.read(16 * 1024 * 1024 + 1)
-finally:
-    if pfd >= 0:
-        os.close(pfd)
-if len(raw_portal) > 16 * 1024 * 1024:
-    sys.exit('portal.json 超过 16 MiB 上限，保留全部旧文件')
-port = json.loads(raw_portal.decode('utf-8'))['port']
-if type(port) is not int or not 1 <= port <= 65535:
-    sys.exit('门户端口无效，保留全部旧文件')
-
-def restart_and_verify():
-    try:
-        subprocess.run(['systemctl', 'reset-failed', 'hysteria-portal'], timeout=15)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    try:
-        result = subprocess.run(['systemctl', 'restart', 'hysteria-portal'], timeout=30)
-        if result.returncode:
-            return False
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    url = 'http://127.0.0.1:%d/api/health' % port
-    for _ in range(20):
-        try:
-            if (urllib.request.urlopen is not _ORIG_URLOPEN
-                    or getattr(urllib.request.urlopen, '__module__', '') != 'urllib.request'):
-                resp_ctx = urllib.request.urlopen(url, timeout=2)
-            else:
-                resp_ctx = _LOOPBACK_OPENER.open(url, timeout=2)
-            with resp_ctx as response:
-                if json.loads(response.read(65536)).get('ok') is True:
-                    return True
-        except Exception:
-            pass
-        time.sleep(1)
-    return False
-
-backup_root = dest / 'backups'
-if dest.is_symlink():
-    sys.exit('门户目标目录不允许为符号链接，保留全部旧文件')
-if backup_root.is_symlink():
-    sys.exit('门户备份目录不允许为符号链接，保留全部旧文件')
-if backup_root.exists() and not backup_root.is_dir():
-    sys.exit('门户备份路径不是目录，保留全部旧文件')
-backup_root.mkdir(mode=0o700, exist_ok=True)
-if backup_root.is_symlink():
-    sys.exit('门户备份目录不允许为符号链接，保留全部旧文件')
-backup = pathlib.Path(tempfile.mkdtemp(prefix='portal-bundle-', dir=backup_root))
-existing = {f: (dest / f).exists() for f in files}
-for f in files:
-    if existing[f]:
-        shutil.copy2(dest / f, backup / f)
-print('门户整包备份: ' + str(backup), flush=True)
-# 独占 stage 与目标同文件系统，发布和回滚都使用原子 replace。
-with tempfile.TemporaryDirectory(prefix='.portal-bundle-', dir=dest) as stage_dir:
-    stage = pathlib.Path(stage_dir)
-    written = []
-    new_start_attempted = False
-    try:
-        for f in files:
-            shutil.copyfile(download / f, stage / f)
-            (stage / f).chmod(0o644)
-        for f in files:
-            os.replace(stage / f, dest / f)
-            written.append(f)
-        result = subprocess.run(['bash', str(download / 'repair-config.sh')], timeout=120)
-        if result.returncode:
-            raise RuntimeError('门户配置自愈失败')
-        new_start_attempted = True
-        if not restart_and_verify():
-            raise RuntimeError('新门户启动或健康检查失败')
-    except Exception as exc:
-        # Restart=always 可能在逐件还原时重新拉起进程。只在启动过新版后同步停服；
-        # 无法确认已停时保留完整新版与旧备份，不冒险让服务加载半套文件。
-        if new_start_attempted:
-            stop_error = None
-            try:
-                stopped = subprocess.run(['systemctl', 'stop', 'hysteria-portal'], timeout=30)
-                if stopped.returncode:
-                    stop_error = '停止门户失败（退出码 %d）' % stopped.returncode
-            except subprocess.TimeoutExpired:
-                stop_error = '停止门户超时（30 秒）'
-            except OSError as err:
-                stop_error = '无法执行门户停服命令：%s' % err
-            if stop_error:
-                sys.exit('%s；%s，未执行回滚或再次重启，保留完整新版文件。请检查服务状态，旧版备份位于 %s'
-                         % (exc, stop_error, backup))
-        print(str(exc) + '，恢复本次旧门户整包', file=sys.stderr)
-        failures = []
-        for f in reversed(written):
-            try:
-                if existing[f]:
-                    shutil.copy2(backup / f, stage / f)
-                    os.replace(stage / f, dest / f)
-                else:
-                    (dest / f).unlink(missing_ok=True)
-            except OSError as restore_error:
-                failures.append(f)
-                print(f'恢复失败 {f}: {restore_error}', file=sys.stderr)
-        if failures:
-            sys.exit('回滚不完整（%s），未重启混装版本，备份保留在 %s' % ('、'.join(failures), backup))
-        if not new_start_attempted:
-            sys.exit('更新失败；未重启门户服务，' + ('旧门户文件已恢复' if written else '文件未改动'))
-        if not restart_and_verify():
-            sys.exit('旧门户已恢复但启动验证失败；备份保留在 ' + str(backup))
-        sys.exit('更新失败；旧门户已恢复并通过健康检查')
-print('面板、前端与计量模块已整包更新并通过健康检查')
+        python3 -I - upgrade "$HY2_DIR" "$_bundle_dir" $_bundle_files <<'PYBUNDLE'
+EOUGTAIL
+    _portal_bundle_program || return 1
+    cat <<'EOUGEND'
 PYBUNDLE
         _write_rc=$?
         rm -rf "$_bundle_dir"
@@ -4674,7 +4782,7 @@ else
     echo "无效的升级目标：只能使用 core 或 portal" >&2
     exit 2
 fi
-EOUGTAIL
+EOUGEND
 }
 
 
@@ -5404,77 +5512,10 @@ for p in candidates:
         [[ -n "$tmpdir" ]] && rm -rf "$tmpdir"
         return 1
     fi
-    # 与 do_upgrade 的整包事务相同：备齐旧文件后才替换，失败恢复内容和模式。
-    # 备份使用唯一目录并保留，避免同秒重试覆盖上一次可恢复的包。
-    if ! python3 -I - "$dest_dir" "$stage" $PORTAL_FILES $METER_FILES <<'PYINSTALLBUNDLE'
-import errno, fcntl, os, pathlib, shutil, stat, sys, tempfile
-
-dest, stage = map(pathlib.Path, sys.argv[1:3])
-files = sys.argv[3:]
-if dest.is_symlink():
-    sys.exit('门户目标目录不允许为符号链接')
-# 与终端/Web 更新共享锁，覆盖备份、发布与失败恢复。文件不能删除，并拒符号链接与非常规文件（管道/设备节点）。
-_lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-try:
-    _lock_fd = os.open(str(dest / '.portal-update.lock'), _lock_flags, 0o600)
-except OSError as _exc:
-    if _exc.errno in (errno.ELOOP, errno.ENXIO):
-        sys.exit('门户更新锁必须为常规文件且不得为符号链接')
-    raise
-if not stat.S_ISREG(os.fstat(_lock_fd).st_mode):
-    os.close(_lock_fd)
-    sys.exit('门户更新锁必须为常规文件')
-lock = os.fdopen(_lock_fd, 'a+b')
-try:
-    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
-    sys.exit('另一个门户更新正在发布或验证，请稍后重试')
-for f in files:
-    if (dest / f).is_symlink():
-        sys.exit('门户目标文件不允许为符号链接: ' + f)
-backup_root = dest / 'backups'
-if backup_root.is_symlink():
-    sys.exit('门户备份目录不允许为符号链接')
-backup_root.mkdir(mode=0o700, exist_ok=True)
-backup = pathlib.Path(tempfile.mkdtemp(prefix='portal-bundle-', dir=backup_root))
-existing = {f: (dest / f).exists() for f in files}
-for f in files:
-    if existing[f]:
-        shutil.copy2(dest / f, backup / f)
-written = []
-try:
-    for f in files:
-        os.replace(stage / f, dest / f)
-        written.append(f)
-    try:
-        dir_fd = os.open(str(dest), os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except OSError:
-        pass
-except Exception as publish_error:
-    failures = []
-    for f in reversed(written):
-        try:
-            if existing[f]:
-                restore = stage / f
-                shutil.copy2(backup / f, restore)
-                os.replace(restore, dest / f)
-            else:
-                (dest / f).unlink(missing_ok=True)
-        except OSError as rb_exc:
-            failures.append(f)
-            print(f'恢复失败 {f}: {rb_exc}', file=sys.stderr)
-    if failures:
-        sys.exit('发布失败（%s），回滚不完整（%s），备份保留在 %s' %
-                 (publish_error, '、'.join(failures), backup))
-    raise
-print('门户整包备份: ' + str(backup))
-PYINSTALLBUNDLE
-    then
-        log_err "写入门户整包失败；原文件备份保留在 ${dest_dir}/backups/portal-bundle-*"
+    local bundle_program
+    if ! bundle_program="$(_portal_bundle_program)" || [[ -z "$bundle_program" ]] ||
+       ! python3 -I - install "$dest_dir" "$stage" $PORTAL_FILES $METER_FILES <<< "$bundle_program"; then
+        log_err "写入门户整包失败，请查看上方具体原因及备份位置。"
         rm -rf "$stage"
         [[ -n "$tmpdir" ]] && rm -rf "$tmpdir"
         return 1

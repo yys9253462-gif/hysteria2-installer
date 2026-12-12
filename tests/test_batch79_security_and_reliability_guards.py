@@ -764,7 +764,7 @@ class Batch79SecurityAndReliabilityGuardsTests(unittest.TestCase):
         apply_fn, _ = _load_serve_fn('apply_access', {
             'data': s4,
             'data_lock': threading.RLock(),
-            'access_apply_lock': threading.RLock(),
+            'state_write_lock': threading.RLock(), 'access_apply_lock': threading.RLock(),
             'reality_apply_lock': threading.RLock(),
             'portal_path': Path('/tmp/portal.json'),
             'blocked_user_ids': lambda: frozenset(),

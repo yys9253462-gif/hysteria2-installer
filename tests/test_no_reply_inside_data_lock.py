@@ -41,7 +41,7 @@ def replies_inside_lock():
             if isinstance(child, ast.With):
                 walk(child, stack + lock_names(child), owner)
                 continue
-            if isinstance(child, ast.Return) and 'data_lock' in stack:
+            if isinstance(child, ast.Return) and {'data_lock', 'state_write_lock'}.intersection(stack):
                 text = ast.unparse(child)
                 if 'reply' in text:
                     hits.append((owner, child.lineno, text[:70]))
@@ -69,7 +69,7 @@ class ConflictBranchTests(unittest.TestCase):
     def run_api_create(self, users, params, password_taken_result):
         fn = handler_node('_route_users_create')
         state = {'users': copy.deepcopy(users)}
-        env = dict(data=state, data_lock=threading.RLock(),
+        env = dict(data=state, data_lock=threading.RLock(), state_write_lock=threading.RLock(),
                    VALID_USER_ID_RE=re.compile(r'^[a-z_]+$'),
                    MASTER_USER_ID='admin_master', RESERVED_USER_IDS=frozenset({'admin_master'}),
                    user_id_shareable=lambda uid: bool(uid) and uid.strip('.') != '',
