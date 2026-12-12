@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from installer_script_fixture import generated_repair, generated_tool
+from installer_script_fixture import bundle_files, bundle_program, generated_repair, generated_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -126,14 +126,6 @@ def _extract_do_upgrade(src: str) -> str:
 
 def _extract_repair_config(src: str) -> str:
     return generated_repair(src)
-
-
-def _extract_pybundle(src: str) -> str:
-    ug = _extract_do_upgrade(src)
-    m = re.search(r"python3 -I - \"\$HY2_DIR\" \"\$_bundle_dir\" \$_bundle_files <<'PYBUNDLE'\n(.*?)\nPYBUNDLE\n", ug, re.S)
-    if not m:
-        raise AssertionError('do_upgrade.sh 中未找到 PYBUNDLE 块')
-    return m.group(1)
 
 
 def _extract_toggle_warp(src: str) -> str:
@@ -561,7 +553,7 @@ class Batch67SecurityAndReliabilityGuardsTests(unittest.TestCase):
         """#67-5：PYBUNDLE 环回探针禁代理与重定向且限读 65536、reset-failed、锁与状态 O_NOFOLLOW；mktemp 检错；停用判定故障拒绝。"""
         src = self._read_repo('install.sh')
         ug = _extract_do_upgrade(src)
-        pyb = _extract_pybundle(src)
+        pyb = bundle_program(src)
         tw = _extract_toggle_warp(src)
 
         self.assertIn('if [[ -L "$HY2_BIN" ]]; then', ug)
@@ -576,17 +568,12 @@ class Batch67SecurityAndReliabilityGuardsTests(unittest.TestCase):
         self.assertIn('O_NOFOLLOW', pyb)
 
         # 运行时测试 1：抽离 PYBUNDLE 的探针与开启器，验证设置 http_proxy 时直连 127.0.0.1 且先 reset-failed，并拒重定向
-        head_code = pyb[:pyb.index('\ndest, download =')]
-        fn_start = pyb.index('def restart_and_verify():')
-        fn_end = pyb.index('\nbackup_root =', fn_start)
-        fn_code = pyb[fn_start:fn_end]
-
-        ns = {'port': 19191}
+        ns = {'__name__': 'probe'}
         mod_patch = {}
         if 'fcntl' not in sys.modules:
             mod_patch['fcntl'] = types.SimpleNamespace(flock=lambda *a: None, LOCK_EX=2, LOCK_NB=4)
         with mock.patch.dict(sys.modules, mod_patch):
-            exec(compile(head_code + '\n' + fn_code, '<pybundle_probe>', 'exec'), ns)
+            exec(compile(pyb, '<pybundle_probe>', 'exec'), ns)
         svc_calls = []
         http_hosts = []
 
@@ -624,7 +611,7 @@ class Batch67SecurityAndReliabilityGuardsTests(unittest.TestCase):
             os.environ.pop('NO_PROXY', None)
             with mock.patch.object(ns['subprocess'], 'run', side_effect=fake_subproc), \
                     mock.patch.object(urllib.request.HTTPHandler, 'http_open', fake_http_open):
-                ok = ns['restart_and_verify']()
+                ok = ns['restart_and_verify'](19191)
         self.assertTrue(ok)
         self.assertEqual(http_hosts, ['127.0.0.1:19191'], '环回健康探针不得走 http_proxy 外部代理')
         self.assertEqual(svc_calls[:2], [
@@ -651,12 +638,13 @@ class Batch67SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 victim.write_text('UNTOUCHED', encoding='utf-8')
                 os.symlink(victim, dest / '.portal-update.lock')
                 r_lock = subprocess.run(
-                    [sys.executable, '-I', '-', str(dest), str(dl), 'portal.py'],
+                    [sys.executable, '-I', '-', 'upgrade', str(dest), str(dl), *bundle_files(src)],
                     input=pyb.encode('utf-8'),
                     capture_output=True,
                     timeout=20,
                 )
                 self.assertNotEqual(r_lock.returncode, 0, '符号链接 .portal-update.lock 必须被拒绝')
+                self.assertIn('符号链接', r_lock.stderr.decode('utf-8'))
                 self.assertEqual(victim.read_text(encoding='utf-8'), 'UNTOUCHED')
 
         # 运行时测试 3：portal.json 为非法 JSON、顶层 null 或字符串 "false" 时，do_upgrade.sh core 与 toggle_warp.sh 均故障拒绝不重启核心

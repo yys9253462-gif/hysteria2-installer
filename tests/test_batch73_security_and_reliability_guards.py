@@ -19,7 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from installer_script_fixture import generated_repair, generated_tool
+from installer_script_fixture import bundle_files, bundle_program, generated_repair, generated_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -146,21 +146,6 @@ def _extract_do_upgrade(src: str) -> str:
 
 def _extract_repair_config(src: str) -> str:
     return generated_repair(src)
-
-
-def _extract_pybundle(src: str) -> str:
-    ug = _extract_do_upgrade(src)
-    m = re.search(r"python3 -I - \"\$HY2_DIR\" \"\$_bundle_dir\" \$_bundle_files <<'PYBUNDLE'\n(.*?)\nPYBUNDLE\n", ug, re.S)
-    if not m:
-        raise AssertionError('do_upgrade.sh 中未找到 PYBUNDLE 块')
-    return m.group(1)
-
-
-def _extract_pyinstallbundle(src: str) -> str:
-    m = re.search(r"<<'PYINSTALLBUNDLE'\n(.*?)\nPYINSTALLBUNDLE\n", src, re.S)
-    if not m:
-        raise AssertionError('install.sh 中未找到 PYINSTALLBUNDLE 块')
-    return m.group(1)
 
 
 def _extract_pysuspend(src: str) -> str:
@@ -326,7 +311,7 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
         src = self._read_repo('install.sh')
         fn_ensure = _extract_fn(src, 'portal_ensure_py')
         fn_awg = _extract_fn(src, 'awg_ensure_ctl')
-        pybundle = _extract_pyinstallbundle(src)
+        pybundle = bundle_program(src)
 
         for label, fn_body in (('portal_ensure_py', fn_ensure), ('awg_ensure_ctl', fn_awg)):
             self.assertIn('cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")"', fn_body, label)
@@ -335,10 +320,8 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
             self.assertIn('0o020', fn_body, f'{label} 必须检查同组写位 0o020')
             self.assertIn('_check_safe(st)', fn_body, f'{label} 必须对每个候选脚本文件统一核验权限与属主')
 
-        self.assertIn('stat.S_ISREG(os.fstat(_lock_fd).st_mode)', pybundle)
         self.assertIn('O_NONBLOCK', pybundle)
         self.assertIn('dest.is_symlink()', pybundle)
-        self.assertIn('(dest / f).is_symlink()', pybundle)
 
         # 1) 跨平台精确单测：提取两处本地快路径的 python 核验逻辑，矩阵验证 root 与普通用户（含 umask 002 私有组）
         m_portal_py = re.search(r"if python3 -I -c '\n(.*?)\n' \"\$dir\"", fn_ensure, re.S)
@@ -453,7 +436,7 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 os.mkfifo(dest / '.portal-update.lock')
                 t0 = time.monotonic()
                 r_fifo = subprocess.run(
-                    [sys.executable, '-I', '-', str(dest), str(stage), 'portal.py'],
+                    [sys.executable, '-I', '-', 'install', str(dest), str(stage), *bundle_files(src)],
                     input=pybundle,
                     capture_output=True,
                     text=True,
@@ -461,6 +444,7 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     timeout=10,
                 )
                 self.assertNotEqual(r_fifo.returncode, 0, 'FIFO 锁文件必须被 PYINSTALLBUNDLE 拒绝')
+                self.assertIn('更新锁', r_fifo.stderr)
                 self.assertLess(time.monotonic() - t0, 3.0)
                 self.assertFalse((dest / 'portal.py').exists())
 
@@ -470,7 +454,7 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 victim.write_text('# KEEP_ME\n', encoding='utf-8')
                 os.symlink(victim, dest / 'portal.py')
                 r_sym = subprocess.run(
-                    [sys.executable, '-I', '-', str(dest), str(stage), 'portal.py'],
+                    [sys.executable, '-I', '-', 'install', str(dest), str(stage), *bundle_files(src)],
                     input=pybundle,
                     capture_output=True,
                     text=True,
@@ -478,6 +462,7 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     timeout=10,
                 )
                 self.assertNotEqual(r_sym.returncode, 0, '符号链接目标文件必须被 PYINSTALLBUNDLE 拒绝')
+                self.assertIn('符号链接', r_sym.stderr)
                 self.assertEqual(victim.read_text(encoding='utf-8'), '# KEEP_ME\n')
 
                 # 3) POSIX 真 Bash 验证：0700 目录中单个 0666 候选文件触发回退网络
@@ -603,7 +588,7 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
         src = self._read_repo('install.sh')
         ug = _extract_do_upgrade(src)
         repair = _extract_repair_config(src)
-        pybundle = _extract_pybundle(src)
+        pybundle = bundle_program(src)
 
         self.assertIn(r'(?m)^masquerade:[ \t]*(?:#.*)?$', repair)
         self.assertIn('_verified_secret', repair)
@@ -660,10 +645,11 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     d.mkdir(mode=0o700)
                 (dest / 'portal.json').write_text('{"port": 18080}\n', encoding='utf-8')
                 (dest / 'portal.py').write_text('# old\n', encoding='utf-8')
-                (dl / 'portal.py').write_text('# new\n', encoding='utf-8')
+                for name in bundle_files(src):
+                    (dl / name).write_text('# new\n', encoding='utf-8')
                 os.symlink(ext_dir, dest / 'backups')
                 r_bak = subprocess.run(
-                    [sys.executable, '-I', '-', str(dest), str(dl), 'portal.py'],
+                    [sys.executable, '-I', '-', 'upgrade', str(dest), str(dl), *bundle_files(src)],
                     input=pybundle,
                     capture_output=True,
                     text=True,
@@ -671,6 +657,7 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     timeout=15,
                 )
                 self.assertNotEqual(r_bak.returncode, 0, 'backups 符号链接必须被 PYBUNDLE 拒绝')
+                self.assertIn('备份目录', r_bak.stderr)
                 self.assertEqual(list(ext_dir.iterdir()), [], '符号链接目标目录不得被写入任何备份')
                 self.assertEqual((dest / 'portal.py').read_text(encoding='utf-8'), '# old\n')
 

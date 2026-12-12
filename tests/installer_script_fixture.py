@@ -10,7 +10,7 @@ from pathlib import Path
 
 SELFHEAL_FUNCTIONS = ('_publish_selfheal_file', '_write_selfheal_files', '_enable_cert_selfheal')
 UPGRADE_FUNCTIONS = ('traffic_stats_secret', 'config_tls_cert', 'sync_cert_meta', *SELFHEAL_FUNCTIONS,
-                     '_render_portal_upgrade', '_write_portal_upgrade_script')
+                     '_portal_bundle_program', '_render_portal_upgrade', '_write_portal_upgrade_script')
 BASH = next((s for s in (r'C:\Program Files\Git\bin\bash.exe', shutil.which('bash'))
              if s and Path(s).is_file()), None)
 
@@ -55,3 +55,22 @@ def isolated_repair(source):
             .replace('/usr/local/bin', '$HY2_DIR/bin')
             .replace('/etc/systemd/system', '$HY2_DIR/units')
             .replace('/etc/hysteria', '$HY2_DIR'))
+
+
+def bundle_files(source):
+    return [name for key in ('PORTAL_FILES', 'METER_FILES')
+            for name in re.search('^' + key + '="([^"]+)"$', source, re.M).group(1).split()]
+
+
+@lru_cache(maxsize=2)
+def bundle_program(source):
+    """运行安装器的真实生成函数，同时核验终端工具内嵌的是同一份代码。"""
+    if not BASH:
+        raise unittest.SkipTest('需要 Bash 生成独立工具')
+    script = installer_functions(source, '_portal_bundle_program') + '_portal_bundle_program\n'
+    result = subprocess.run([BASH, '-s'], input=script.encode(), check=True, capture_output=True, timeout=10)
+    terminal = generated_tool(source, 'do_upgrade.sh')
+    body, end, _ = terminal.partition("<<'PYBUNDLE'\n")[2].partition('\nPYBUNDLE\n')
+    if not end or not body or (body + '\n').encode() != result.stdout:
+        raise AssertionError('终端与安装器整包事务不一致')
+    return body + '\n'

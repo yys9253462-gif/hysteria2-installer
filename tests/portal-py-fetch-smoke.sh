@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# 验证门户程序的获取逻辑（两个文件：portal.py + portal_assets.py）。
+# 验证门户程序和四个计量模块按同一提交整包获取。
 #
 # 门户是 Hysteria 的鉴权后端，缺任何一个文件 = 所有客户端连不上，
 # 所以这条路径必须能证明：
 #   1. 三源全部不可达时明确报错、中止，且**不留下半成品文件**
 #   2. 语法不合法的内容被拒绝
 #   3. 只有一半文件时判定为不完整
-#   4. 正常路径能把两个文件都取回、通过校验，且能协同工作
+#   4. 正常路径能取回六个文件、通过校验，且能协同工作
 set -u
 
 # 从 install.sh 里摘出 PORTAL_FILES / METER_FILES 声明与待测函数
@@ -26,7 +26,7 @@ echo
 # 同时抽取网络请求鉴权包装函数，使工作流注入的只读令牌生效，避免共享出口触发匿名限流。
 # 计量配置 2026-11-03 拆成 portal_write_meter_config（portal_ensure_py 末尾调用）。
 for fn in curl hy2_git_blob_sha portal_remote_blob_shas portal_verify_blobs \
-          portal_files_ok portal_fetch_files portal_fetch_py portal_ensure_py \
+          portal_files_ok portal_fetch_files portal_fetch_py _portal_bundle_program portal_ensure_py \
           portal_write_meter_config traffic_stats_secret; do
     eval "$(sed -n "/^${fn}() {/,/^}/p" install.sh)"
 done

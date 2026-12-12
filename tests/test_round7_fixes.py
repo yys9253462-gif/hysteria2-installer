@@ -162,7 +162,7 @@ class HotSummaryBehaviorTest(unittest.TestCase):
     def test_hot_summary_speed_no_deepcopy_artifacts(self):
         """返回值里没有嵌套可变共享：hot 字段都是标量或 None。"""
         mod = self._load_runtime()
-        import threading, time as _t
+        import threading
         meter = mod.PortalMeter.__new__(mod.PortalMeter)
         meter.data = {'usage_meter': {'gaps': [{'x': 1}], 'totals': {}}, 'users': {}}
         meter.lock = threading.Lock()
