@@ -284,6 +284,7 @@ class XrayFailureDiagnosticsTests(unittest.TestCase):
             return mock.Mock(returncode=0, stdout='inactive', stderr='')
 
         fn = exec_function('apply_xray_config_transaction', {
+            '_require_owned_xray_unit': lambda: None,
             'Path': Path, 'json': json, 'os': os, 'subprocess': mock.Mock(run=fake_run),
             '_unit_failure_hint': lambda unit: '',
         })

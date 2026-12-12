@@ -47,7 +47,7 @@ class ProtocolDisableRollbackHardeningTests(unittest.TestCase):
                 apply_mock = mock.Mock()
                 ns = dict(
                     portal.__dict__,
-                    Path=fake_path, xray_unit_foreign=lambda: False,
+                    Path=fake_path, _require_owned_xray_unit=lambda: None,
                     data={},
                     data_lock=threading.RLock(),
                     core_operation_lock=threading.RLock(),
@@ -86,7 +86,7 @@ class ProtocolDisableRollbackHardeningTests(unittest.TestCase):
                 data = {}
                 ns = dict(
                     portal.__dict__,
-                    Path=fake_path, xray_unit_foreign=lambda: False,
+                    Path=fake_path, _require_owned_xray_unit=lambda: None,
                     data=data,
                     data_lock=threading.RLock(),
                     core_operation_lock=threading.RLock(),

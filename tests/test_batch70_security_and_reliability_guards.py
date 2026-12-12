@@ -32,7 +32,7 @@ if str(ROOT) not in sys.path:
 
 import portal  # noqa: E402
 sys.path.insert(0, str(ROOT / 'tests'))
-from portal_handler_fixture import with_routes  # noqa: E402
+from portal_handler_fixture import handler_methods, with_routes  # noqa: E402
 
 PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8')
 PORTAL_TREE = ast.parse(PORTAL_SRC)
@@ -130,8 +130,7 @@ class Batch70SecurityAndReliabilityGuardsTests(unittest.TestCase):
         """#70-1：管理端点基础认证接入登录锁与失败计数，匿名不误锁且 /api/v1/ 具独立按来源失败滑窗。"""
         # 1) 静态全量核查全部 is_authenticated() 调用点均带 429 锁定返回与失败计数
         # 对委托给共享处理器的入口执行未认证请求，验证状态码与失败计数。
-        handler = next(n for n in ast.walk(PORTAL_TREE) if isinstance(n, ast.ClassDef) and n.name == 'Handler')
-        methods = {m.name: m for m in handler.body if isinstance(m, ast.FunctionDef)}
+        methods = handler_methods(PORTAL_TREE)
         protected = {
             name for name, method in methods.items()
             if any(isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)

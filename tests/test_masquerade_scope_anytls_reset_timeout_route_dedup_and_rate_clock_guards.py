@@ -18,14 +18,11 @@ import portal  # noqa: E402
 
 
 def _extract_handler_rate_methods():
-    src = (ROOT / "portal.py").read_text(encoding="utf-8")
-    start = src.index("        def check_rate_limit(self, bucket='web'):")
-    end = src.index("        def handle_one_request(self):", start)
-    lines = src[start:end].splitlines()
-    dedented = "\n".join(ln[8:] if ln.startswith("        ") else ln for ln in lines)
-    ns = dict(portal.__dict__, data_lock=threading.RLock())
-    exec(compile(dedented, "<rate_methods>", "exec"), ns)
-    return ns
+    routes = portal._make_session_routes(
+        data={}, data_lock=threading.RLock(), SESSION_MAX_AGE=3600, VALID_USER_ID_RE=portal.USER_ID_RE,
+        current_session_secret=mock.Mock(), sign_session=mock.Mock(), verify_session=mock.Mock(),
+    )
+    return vars(routes)
 
 
 class MasqueradeAnytlsRouteAndRateGuardTests(unittest.TestCase):

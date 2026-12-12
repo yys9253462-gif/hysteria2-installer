@@ -62,21 +62,24 @@ except Exception:  # 兼容缺失 zoneinfo / tzdata 的极简运行环境
 # 见 install.sh 的 portal_ensure_py / portal_files_ok。
 # 这里 import 进来后，portal.STYLE / portal.SCRIPT 等名字依然照常可用，
 # 所以 content_policy()、page_html() 与既有测试都不需要改。
-try:
-    from portal_assets import (
-        LOGIN_STYLE, USER_STYLE, UNAVAILABLE_STYLE,
-        STYLE, SCRIPT, LOGIN_SCRIPT, USER_SCRIPT, THEME_SCRIPT, PORTAL_MARK, PORTAL_LANDSCAPE,
-        PORTAL_THEME_BUTTON, portal_icon as icon,
-        admin_header, admin_connect, admin_user_metrics, admin_quota, admin_user_table,
-        ADMIN_SERVICES, ADMIN_CHANNELS, CORES_PANEL, admin_cluster, admin_versions, admin_dialogs,
-    )
-except ImportError as _e:      # pragma: no cover - 只在部署缺文件时触发
-    raise SystemExit(
-        '缺少 portal_assets.py —— 门户由 portal.py、portal_assets.py 与四个计量模块组成，\n'
-        '它们必须放在同一目录下（通常都是 /etc/hysteria/）。\n'
-        '原始错误: %s\n'
-        '修复：重新执行一次安装 / 更新（bash install.sh install 或门户里的「更新」）。' % _e
-    ) from _e
+# 校验子进程仅校验候选源码，不能先加载可能已经损坏、正待修复的本机前端文件。
+# 常规导入、服务启动和所有其他命令仍要求资源完整。
+if not (__name__ == '__main__' and sys.argv[1:2] == ['verify-portal-update']):
+    try:
+        from portal_assets import (
+            LOGIN_STYLE, USER_STYLE, UNAVAILABLE_STYLE,
+            STYLE, SCRIPT, LOGIN_SCRIPT, USER_SCRIPT, THEME_SCRIPT, PORTAL_MARK, PORTAL_LANDSCAPE,
+            PORTAL_THEME_BUTTON, portal_icon as icon,
+            admin_header, admin_connect, admin_user_metrics, admin_quota, admin_user_table,
+            ADMIN_SERVICES, ADMIN_CHANNELS, CORES_PANEL, admin_cluster, admin_versions, admin_dialogs,
+        )
+    except ImportError as _e:      # pragma: no cover - 只在部署缺文件时触发
+        raise SystemExit(
+            '缺少 portal_assets.py —— 门户由 portal.py、portal_assets.py 与四个计量模块组成，\n'
+            '它们必须放在同一目录下（通常都是 /etc/hysteria/）。\n'
+            '原始错误: %s\n'
+            '修复：重新执行一次安装 / 更新（bash install.sh install 或门户里的「更新」）。' % _e
+        ) from _e
 
 # ---- GitHub API token（可选，2026-10-28）----
 #
@@ -3677,13 +3680,7 @@ def apply_xray_config_transaction(config, config_path='/etc/hysteria/xray.json',
     if path.is_symlink():
         raise RuntimeError('Xray 配置文件不得为符号链接，已拒绝更新')
     # 触碰任何 systemd 状态查询、覆写或启停操作前，先核验 xray.service 归属，防止覆盖或控制宿主机第三方 Xray。
-    _xray_foreign = globals().get('xray_unit_foreign')
-    if callable(_xray_foreign) and _xray_foreign():
-        _foreign_cls = globals().get('_ForeignUnitError') or RuntimeError
-        raise _foreign_cls(globals().get(
-            'XRAY_FOREIGN_ERROR',
-            '本机已有不归本工具管理的 xray.service，为免覆盖或控制其服务，已拒绝操作',
-        ))
+    _require_owned_xray_unit()
     if path.exists():
         if path.lstat().st_size > 4 * 1024 * 1024:
             raise RuntimeError('原 Xray 配置文件过大（超过 4 MiB），已拒绝覆盖')
@@ -7649,6 +7646,16 @@ def singbox_unit_foreign(
     except (OSError, UnicodeDecodeError):
         return True
     return ANYTLS_BINARY in text
+
+
+def _require_owned_xray_unit():
+    if xray_unit_foreign():
+        raise _ForeignUnitError(XRAY_FOREIGN_ERROR)
+
+
+def _require_owned_singbox_units():
+    if singbox_unit_foreign():
+        raise _ForeignUnitError(SINGBOX_FOREIGN_ERROR)
 
 
 def _unit_owned_for_suspend(unit_name, path_cls=None):
@@ -12009,6 +12016,7862 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
             self.quick_slots.release()
 
 
+# 请求处理按职责分组。每组只绑定当前服务所需的依赖，保留同一份用户状态、锁和回调。
+# 这些类不接管 HTTP 生命周期。最终的 Handler 统一处理分发、连接和响应。
+def _make_session_routes(
+    *, data, data_lock, SESSION_MAX_AGE, VALID_USER_ID_RE, current_session_secret, sign_session,
+    verify_session,
+):
+    """网页登录、鉴权、同源检查和分桶限流。"""
+    class SessionRoutes:
+        def verify_api_key(self):
+            auth_header = self.headers.get('Authorization') or ''
+            if not isinstance(auth_header, str) or len(auth_header) > 1024:
+                return False
+            # api_key 为空/非字符串/含空白或控制字符时一律拒绝（2026-10-29 修）：
+            # 旧实现拼出常量 "Bearer "，而 HTTP 头允许尾随空格，
+            # 一个 `Authorization: Bearer ` 就能通过 —— 等于 API 全开。
+            with data_lock:
+                key = data.get('api_key')
+            if (not isinstance(key, str) or not key or not key.isascii()
+                    or any(ord(ch) <= 32 or ord(ch) == 127 for ch in key)):
+                return False
+            expected = 'Bearer ' + key
+            # ⚠️ 必须先挡非 ASCII（2026-10-09 修）：hmac.compare_digest 遇到
+            # 含非 ASCII 字符的 str 会抛 TypeError（只支持 bytes 或纯 ASCII str）。
+            # 一个 `Authorization: Bearer 中文` 的请求就会在处理函数里抛未捕获异常
+            # → 连接被掐断、浏览器只看到通用错误，还分不清是「鉴权失败」还是「服务端坏了」。
+            if not auth_header.isascii():
+                return False
+            return hmac.compare_digest(auth_header, expected)
+
+        def is_authenticated(self):
+            self._auth_rate_limited = False
+            self._auth_failed_counted = False
+            auth = self.headers.get('Authorization') or ''
+            if not isinstance(auth, str):
+                return False
+            # 携带基础认证头时须先检登录防爆破锁，阻断经管理接口绕过 10 次/10 分钟登录锁；
+            # 验密失败或超长基础认证头同时记入登录失败与网页失败桶。
+            if auth.startswith('Basic '):
+                if hasattr(self, 'login_rate_limited') and self.login_rate_limited():
+                    self._auth_rate_limited = True
+                    return False
+                if len(auth) > 1024:
+                    if hasattr(self, 'record_login_failure'):
+                        self.record_login_failure()
+                    if hasattr(self, 'record_failure'):
+                        self.record_failure()
+                    self._auth_failed_counted = True
+                    return False
+                with data_lock:
+                    stored_hash = data.get('auth_hash')
+                if isinstance(stored_hash, str) and stored_hash and stored_hash.isascii():
+                    digest = hashlib.sha256(auth.removeprefix('Basic ').encode()).hexdigest()
+                    if hmac.compare_digest(digest, stored_hash):
+                        return True
+                if hasattr(self, 'record_login_failure'):
+                    self.record_login_failure()
+                if hasattr(self, 'record_failure'):
+                    self.record_failure()
+                self._auth_failed_counted = True
+                return False
+            # 头部长度上限防护：超长非基础认证头直接拒绝，避免无意义解析开销。
+            if len(auth) > 1024:
+                return False
+            return verify_session(self.headers.get('Cookie', ''))
+
+        def _has_valid_web_credential(self, prefix, allow_share_key=False):
+            """无副作用轻量凭据预判：仅用于区分受保护网页速率桶与匿名网页速率桶。
+
+            严禁在此处调用带失败计数与登录锁副作用的鉴权方法，避免错基础认证凭据重复累记失败。
+            """
+            if not isinstance(prefix, str) or not prefix or not self.path.startswith(prefix):
+                return False
+            headers = getattr(self, 'headers', None)
+            if headers is None:
+                return False
+            auth = headers.get('Authorization') or ''
+            if isinstance(auth, str) and auth.startswith('Basic '):
+                if not (hasattr(self, 'login_rate_limited') and self.login_rate_limited()) and len(auth) <= 1024:
+                    with data_lock:
+                        stored_hash = data.get('auth_hash')
+                    if isinstance(stored_hash, str) and stored_hash and stored_hash.isascii():
+                        digest = hashlib.sha256(auth.removeprefix('Basic ').encode()).hexdigest()
+                        if hmac.compare_digest(digest, stored_hash):
+                            return True
+            elif isinstance(auth, str) and len(auth) <= 1024:
+                if verify_session(headers.get('Cookie', '')):
+                    return True
+            if allow_share_key:
+                subpath = self.path[len(prefix):].split('?', 1)[0]
+                if subpath.startswith('u/') and '?' in self.path:
+                    target_uid = subpath[2:].split('/', 1)[0]
+                    if VALID_USER_ID_RE.match(target_uid):
+                        query = parse_qs(self.path.split('?', 1)[1])
+                        k_val = query.get('k', [''])[0]
+                        if isinstance(k_val, str) and k_val and k_val.isascii():
+                            with data_lock:
+                                u = user_table(data).get(target_uid)
+                                u_nonce = u.get('view_nonce', '') if isinstance(u, dict) else None
+                            if u_nonce is not None:
+                                try:
+                                    _sec = current_session_secret()
+                                except NameError:
+                                    with data_lock:
+                                        _raw_sec = data.get('session_secret')
+                                        if (isinstance(_raw_sec, str) and _raw_sec.strip()
+                                                and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in _raw_sec)):
+                                            _sec = _raw_sec
+                                        else:
+                                            _fb_sec = data.get('auth_hash')
+                                            _sec = (_fb_sec if isinstance(_fb_sec, str) and _fb_sec
+                                                    else str(globals().get('session_secret') or ''))
+                                expected_k = user_view_key(_sec, target_uid, u_nonce)
+                                if (isinstance(expected_k, str) and expected_k
+                                        and expected_k.isascii() and hmac.compare_digest(k_val, expected_k)):
+                                    return True
+            return False
+
+        def check_rate_limit(self, bucket='web'):
+            now = time.monotonic()
+            with data_lock:
+                if bucket == 'api':
+                    self.server.api_requests[:] = [t for t in self.server.api_requests if 0 <= now - t < 1]
+                    if len(self.server.api_requests) >= 50:
+                        return False
+                    self.server.api_requests.append(now)
+                    return True
+                elif bucket == 'api_anon':
+                    # 没带有效 key 的 API 请求单独计数，打满也不影响控制台。
+                    anon = getattr(self.server, 'api_anon_requests', None)
+                    if anon is None:
+                        anon = self.server.api_anon_requests = []
+                    anon[:] = [t for t in anon if 0 <= now - t < 1]
+                    if len(anon) >= 50:
+                        return False
+                    anon.append(now)
+                    return True
+                elif bucket == 'web_anon':
+                    # 未命中秘密前缀或未携带合法网页凭据/分享密钥的匿名请求独立计数，
+                    # 匿名 404 洪泛打满此桶也绝不挤占已认证管理会话与合法客户订阅/分享页。
+                    anon = getattr(self.server, 'web_anon_requests', None)
+                    if anon is None:
+                        anon = self.server.web_anon_requests = []
+                    anon[:] = [t for t in anon if 0 <= now - t < 1]
+                    if len(anon) >= 50:
+                        return False
+                    limiter = getattr(self.server, 'web_failure_limiter', None)
+                    if limiter is not None and limiter.limited(self._web_source_key(), now):
+                        return False
+                    anon.append(now)
+                    return True
+                elif bucket == 'auth':
+                    # 🔴 /auth 专用桶（真实漏洞，2026-10-09 修）：
+                    # 原来 /auth 完全不限流，理由写的是「来自 127.0.0.1 豁免」——
+                    # 但 config.yaml 的 masquerade 把**公网 HTTPS 流量代理进本机
+                    # 127.0.0.1:PORTAL**（type: proxy → http://127.0.0.1:PORT/），
+                    # 于是公网攻击者打到的仍是这个 loopback 端口，那条假设不成立。
+                    # 实测：经 masquerade 打 /auth 连发 20 次全部 200，
+                    # 且四种可区分回复（User not found / inactive / expired /
+                    # Traffic quota exceeded）构成完美的密码 oracle，可无限爆破。
+                    # 桶要小得多：/auth 只有 hysteria 握手才会调，QPS 天然很低。
+                    self.server.auth_requests[:] = [t for t in self.server.auth_requests if 0 <= now - t < 1]
+                    if len(self.server.auth_requests) >= 20:
+                        return False
+                    self.server.auth_requests.append(now)
+                    return True
+                else:
+                    self.server.requests[:] = [t for t in self.server.requests if 0 <= now - t < 1]
+                    if len(self.server.requests) >= 50:
+                        return False
+                    # 失败按来源计（2026-11-03 修）：旧实现是进程全局桶，拿到分享链接
+                    # 的人每分钟发 60 次不带凭据的 clash.yaml，管理页与所有人的订阅
+                    # 更新就全部 429。来源取 masquerade 写入的 X-Forwarded-For。
+                    limiter = self.server.web_failure_limiter
+                    if limiter.limited(self._web_source_key(), now):
+                        return False
+                    self.server.requests.append(now)
+                    return True
+
+        def login_rate_limited(self):
+            """Web 登录的暴力破解防护。
+
+            🔴 2026-10-25 修：原来登录失败记在通用的 `failures` 桶里，而该桶
+            每次 check_rate_limit 都会把 60 秒以外的条目剪掉，并在 `>= 60`
+            时拒绝 —— 60 秒内既要有 60 次请求、又要达到 60 次失败，
+            实际上永远触发不了。攻击者每秒试一次密码可以无限进行。
+            这里改成独立的 10 分钟滑窗失败桶：10 次失败后进入冷却。
+            """
+            now = time.monotonic()
+            with data_lock:
+                self.server.login_failures[:] = [
+                    t for t in self.server.login_failures if 0 <= now - t < 600]
+                # 按来源计 10 次 / 10 分钟（2026-11-03 修）：旧实现全局 10 次，知道
+                # token 的人刷 10 次错误密码就把管理员锁在门外。全局保留 200 次作
+                # 兜底，换来源爆破的总尝试次数仍然有界。
+                source = self._web_source_key()
+                per_source = self.server.login_source_failures.get(source)
+                if per_source is not None:
+                    per_source[:] = [t for t in per_source if 0 <= now - t < 600]
+                    if not per_source:
+                        self.server.login_source_failures.pop(source, None)
+                        per_source = []
+                else:
+                    per_source = []
+                global_locked = len(self.server.login_failures) >= 200
+                if len(per_source) >= 10 or global_locked:
+                    # 🔴 2026-10-31：锁定必须留痕。旧实现静默返回 True，
+                    # 管理员只会看到「尝试次数过多，请 10 分钟后再试」，
+                    # 而日志里查不到是谁、什么时候开始的 —— 分不清是自己
+                    # 输错了还是有人在刷。
+                    # 每个来源每轮锁定记一条并写明来源（2026-11-13 修）：旧实现全局只记一次、
+                    # 有人登录成功才重置，之后别的来源被锁、同一来源过了 10 分钟再被锁都没有日志，
+                    # 而那唯一一条里也没有来源。
+                    logged = self.server.__dict__.setdefault('_login_lock_logged_at', {})
+                    key = '全局' if global_locked else source
+                    if now - logged.get(key, now - 600) >= 600 or now < logged.get(key, now):
+                        for old_key in [k for k, t in logged.items() if now - t >= 600 or now < t]:
+                            del logged[old_key]
+                        # 同步限制锁定日志去重表容量，防止海量来源在同一窗口撑爆内存。
+                        while len(logged) >= 4096:
+                            oldest_key = min(logged, key=logged.get)
+                            del logged[oldest_key]
+                        logged[key] = now
+                        print('[portal] 登录失败达上限，%s已锁定 600 秒（该来源 %d 次、全局 %d 次失败）'
+                              % ('所有来源' if global_locked else '来源 %s ' % source,
+                                 len(per_source), len(self.server.login_failures)), file=sys.stderr)
+                    return True
+                return False
+
+        def record_login_failure(self):
+            now = time.monotonic()
+            with data_lock:
+                self.server.login_failures[:] = [
+                    t for t in self.server.login_failures if 0 <= now - t < 600]
+                self.server.login_failures.append(now)
+                if len(self.server.login_failures) > 1000:
+                    del self.server.login_failures[:-1000]
+                table = self.server.login_source_failures
+                key = self._web_source_key()
+                bucket = [t for t in table.get(key, []) if 0 <= now - t < 600]
+                bucket.append(now)
+                if len(bucket) > 200:
+                    bucket = bucket[-200:]
+                table[key] = bucket
+                table.move_to_end(key)
+                while len(table) > 4096:
+                    table.popitem(last=False)
+
+        def clear_login_failures(self):
+            """登录成功后仅清除当前来源的失败记录，并按数量剔除全局对应条目。
+
+            严禁清空其他被锁攻击者来源桶与全局防分布式爆破累计计数，防止管理员每次成功登录
+            顺手替全网已锁定攻击者解封。
+            """
+            now = time.monotonic()
+            with data_lock:
+                source = self._web_source_key()
+                removed = self.server.login_source_failures.pop(source, None) or []
+                removed_active = [t for t in removed if 0 <= now - t < 600]
+                self.server.login_failures[:] = [
+                    t for t in self.server.login_failures if 0 <= now - t < 600]
+                drop_count = len(removed_active)
+                if drop_count > 0 and self.server.login_failures:
+                    to_drop = list(removed_active)
+                    kept = []
+                    for ts in self.server.login_failures:
+                        if to_drop and ts in to_drop:
+                            to_drop.remove(ts)
+                            drop_count -= 1
+                        else:
+                            kept.append(ts)
+                    if drop_count > 0:
+                        kept = kept[drop_count:]
+                    self.server.login_failures[:] = kept
+                logged = self.server.__dict__.get('_login_lock_logged_at')
+                if isinstance(logged, dict):
+                    logged.pop(source, None)
+                    if len(self.server.login_failures) < 200:
+                        logged.pop('全局', None)
+
+        def _web_source_key(self):
+            """提取网页与接口失败计数的来源键：回环反代下仅当末跳匹配可信外层网关 172.19.0.7 时采信真实客户地址。"""
+            headers = getattr(self, 'headers', None)
+            addr = getattr(self, 'client_address', None)
+            peer = addr[0] if isinstance(addr, (tuple, list)) and addr else ''
+            if _is_trusted_proxy_peer(self) and headers is not None:
+                return auth_rate_key(_extract_web_source_ip(headers, peer))
+            return auth_rate_key(peer)
+
+        def _verify_web_same_origin(self):
+            """网页写路由同源校验：拦截跨站写请求并兼容运维面板纯基础认证无会话凭证直调。"""
+            return _check_web_same_origin(self.headers, self._is_https_request())
+
+        def record_failure(self):
+            now = time.monotonic()
+            with data_lock:
+                self.server.web_failure_limiter.record_failure(self._web_source_key(), now)
+
+        def api_auth_rate_limited(self, has_auth=True):
+            """检查集群接口当前来源是否已因鉴权失败过多进入冷却（每来源 60 秒 30 次）。"""
+            now = time.monotonic()
+            with data_lock:
+                source = self._web_source_key()
+                limiter = getattr(self.server, 'api_failure_limiter', None)
+                if limiter is None:
+                    limiter = self.server.api_failure_limiter = AuthLimiter(
+                        per_ip_rate=10**6, per_ip_failures=30, failure_window=60, global_rate=10**6)
+                if limiter.limited(source, now):
+                    return True
+                if not has_auth:
+                    anon_limiter = getattr(self.server, 'api_anon_failure_limiter', None)
+                    if anon_limiter is None:
+                        anon_limiter = self.server.api_anon_failure_limiter = AuthLimiter(
+                            per_ip_rate=10**6, per_ip_failures=30, failure_window=60, global_rate=10**6)
+                    return anon_limiter.limited(source, now)
+                return False
+
+        def record_api_auth_failure(self, has_auth=True):
+            """记录一次集群接口按来源鉴权失败，阻断持续密钥枚举而不影响其他合法来源。"""
+            now = time.monotonic()
+            with data_lock:
+                source = self._web_source_key()
+                if has_auth:
+                    limiter = getattr(self.server, 'api_failure_limiter', None)
+                    if limiter is None:
+                        limiter = self.server.api_failure_limiter = AuthLimiter(
+                            per_ip_rate=10**6, per_ip_failures=30, failure_window=60, global_rate=10**6)
+                    limiter.record_failure(source, now)
+                else:
+                    anon_limiter = getattr(self.server, 'api_anon_failure_limiter', None)
+                    if anon_limiter is None:
+                        anon_limiter = self.server.api_anon_failure_limiter = AuthLimiter(
+                            per_ip_rate=10**6, per_ip_failures=30, failure_window=60, global_rate=10**6)
+                    anon_limiter.record_failure(source, now)
+
+        def auth_rate_limited(self):
+            """/auth 专用限流 + 失败累计。
+
+            为什么不用 check_rate_limit('auth') 就完事：那个桶只挡**速率**，
+            挡不住低速爆破（每秒 1 次可以试 3 小时不停）。
+            这里再叠一个 60 秒滑窗的**失败**计数，
+            累计到阈值就短暂拒绝，逼迫爆破者付出时间成本。
+            按 /auth 分支里写入的 self._auth_key（客户端地址）分桶，见 AuthLimiter。
+            """
+            now = time.monotonic()
+            with data_lock:
+                return self.server.auth_limiter.limited(getattr(self, '_auth_key', ''), now)
+
+        def record_auth_failure(self):
+            now = time.monotonic()
+            with data_lock:
+                self.server.auth_limiter.record_failure(getattr(self, '_auth_key', ''), now)
+
+        def _parse_login_form_body(self):
+            """解析登录表单请求体并校验内容长度上限与多重头冲突。"""
+            length, code, _ = _parse_request_body_length(self.headers, max_bytes=4096, over_limit_code=400)
+            if code is not None:
+                return code, b'Payload too large' if code == 413 else b'Bad request', None
+            body = self.rfile.read(length).decode('utf-8', errors='ignore') if length > 0 else ''
+            params = parse_qs(body)
+            return None, None, (
+                params.get('username', [''])[0],
+                params.get('password', [''])[0],
+                params.get('remember', ['0'])[0] == '1',
+            )
+
+        def _h_post_login(self, prefix):
+            """登录表单处理：密码错误返回状态码 401 并输出登录结果响应标头对接网关冷却与安全告警。"""
+            try:
+                err_code, err_body, parsed_login = self._parse_login_form_body()
+                if err_code is not None:
+                    return self.reply(err_code, err_body, extra_headers=(('X-Login-Result', 'invalid_payload'),))
+                user, pwd, remember = parsed_login
+            except Exception:
+                return self.reply(400, b'Bad request', extra_headers=(('X-Login-Result', 'invalid_payload'),))
+
+            with data_lock:
+                raw_tok = data.get('token')
+                portal_token = raw_tok if isinstance(raw_tok, str) else ''
+                expected_hash = data.get('auth_hash')
+            if not portal_token or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in portal_token):
+                return self.reply(503, b'Portal token unavailable')
+
+            if self.login_rate_limited():
+                page = login_html(portal_token, error_msg='尝试次数过多，请 10 分钟后再试', username=user)
+                return self.reply(429, page.encode('utf-8'), 'text/html; charset=utf-8', extra_headers=(('X-Login-Result', 'rate_limited'),))
+
+            attempts = [(user, pwd)]
+            if (user.strip(), pwd.strip()) != (user, pwd):
+                attempts.append((user.strip(), pwd.strip()))
+            matched = False
+            if isinstance(expected_hash, str) and expected_hash and expected_hash.isascii():
+                for _user, _pwd in attempts:
+                    submitted_digest = hashlib.sha256(base64.b64encode(f'{_user}:{_pwd}'.encode())).hexdigest()
+                    matched = hmac.compare_digest(submitted_digest, expected_hash) or matched
+
+            if not matched:
+                self.record_login_failure()
+                page = login_html(portal_token, error_msg='用户名或密码不正确，请重新输入', username=user)
+                return self.reply(401, page.encode('utf-8'), 'text/html; charset=utf-8', extra_headers=(('X-Login-Result', 'invalid_credentials'),))
+
+            self.clear_login_failures()
+            sess_val = sign_session(portal_token)
+            max_age = f'; Max-Age={SESSION_MAX_AGE}' if remember else ''
+            secure = '; Secure' if self._is_https_request() else ''
+            cookie = f'hy2_session={sess_val}; Path={_safe_cookie_path_token(portal_token)}; HttpOnly; SameSite=Strict{secure}{max_age}'
+            self.send_response(302)
+            self._responded = True
+            safe_loc = ''.join(ch for ch in str(prefix) if ord(ch) >= 32 and ord(ch) != 127)
+            self.send_header('Location', safe_loc or '/')
+            self.send_header('Set-Cookie', cookie)
+            self.send_header('X-Login-Success', 'admin')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('X-Frame-Options', 'DENY')
+            self.send_header('Referrer-Policy', 'same-origin')
+            self._send_transport_security_headers()
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            return
+
+    return SessionRoutes
+
+
+def _make_user_routes(
+    *, data, data_lock, save_data, portal_path, meta_path, regenerate_page, apply_access,
+    VALID_USER_ID_RE, _active_anytls_config, _active_reality_config, _active_tuic_config,
+    _active_vlessenc_config, _active_vmess_config, _served_singbox_config, global_ip_deny, ip_tracker,
+    live_online_ips, speed_tracker, usage_list_summary,
+):
+    """账户创建、修改、续期、撤销与跨节点设备限制。"""
+    class UserRoutes:
+        def _kick_old_password_sessions(self, user_id):
+            """改密码后断开该用户的 Hy2 会话（2026-11-03 修）。
+
+            用户仍然允许接入，不在撤销名单里：旧实现下用泄露的旧密码连着的会话
+            一直保持到自然断开。只踢 Hy2 —— 走 apply_access(force_ids) 会重启
+            Xray，把所有人的 Reality / VMess 会话一起断掉。踢失败不影响改密结果，
+            断线重连时 /auth 已经只认新密码。
+            """
+            try:
+                return kick_hy2_users(portal_path.parent, [user_id])
+            except Exception as exc:
+                _log_ignored('password_change_kick', exc)
+                return False
+
+        def _sync_reality_clients(self, core_lock_fd=None):
+            # 名字保留（调用点很多），实际语义已扩展为「同步所有托管入站」：
+            # Reality 与 VMess 的 clients 都由 enforce_node_access 一并收回。
+            return apply_access(core_lock_fd=core_lock_fd)
+
+        # 账号管理及节点停用。入口已统一完成鉴权、速率与请求参数检查。
+        def _route_users_create(self, params, now_ts):
+            user_id = ('' if params.get('user_id') is not None and not isinstance(params.get('user_id'), str)
+                       else ((params.get('user_id') or '') or ('hy2_' + secrets.token_hex(6)))).strip()
+            if not VALID_USER_ID_RE.match(user_id):
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid managed user_id'})
+            if not user_id_shareable(user_id):
+                return self.reply_json(400, {'ok': False, 'error':
+                    'user_id 不能只由点组成（分享链接 /u/../ 会被浏览器折叠成别的地址）'})
+            if user_id in RESERVED_USER_IDS:
+                # 分开提示：机主账号是节点主密码，placeholder 是计量占位名。
+                # 旧文案把它们混成「ID 格式错误」，排查时会被带偏。
+                return self.reply_json(400, {'ok': False, 'error':
+                    'user_id 是保留名称（机主账号 / 计量占位），不能用于开户'})
+
+            pwd = params.get('password') or secrets.token_hex(16)
+            # 密码必须是字符串：数字/数组会原样落盘，/auth 与 Xray 同步各自
+            # str() 后的形态不一致，用户拿到的连接参数就对不上。
+            if not isinstance(pwd, str) or not pwd.strip():
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid user parameter: password must be a non-empty string'})
+            if pwd != pwd.strip():
+                return self.reply_json(400, {'ok': False, 'error':
+                    'Invalid user parameter: password must not start or end with whitespace'})
+            if len(pwd) > 256:
+                return self.reply_json(400, {'ok': False, 'error':
+                    'Invalid user parameter: password length must be <= 256'})
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in pwd):
+                return self.reply_json(400, {'ok': False, 'error':
+                    'Invalid user parameter: password must not contain control characters'})
+            # 🔴 2026-10-25 修：这些值直接来自请求体，`int('abc')` 会抛
+            # ValueError。该分支不在任何 try 里，异常会穿透 do_POST →
+            # 连接被掐断，客户端只看到 "Remote end closed connection"，
+            # 完全看不出是参数问题。这里统一解析并给出 400。
+            try:
+                _raw_days = params.get('duration_days', 30)
+                _raw_ipl = params.get('ip_limit', 0)
+                _raw_tgb = params.get('traffic_gb', 0)
+                _raw_exp = params.get('expires_at')
+                _raw_lb = params.get('limit_bytes')
+                _raw_ub = params.get('used_bytes', 0)
+                if any(isinstance(_v, bool) for _v in (_raw_days, _raw_ipl, _raw_tgb, _raw_exp, _raw_lb, _raw_ub)):
+                    raise ValueError()
+                days = int(_raw_days)
+                ip_limit = int(_raw_ipl)
+                traffic_gb = float(_raw_tgb)
+                expires = int(_raw_exp) if _raw_exp is not None else int(now_ts + days * 86400)
+            except (ValueError, TypeError, OverflowError):
+                return self.reply_json(400, {'ok': False, 'error':
+                    'Invalid user parameter: duration_days / ip_limit / traffic_gb / expires_at must be numeric'})
+            if not math.isfinite(traffic_gb):
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid user parameter: traffic_gb must be finite'})
+            if not 1 <= days <= 36500:
+                return self.reply_json(400, {'ok': False, 'error':
+                    'Invalid user parameter: duration_days must be 1..36500'})
+            if not 0 <= ip_limit <= 1000:  # 与 users/update 的取值范围一致
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid user parameter'})
+            # 上限与 users/renew 一致（1e6 GB）。没有上限时 1e308 能通过
+            # isfinite 检查，却在 int() 转换处抛 OverflowError 掐断连接。
+            if not 0 <= traffic_gb <= 1000000:
+                return self.reply_json(400, {'ok': False, 'error':
+                    'Invalid user parameter: traffic_gb must be 0..1000000'})
+            # 与 users/renew 同一上界：无上界时能写入无意义的到期时间。
+            if not 0 <= expires <= 253402300799:
+                return self.reply_json(400, {'ok': False, 'error':
+                    'Invalid user parameter: expires_at out of range'})
+            limit_bytes = int(traffic_gb * (1024**3)) if traffic_gb > 0 else 0
+            # limit_bytes / used_bytes 显式传入时以它为准（控制台对账时
+            # 会带上这两个字段）。旧实现只校验不使用，调用静默失效
+            # （2026-10-29 修）。
+            if 'limit_bytes' in params:
+                limit_bytes = int(params['limit_bytes'])
+            initial_used = int(params.get('used_bytes', 0))
+            # 与 users/renew 同一上界：超过 int64 的额度能开户，之后却永远续不了期
+            # （renew 拒绝 new_limit > 2**63-1），用量计数也会溢出 Hysteria 侧（2026-11-04 修）。
+            if not 0 <= limit_bytes <= 2**63 - 1 or not 0 <= initial_used <= 2**63 - 1:
+                return self.reply_json(400, {'ok': False, 'error':
+                    'Invalid user parameter: limit_bytes / used_bytes out of range'})
+            # active 同理：旧实现校验了却始终写 status=active，
+            # 控制台传 {"active": false} 开户会拿到 200 但用户照样能连。
+            want_active = params.get('active', True)
+            _raw_note = params.get('note')
+            note = ('' if _raw_note is None else re.sub(r'[\x00-\x1f\x7f]', ' ', str(_raw_note))).strip()[:200]
+
+            # 🔴 判定必须在锁内、回包必须在锁外：data_lock 是全局锁，
+            # /auth 每个新连接都要拿它；在锁内写 socket（慢客户端/缓冲区满
+            # 时会阻塞到连接超时）等于把全节点的鉴权一起卡住。
+            conflict = None
+            durability_uncertain = False
+            password_changed = False
+            existing_revoked = False
+            save_err_msg = ''
+            _missing_meter = object()
+            previous_record = None
+            previous_meter = _missing_meter
+            previous_reality_users = _missing_meter
+            with data_lock:
+                _raw_users = data.get('users')
+                users_map = _raw_users if isinstance(_raw_users, dict) else {}
+                existing = users_map.get(user_id)
+                # 条目被改坏时按「不存在」覆盖掉（2026-11-06 修）：否则
+                # `'view_nonce' in existing` / existing.get 抛 TypeError/AttributeError，
+                # 坏条目也没法通过重建修复。
+                if not isinstance(existing, dict):
+                    existing = None
+                # 只认明确的真值：字符串 "0"/"false" 不该被当成 true。
+                _create_only = str(params.get('create_only', '')).strip().lower() in ('1', 'true', 'yes', 'on')
+                if _create_only and existing is not None:
+                    conflict = (409, 'User already exists')
+                elif existing is None and user_id in pending_revocations(data):
+                    # 同名旧账号的收回还没完成（2026-11-04 修）：此时重建，worker 每 5 秒
+                    # 会把新账号当成待收回对象踢下线，故障不消失就一直踢。
+                    conflict = (409, 'Revocation of the previous account with this user_id is still pending; retry later')
+                elif params.get('password') and password_taken(users_map, pwd, user_id):
+                    conflict = (409, 'Password already in use by another user')
+                if conflict is None:
+                    record = {
+                        'password': pwd,
+                        'expires_at': expires,
+                        'ip_limit': ip_limit,
+                        'limit_bytes': limit_bytes,
+                        'used_bytes': initial_used,
+                        'status': 'active' if want_active else 'disabled',
+                        'created_at': now_ts,
+                        'note': note,
+                        'view_nonce': secrets.token_hex(8),
+                    }
+                    if existing is not None:
+                        # 更新已有用户不能换 nonce，否则发出去的分享链接会失效。
+                        if 'view_nonce' in existing:
+                            record['view_nonce'] = existing['view_nonce']
+                        else:
+                            record.pop('view_nonce')
+                        # 显式传入的字段以本次请求为准；没传才保留旧值
+                        # （2026-10-29 修：旧实现无条件保留旧 status/用量，
+                        # 控制台对账时传 active=false 或 limit_bytes 会被静默忽略）。
+                        if 'used_bytes' not in params:
+                            _old_used = existing.get('used_bytes')
+                            if isinstance(_old_used, bool):
+                                record['used_bytes'] = 0
+                            else:
+                                try:
+                                    record['used_bytes'] = max(0, int(_old_used or 0))
+                                except (TypeError, ValueError, OverflowError):
+                                    record['used_bytes'] = 0
+                        record['created_at'] = existing.get('created_at', now_ts)
+                        if 'legacy_auth_value' in existing:
+                            record['legacy_auth_value'] = existing['legacy_auth_value']
+                        if 'active' not in params:
+                            record['status'] = existing.get('status', 'active')
+                        for param, field in (('password', 'password'), ('ip_limit', 'ip_limit'),
+                                             ('traffic_gb', 'limit_bytes'), ('note', 'note')):
+                            if ((param not in params and not (param == 'traffic_gb' and 'limit_bytes' in params))
+                                    or (param == 'password' and not params.get(param))):
+                                record[field] = existing.get(field, record[field])
+                        # traffic_gb 与 limit_bytes 都没传时才沿用旧配额，损坏非数值时回退 0。
+                        if 'traffic_gb' not in params and 'limit_bytes' not in params:
+                            _old_lim = existing.get('limit_bytes')
+                            if isinstance(_old_lim, bool):
+                                record['limit_bytes'] = 0
+                            else:
+                                try:
+                                    record['limit_bytes'] = max(0, int(_old_lim or 0))
+                                except (TypeError, ValueError, OverflowError):
+                                    record['limit_bytes'] = 0
+                        if 'duration_days' not in params and 'expires_at' not in params:
+                            record['expires_at'] = existing.get('expires_at', record['expires_at'])
+                    if existing is not None:
+                        rotate_user_view_key_on_change(existing, record)
+                        password_changed = (isinstance(existing, dict)
+                                            and existing.get('password') != record.get('password'))
+                    previous_record = copy.deepcopy(existing)
+                    previous_meter = (copy.deepcopy(data['usage_meter'])
+                                      if 'usage_meter' in data else _missing_meter)
+                    previous_reality_users = (copy.deepcopy(data['reality_users'])
+                                              if 'reality_users' in data else _missing_meter)
+                    if conflict is None and 'used_bytes' in params:
+                        save_err_msg = 'Reconciliation save failed; disk state may require verification'
+                        try:
+                            reconcile_meter_usage(data, user_id, initial_used)
+                            restore_meter_user(data, user_id)
+                            if not isinstance(data.get('users'), dict):
+                                data['users'] = {}
+                            data['users'][user_id] = record
+                        except ValueError:
+                            if previous_meter is _missing_meter:
+                                data.pop('usage_meter', None)
+                            else:
+                                data['usage_meter'] = previous_meter
+                            conflict = (409, 'Invalid meter ledger; reconciliation not applied')
+                    elif conflict is None:
+                        save_err_msg = 'User save failed; disk state may require verification'
+                        restore_meter_user(data, user_id)
+                        if not isinstance(data.get('users'), dict):
+                            data['users'] = {}
+                        data['users'][user_id] = record
+                    if conflict is None:
+                        pwd, expires = record['password'], record['expires_at']
+                        ip_limit, limit_bytes = record['ip_limit'], record['limit_bytes']
+                        status_after = record.get('status', 'active')
+                        _uaa = globals().get('user_access_allowed')
+                        if callable(_uaa):
+                            _access_ok = _uaa(record, now=now_ts)
+                        else:
+                            _exp_val = record.get('expires_at')
+                            _lim_val = record.get('limit_bytes')
+                            _used_val = record.get('used_bytes')
+                            _exp_over = (
+                                isinstance(_exp_val, (int, float)) and not isinstance(_exp_val, bool)
+                                and _exp_val > 0 and _exp_val <= now_ts
+                            )
+                            _quota_over = (
+                                isinstance(_lim_val, (int, float)) and not isinstance(_lim_val, bool)
+                                and isinstance(_used_val, (int, float)) and not isinstance(_used_val, bool)
+                                and _lim_val > 0 and _used_val >= _lim_val
+                            )
+                            _access_ok = (status_after == 'active') and not _exp_over and not _quota_over
+                        existing_revoked = (existing is not None) and (
+                            status_after != 'active' or not _access_ok
+                        )
+                        # 同步 Reality 账号表（2026-10-03）：一个 Hy2 用户
+                        # 对应一个 VLESS UUID，开户即生效。
+                        reality_registry(data)
+                        rcfg = dict(config_section(data, 'reality_config'))
+                        vcfg_active = dict(config_section(data, 'vmess_config'))
+                        ecfg_active = dict(config_section(data, 'vlessenc_config'))
+            if conflict is not None:
+                # 锁已释放，现在才写响应。
+                return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
+            # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
+            try:
+                save_data()
+            except AtomicWriteDurabilityError:
+                # 文件已替换：保留新值并继续同步协议，随后返回不确定状态。
+                durability_uncertain = True
+            except OSError:
+                with data_lock:
+                    if previous_record is None:
+                        if isinstance(data.get('users'), dict):
+                            data['users'].pop(user_id, None)
+                    else:
+                        if not isinstance(data.get('users'), dict):
+                            data['users'] = {}
+                        data['users'][user_id] = previous_record
+                    if previous_meter is _missing_meter:
+                        data.pop('usage_meter', None)
+                    else:
+                        data['usage_meter'] = previous_meter
+                    if previous_reality_users is _missing_meter:
+                        data.pop('reality_users', None)
+                    else:
+                        data['reality_users'] = previous_reality_users
+                return self.reply_json(503, {'ok': False, 'error': save_err_msg})
+            if not durability_uncertain:
+                regenerate_page()
+            # 新密码或既有账号对账停权已落盘：在备用协议同步之前即刻踢断旧主协议会话，
+            # 防止备用协议返回 503 且重试后因密码或状态差分归零导致永久漏踢。
+            if (password_changed or existing_revoked) and hasattr(self, '_kick_old_password_sessions'):
+                if self._kick_old_password_sessions(user_id) is False:
+                    try:
+                        _need_pending_kick = False
+                        _pk_fn = globals().get('pending_password_kicks')
+                        with data_lock:
+                            _cur_pending = pending_revocations(data)
+                            if user_id not in _cur_pending:
+                                data['_pending_revocations'] = sorted(_cur_pending | {user_id})
+                                _need_pending_kick = True
+                            if password_changed:
+                                _cur_pk = _pk_fn(data) if callable(_pk_fn) else set()
+                                if user_id not in _cur_pk:
+                                    data['_pending_password_kicks'] = sorted(_cur_pk | {user_id})
+                                    _need_pending_kick = True
+                        if _need_pending_kick:
+                            save_data()
+                    except Exception as _kerr:
+                        _log_ignored('create_kick_queue', _kerr)
+
+            # 受控对账开户必须确认Reality生效；失败可GET→update同值重试。
+            if _create_only and Path('/etc/hysteria/xray.json').exists():
+                if not self._sync_reality_clients():
+                    return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
+            else:
+                if not self._sync_reality_clients():
+                    return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
+            if durability_uncertain:
+                return self.reply_json(503, {'ok': False,
+                    'error': 'Reconciliation saved but durability uncertain; verify and retry'})
+
+            rcfg = _active_reality_config()
+            vcfg_active = _active_vmess_config()
+            ecfg_active = _active_vlessenc_config()
+            acfg_active = _served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE)
+            tcfg_active = _served_singbox_config(_active_tuic_config(), TUIC_SERVICE)
+            m = read_meta_file(meta_path)
+            # artifacts 传入 reality + user_id ⇒ 输出「Hy2 + Reality」双节点
+            # 且 Clash / Sing-box 的策略组变成 url-test（自动择优）。
+            uri, clash_yaml, sing_json = artifacts(
+                m, auth_override=pwd, name_override=f"Teyir-Hy2-{user_id}",
+                reality=rcfg, user_id=user_id, vmess=vcfg_active,
+                vlessenc=ecfg_active, anytls=acfg_active, tuic=tcfg_active)
+            _resolve_host = globals().get('_resolve_node_public_host')
+            if callable(_resolve_host):
+                public_ip = _resolve_host(m)
+            else:
+                _cni = globals().get('clean_node_identity')
+                _chs = globals().get('_clean_host_scalar')
+                _has_ident = bool(
+                    (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
+                    or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
+                ) if isinstance(m, dict) else False
+                if _has_ident and callable(_cni):
+                    public_ip = _cni(m)[2]
+                elif isinstance(m, dict):
+                    _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
+                    _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
+                    public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
+                else:
+                    public_ip = '127.0.0.1'
+            reality_uri = reality_uri_for_user(
+                rcfg, user_id, public_ip, label=f"Teyir-Reality-{user_id}")
+            vmess_uri = vmess_uri_for_user(
+                vcfg_active, user_id, public_ip,
+                label=f"Teyir-VMess-{user_id}") if vcfg_active else ''
+            vlessenc_uri = vlessenc_uri_for_user(
+                ecfg_active, user_id, public_ip,
+                label=f"Teyir-VLESS-Enc-{user_id}") if ecfg_active else ''
+            anytls_uri = anytls_uri_for_user(
+                acfg_active, user_id, label=f"Teyir-AnyTLS-{user_id}") if acfg_active else ''
+            tuic_uri = tuic_uri_for_user(
+                tcfg_active, user_id, label=f"Teyir-TUIC-{user_id}") if tcfg_active else ''
+            return self.reply_json(200, {
+                'ok': True,
+                'user_id': user_id,
+                'password': pwd,
+                'ip_limit': ip_limit,
+                # 用落盘后的真实配额回报。旧实现回的是本次请求解析出的
+                # traffic_gb（未传时是 0），同名更新保留旧配额时会误导
+                # 控制台（2026-10-29 修）。
+                'traffic_gb': round(limit_bytes / (1024**3), 3),
+                'limit_bytes': limit_bytes,
+                'status': status_after,
+                'expires_at': expires,
+                'uri': uri,
+                'reality_uri': reality_uri,
+                'reality_uuid': reality_uuid_for_user(user_id),
+                'vmess_uri': vmess_uri,
+                'vmess_uuid': vmess_uuid_for_user(user_id) if vcfg_active else '',
+                'vlessenc_uri': vlessenc_uri,
+                'vlessenc_uuid': reality_uuid_for_user(user_id) if ecfg_active else '',
+                'anytls_uri': anytls_uri,
+                'tuic_uri': tuic_uri,
+                'clash': clash_yaml,
+                'sing_box': sing_json
+            })
+
+        def _route_users_update(self, params):
+            # 安全属性更新：不接收用量/创建时间/流量额度，不覆盖用户对象。
+            user_id = str(params.get('user_id', '')).strip()
+            if not VALID_USER_ID_RE.match(user_id):
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid managed user_id'})
+            if user_id == MASTER_USER_ID:
+                return self.reply_json(400, {'ok': False, 'error':
+                    '机主账号不通过本接口修改（主密码即节点鉴权密码）；'
+                    '如需更换请使用终端菜单或在面板中操作'})
+            if user_id in RESERVED_USER_IDS:
+                return self.reply_json(400, {'ok': False, 'error':
+                    'user_id 是保留名称，不能用于修改'})
+            allowed = {'user_id', 'password', 'expires_at', 'ip_limit', 'status'}
+            if set(params) - allowed:
+                return self.reply_json(400, {'ok': False, 'error': 'Unsupported attribute'})
+            try:
+                changes = {}
+                if 'password' in params:
+                    # 与 users/create 同一判据：纯空白也算空（2026-11-04 修），且拒绝控制字符与超长密码。
+                    if (not isinstance(params['password'], str) or not params['password'].strip()
+                            or params['password'] != params['password'].strip()
+                            or len(params['password']) > 256
+                            or any(ord(ch) < 32 or ord(ch) == 127 for ch in params['password'])):
+                        raise ValueError()
+                    changes['password'] = params['password']
+                if 'expires_at' in params:
+                    raw_exp = params['expires_at']
+                    if isinstance(raw_exp, bool) or isinstance(raw_exp, float):
+                        raise ValueError()
+                    if isinstance(raw_exp, str) and (not raw_exp.isascii() or not raw_exp.isdigit()):
+                        raise ValueError()
+                    changes['expires_at'] = int(raw_exp)
+                    # 与 create / renew 使用同一上界（9999-12-31）。
+                    if not 0 <= changes['expires_at'] <= 253402300799: raise ValueError()
+                if 'ip_limit' in params:
+                    raw_ipl = params['ip_limit']
+                    if isinstance(raw_ipl, bool) or isinstance(raw_ipl, float):
+                        raise ValueError()
+                    if isinstance(raw_ipl, str) and (not raw_ipl.isascii() or not raw_ipl.isdigit()):
+                        raise ValueError()
+                    changes['ip_limit'] = int(raw_ipl)
+                    if not 0 <= changes['ip_limit'] <= 1000: raise ValueError()
+                if 'status' in params:
+                    if params['status'] not in ('active', 'disabled'): raise ValueError()
+                    changes['status'] = params['status']
+            except (ValueError, TypeError, OverflowError):
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid attribute'})
+            conflict = None
+            durability_uncertain = False
+            password_changed = False
+            status_disabled = False
+            access_revoked = False
+            result = None
+            previous = None
+            with data_lock:
+                _raw_users = data.get('users')
+                users_map = _raw_users if isinstance(_raw_users, dict) else {}
+                u = users_map.get(user_id)
+                if not isinstance(u, dict):   # 条目改坏同样按不存在（2026-11-06 修）
+                    conflict = (404, 'User not found')
+                elif 'password' in changes and password_taken(users_map, changes['password'], user_id):
+                    conflict = (409, 'Password already in use by another user')
+                else:
+                    previous = copy.deepcopy(u)
+                    u.update(changes)
+                    password_changed = previous.get('password') != u.get('password')
+                    status_disabled = u.get('status') == 'disabled'
+                    now_ts = int(time.time())
+                    _uaa = globals().get('user_access_allowed')
+                    if callable(_uaa):
+                        access_revoked = not _uaa(u, now=now_ts)
+                    else:
+                        _st_val = u.get('status', 'active')
+                        _exp_val = u.get('expires_at')
+                        _lim_val = u.get('limit_bytes', 0)
+                        _used_val = u.get('used_bytes', 0)
+                        _exp_bad = False
+                        if _exp_val is not None:
+                            if isinstance(_exp_val, bool):
+                                _exp_bad = True
+                            else:
+                                try:
+                                    _exp_f = float(_exp_val)
+                                    _exp_bad = (not (float('-inf') < _exp_f < float('inf'))) or (_exp_f <= now_ts)
+                                except (TypeError, ValueError, OverflowError):
+                                    _exp_bad = True
+                        _quota_bad = False
+                        if isinstance(_lim_val, bool) or isinstance(_used_val, bool):
+                            _quota_bad = True
+                        else:
+                            try:
+                                if ((isinstance(_lim_val, float) and (not (float('-inf') < _lim_val < float('inf')) or not _lim_val.is_integer()))
+                                        or (isinstance(_used_val, float) and (not (float('-inf') < _used_val < float('inf')) or not _used_val.is_integer()))):
+                                    _quota_bad = True
+                                else:
+                                    _lim_i = int(_lim_val)
+                                    _used_i = int(_used_val)
+                                    _quota_bad = (_lim_i < 0 or _used_i < 0 or (_lim_i > 0 and _used_i >= _lim_i))
+                            except (TypeError, ValueError, OverflowError):
+                                _quota_bad = True
+                        access_revoked = (_st_val != 'active') or _exp_bad or _quota_bad
+                    rotate_user_view_key_on_change(previous, u)
+                    result = {k: copy.deepcopy(v) for k, v in u.items() if k not in ('password', 'view_nonce')}
+                    # 与 users/list 对齐：同时给 traffic_* 与原始名，任一套都能读到。
+                    result.setdefault('traffic_limit_bytes', result.get('limit_bytes', 0))
+                    result.setdefault('traffic_used_bytes', result.get('used_bytes', 0))
+            if conflict is not None:
+                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
+            # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
+            try:
+                save_data()
+            except AtomicWriteDurabilityError:
+                durability_uncertain = True
+            except OSError:
+                with data_lock:
+                    if isinstance(data.get('users'), dict):
+                        data['users'][user_id] = previous
+                return self.reply_json(503, {'ok': False, 'error': 'User update save failed; disk state may require verification'})
+            if not durability_uncertain:
+                regenerate_page()
+            # 新密码/停用态/到期超额停权已落盘：先踢断 Hy2 在线会话，不被备用协议同步失败阻断，
+            # 避免 503 重试时差分归零而永久漏踢既有会话；踢断失败入队待撤权队列重试，改密失败同步登记 _pending_password_kicks。
+            if (password_changed or status_disabled or access_revoked) and hasattr(self, '_kick_old_password_sessions'):
+                if self._kick_old_password_sessions(user_id) is False:
+                    try:
+                        _need_pending_kick = False
+                        _pk_fn = globals().get('pending_password_kicks')
+                        with data_lock:
+                            _cur_pending = pending_revocations(data)
+                            if user_id not in _cur_pending:
+                                data['_pending_revocations'] = sorted(_cur_pending | {user_id})
+                                _need_pending_kick = True
+                            if password_changed:
+                                _cur_pk = _pk_fn(data) if callable(_pk_fn) else set()
+                                if user_id not in _cur_pk:
+                                    data['_pending_password_kicks'] = sorted(_cur_pk | {user_id})
+                                    _need_pending_kick = True
+                        if _need_pending_kick:
+                            save_data()
+                    except Exception as _kerr:
+                        _log_ignored('update_kick_queue', _kerr)
+            elif not password_changed:
+                # 未改密且恢复准入时（且不在改密待踢集合中），先清理残留待撤权并锁外落盘，防止误踢合法用户或误返 503。
+                _clear_fn = globals().get('_clear_restored_pending_revocation_in_lock')
+                _need_clear_save = False
+                with data_lock:
+                    if callable(_clear_fn):
+                        _need_clear_save = _clear_fn(data, user_id)
+                if _need_clear_save:
+                    try:
+                        save_data()
+                    except AtomicWriteDurabilityError:
+                        durability_uncertain = True
+                    except OSError:
+                        with data_lock:
+                            data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
+                        return self.reply_json(503, {'ok': False, 'error': 'Pending revocation clear save failed; retry required'})
+            # 即使同值也重试权威同步；不得因上次写入已落盘而吞掉重载失败。
+            if not self._sync_reality_clients():
+                return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
+            if durability_uncertain:
+                return self.reply_json(503, {'ok': False,
+                    'error': 'User update saved but durability uncertain; verify and retry'})
+            return self.reply_json(200, {'ok': True, 'user_id': user_id, 'user': result})
+
+        def _route_users_renew(self, params, now_ts):
+            user_id = str(params.get('user_id', '')).strip()
+            if not VALID_USER_ID_RE.match(user_id):
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid user_id format'})
+            if user_id in RESERVED_USER_IDS:
+                return self.reply_json(400, {'ok': False, 'error':
+                    'Reserved user accounts cannot be renewed'})
+            try:
+                raw_days = params.get('extend_days', 30)
+                if isinstance(raw_days, bool) or not str(raw_days).isascii() or not str(raw_days).isdigit():
+                    raise ValueError()
+                days = int(raw_days)
+                raw_traffic = params.get('add_traffic_gb', 0)
+                if isinstance(raw_traffic, bool) or (isinstance(raw_traffic, str) and not raw_traffic.isascii()):
+                    raise ValueError()
+                add_traffic_gb = float(raw_traffic)
+                if not 1 <= days <= 36500 or not math.isfinite(add_traffic_gb) or not 0 <= add_traffic_gb <= 1000000:
+                    raise ValueError()
+                added_bytes = int(add_traffic_gb * (1024**3))
+            except (ValueError, TypeError, OverflowError):
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid renewal: extend_days must be 1..36500; add_traffic_gb must be finite and 0..1000000'})
+            conflict = None
+            durability_uncertain = False
+            previous = None
+            with data_lock:
+                _raw_users = data.get('users')
+                u = _raw_users.get(user_id) if isinstance(_raw_users, dict) else None
+                # 条目被改成数字 / 字符串时按不存在处理（2026-11-06 修）：`not u` 放行后
+                # u.get 抛 AttributeError，续费在锁内 500。
+                if not isinstance(u, dict):
+                    conflict = (404, 'User not found')
+                else:
+                    # expires_at 可能是 None（「永久」的表示方式之一）：
+                    # max(None, int) 会抛 TypeError，而这里在锁内、无兜底，
+                    # 连接会被直接掐断（2026-10-29 修）。
+                    try:
+                        # 永久账号（未设到期）续费只加流量（2026-11-12 修，与下面不限量同理）：
+                        # 旧实现 int(None or 0) 当成早已过期，写成「今天 + N 天」，extend_days
+                        # 缺省 30 —— 商城只想加流量时，永久用户被悄悄改成 30 天后停。
+                        raw_expiry = u.get('expires_at')
+                        if isinstance(raw_expiry, bool):
+                            raise ValueError()
+                        if isinstance(raw_expiry, float) and (not math.isfinite(raw_expiry) or not raw_expiry.is_integer()):
+                            raise ValueError()
+                        if isinstance(raw_expiry, str) and (not raw_expiry.strip().isascii() or len(raw_expiry.strip()) > 24):
+                            raise ValueError()
+                        if raw_expiry is None:
+                            new_expiry = None
+                        else:
+                            base_time = max(int(raw_expiry), now_ts)
+                            new_expiry = int(base_time) + days * 86400
+                        # limit_bytes=0 表示不限量：加流量不能把它变成「只有本次加的量」，
+                        # 已用超过这个量的用户续费后反而立刻被停（2026-11-04 修）。
+                        raw_limit = u.get('limit_bytes')
+                        if isinstance(raw_limit, bool):
+                            raise ValueError()
+                        if isinstance(raw_limit, float) and (not math.isfinite(raw_limit) or not raw_limit.is_integer()):
+                            raise ValueError()
+                        if isinstance(raw_limit, str) and (not raw_limit.strip().isascii() or len(raw_limit.strip()) > 24):
+                            raise ValueError()
+                        old_limit = int(raw_limit or 0)
+                        new_limit = old_limit + added_bytes if old_limit > 0 else old_limit
+                        if ((new_expiry is not None and not 0 <= new_expiry <= 253402300799)
+                                or not 0 <= new_limit <= 2**63 - 1):
+                            raise ValueError()
+                    except (ValueError, TypeError, OverflowError):
+                        conflict = (400, 'Renewal exceeds supported limits')
+                    else:
+                        # 不能无条件写 status='active'：管理员因滥用手动停用的
+                        # 用户，控制台一续费就会被静默恢复可用（2026-10-29 修）。
+                        # 到期与否由 expires_at 判定，不依赖 status。
+                        previous = copy.deepcopy(u)
+                        u.update(expires_at=new_expiry, limit_bytes=new_limit)
+                        exp_at = u['expires_at']
+                        lim_b = u.get('limit_bytes', 0)
+                        status_now = u.get('status', 'active')
+            if conflict is not None:
+                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
+            # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
+            try:
+                save_data()
+            except AtomicWriteDurabilityError:
+                durability_uncertain = True
+            except OSError:
+                with data_lock:
+                    if isinstance(data.get('users'), dict):
+                        data['users'][user_id] = previous
+                return self.reply_json(503, {'ok': False, 'error': 'Renewal save failed; disk state may require verification'})
+            if not durability_uncertain:
+                regenerate_page()
+            # 续费落盘后若锁内重判用户已恢复准入且无未完成改密踢断，则清理残留待撤销记录并持久化。
+            _clear_fn = globals().get('_clear_restored_pending_revocation_in_lock')
+            _need_clear_save = False
+            with data_lock:
+                if callable(_clear_fn):
+                    _need_clear_save = _clear_fn(data, user_id)
+            if _need_clear_save:
+                try:
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    durability_uncertain = True
+                except OSError:
+                    with data_lock:
+                        data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
+                    return self.reply_json(503, {'ok': False, 'error': 'Pending revocation clear save failed; retry required'})
+            # 续费后立即同步协议客户端：过期用户续费后不必等 5 秒的
+            # 后台 worker 才恢复连接。
+            if not self._sync_reality_clients():
+                return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
+            if durability_uncertain:
+                return self.reply_json(503, {'ok': False,
+                    'error': 'Renewal saved but durability uncertain; verify and retry'})
+            return self.reply_json(200, {'ok': True, 'user_id': user_id,
+                                         'expires_at': exp_at, 'limit_bytes': lim_b,
+                                         'traffic_gb': round(lim_b / (1024**3), 3),
+                                         'status': status_now})
+
+        def _route_users_ip_deny(self, params):
+            # 跨节点统一设备上限（2026-10-30）：整份替换该用户的拦截 IP（空列表 = 解除）。
+            try:
+                user_id, entries = parse_ip_deny(params, time.time())
+            except ValueError as exc:
+                return self.reply_json(400, {'ok': False, 'error': str(exc)})
+            with data_lock:
+                now_ts = time.time()
+                before = active_ip_deny(global_ip_deny, user_id, now_ts)
+                if entries:
+                    global_ip_deny[user_id] = dict(entries)
+                else:
+                    global_ip_deny.pop(user_id, None)
+                if len(global_ip_deny) > 4096:
+                    for _stale_uid in list(global_ip_deny):
+                        active_ip_deny(global_ip_deny, _stale_uid, now_ts)
+                    while len(global_ip_deny) > 4096:
+                        oldest_uid = min(
+                            global_ip_deny,
+                            key=lambda u: max(global_ip_deny[u].values(), default=0.0)
+                            if isinstance(global_ip_deny.get(u), dict) else 0.0,
+                        )
+                        global_ip_deny.pop(oldest_uid, None)
+                recent = set(recent_ip_entries(ip_tracker.get(user_id), now_ts, IP_TIMEOUT_SECONDS))
+            # 只对「新加入拦截、且此刻在线」的 IP 踢一次：控制台每轮续期不会反复踢人。
+            fresh = set(entries) - before
+            online = recent | live_online_ips(user_id)
+            kicked = False
+            if fresh & online:
+                try:
+                    kicked = kick_hy2_users(portal_path.parent, [user_id])
+                except Exception as exc:
+                    _log_ignored('ip_deny_kick', exc)
+            return self.reply_json(200, {'ok': True, 'user_id': user_id,
+                                         'denied': sorted(entries), 'kicked': kicked})
+
+        def _route_users_delete(self, params):
+            user_id = str(params.get('user_id', '')).strip()
+            if not VALID_USER_ID_RE.match(user_id):
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid user_id format'})
+            # 与 Web 表单同一条保护：机主账号注销 = 主密码在 /auth 里失效。
+            if user_id == MASTER_USER_ID:
+                return self.reply_json(400, {'ok': False, 'error': 'Cannot delete the master account'})
+            with data_lock:
+                _raw_users = data.get('users')
+                users_map = _raw_users if isinstance(_raw_users, dict) else {}
+                previous_global_deny = copy.deepcopy(global_ip_deny.get(user_id))
+                previous_had_pending_key = '_pending_revocations' in data
+                previous_user_was_pending = user_id in pending_revocations(data)
+                meter_obj = data.get('usage_meter')
+                previous_had_meter_total = False
+                previous_meter_total = None
+                previous_had_meter_adj = False
+                previous_meter_adj = None
+                previous_had_retired_key = False
+                previous_retired_val = None
+                previous_user_was_retired = False
+                if isinstance(meter_obj, dict):
+                    totals_obj = meter_obj.get('totals')
+                    if isinstance(totals_obj, dict) and user_id in totals_obj:
+                        previous_had_meter_total = True
+                        previous_meter_total = copy.deepcopy(totals_obj[user_id])
+                    adj_obj = meter_obj.get('adjustments')
+                    if isinstance(adj_obj, dict) and user_id in adj_obj:
+                        previous_had_meter_adj = True
+                        previous_meter_adj = copy.deepcopy(adj_obj[user_id])
+                    previous_had_retired_key = 'retired_users' in meter_obj
+                    previous_retired_val = copy.deepcopy(meter_obj.get('retired_users'))
+                    if isinstance(previous_retired_val, list):
+                        previous_user_was_retired = user_id in previous_retired_val
+                previous = {
+                    'user': copy.deepcopy(users_map.get(user_id)),
+                    'ip': copy.deepcopy(ip_tracker.get(user_id)),
+                    'speed': copy.deepcopy(speed_tracker.get(user_id)),
+                }
+                previous_had_user = user_id in users_map
+                data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
+                # Even an already-absent account may have a live IP-deny row;
+                # successful idempotent deletion must clear that stale scope.
+                global_ip_deny.pop(user_id, None)
+                if previous_had_user:
+                    data['users'].pop(user_id, None)
+                    # 已删用户的累计用量不再有人读，留着只会让 portal.json 越写越大。
+                    # 计数器游标不能删：服务没重启时同名用户再出现会被重复计数；
+                    # 服务重启换 epoch 时 usage-meter-core 会自然丢弃它们。
+                    drop_meter_totals(data, user_id)
+                    ip_tracker.pop(user_id, None)
+                    speed_tracker.pop(user_id, None)
+                    reality_registry(data)
+            durability_uncertain = False
+            try:
+                save_data()
+            except AtomicWriteDurabilityError:
+                # 文件已替换但目录 fsync 失败：仍须立即执行 apply_access 踢人撤权，并返回可重试 503。
+                durability_uncertain = True
+            except OSError:
+                with data_lock:
+                    if previous_had_user:
+                        if not isinstance(data.get('users'), dict):
+                            data['users'] = {}
+                        data['users'][user_id] = previous['user']
+                    if not previous_user_was_pending:
+                        remaining_pending = sorted(pending_revocations(data) - {user_id})
+                        if remaining_pending or previous_had_pending_key:
+                            data['_pending_revocations'] = remaining_pending
+                        else:
+                            data.pop('_pending_revocations', None)
+                    meter_obj = data.get('usage_meter')
+                    if isinstance(meter_obj, dict):
+                        if previous_had_meter_total and isinstance(meter_obj.get('totals'), dict):
+                            meter_obj['totals'][user_id] = previous_meter_total
+                        if previous_had_meter_adj and isinstance(meter_obj.get('adjustments'), dict):
+                            meter_obj['adjustments'][user_id] = previous_meter_adj
+                        if not previous_user_was_retired and isinstance(meter_obj.get('retired_users'), list):
+                            rem_retired = [uid for uid in meter_obj['retired_users'] if uid != user_id]
+                            if rem_retired:
+                                meter_obj['retired_users'] = rem_retired
+                            elif not previous_had_retired_key:
+                                meter_obj.pop('retired_users', None)
+                            elif isinstance(previous_retired_val, list):
+                                meter_obj['retired_users'] = []
+                            else:
+                                meter_obj['retired_users'] = previous_retired_val
+                    if previous['ip'] is None:
+                        ip_tracker.pop(user_id, None)
+                    else:
+                        ip_tracker[user_id] = previous['ip']
+                    if previous['speed'] is None:
+                        speed_tracker.pop(user_id, None)
+                    else:
+                        speed_tracker[user_id] = previous['speed']
+                    if previous_global_deny is not None:
+                        global_ip_deny[user_id] = previous_global_deny
+                    if previous_had_user:
+                        reality_registry(data)
+                return self.reply_json(503, {'ok': False,
+                    'error': 'User deletion was not saved; no access changes were applied'})
+            deleted = previous_had_user
+            # 销户已落盘（含目录同步不确定分支）：先立即踢断主协议在线会话，再刷新页面与同步备用协议。
+            if hasattr(self, '_kick_old_password_sessions'):
+                self._kick_old_password_sessions(user_id)
+            if not durability_uncertain:
+                regenerate_page()
+            if not apply_access([user_id]):
+                return self.reply_json(503, {'ok': False, 'error': 'Access revocation pending; retry required'})
+            if durability_uncertain:
+                return self.reply_json(503, {'ok': False,
+                    'error': 'User deletion saved but durability uncertain; verify and retry'})
+            return self.reply_json(200, {'ok': True, 'access_revoked': True, 'message': 'User deleted' if deleted else 'User already absent; revocation confirmed'})
+
+        def _route_users_set_status(self, params):
+            # 可恢复的停用/启用：只改 status，不动密码/到期/已用流量。
+            # 鉴权回调会检查 status（见 handle_auth），所以置为 disabled
+            # 后**已连接与再连接的客户端都会立刻被拒**。
+            # 重新置回 active 即原样恢复，买家不用重配 —— 这是与
+            # users/delete（不可恢复、且会清零 used_bytes）的关键区别。
+            user_id = str(params.get('user_id', '')).strip()
+            if not VALID_USER_ID_RE.match(user_id):
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid user_id format'})
+            if 'active' not in params:
+                return self.reply_json(400, {'ok': False, 'error': 'Missing required field: active'})
+            if not isinstance(params['active'], bool):
+                return self.reply_json(400, {'ok': False, 'error': 'active must be a JSON boolean'})
+            want = 'active' if params['active'] else 'disabled'
+            # 与 users/delete 同一条保护：机主账号不允许停用，
+            # 否则会出现"把面板自己锁在门外"的后果。
+            if user_id == MASTER_USER_ID and want != 'active':
+                return self.reply_json(400, {'ok': False, 'error': 'Cannot disable the master account'})
+            durability_uncertain = False
+            previous = None
+            with data_lock:
+                _raw_users = data.get('users')
+                u = _raw_users.get(user_id) if isinstance(_raw_users, dict) else None
+                # 同上：`not u` 对 7 / "x" 为假，随后 u.get / u['status'] 抛异常，
+                # 滥用用户根本停不掉（2026-11-06 修）。
+                missing = not isinstance(u, dict)
+                if not missing:
+                    previous = copy.deepcopy(u)
+                    before = u.get('status', 'active')
+                    u['status'] = want
+                    rotate_user_view_key_on_change(previous, u)
+            if missing:
+                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                return self.reply_json(404, {'ok': False, 'error': 'User not found'})
+            # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
+            try:
+                save_data()
+            except AtomicWriteDurabilityError:
+                durability_uncertain = True
+            except OSError:
+                with data_lock:
+                    if isinstance(data.get('users'), dict):
+                        data['users'][user_id] = previous
+                return self.reply_json(503, {'ok': False, 'error': 'User status save failed; disk state may require verification'})
+            if not durability_uncertain:
+                regenerate_page()
+            # 停用态已落盘：在备用协议同步之前即刻踢断 Hy2 在线会话，防止备用协议故障拖延封禁生效。
+            if want != 'active' and hasattr(self, '_kick_old_password_sessions'):
+                if self._kick_old_password_sessions(user_id) is False:
+                    try:
+                        _need_pending_kick = False
+                        with data_lock:
+                            _cur_pending = pending_revocations(data)
+                            if user_id not in _cur_pending:
+                                data['_pending_revocations'] = sorted(_cur_pending | {user_id})
+                                _need_pending_kick = True
+                        if _need_pending_kick:
+                            save_data()
+                    except Exception as _kerr:
+                        _log_ignored('set_status_kick_queue', _kerr)
+            elif want == 'active':
+                # 恢复启用后若锁内重判用户已恢复准入且无未完成改密踢断，则安全移出待撤销队列并落盘。
+                _clear_fn = globals().get('_clear_restored_pending_revocation_in_lock')
+                _need_clear_save = False
+                with data_lock:
+                    if callable(_clear_fn):
+                        _need_clear_save = _clear_fn(data, user_id)
+                if _need_clear_save:
+                    try:
+                        save_data()
+                    except AtomicWriteDurabilityError:
+                        durability_uncertain = True
+                    except OSError:
+                        with data_lock:
+                            data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
+                        return self.reply_json(503, {'ok': False, 'error': 'Pending revocation clear save failed; retry required'})
+            # ⚠️ 2026-10-04 补：停用/启用必须同步到 xray。
+            #
+            # 原因：status 只在 hy2 的 handle_auth 里被检查，
+            # 而 Reality 走的是 xray 自己的 UUID 白名单 ——
+            # **不经过 handle_auth**。旧实现下停用后 Reality 仍可连
+            # （us2 实测停用后仍返回 204）。
+            #
+            # reality_clients() 现在会过滤掉 disabled 用户，
+            # 所以这里重写一次 xray.json 就能真正切断。
+            #
+            # 只在**状态真的变了**时才同步：重复调用同一状态
+            # （changed=False）不该触发 xray 重载 —— 面板可能轮询式调用，
+            # 每次都重启会撞 systemd 的 start-limit（10-03 踩过）。
+            if not self._sync_reality_clients():
+                return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
+            if durability_uncertain:
+                return self.reply_json(503, {'ok': False,
+                    'error': 'User status saved but durability uncertain; verify and retry'})
+            return self.reply_json(200, {
+                'ok': True,
+                'user_id': user_id,
+                'status': want,
+                # changed=false 表示本来就是该状态（幂等）。
+                # 调用方据此区分"真的改了"与"重复调用"。
+                'access_revoked': want != 'active',
+                'changed': before != want,
+            })
+
+        def _route_users_list(self):
+            # BUGFIX #10: 商城节点对账用, 列出所有动态用户 (脱敏不返回 password)
+            users_out = []
+            node_gaps = []
+            node_sources = {}
+            with data_lock:
+                # 和 /auth 在锁内用同一精度取时，整张用户表共用一次快照。
+                now_ts = time.time()
+                for uid, info in users_list_rows(data.get('users')):
+                    summary, node_gaps, node_sources = usage_list_summary(uid)
+                    entry = users_list_entry(uid, info, ip_tracker, now_ts,
+                                             summary, IP_TIMEOUT_SECONDS)
+                    if entry is not None:
+                        users_out.append(entry)
+            return self.reply_json(200, {'ok': True, 'count': len(users_out), 'users': users_out,
+                                         'measurement_gaps': node_gaps,
+                                         'measurement_sources': node_sources})
+
+        def _h_post_manage_user(self, prefix):
+            """POST /manage-user 的处理逻辑（从 do_POST 机械搬移而来）。
+
+            报错一律写成中文并说明怎么改（2026-11-13 修）：页内提交后这些文字原样弹给管理员，
+            旧实现一半是「Invalid user_id format」「User not found」这类英文。
+            """
+            if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply(429, '尝试次数过多，请 10 分钟后再试'.encode('utf-8'))
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
+                return self.reply(401, '登录已失效，请刷新页面重新登录'.encode('utf-8'))
+            try:
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply(code, message.encode('utf-8'))
+                form = parse_qs(body)
+                action = form.get('action', [''])[0]
+                user_id = form.get('user_id', [''])[0].strip()
+                now_ts = int(time.time())
+                if action not in ('create', 'delete'):
+                    return self.reply(400, '请求无效，请刷新页面后重试'.encode('utf-8'))
+
+                if not VALID_USER_ID_RE.match(user_id):
+                    return self.reply(400, '用户标识只能用字母、数字、点、下划线和连字符，长度 1-64'.encode('utf-8'))
+                # 与 REST API 同一条规则：保留名不能作为真实用户（placeholder 会和
+                # Xray 的占位 client 撞 email，admin_master 是机主账号）。
+                if action == 'create' and user_id in RESERVED_USER_IDS:
+                    return self.reply(400, 'admin_master 与 placeholder 是保留名，请换一个用户标识'.encode('utf-8'))
+                if action == 'create' and not user_id_shareable(user_id):
+                    return self.reply(400, '用户标识不能只由点组成'.encode('utf-8'))
+
+                previous_had_user = False
+                previous_user = None
+                previous_had_pending_key = False
+                previous_user_was_pending = False
+                previous_meter_total = None
+                previous_had_meter_total = False
+                previous_meter_adj = None
+                previous_had_meter_adj = False
+                previous_had_retired_key = False
+                previous_retired_val = None
+                previous_user_was_retired = False
+                previous_ip = None
+                previous_speed = None
+                previous_deny = None
+
+                if action == 'create' and user_id:
+                    # 不再静默去掉首尾空白（2026-11-04 修）：「abc 」被存成「abc」，客户端按输入的
+                    # 原样填就鉴权失败。与 API 同一规则：首尾带空白直接拒，全空则随机生成。
+                    pwd = form.get('password', [''])[0]
+                    if pwd != pwd.strip() and pwd.strip():
+                        return self.reply(400, '密码首尾不能有空白字符'.encode('utf-8'))
+                    pwd = pwd.strip() or secrets.token_hex(16)
+                    if len(pwd) > 256:
+                        return self.reply(400, '密码长度不能超过 256 个字符'.encode('utf-8'))
+                    if any(ord(ch) < 32 or ord(ch) == 127 for ch in pwd):
+                        return self.reply(400, '密码不能包含换行或控制字符'.encode('utf-8'))
+                    # 同 REST 通道：非数字或全角数字输入必须回 400，而不是让异常掐断连接。
+                    try:
+                        _raw_days = (form.get('duration_days', ['30'])[0] or '30').strip()
+                        _raw_ipl = (form.get('ip_limit', ['0'])[0] or '0').strip()
+                        _raw_tgb = (form.get('traffic_gb', ['0'])[0] or '0').strip()
+                        if (not _raw_days.isascii() or not _raw_days.isdigit() or len(_raw_days) > 24
+                                or not _raw_ipl.isascii() or not _raw_ipl.isdigit() or len(_raw_ipl) > 24
+                                or not _raw_tgb.isascii() or len(_raw_tgb) > 24):
+                            raise ValueError()
+                        days = int(_raw_days)
+                        ip_limit = int(_raw_ipl)
+                        traffic_gb = float(_raw_tgb)
+                    except (ValueError, TypeError, OverflowError):
+                        return self.reply(400, QUOTA_RANGE_ERROR)
+                    # 上限 1e6 GB：没有上限时超大值会在 int() 处抛 OverflowError。
+                    # 天数上限与 REST API 的 users/create 一致（1..36500）。
+                    if (not 1 <= days <= 36500 or not 0 <= ip_limit <= 1000 or not math.isfinite(traffic_gb)
+                            or not 0 <= traffic_gb <= 1000000):
+                        return self.reply(400, QUOTA_RANGE_ERROR)
+                    limit_bytes = int(traffic_gb * (1024**3)) if traffic_gb > 0 else 0
+                    note = re.sub(r'[\x00-\x1f\x7f]', ' ', form.get('note', [''])[0]).strip()[:200]
+                    # 🔴 2026-10-09 修：原来是无条件赋值，同名 id 会被**静默覆盖** ——
+                    # 密码被改、used_bytes 归零（已购/已用流量凭空消失）、有效期重算，
+                    # 而用户拿到的是 200 成功响应。API 那条路径有 create_only 守卫，
+                    # 网页表单这条没有。表单又不预填 id、不提示重名，重复提交很容易撞上。
+                    # 重名只报告冲突。短密码和不可用的旧记录均省略尾号。
+                    conflict = None
+                    with data_lock:
+                        if not isinstance(data.get('users'), dict):
+                            data['users'] = {}
+                        previous_had_user = user_id in data['users']
+                        previous_user = copy.deepcopy(data['users'].get(user_id))
+                        existing = data['users'].get(user_id)
+                        if not isinstance(existing, dict):   # 条目改坏＝不存在（2026-11-06 修）
+                            existing = None
+                        if existing is not None:
+                            tail = password_hint(existing.get('password'), tail_only=True)
+                            # 数据被改坏时 int('x') / int(inf) 会抛异常，这里只影响
+                            # 一条提示文案，不值得让整个 409 变成 500（2026-10-30 修）。
+                            _raw_used = existing.get('used_bytes')
+                            if isinstance(_raw_used, bool):
+                                _used = 0
+                            else:
+                                try:
+                                    _used = max(0, int(_raw_used or 0))
+                                except (TypeError, ValueError, OverflowError):
+                                    _used = 0
+                            used_gb = round(_used / (1024 ** 3), 2)
+                            conflict = ('exists', tail, used_gb)
+                        elif password_taken(data['users'], pwd, user_id):
+                            conflict = ('password',)
+                        elif user_id in pending_revocations(data):
+                            conflict = ('pending',)
+                        else:
+                            data['users'][user_id] = {
+                                'password': pwd,
+                                'expires_at': now_ts + days * 86400,
+                                'ip_limit': ip_limit,
+                                'limit_bytes': limit_bytes,
+                                'used_bytes': 0,
+                                'status': 'active',
+                                'created_at': now_ts,
+                                'note': note,
+                                'view_nonce': secrets.token_hex(8),
+                            }
+                    if conflict is not None:
+                        if conflict[0] == 'exists':
+                            hint = f'当前密码尾号 {conflict[1]}，' if conflict[1] else ''
+                            return self.reply(409, (
+                                f'用户 {user_id} 已存在（{hint}已用 {conflict[2]} GB）。'
+                                # Web 端没有「修改」入口（只有 REST API 的 users/update），
+                                # 旧文案会把管理员指向不存在的功能（2026-10-25 修）。
+                                '如需改参数请调用 REST API 的 users/update，或先删除该用户再重建。'
+                            ).encode('utf-8'))
+                        if conflict[0] == 'pending':
+                            return self.reply(409, ('同名旧账号 %s 的收回尚未完成，请稍后再建（或先排查节点服务）。'
+                                                    % user_id).encode('utf-8'))
+                        return self.reply(409, '该密码已被其他用户使用，请换一个（留空则自动生成）。'.encode('utf-8'))
+                elif action == 'delete' and user_id:
+                    # 🔴 admin_master 不能被注销：它的 password 就是 Hysteria 的
+                    # auth_password（机主本人的主密码）。/auth 是遍历 data['users']
+                    # 按密码匹配的，一旦这条记录被删，主密码在 /auth 里立刻变成
+                    # "User not found" —— 机主自己都被踢下线、再也连不上节点，
+                    # 只能重装。所以这里必须拒绝，UI 那边也不渲染删除按钮。
+                    if user_id == MASTER_USER_ID:
+                        return self.reply(400, '机主账号不能删除'.encode('utf-8'))
+                    delete_missing = False
+                    with data_lock:
+                        users_map = user_table(data)
+                        if user_id not in users_map:
+                            delete_missing = True
+                        else:
+                            previous_had_user = True
+                            previous_user = copy.deepcopy(users_map.get(user_id))
+                            previous_had_pending_key = '_pending_revocations' in data
+                            previous_user_was_pending = user_id in pending_revocations(data)
+                            meter_obj = data.get('usage_meter')
+                            if isinstance(meter_obj, dict):
+                                totals_obj = meter_obj.get('totals')
+                                if isinstance(totals_obj, dict) and user_id in totals_obj:
+                                    previous_had_meter_total = True
+                                    previous_meter_total = copy.deepcopy(totals_obj[user_id])
+                                adj_obj = meter_obj.get('adjustments')
+                                if isinstance(adj_obj, dict) and user_id in adj_obj:
+                                    previous_had_meter_adj = True
+                                    previous_meter_adj = copy.deepcopy(adj_obj[user_id])
+                                previous_had_retired_key = 'retired_users' in meter_obj
+                                previous_retired_val = copy.deepcopy(meter_obj.get('retired_users'))
+                                if isinstance(previous_retired_val, list):
+                                    previous_user_was_retired = user_id in previous_retired_val
+                            previous_ip = copy.deepcopy(ip_tracker.get(user_id)) if user_id in ip_tracker else None
+                            previous_speed = copy.deepcopy(speed_tracker.get(user_id)) if user_id in speed_tracker else None
+                            previous_deny = copy.deepcopy(global_ip_deny.get(user_id)) if user_id in global_ip_deny else None
+                            data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
+                            if isinstance(data.get('users'), dict):
+                                data['users'].pop(user_id, None)
+                            # 已删用户的累计用量不再有人读，留着只会让 portal.json 越写越大。
+                            # 计数器游标不能删：服务没重启时同名用户再出现会被重复计数；
+                            # 服务重启换 epoch 时 usage-meter-core 会自然丢弃它们。
+                            drop_meter_totals(data, user_id)
+                            if user_id in ip_tracker:
+                                del ip_tracker[user_id]
+                            # 速率样本同理：不删的话，同名用户重建后第一轮
+                            # 速率会沿用旧样本算出尖峰（2026-10-25 修）。
+                            speed_tracker.pop(user_id, None)
+                            # IP deny 的作用域绑定 user_id；同名重建必须从干净状态开始。
+                            global_ip_deny.pop(user_id, None)
+                    if delete_missing:
+                        # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                        return self.reply(404, '该用户已不存在（可能已在别处删除），请刷新页面'.encode('utf-8'))
+
+                durability_uncertain = False
+                try:
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    # 文件已替换但目录 fsync 失败：仍须执行协议同步/撤权，并返回明确 503。
+                    durability_uncertain = True
+                except OSError:
+                    with data_lock:
+                        if previous_had_user:
+                            if not isinstance(data.get('users'), dict):
+                                data['users'] = {}
+                            data['users'][user_id] = previous_user
+                        else:
+                            if isinstance(data.get('users'), dict):
+                                data['users'].pop(user_id, None)
+                        if action == 'delete':
+                            if not previous_user_was_pending:
+                                remaining_pending = sorted(pending_revocations(data) - {user_id})
+                                if remaining_pending or previous_had_pending_key:
+                                    data['_pending_revocations'] = remaining_pending
+                                else:
+                                    data.pop('_pending_revocations', None)
+                            meter_obj = data.get('usage_meter')
+                            if isinstance(meter_obj, dict):
+                                if previous_had_meter_total and isinstance(meter_obj.get('totals'), dict):
+                                    meter_obj['totals'][user_id] = previous_meter_total
+                                if previous_had_meter_adj and isinstance(meter_obj.get('adjustments'), dict):
+                                    meter_obj['adjustments'][user_id] = previous_meter_adj
+                                if not previous_user_was_retired and isinstance(meter_obj.get('retired_users'), list):
+                                    rem_retired = [uid for uid in meter_obj['retired_users'] if uid != user_id]
+                                    if rem_retired:
+                                        meter_obj['retired_users'] = rem_retired
+                                    elif not previous_had_retired_key:
+                                        meter_obj.pop('retired_users', None)
+                                    elif isinstance(previous_retired_val, list):
+                                        meter_obj['retired_users'] = []
+                                    else:
+                                        meter_obj['retired_users'] = previous_retired_val
+                            if previous_ip is None:
+                                ip_tracker.pop(user_id, None)
+                            else:
+                                ip_tracker[user_id] = previous_ip
+                            if previous_speed is None:
+                                speed_tracker.pop(user_id, None)
+                            else:
+                                speed_tracker[user_id] = previous_speed
+                            if previous_deny is None:
+                                global_ip_deny.pop(user_id, None)
+                            else:
+                                global_ip_deny[user_id] = previous_deny
+                    raise
+                if action == 'delete' and hasattr(self, '_kick_old_password_sessions'):
+                    # 网页端销户已落盘（含目录同步不确定分支）：先立即踢断主协议在线会话，再同步备用协议与刷新页面。
+                    self._kick_old_password_sessions(user_id)
+                if not self._sync_reality_clients():
+                    with data_lock:
+                        if action == 'delete' or durability_uncertain:
+                            revoked_pending = True
+                        else:
+                            revoked_pending = False
+                            if not previous_had_user:
+                                if isinstance(data.get('users'), dict):
+                                    data['users'].pop(user_id, None)
+                            else:
+                                data.setdefault('users', {})[user_id] = previous_user
+                    if revoked_pending:
+                        # 锁外重建页面并持久化：用户已删仅待断开连接，页面状态须与最新 users 对齐。
+                        if not durability_uncertain:
+                            regenerate_page()
+                        return self.reply(503, '用户操作已落盘，但节点状态同步尚未确认，后台会自动重试；请稍后刷新页面确认'
+                                          .encode('utf-8'))
+                    try:
+                        save_data()
+                    except Exception as rb_exc:
+                        _log_ignored('manage_user_rollback_save', rb_exc)
+                    return self.reply(503, 'Reality 同步失败，用户操作已撤销，请检查服务后重试'.encode('utf-8'))
+
+                if durability_uncertain:
+                    return self.reply(503, '用户操作已提交，但持久化目录同步不确定，请刷新页面核对状态'.encode('utf-8'))
+                regenerate_page()
+                self.send_response(302)
+                self._responded = True
+                safe_loc = ''.join(ch for ch in str(prefix) if ord(ch) >= 32 and ord(ch) != 127)
+                self.send_header('Location', (safe_loc or '/') + '#users')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('X-Frame-Options', 'DENY')
+                self.send_header('Referrer-Policy', 'same-origin')
+                self._send_transport_security_headers()
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                return
+            except (ValueError, TypeError, UnicodeDecodeError):
+                return self.reply(400, '请求无效，请刷新页面后重试'.encode('utf-8'))
+            except Exception as exc:
+                # 保存 / 同步阶段的失败不是请求的错（2026-11-04 修）：旧实现一律回 400，
+                # 磁盘满时管理员看到「Bad request」，重试又撞「用户已存在」。
+                print('[portal] manage-user failed: %s: %s' % (type(exc).__name__, str(exc)[:160]),
+                      file=sys.stderr)
+                return self.reply(500, ('用户操作未能完成（%s），请检查服务器磁盘与日志后刷新页面确认'
+                                        % type(exc).__name__).encode('utf-8'))
+
+        def _route_user_get(self, sub):
+            user_id = sub[len('users/get/'):]
+            if not VALID_USER_ID_RE.match(user_id):
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid user_id format'})
+            with data_lock:
+                _raw_users = data.get('users')
+                u = _raw_users.get(user_id) if isinstance(_raw_users, dict) else None
+                # 条目不是对象时按不存在返回 404（2026-11-06 修），旧实现 u.items() 抛异常
+                missing_user = not isinstance(u, dict)
+                result = None
+                if not missing_user:
+                    result = {k: copy.deepcopy(v) for k, v in u.items() if k not in ('password', 'view_nonce')}
+                    # 与 users/list 对齐：同时给 traffic_* 与原始名，任一套都能读到。
+                    result.setdefault('traffic_limit_bytes', result.get('limit_bytes', 0))
+                    result.setdefault('traffic_used_bytes', result.get('used_bytes', 0))
+            if missing_user:
+                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                return self.reply_json(404, {'ok': False, 'error': 'User not found'})
+            return self.reply_json(200, {'ok': True, 'user_id': user_id, 'user': result})
+
+    return UserRoutes
+
+
+def _make_subscription_routes(
+    *, data, data_lock, portal_path, meta_path, VALID_USER_ID_RE, _active_anytls_config,
+    _active_reality_config, _active_tuic_config, _active_vlessenc_config, _active_vmess_config,
+    _served_singbox_config, current_session_secret, ip_tracker,
+):
+    """管理员首页、用户分享和订阅配置。"""
+    class SubscriptionRoutes:
+        def _route_share(self, subpath, _portal_tok):
+            user_rest = subpath[2:].split('?', 1)[0]
+            parts = user_rest.split('/', 1)
+            target_uid = parts[0]
+            action_file = parts[1] if len(parts) > 1 else ''
+
+            if not VALID_USER_ID_RE.match(target_uid):
+                return self.reply(400, b'Invalid user_id format')
+            if target_uid in RESERVED_USER_IDS:
+                return self.reply(403, b'Access denied')
+
+            authed = self.is_authenticated()
+            if not authed and getattr(self, '_auth_rate_limited', False):
+                return self.reply(429, '尝试次数过多，请 10 分钟后再试'.encode('utf-8'))
+            with data_lock:
+                u = user_table(data).get(target_uid)
+                # 条目被改成数字 / 字符串时按「不存在」处理（2026-11-06 修），旧实现 dict(7) 抛异常 → 500
+                u_copy = dict(u) if isinstance(u, dict) else None
+
+            try:
+                _share_secret = current_session_secret()
+            except NameError:
+                with data_lock:
+                    _raw_sec = data.get('session_secret')
+                    if (isinstance(_raw_sec, str) and _raw_sec.strip()
+                            and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in _raw_sec)):
+                        _share_secret = _raw_sec
+                    else:
+                        _fb_sec = data.get('auth_hash')
+                        _share_secret = (_fb_sec if isinstance(_fb_sec, str) and _fb_sec
+                                         else str(globals().get('session_secret') or ''))
+
+            query = parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
+            k_val = query.get('k', [''])[0]
+            expected_k = (user_view_key(_share_secret, target_uid, u_copy.get('view_nonce', ''))
+                          if u_copy else '')
+
+            if not authed:
+                # ⚠️ 顺序很重要（2026-10-29 修）：
+                #   1. 未鉴权时「用户不存在」必须与「key 错误」返回同一个响应，
+                #      否则知道门户 token 的人可以逐个试出哪些 user_id 存在；
+                #   2. hmac.compare_digest 遇到非 ASCII 的 str 会抛 TypeError
+                #      （do_GET 没有兜底，连接直接被重置），所以先挡非 ASCII。
+                ok_key = (bool(k_val) and k_val.isascii() and isinstance(expected_k, str)
+                          and expected_k.isascii() and u_copy is not None
+                          and hmac.compare_digest(k_val, expected_k))
+                if not ok_key:
+                    if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                        self.record_failure()
+                    return self.reply(403, b'Access denied: invalid key')
+            elif u_copy is None:
+                return self.reply(404, b'User not found')
+            # 管理员已通过登录鉴权时可以查看任意用户（包括已停用的）：
+            # 核对配置、重发凭据都是正当操作，页面本身也会标明账号状态。
+            # 只有走分享链接（未鉴权）的访问才需要拦。
+            if not authed and not user_share_available(u_copy):
+                # Keep the denial response stable even when a persisted user field is malformed.
+                reason = share_unavailable_reason(u_copy)
+                return self.reply(403, share_unavailable_html(reason).encode('utf-8'),
+                                  'text/html; charset=utf-8')
+            if action_file not in ('', 'clash.yaml', 'sing-box.json', 'qr.svg'):
+                return self.reply(404, b'Not found')
+
+            m = read_meta_file(meta_path)
+            # meta 损坏（含非字符串、纯空白或含控制字符的 server_name/public_ip）时 artifacts 会退回 localhost，
+            # 生成一条永远连不上的链接却返回 200，这里直接经 _clean_host_scalar 校验原始身份非空。
+            _raw_sn = _clean_host_scalar(m.get('server_name'))
+            _raw_ip = _clean_host_scalar(m.get('public_ip'))
+            if not (_raw_sn or _raw_ip):
+                return self.reply(503, share_unavailable_html(
+                    '节点元信息缺失或损坏，请联系管理员检查 client_meta.json').encode('utf-8'),
+                    'text/html; charset=utf-8')
+            # 🔴 2026-10-31：这个分享页要跑 qrencode：Hy2 一张（10 秒超时），2026-11-13 起每个
+            # 备用协议再各一张（5 秒超时，最多 5 张），最坏约 35 秒；
+            # 而默认连接死线 30 秒、且并发受 BoundedSemaphore(8) 限制。
+            # 低配机 + 多人同时打开分享页时会在 30 秒整被 watch_deadlines
+            # 掐断，用户看到 "Empty reply from server"，日志只有 BrokenPipe。
+            # 与其它带子进程的端点一致：先续期再干活。
+            if hasattr(self, '_extend_deadline'):
+                self._extend_deadline(60)
+            # 密码缺失/被改坏时不能生成链接：空密码会拼出
+            # `hysteria2://@host`，客户端导入即失败，页面却显示成功。
+            pwd = u_copy.get('password')
+            if not isinstance(pwd, str) or not pwd:
+                return self.reply(503, share_unavailable_html(
+                    '该账号的密码为空或已损坏，请联系管理员重置密码').encode('utf-8'),
+                    'text/html; charset=utf-8')
+            uri, clash_yaml, sing_json = artifacts(
+                m, auth_override=pwd, name_override=f"Hy2-{target_uid}",
+                reality=_active_reality_config(), user_id=target_uid,
+                vmess=_active_vmess_config(),
+                vlessenc=_active_vlessenc_config(),
+                anytls=_served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE),
+                tuic=_served_singbox_config(_active_tuic_config(), TUIC_SERVICE))
+
+            userinfo = (('subscription-userinfo', subscription_userinfo(u_copy)),)
+            if action_file == 'clash.yaml':
+                return self.reply(200, clash_yaml.encode('utf-8'), 'application/yaml',
+                                  extra_headers=userinfo + subscription_profile_headers(m, target_uid, 'yaml'))
+            elif action_file == 'sing-box.json':
+                return self.reply(200, sing_json.encode('utf-8'), 'application/json',
+                                  extra_headers=userinfo + subscription_profile_headers(m, target_uid, 'json'))
+            elif action_file == 'qr.svg':
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    _qr_text, _qr_status = _qr_helper(uri, timeout=10, acquire_timeout=0.2, log_tag='share_qr_svg', run_fn=subprocess.run)
+                    if _qr_status == 'busy':
+                        return self.reply(429, '二维码生成繁忙，请稍后重试'.encode('utf-8'),
+                                          'text/plain; charset=utf-8',
+                                          extra_headers=(('Retry-After', '2'),))
+                    qr_bytes = (_qr_text or QR_UNAVAILABLE_SVG).encode('utf-8')
+                else:
+                    try:
+                        qr_bytes = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout
+                    except Exception:
+                        qr_bytes = b''
+                    if not _is_safe_svg_payload(qr_bytes):
+                        qr_bytes = QR_UNAVAILABLE_SVG.encode('utf-8')
+                    else:
+                        _norm_svg = globals().get('_normalize_qr_svg')
+                        if _norm_svg is not None:
+                            _norm_qr = _norm_svg(qr_bytes)
+                            qr_bytes = (_norm_qr or QR_UNAVAILABLE_SVG).encode('utf-8')
+                return self.reply(200, qr_bytes, 'image/svg+xml')
+            elif action_file == '':
+                _qr_busy = False
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    qr_svg, _qr_status = _qr_helper(uri, timeout=10, acquire_timeout=0.2, log_tag='share_page_qr', run_fn=subprocess.run)
+                    if _qr_status == 'busy':
+                        _qr_busy = True
+                        qr_svg = ''
+                else:
+                    try:
+                        qr_svg = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout.decode('utf-8', errors='replace')
+                    except Exception:
+                        qr_svg = ''
+                    if not _is_safe_svg_payload(qr_svg):
+                        qr_svg = ''
+                    elif globals().get('_normalize_qr_svg') is not None:
+                        qr_svg = globals()['_normalize_qr_svg'](qr_svg)
+                # 与管理页 / 订阅同一套清洗（2026-11-06 修）：server_name 为数字、public_ip 为 null
+                # 时旧实现在 html.escape 处抛异常，每个客户的分享页都 500。
+                _insecure, server_name, _pub_clean, host = clean_node_identity(m)
+                listen_port = _valid_port(m.get('listen_port')) or 19984
+                obfs_badge = "Salamander" if m.get('obfs_password') else "QUIC"
+                page = user_page_html(server_name, host, listen_port, obfs_badge, target_uid, u_copy, uri, clash_yaml, sing_json, qr_svg, _portal_tok, expected_k, resolve_subscription_port(m)[0],
+                                      extra_links=self._user_extra_links(target_uid, _pub_clean, with_qr=True),
+                                      qr_busy=_qr_busy)
+                # 客户专属只读分享页不含写表单且地址含分享密钥参数，显式维持最严 no-referrer 防外链泄露
+                return self.reply(
+                    200,
+                    page.encode('utf-8'),
+                    'text/html; charset=utf-8',
+                    extra_headers=(('Referrer-Policy', 'no-referrer'),),
+                )
+            else:
+                return self.reply(404, b'Not found')
+
+        def _route_user_config(self, subpath):
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            query = parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
+            target_uid = query.get('user_id', [''])[0].strip()
+            if not VALID_USER_ID_RE.match(target_uid):
+                return self.reply_json(400, {'ok': False, 'error': '用户标识格式不合法'})
+            with data_lock:
+                u = user_table(data).get(target_uid)
+                # 条目被改成数字 / 字符串时按「不存在」处理（2026-11-06 修），旧实现 dict(7) 抛异常 → 500
+                u_copy = dict(u) if isinstance(u, dict) else None
+            if not u_copy:
+                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                return self.reply_json(404, {'ok': False, 'error': '该用户不存在（可能已被删除），请刷新页面'})
+
+            m = read_meta_file(meta_path)
+            _raw_sn = _clean_host_scalar(m.get('server_name'))
+            _raw_ip = _clean_host_scalar(m.get('public_ip'))
+            if not (_raw_sn or _raw_ip):
+                return self.reply_json(503, {'ok': False,
+                    'error': '节点元信息缺失或损坏，请联系管理员检查 client_meta.json'})
+            pwd = u_copy.get('password')
+            if not isinstance(pwd, str) or not pwd:
+                return self.reply_json(503, {'ok': False,
+                    'error': '该账号的密码为空或已损坏，请先重置密码再导出配置'})
+            if hasattr(self, '_extend_deadline'):
+                self._extend_deadline(30)
+            uri, clash_yaml, sing_json = artifacts(
+                m, auth_override=pwd, name_override=f"Hy2-{target_uid}",
+                reality=_active_reality_config(), user_id=target_uid,
+                vmess=_active_vmess_config(),
+                vlessenc=_active_vlessenc_config(),
+                anytls=_served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE),
+                tuic=_served_singbox_config(_active_tuic_config(), TUIC_SERVICE))
+            qr_svg = ""
+            _qr_helper = globals().get('_render_qr_svg_cached')
+            if _qr_helper is not None:
+                qr_svg, _ = _qr_helper(uri, timeout=10, acquire_timeout=0.2, log_tag='qr_svg', run_fn=subprocess.run)
+            else:
+                try:
+                    qr_svg = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout.decode('utf-8', errors='replace')
+                except Exception as exc:
+                    _log_ignored('qr_svg', exc)
+                _svg_ok = globals().get('_is_safe_svg_payload')
+                if '<svg' not in qr_svg:
+                    qr_svg = ""
+                elif _svg_ok is None or not _svg_ok(qr_svg):
+                    qr_svg = ""
+                if qr_svg:
+                    _norm_svg = globals().get('_normalize_qr_svg')
+                    if _norm_svg is not None:
+                        qr_svg = _norm_svg(qr_svg)
+
+            denial = user_access_denial(u_copy)
+            _raw_note = u_copy.get('note')
+            _clean_note = re.sub(r'[\x00-\x1f\x7f]', ' ', _raw_note).strip() if isinstance(_raw_note, str) else ''
+            _raw_exp = u_copy.get('expires_at')
+            if isinstance(_raw_exp, bool) or _raw_exp is None:
+                _clean_exp = None
+            elif isinstance(_raw_exp, (int, float)) and math.isfinite(_raw_exp):
+                _clean_exp = int(_raw_exp)
+            elif isinstance(_raw_exp, str) and _raw_exp.strip().isascii() and _raw_exp.strip().isdigit():
+                _clean_exp = int(_raw_exp.strip())
+            else:
+                _clean_exp = None
+            try:
+                _uc_share_secret = current_session_secret()
+            except NameError:
+                with data_lock:
+                    _raw_uc_sec = data.get('session_secret')
+                    if (isinstance(_raw_uc_sec, str) and _raw_uc_sec.strip()
+                            and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in _raw_uc_sec)):
+                        _uc_share_secret = _raw_uc_sec
+                    else:
+                        _fb_uc_sec = data.get('auth_hash')
+                        _uc_share_secret = (_fb_uc_sec if isinstance(_fb_uc_sec, str) and _fb_uc_sec
+                                            else str(globals().get('session_secret') or ''))
+            _uc_share_key = (user_view_key(_uc_share_secret, target_uid, u_copy.get('view_nonce', ''))
+                             if _uc_share_secret else '')
+            return self.reply_json(200, {
+                'ok': True,
+                'user_id': target_uid,
+                'share_key': _uc_share_key,
+                'note': _clean_note,
+                'uri': uri,
+                # 其它已启用协议的直链，与客户分享页一致（2026-11-13 加；缺公网地址时回落域名）
+                'extra_links': [{'label': label, 'uri': link} for label, link
+                                in self._user_extra_links(target_uid, _raw_ip or _raw_sn)],
+                'clash': clash_yaml,
+                'sing_box': sing_json,
+                'qr_svg': qr_svg,
+                # 缺失 = 永久，必须原样回 None（2026-11-03 修）：旧实现兜底成 0，
+                # 前端弹窗按 `=== null` 判永久，于是永久用户显示成 1970-01-01 到期；
+                # 而 0 在本项目里恰恰表示「已过期」。
+                'expires_at': _clean_exp,
+                'expires_text': _expiry_text(u_copy.get('expires_at')),
+                # 与用户表 / 分享页同一套显示规则（2026-11-04 修）：ip_limit=true 实际
+                # 不限却显示「true IP」；用量字段被改坏时弹窗显示 NaN B。
+                'traffic_used': _safe_int(u_copy.get('used_bytes', 0)),
+                'traffic_limit': _safe_int(u_copy.get('limit_bytes', 0)),
+                'ip_limit': _display_ip_limit(u_copy),
+                # 与用户表同一判据（2026-11-12 修）：旧响应没有账号状态，停用 / 到期 / 超额的
+                # 账号在弹窗里照样是「可直接发给客户」的链接，发出去客户也连不上。
+                'status_text': (None if denial is None
+                                else _STATUS_PILL_TEXT.get(denial, ('不可用', ''))[0]),
+            })
+
+        def _user_extra_links(self, user_id, public_ip, with_qr=False):
+            """该用户在其它已启用协议上的直链 [(名称, 直链)]，与 users/create 的回包同一组生成器。
+
+            分享页（2026-11-04 加）与管理员的「专属连接」弹窗（2026-11-13 加）共用：UDP 被封的
+            网络要靠 Reality / VMess 等 TCP 协议兜底。生成失败的一项只跳过、不影响其它。
+            with_qr=True 时每项多带一张二维码 SVG（分享页用；在锁外调用，qrencode 是子进程）。
+            """
+            _r, _v, _e = _active_reality_config(), _active_vmess_config(), _active_vlessenc_config()
+            _a = _served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE)
+            _t = _served_singbox_config(_active_tuic_config(), TUIC_SERVICE)
+            links = []
+            for label, make in (
+                    ('Reality', lambda: reality_uri_for_user(_r, user_id, public_ip, label=f"Reality-{user_id}") if _r else ''),
+                    ('VMess', lambda: vmess_uri_for_user(_v, user_id, public_ip, label=f"VMess-{user_id}") if _v else ''),
+                    ('VLESS-Enc', lambda: vlessenc_uri_for_user(_e, user_id, public_ip, label=f"VLESS-Enc-{user_id}") if _e else ''),
+                    ('AnyTLS', lambda: anytls_uri_for_user(_a, user_id, label=f"AnyTLS-{user_id}") if _a else ''),
+                    ('TUIC', lambda: tuic_uri_for_user(_t, user_id, label=f"TUIC-{user_id}") if _t else '')):
+                try:
+                    link = make()
+                except Exception as exc:
+                    _log_ignored('share_extra_uri', exc)
+                    continue
+                if isinstance(link, str) and link:
+                    # 每张最多等 5 秒：五个协议都开着时，旧的 20 秒上限能让分享页卡上一分多钟。
+                    links.append((label, link, qr_svg_for(link, timeout=5) or '') if with_qr else (label, link))
+            return links
+
+        def _render_index_page(self):
+            """渲染首页 HTML（不落盘，portal.json 只存摘要）。
+
+            与 regenerate_page() 共用同一套输入，保证「摘要里的内容」
+            与「真正发出去的页面」是同一份。任何一步读不到就返回 None，
+            调用方改回登录页 —— 绝不能像 2026-10-31 那次一样回一个
+            0 字节的 200（浏览器白屏，日志里什么都没有）。
+            """
+            try:
+                m = read_meta_file(meta_path)
+                uri, clash, sing = artifacts(m)
+                root = portal_path.parent
+                access_file = root / 'portal-access.json'
+                access = read_access_file(access_file)
+                host = meta_display_host(m)
+                with data_lock:
+                    users = display_user_snapshot(data, ip_tracker, time.time(), IP_TIMEOUT_SECONDS)
+                    _api_key = data.get('api_key')
+                    raw_token = data.get('token')
+                    _token = raw_token if isinstance(raw_token, str) else ''
+                _sub_user = quote(str(access.get('username', '')), safe='')
+                _sub_pass = quote(str(access.get('password', '')), safe='')
+                subscription = (
+                    "https://%s:%s@%s:%d/%s/clash.yaml"
+                    % (_sub_user, _sub_pass,
+                       _host_for_url(host), resolve_subscription_port(m)[0], _token))
+                try:
+                    _index_secret = current_session_secret()
+                except NameError:
+                    with data_lock:
+                        _raw_sec = data.get('session_secret')
+                        if (isinstance(_raw_sec, str) and _raw_sec.strip()
+                                and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in _raw_sec)):
+                            _index_secret = _raw_sec
+                        else:
+                            _fb_sec = data.get('auth_hash')
+                            _index_secret = (_fb_sec if isinstance(_fb_sec, str) and _fb_sec
+                                             else str(globals().get('session_secret') or ''))
+                return page_html(m, uri, subscription, clash, sing, users=users,
+                                 api_key=_api_key, token=_token,
+                                 session_secret=_index_secret,
+                                 username=access.get('username', ''),
+                                 password=access.get('password', ''))
+            except Exception as exc:
+                _log_ignored('render_index', exc)
+                return None
+
+    return SubscriptionRoutes
+
+
+def _make_node_routes(
+    *, data, data_lock, save_data, meta_path, SPEED_WINDOW_SECONDS, _active_anytls_config,
+    _active_tuic_config, _node_quota_last_save, node_quota_lock, set_traffic_suspension,
+    speed_tracker, usage_hot_summary, usage_meter,
+):
+    """节点能力、累计流量、配额和停用。"""
+    class NodeRoutes:
+        def _route_node_suspend(self, params):
+            # 主控制台的节点流量限额：超额时停代理服务，新周期恢复。
+            if not isinstance(params.get('suspended'), bool):
+                return self.reply_json(400, {'ok': False, 'error': 'suspended must be a boolean'})
+            # 停用或恢复涉及多个 systemd 单元启停，续期死线避免撞上默认 30 秒超时。
+            self._extend_deadline(120)
+            try:
+                state, results = set_traffic_suspension(params['suspended'], reason='controller')
+            except AtomicWriteDurabilityError:
+                return self.reply_json(503, {'ok': False,
+                    'error': 'Traffic suspension state written but durability uncertain; verify and retry'})
+            except OSError as exc:
+                return self.reply_json(503, {'ok': False,
+                    'error': 'Traffic suspension save failed; changes rolled back: ' + api_error_text(exc)})
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False,
+                    'error': 'Traffic suspension failed: ' + api_error_text(exc)})
+            failed = [u for u, ok in results.items() if not ok]
+            return self.reply_json(200 if not failed else 500, {
+                'ok': not failed, 'suspended': state.get('suspended', False),
+                'reasons': suspend_reasons(state),
+                'units': results, 'failed': failed})
+
+        # 只读节点接口、用户订阅与下载。保留各路由原有的认证与响应顺序。
+        def _route_capabilities(self):
+            # 节点能力总览（2026-10-04 加）。
+            # 续期连接死线，避免多个 systemctl/sysctl/sing-box 子进程串行探测触顶超时。
+            if hasattr(self, '_extend_deadline'):
+                self._extend_deadline(45)
+            #
+            # 为什么需要：主面板要一眼知道「这台节点有什么、什么版本、
+            # 什么开着」。此前这些信息散在 /reality-status、/bbr-status、
+            # /warp-status、/awg-state 等多个端点上，而且**全部走网页会话
+            # 鉴权**（is_authenticated），Bearer api_key 够不到 ——
+            # 于是主面板只能显示"未知"。
+            #
+            # 设计边界（很重要）：
+            #   * 只暴露**能力、状态与客户端公开参数**。
+            #   * **服务端机密绝不出现**：private_key、api_key、任何用户的密码。
+            #   * 为什么公开参数（pbk/sid/sni）可以在这里给：
+            #     它们本来就会写进下发给客户端的订阅链接，属于「客户端
+            #     配置必须携带的公开值」，不是机密。主面板要生成合并
+            #     订阅就必须拿到它们。
+            #   * 收窄到**白名单**（见 _reality_public_params）：只挑
+            #     明确要用的几个键，不做整字典透传 —— 这样以后
+            #     reality_config 里新增任何字段都不会自动泄漏出去。
+            m = read_meta_file(meta_path)
+            with data_lock:
+                d_snap = {
+                    'reality': dict(config_section(data, 'reality_config')),
+                    'vmess': dict(config_section(data, 'vmess_config')),
+                    'vlessenc': dict(config_section(data, 'vlessenc_config')),
+                    'anytls': dict(config_section(data, 'anytls_config')),
+                    'tuic': dict(config_section(data, 'tuic_config')),
+                    'warp_enabled': bool(data.get('warp_enabled')),
+                    'users_count': len(user_table(data)),
+                    'proxy_services': proxy_services(data),
+                }
+            # 协议是否真的在服务，以 xray.json 里有没有托管入站为准 ——
+            # data 里的配置是「上次生成成功」的残留，停用后仍在。
+            try:
+                _xp = Path('/etc/hysteria/xray.json')
+                _xst = _xp.lstat()
+                if _xp.is_symlink() or not _xp.is_file() or _xst.st_size > 4 * 1024 * 1024:
+                    raise ValueError('xray.json 非法或过大')
+                _xcfg = json.loads(_xp.read_bytes().decode('utf-8', errors='replace'))
+                if not isinstance(_xcfg, dict):
+                    raise ValueError('xray.json 顶层非对象')
+                d_snap['vmess_inbound'] = managed_inbound_active(_xcfg, VMESS_INBOUND_TAG)
+                d_snap['reality_inbound'] = managed_inbound_active(_xcfg, REALITY_INBOUND_TAG)
+                d_snap['vlessenc_inbound'] = managed_inbound_active(_xcfg, VLESSENC_INBOUND_TAG)
+            except Exception:
+                d_snap['vmess_inbound'] = False
+                d_snap['reality_inbound'] = False
+                d_snap['vlessenc_inbound'] = False
+
+            def _svc_active(unit):
+                try:
+                    out = subprocess.run(['systemctl', 'is-active', unit],
+                                         capture_output=True, text=True,
+                                         encoding='utf-8', errors='replace',
+                                         timeout=3).stdout.strip()
+                    return out == 'active'
+                except Exception:
+                    return False
+
+            def _bin(name):
+                return Path('/usr/local/bin/' + name).exists()
+
+            def _bbr_now():
+                """读当前内核拥塞控制算法。返回 (是否 BBR 系, 算法名)。
+
+                        ⚠️ 每个请求跑一次 sysctl 是本意：BBR 是**内核运行态**，
+                        缓存它会让面板显示与真实状态脱节（刚开完 BBR 却仍显示 cubic）。
+                        sysctl -n 是纯内存读取，开销可忽略。
+                        """
+                try:
+                    cc = subprocess.run(
+                        ['sysctl', '-n', 'net.ipv4.tcp_congestion_control'],
+                        capture_output=True, text=True,
+                        encoding='utf-8', errors='replace', timeout=3
+                    ).stdout.strip()
+                    cc = ''.join(ch for ch in cc if ord(ch) >= 32 and ord(ch) != 127)
+                except Exception:
+                    cc = ''
+                return (cc.startswith('bbr'), cc)
+
+            singbox_installed = bool(_singbox_version())
+            bbr_enabled, bbr_algo = _bbr_now()
+            vmess_port = _valid_port(d_snap['vmess'].get('port'))
+            vlessenc_port = _valid_port(d_snap['vlessenc'].get('port'))
+            anytls_port = _valid_port(d_snap['anytls'].get('port'))
+            tuic_port = _valid_port(d_snap['tuic'].get('port'))
+            vmess_domain = _clean_host_scalar(d_snap['vmess'].get('domain'))
+            try:
+                vmess_ws_path = _clean_ws_path(d_snap['vmess'].get('ws_path'))
+            except NameError:
+                _raw_ws_path = d_snap['vmess'].get('ws_path')
+                vmess_ws_path = (
+                    _raw_ws_path
+                    if (isinstance(_raw_ws_path, str) and 1 <= len(_raw_ws_path) <= 128
+                        and _raw_ws_path.startswith('/')
+                        and not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f
+                                    or ch in '?#\\\'"' for ch in _raw_ws_path))
+                    else ''
+                )
+            vmess_sni = _clean_host_scalar(d_snap['vmess'].get('sni'))
+            vlessenc_domain = _clean_host_scalar(d_snap['vlessenc'].get('domain'))
+            vlessenc_sni = _clean_host_scalar(d_snap['vlessenc'].get('sni'))
+            anytls_domain = _clean_host_scalar(d_snap['anytls'].get('domain'))
+            anytls_sni = _clean_host_scalar(d_snap['anytls'].get('sni'))
+            tuic_domain = _clean_host_scalar(d_snap['tuic'].get('domain'))
+            tuic_sni = _clean_host_scalar(d_snap['tuic'].get('sni'))
+            _hop_tuple = clean_hop_range(m.get('hop_port_range'))
+            _hop_text = ('%d-%d' % _hop_tuple) if _hop_tuple else ''
+
+            # 节点门户自身版本：流式扫描 __file__ 命中 PORTAL_VERSION 即停，
+            # 避免旧版 [:80] 截断漏掉定义及整文件读入内存；不可读时回落模块常量。
+            portal_version = PORTAL_VERSION
+            try:
+                with Path(__file__).open(encoding='utf-8', errors='replace') as _ver_fp:
+                    for line in _ver_fp:
+                        if line.startswith('PORTAL_VERSION'):
+                            rhs = line.split('=', 1)[1].split('#', 1)[0].strip()
+                            parsed_ver = rhs.strip('"\'')
+                            if parsed_ver:
+                                portal_version = parsed_ver
+                            break
+            except Exception:
+                portal_version = PORTAL_VERSION
+
+            # 端口一律经 _valid_port（2026-11-03 修）：任何一个协议段的端口被改坏成
+            # 字符串，旧写法 int() 抛异常，整个 capabilities 回 500，控制台看不到这台节点。
+            return self.reply_json(200, {
+                'ok': True,
+                'portal_version': portal_version,
+                'generated_at': int(time.time()),
+                'protocols': {
+                    # 主协议恒有；其余按实际安装情况报。
+                    'hysteria2': {
+                        'installed': True,
+                        'active': _svc_active('hysteria-server'),
+                        'port': _valid_port(m.get('listen_port')),
+                    },
+                    'vless_reality': dict(
+                        {
+                            'installed': _bin('xray'),
+                            # 与 /reality-status 同一判据：看 Reality 入站是否存在。
+                            # 只看 Xray 进程会让「只开了 VMess」的节点报 Reality 运行中。
+                            'active': d_snap['reality_inbound'],
+                            'port': _valid_port(d_snap['reality'].get('port')),
+                            # 是否已配置。
+                            #
+                            # short_id 是配置过的可靠标志（每次生成配置都会写它）。
+                            'configured': bool(d_snap['reality'].get('short_id')),
+                        },
+                        # ---- 客户端公开参数（2026-10-04 加）----
+                        #
+                        # 为什么必须给：主面板要把 Reality 接进**合并订阅**，
+                        # 就必须知道每台节点自己的 pbk / sid / sni。
+                        # 此前只有节点 Web 会话能看到这些值，Bearer 通道
+                        # 拿不到 —— 于是面板只能下发 Hy2，订阅里永远没有
+                        # Reality（2026-10-04 实测确认的缺口）。
+                        #
+                        # 边界（很重要）：这里给的是**客户端配置必须携带的
+                        # 公开值** —— pbk/sid/sni 本来就会写进订阅链接，
+                        # 客户端人手一份，不是机密。
+                        # **private_key 永远不在此输出**，它才是真正的服务端机密。
+                        **_reality_public_params(d_snap['reality']),
+                    ),
+                    # VMess-WS-TLS（2026-10-24 加）。与 Reality 一样只给
+                    # 客户端公开参数；ws_path 本来就是订阅里的公开路径，
+                    # 证书私钥路径绝不在此输出。
+                    'vmess': dict(
+                        {
+                            'installed': _bin('xray'),
+                            'active': d_snap['vmess_inbound'],
+                            'configured': bool(vmess_domain),
+                        },
+                        **({'port': vmess_port} if vmess_port else {}),
+                        **({'domain': vmess_domain} if vmess_domain else {}),
+                        **({'ws_path': vmess_ws_path} if vmess_ws_path else {}),
+                        **({'sni': vmess_sni} if vmess_sni else {}),
+                    ),
+                    # VLESS Encryption：同样只暴露客户端需要的参数，
+                    # decryption（服务端私钥）绝不出现在这里。
+                    'vlessenc': dict(
+                        {
+                            'installed': _bin('xray'),
+                            'active': d_snap['vlessenc_inbound'],
+                            'configured': bool(vlessenc_domain),
+                        },
+                        **({'port': vlessenc_port} if vlessenc_port else {}),
+                        **({'domain': vlessenc_domain} if vlessenc_domain else {}),
+                        **({'sni': vlessenc_sni} if vlessenc_sni else {}),
+                    ),
+                    # AnyTLS（2026-10-29 补）：由独立的 sing-box 进程承载，
+                    # 所以 installed 看 sing-box、active 看 hy2-anytls 服务。
+                    # 同样只给客户端公开参数，secret（服务端派生密钥）不外泄。
+                    'anytls': dict(
+                        {
+                            'installed': singbox_installed,
+                            # 与 /anytls-status、_active_*_config 同一判据：
+                            # 「已启用且配置文件在」。只看服务状态会在
+                            # 配置被删/损坏但进程还在时误报能力可用。
+                            'active': _active_anytls_config() is not None
+                                      and _svc_active(ANYTLS_SERVICE),
+                            'configured': bool(anytls_domain),
+                        },
+                        **({'port': anytls_port} if anytls_port else {}),
+                        **({'domain': anytls_domain} if anytls_domain else {}),
+                        **({'sni': anytls_sni} if anytls_sni else {}),
+                    ),
+                    # TUIC（2026-10-31 加）：同样由 sing-box 承载，端口为 UDP。
+                    'tuic': dict(
+                        {
+                            'installed': singbox_installed,
+                            'active': _active_tuic_config() is not None
+                                      and _svc_active(TUIC_SERVICE),
+                            'configured': bool(tuic_domain),
+                        },
+                        **({'port': tuic_port} if tuic_port else {}),
+                        **({'domain': tuic_domain} if tuic_domain else {}),
+                        **({'sni': tuic_sni} if tuic_sni else {}),
+                    ),
+                },
+                'extras': {
+                    'gost': {'installed': _bin('gost'),
+                             'active': _svc_active('gost'),
+                             'services': len(d_snap['proxy_services'])},
+                    'amneziawg': {'installed': _bin('amneziawg-go'),
+                                  # 单元名是 amneziawg-server，amneziawg-go 只是二进制名（2026-11-03 修）：
+                                  # 旧写法查一个不存在的单元，控制台上每台节点的 AWG 都显示停止。
+                                  'active': _svc_active(AWG_SVC_NAME)},
+                    'warp': {'installed': Path('/etc/hysteria/warp').exists()
+                             or _bin('wireproxy'),
+                             'enabled': d_snap['warp_enabled']},
+                    'bbr': {'enabled': bbr_enabled, 'algo': bbr_algo},
+                    # 证书到期一并带出（2026-10-09）：主面板的节点列表
+                    # 需要在**到期前**就把临期节点标出来，而不是等用户
+                    # 报障「昨天还好好的今天连不上」才回来查。只给面板
+                    # 排障必需的最小字段，不泄露私钥之类的东西。
+                    'cert': _cert_summary(meta_path.parent, m),
+                },
+                'node': {
+                    'public_ip': _clean_host_scalar(m.get('public_ip')),
+                    'server_name': _clean_host_scalar(m.get('server_name')),
+                    'is_insecure': clean_node_identity(m)[0],
+                    'hop_port_range': _hop_text,
+                    'users_count': d_snap['users_count'],
+                },
+            })
+
+        def _route_node_meta(self):
+            m = read_meta_file(meta_path)
+            with data_lock:
+                users_count = len(user_table(data))
+            # 🔴 白名单，2026-10-09 修（真实泄漏）：
+            # 原来直接把整个 client_meta.json 原样返回，而 install.sh 往里写了
+            # auth_password 与 obfs_password。api_key 是**低权限**凭据
+            # （见 page_html 里那段说明：权限低于 Basic，够不着网页端），
+            # 把它按设计发到商城/自动化脚本手上，却顺带送了机主密码 ——
+            # 无限流量、不过期。用低权限凭据换高权限凭据就是提权。
+            # 实测已确认 auth_password / obfs_password 都被返回。
+            # capabilities 早就是白名单的，这里对齐同一套做法。
+            # 真按白名单取（2026-11-13 修）：旧实现只剔除三个已知密钥，client_meta.json
+            # 以后新增的任何字段（包括新的密钥）都会自动发给只持有低权限 api_key 的一方。
+            # 控制台读的就是这几项（hy2-ops-console 的 portalMeta）。
+            _public_keys = ('public_ip', 'server_name', 'listen_port', 'subscription_port',
+                            'hop_port_range', 'cert_type', 'is_insecure')
+            public_meta = {k: m[k] for k in _public_keys if k in m}
+            return self.reply_json(200, {'ok': True, 'meta': public_meta, 'users_count': users_count, 'time': int(time.time())})
+
+        # ==========================================================================
+        # do_GET 各端点的处理逻辑（同样是纯代码搬移，逻辑未改）
+        # 参数按每个分支实际用到的上下文变量自动生成 —— 用到才传，不用不传。
+        # ==========================================================================
+
+        def _h_get_traffic_speed(self, subpath):
+            """GET /traffic-speed 的处理逻辑（从 do_GET 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            cur_mono = time.monotonic()
+            total_rx_speed = 0.0
+            total_tx_speed = 0.0
+            user_speeds = {}
+
+            with data_lock:
+                # 内存里的速率样本可能是旧格式（列表）或半截元组；采样循环
+                # 内部也会写这个字典。任何一条坏样本都不能让 /traffic-speed
+                # 每 2 秒 500（控制台首页实时流量整块空白）。
+                # 整个字典被替换成非 dict 时只读本次的空视图，不回写。
+                tracker = speed_tracker if isinstance(speed_tracker, dict) else {}
+                for uid, sources in list(tracker.items()):
+                    if not isinstance(user_table(data).get(uid), dict):
+                        tracker.pop(uid, None)
+                        continue
+                    recent = {}
+                    if isinstance(sources, dict):
+                        for source, sample in sources.items():
+                            if (isinstance(sample, (tuple, list)) and len(sample) >= 3
+                                    and all(isinstance(v, (int, float))
+                                            and not isinstance(v, bool)
+                                            and v == v and (v - v == 0) for v in sample[:3])
+                                    and sample[1] >= 0 and sample[2] >= 0
+                                    and 0 <= cur_mono - sample[0] <= SPEED_WINDOW_SECONDS):
+                                recent[source] = sample
+                    if recent:
+                        speed_tracker[uid] = recent
+                    else:
+                        # 全部过期就整条删掉。旧实现只把值改成 {}，键永远留着：
+                        # 已删除的用户、改名后的旧 id 会一直占着条目，
+                        # 长期运行的节点上这个字典只增不减（2026-10-25 修）。
+                        speed_tracker.pop(uid, None)
+                    u_tx_speed = sum(sample[1] for sample in recent.values())
+                    u_rx_speed = sum(sample[2] for sample in recent.values())
+                    total_tx_speed += u_tx_speed
+                    total_rx_speed += u_rx_speed
+                    user_speeds[uid] = {'tx': u_tx_speed, 'rx': u_rx_speed}
+                rows = users_list_rows(user_table(data))
+                batch = getattr(usage_meter, 'hot_summaries', None)
+                summaries = batch(uid for uid, user in rows if isinstance(user, dict)) if batch else {}
+                for uid, user in rows:
+                    if not isinstance(user, dict):
+                        continue
+                    entry = user_speeds.setdefault(uid, {'tx': 0, 'rx': 0})
+                    # /traffic-speed 是每 2 秒一次的高频轮询，前端只用
+                    # used_bytes / measured_bytes / measurement_ok 三个字段。
+                    # usage_summary 里的 measurement_gaps（最多 100 条）与
+                    # measurement_sources 每个用户都要 deepcopy 一次，
+                    # 响应体会随用户数平方级膨胀（实测 500 用户 5.4 MiB/次）。
+                    # 2026-10-28 再收紧：改用 usage_hot_summary，把 deepcopy
+                    # 本身也省掉 —— 只读标量，锁持有时间从 O(N×gaps) 降到 O(N)。
+                    _summary = summaries[uid] if batch else usage_hot_summary(uid)
+                    entry['measured_bytes'] = _summary.get('measured_bytes')
+                    entry['measurement_ok'] = _summary.get('measurement_ok')
+                    entry['measurement_started_at'] = _summary.get('measurement_started_at')
+                    entry['measurement_scope'] = _summary.get('measurement_scope')
+                    # 🔴 2026-10-31：`used_bytes` 直接取自 portal.json，可能是
+                    # "12.5" / null / 列表（手工编辑、旧版本写入、截断恢复）。
+                    # 下面那句 sum() 只要碰到一个非数字就抛 TypeError，
+                    # 整个 /traffic-speed 变 500 —— 而它是每 2 秒一次的前端
+                    # 主轮询，后果是「面板流量整块空白、所有用户都看不到」。
+                    entry['used_bytes'] = _safe_int(user.get('used_bytes'))
+                _norm_quota = globals().get('normalize_node_traffic_quota')
+                _q_raw = data.get('node_traffic_quota') if isinstance(data, dict) else None
+                _q_norm = _norm_quota(_q_raw) if callable(_norm_quota) else None
+                _susp_raw = data.get('traffic_suspend') if isinstance(data, dict) else None
+                _susp_snap = dict(_susp_raw) if isinstance(_susp_raw, dict) else None
+                if isinstance(_susp_snap, dict):
+                    if isinstance(_susp_snap.get('units'), list):
+                        _susp_snap['units'] = list(_susp_snap['units'])
+                    if isinstance(_susp_snap.get('reasons'), list):
+                        _susp_snap['reasons'] = list(_susp_snap['reasons'])
+
+            _users_map = {uid: max(0, _safe_int(u.get('used_bytes'))) for uid, u in user_speeds.items()}
+            _resp_payload = {
+                'ok': True,
+                'node_tx': total_tx_speed,
+                'node_rx': total_rx_speed,
+                'users': user_speeds,
+                'total_used_bytes': sum(_safe_int(u.get('used_bytes'))
+                                        for u in user_speeds.values()),
+            }
+            _quota_sum_fn = globals().get('node_traffic_quota_summary')
+            if _q_norm is not None and callable(_quota_sum_fn):
+                _live_counters = None
+                if _q_norm['enabled'] and _q_norm['mode'] in ('iface_tx', 'iface_both'):
+                    try:
+                        _live_counters = node_traffic_counters()
+                    except Exception:
+                        _live_counters = None
+                _resp_payload['node_traffic_quota'] = _quota_sum_fn(
+                    _q_norm, _susp_snap, now_ts=int(time.time()),
+                    live_counters=_live_counters, users_map=_users_map)
+
+            return self.reply_json(200, _resp_payload)
+
+        def _h_get_node_traffic_quota(self, subpath):
+            """GET <prefix>node-traffic-quota：返回节点总流量限额实时配置、用量与熔断状态（仅网页会话可访问）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            # 先在 data_lock 内拷贝限额与用户快照，再到锁外采样网卡计数（与 _h_get_traffic_speed 一致），
+            # 防止先采旧计数、再读到并发清零后的新基线导致展示瞬间误判回绕。
+            with data_lock:
+                raw_q = copy.deepcopy(data.get('node_traffic_quota')) if isinstance(data.get('node_traffic_quota'), dict) else None
+                raw_susp = copy.deepcopy(data.get('traffic_suspend')) if isinstance(data.get('traffic_suspend'), dict) else None
+                users_map = _quota_users_byte_map(user_table(data))
+            try:
+                counters = node_traffic_counters()
+            except Exception:
+                counters = {'rx_bytes': 0, 'tx_bytes': 0, 'interfaces': [], 'boot_id': ''}
+            summary = node_traffic_quota_summary(
+                raw_q, raw_susp, now_ts=int(time.time()),
+                live_counters=counters, users_map=users_map)
+            return self.reply_json(200, {'ok': True, 'quota': summary})
+
+        def _h_post_node_traffic_quota(self, prefix):
+            """POST <prefix>node-traffic-quota：保存节点总流量限额配置或手动清零本周期已用（仅网页会话可访问）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            # 严格 Content-Length 守卫：拒绝重复头、非纯 ASCII 数字、负号/正号与超大位数防 DoS
+            try:
+                raw_body, code, message = _read_admin_body(self, over_limit_code=413, over_limit_msg='请求体过大')
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+            except Exception:
+                return self.reply_json(400, {'ok': False, 'error': '读取请求内容失败'})
+
+            ctype = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+            if ctype == 'application/json':
+                try:
+                    parsed = json.loads(raw_body) if raw_body.strip() else {}
+                except ValueError:
+                    return self.reply_json(400, {'ok': False, 'error': 'JSON 格式无效'})
+                if not isinstance(parsed, dict):
+                    return self.reply_json(400, {'ok': False, 'error': '请求体必须是 JSON 对象'})
+                params = parsed
+            else:
+                form = parse_qs(raw_body, keep_blank_values=True)
+                params = {k: (v[0] if v else '') for k, v in form.items()}
+
+            raw_action = params.get('action', '')
+            if not isinstance(raw_action, str):
+                return self.reply_json(400, {'ok': False, 'error': '操作类型参数不合法'})
+            action = raw_action.strip().lower()
+            if action not in ('save', 'reset'):
+                return self.reply_json(400, {'ok': False, 'error': '未知的操作类型，仅支持 save 或 reset'})
+
+            if hasattr(self, '_extend_deadline'):
+                self._extend_deadline(120)
+
+            with node_quota_lock:
+                # 当前时间戳与网卡计数采样统一在 node_quota_lock 内、data_lock 之前执行，
+                # 消除锁外旧采样遇并发清零/守护推进时被误判 64 位回绕的风险，且不阻塞 /auth。
+                now_ts = int(time.time())
+                try:
+                    counters = node_traffic_counters()
+                except Exception:
+                    counters = {'rx_bytes': 0, 'tx_bytes': 0, 'interfaces': [], 'boot_id': ''}
+                rx_raw = _safe_int(counters.get('rx_bytes'))
+                tx_raw = _safe_int(counters.get('tx_bytes'))
+                boot_id = counters.get('boot_id').strip() if isinstance(counters.get('boot_id'), str) else ''
+                ifaces = [x for x in (counters.get('interfaces') if isinstance(counters.get('interfaces'), list) else [])
+                          if isinstance(x, str) and x and len(x) <= 64 and not any(ord(c) < 32 or ord(c) == 127 for c in x)][:16]
+                has_iface_sample = bool(ifaces) or tx_raw > 0 or rx_raw > 0
+
+                with data_lock:
+                    prev_exists = 'node_traffic_quota' in data
+                    prev_quota = copy.deepcopy(data.get('node_traffic_quota'))
+                    old_q = normalize_node_traffic_quota(prev_quota)
+                    old_susp = suspend_state(data)
+                    old_reasons = suspend_reasons(old_susp)
+                    users_map = _quota_users_byte_map(user_table(data))
+
+                if action == 'save':
+                    ok_en, enabled, err_en = _quota_parse_bool(params.get('enabled', False))
+                    if not ok_en:
+                        return self.reply_json(400, {'ok': False, 'error': err_en})
+                    raw_mode = params.get('mode', old_q['mode'])
+                    mode = raw_mode.strip().lower() if isinstance(raw_mode, str) else ''
+                    if mode not in NODE_TRAFFIC_QUOTA_MODES:
+                        return self.reply_json(400, {'ok': False, 'error': '统计口径仅支持 iface_tx / users_total / iface_both'})
+                    raw_reset_mode = params.get('reset_mode', old_q['reset_mode'])
+                    reset_mode = raw_reset_mode.strip().lower() if isinstance(raw_reset_mode, str) else ''
+                    if reset_mode not in NODE_TRAFFIC_QUOTA_RESETS:
+                        return self.reply_json(400, {'ok': False, 'error': '重置模式仅支持 monthly 或 cumulative'})
+                    raw_reset_day = params.get('reset_day', None)
+                    if reset_mode == 'cumulative' and (raw_reset_day is None or (isinstance(raw_reset_day, str) and not raw_reset_day.strip())):
+                        reset_day = old_q['reset_day']
+                    else:
+                        ok_day, reset_day, err_day = _quota_parse_reset_day(
+                            old_q['reset_day'] if raw_reset_day is None else raw_reset_day)
+                        if not ok_day:
+                            return self.reply_json(400, {'ok': False, 'error': err_day})
+
+                    raw_reset_hour = params.get('reset_hour', None)
+                    if reset_mode == 'cumulative' and (raw_reset_hour is None or (isinstance(raw_reset_hour, str) and not raw_reset_hour.strip())):
+                        reset_hour = old_q['reset_hour']
+                    else:
+                        ok_hour, reset_hour, err_hour = _quota_parse_reset_hour(
+                            old_q['reset_hour'] if raw_reset_hour is None else raw_reset_hour)
+                        if not ok_hour:
+                            return self.reply_json(400, {'ok': False, 'error': err_hour})
+
+                    raw_reset_minute = params.get('reset_minute', None)
+                    if reset_mode == 'cumulative' and (raw_reset_minute is None or (isinstance(raw_reset_minute, str) and not raw_reset_minute.strip())):
+                        reset_minute = old_q['reset_minute']
+                    else:
+                        ok_minute, reset_minute, err_minute = _quota_parse_reset_minute(
+                            old_q['reset_minute'] if raw_reset_minute is None else raw_reset_minute)
+                        if not ok_minute:
+                            return self.reply_json(400, {'ok': False, 'error': err_minute})
+
+                    raw_reset_tz = params.get('reset_tz', None)
+                    if reset_mode == 'cumulative' and (raw_reset_tz is None or (isinstance(raw_reset_tz, str) and not raw_reset_tz.strip())):
+                        reset_tz = old_q['reset_tz']
+                    else:
+                        ok_tz, reset_tz, err_tz = _quota_parse_reset_tz(
+                            old_q['reset_tz'] if raw_reset_tz is None else raw_reset_tz)
+                        if not ok_tz:
+                            return self.reply_json(400, {'ok': False, 'error': err_tz})
+
+                    raw_limit_gb = params.get('limit_gb', None)
+                    if enabled:
+                        ok_lim, limit_bytes, err_lim = _quota_parse_gb_value(
+                            raw_limit_gb, allow_empty=False, allow_zero=False, label='节点总流量限额')
+                    else:
+                        ok_lim, limit_bytes, err_lim = _quota_parse_gb_value(
+                            raw_limit_gb, allow_empty=True, allow_zero=True, label='节点总流量限额')
+                    if not ok_lim:
+                        return self.reply_json(400, {'ok': False, 'error': err_lim})
+                    if limit_bytes is None:
+                        limit_bytes = old_q['limit_bytes']
+
+                    ok_cal, cal_bytes, err_cal = _quota_parse_gb_value(
+                        params.get('calibrate_used_gb', ''), allow_empty=True, allow_zero=True, label='校准当前周期已用流量')
+                    if not ok_cal:
+                        return self.reply_json(400, {'ok': False, 'error': err_cal})
+
+                    new_q = copy.deepcopy(old_q)
+                    # 若原已启用且本次未手动校准，先将截至当前的真实增量吸收进累计值
+                    if old_q['enabled'] and cal_bytes is None:
+                        new_q, _ = advance_node_traffic_quota(new_q, counters, users_map, now_ts, allow_auto_reset=False)
+
+                    new_q['enabled'] = enabled
+                    new_q['mode'] = mode
+                    new_q['limit_bytes'] = limit_bytes
+                    new_q['reset_mode'] = reset_mode
+                    new_q['reset_day'] = reset_day
+                    new_q['reset_hour'] = reset_hour
+                    new_q['reset_minute'] = reset_minute
+                    new_q['reset_tz'] = reset_tz
+                    if ifaces:
+                        new_q['last_interfaces'] = list(ifaces)
+
+                    if reset_mode == 'monthly':
+                        ck, cstart, _ = node_quota_cycle_window(
+                            now_ts, reset_day, reset_hour, reset_minute, reset_tz)
+                        schedule_changed = (
+                            reset_day != old_q['reset_day']
+                            or reset_hour != old_q['reset_hour']
+                            or reset_minute != old_q['reset_minute']
+                            or reset_tz != old_q['reset_tz']
+                            or reset_mode != old_q['reset_mode']
+                        )
+                        # 初次设置、修改周期规则、填入手动校准值、或从关闭态重新启用时，
+                        # 立即将周期锚点对齐到当前时刻所属周期，防止保存 5 秒后被后台守护线程误判跨月归零
+                        if (not new_q['cycle_key']
+                                or new_q['cycle_start_ts'] <= 0
+                                or schedule_changed
+                                or (cal_bytes is not None)
+                                or (enabled and not old_q['enabled'])):
+                            new_q['cycle_key'] = ck
+                            new_q['cycle_start_ts'] = cstart
+                    else:
+                        new_q['cycle_key'] = 'cumulative'
+                        if new_q['cycle_start_ts'] <= 0:
+                            new_q['cycle_start_ts'] = now_ts
+
+                    # 从关闭转为开启时刷新网卡基线（增量=0），防止把停用期间或开机历史流量直接算进本周期自锁；
+                    # 若此刻短暂采不到有效网卡采样，必须重置 iface_baseline_ready=False，绝不残留停用前过期旧基线。
+                    if enabled and not old_q['enabled']:
+                        if has_iface_sample:
+                            new_q['last_boot_id'] = boot_id
+                            new_q['last_raw_tx'] = tx_raw
+                            new_q['last_raw_rx'] = rx_raw
+                            new_q['iface_baseline_ready'] = True
+                            if ifaces:
+                                new_q['last_interfaces'] = list(ifaces)
+                        else:
+                            new_q['iface_baseline_ready'] = False
+                        if not new_q['users_baseline_ready']:
+                            if new_q['users_accum'] == 0 and new_q['last_reset_at'] == 0:
+                                new_q['users_accum'] = sum(users_map.values())
+                            new_q['last_user_bytes'] = dict(users_map)
+                            new_q['users_baseline_ready'] = True
+                        else:
+                            new_q['last_user_bytes'] = dict(users_map)
+                    elif enabled:
+                        # 已启用状态下切换口径时，补齐尚未初始化的基线
+                        if not new_q['iface_baseline_ready'] and has_iface_sample:
+                            new_q['last_boot_id'] = boot_id
+                            new_q['last_raw_tx'] = tx_raw
+                            new_q['last_raw_rx'] = rx_raw
+                            new_q['iface_baseline_ready'] = True
+                            if ifaces:
+                                new_q['last_interfaces'] = list(ifaces)
+                        if not new_q['users_baseline_ready']:
+                            if new_q['users_accum'] == 0 and new_q['last_reset_at'] == 0:
+                                new_q['users_accum'] = sum(users_map.values())
+                            new_q['last_user_bytes'] = dict(users_map)
+                            new_q['users_baseline_ready'] = True
+
+                    # 可选手动校准当前周期已用流量（GB）
+                    if cal_bytes is not None:
+                        if mode == 'users_total':
+                            new_q['users_accum'] = cal_bytes
+                            new_q['last_user_bytes'] = dict(users_map)
+                            new_q['users_baseline_ready'] = True
+                        elif mode == 'iface_both':
+                            new_q['iface_tx_accum'] = cal_bytes
+                            new_q['iface_rx_accum'] = 0
+                            if has_iface_sample:
+                                new_q['last_boot_id'] = boot_id
+                                new_q['last_raw_tx'] = tx_raw
+                                new_q['last_raw_rx'] = rx_raw
+                                new_q['iface_baseline_ready'] = True
+                                if ifaces:
+                                    new_q['last_interfaces'] = list(ifaces)
+                            else:
+                                new_q['iface_baseline_ready'] = False
+                        else:
+                            # 仅出站口径手动校准时同步清零入站累计，避免后续切回双向总计时凭空叠加历史入站残留
+                            new_q['iface_tx_accum'] = cal_bytes
+                            new_q['iface_rx_accum'] = 0
+                            if has_iface_sample:
+                                new_q['last_boot_id'] = boot_id
+                                new_q['last_raw_tx'] = tx_raw
+                                new_q['last_raw_rx'] = rx_raw
+                                new_q['iface_baseline_ready'] = True
+                                if ifaces:
+                                    new_q['last_interfaces'] = list(ifaces)
+                            else:
+                                new_q['iface_baseline_ready'] = False
+
+                    new_q['used_bytes'] = quota_current_used_bytes(new_q)
+                    new_q['last_sample_at'] = now_ts
+                    new_q['updated_at'] = now_ts
+                    over_limit = bool(new_q['enabled'] and new_q['limit_bytes'] > 0 and new_q['used_bytes'] >= new_q['limit_bytes'])
+                    was_local = bool(old_q['tripped'] or ('local_quota' in old_reasons))
+                    if over_limit:
+                        new_q['tripped'] = True
+                        new_q['tripped_at'] = old_q['tripped_at'] or now_ts
+                    else:
+                        new_q['tripped'] = False
+                        new_q['tripped_at'] = 0
+                else:
+                    # action == 'reset'：手动清零本周期已用计数并重建基线，若因本机超量熔断则立刻恢复
+                    new_q = copy.deepcopy(old_q)
+                    new_q['iface_tx_accum'] = 0
+                    new_q['iface_rx_accum'] = 0
+                    new_q['users_accum'] = 0
+                    new_q['used_bytes'] = 0
+                    new_q['last_boot_id'] = boot_id
+                    new_q['last_raw_tx'] = tx_raw
+                    new_q['last_raw_rx'] = rx_raw
+                    new_q['iface_baseline_ready'] = has_iface_sample
+                    if ifaces:
+                        new_q['last_interfaces'] = list(ifaces)
+                    new_q['last_user_bytes'] = dict(users_map)
+                    new_q['users_baseline_ready'] = True
+                    if new_q['reset_mode'] == 'monthly':
+                        ck, cstart, _ = node_quota_cycle_window(
+                            now_ts, new_q['reset_day'], new_q['reset_hour'], new_q['reset_minute'], new_q['reset_tz'])
+                        new_q['cycle_key'] = ck
+                        new_q['cycle_start_ts'] = cstart
+                    new_q['tripped'] = False
+                    new_q['tripped_at'] = 0
+                    new_q['last_reset_at'] = now_ts
+                    new_q['last_sample_at'] = now_ts
+                    new_q['updated_at'] = now_ts
+                    over_limit = False
+                    was_local = bool(old_q['tripped'] or ('local_quota' in old_reasons))
+
+                with data_lock:
+                    data['node_traffic_quota'] = new_q
+
+                # 严格在 data_lock 锁外执行停服 / 恢复与原子落盘
+                suspend_results = {}
+                try:
+                    if over_limit:
+                        susp_state_out, suspend_results = set_traffic_suspension(True, reason='local_quota')
+                    elif was_local:
+                        susp_state_out, suspend_results = set_traffic_suspension(False, reason='local_quota')
+                    else:
+                        save_data()
+                        with data_lock:
+                            susp_state_out = suspend_state(data)
+                    _node_quota_last_save[0] = time.monotonic()
+                except AtomicWriteDurabilityError:
+                    return self.reply_json(503, {'ok': False, 'error': '配置已写入但落盘持久性未确认，请刷新核对'})
+                except OSError as exc:
+                    with data_lock:
+                        if prev_exists:
+                            data['node_traffic_quota'] = prev_quota
+                        else:
+                            data.pop('node_traffic_quota', None)
+                    return self.reply_json(503, {'ok': False, 'error': '保存失败已回滚：' + api_error_text(exc)})
+                except Exception as exc:
+                    with data_lock:
+                        if prev_exists:
+                            data['node_traffic_quota'] = prev_quota
+                        else:
+                            data.pop('node_traffic_quota', None)
+                    return self.reply_json(500, {'ok': False, 'error': '执行节点总流量限额操作失败：' + api_error_text(exc)})
+
+                summary = node_traffic_quota_summary(
+                    new_q, susp_state_out, now_ts=now_ts, live_counters=counters, users_map=users_map)
+                failed_units = [u for u, ok in suspend_results.items() if not ok]
+                if action == 'reset':
+                    if summary['controller_suspended']:
+                        msg = '已清零本周期已用流量并解除本机熔断；但外部主控制台仍处于停用状态，代理服务将在主控制台恢复后启动'
+                    elif was_local and failed_units:
+                        msg = '已清零本周期已用流量，但部分代理服务恢复失败（%s），请稍后检查' % '、'.join(failed_units)
+                    elif was_local:
+                        msg = '已清零本周期已用流量，本机熔断已解除并恢复代理服务'
+                    else:
+                        msg = '已清零本周期已用流量并重新建立统计基线'
+                else:
+                    if over_limit:
+                        if failed_units:
+                            msg = '配置已保存；已用流量已达上限并触发熔断，部分服务停服异常（%s），守护线程将持续重试' % '、'.join(failed_units)
+                        else:
+                            msg = '配置已保存；当前已用流量已达上限，已立即关停全部对外代理服务'
+                    elif was_local:
+                        if summary['controller_suspended']:
+                            msg = '配置已保存并解除本机熔断；但外部主控制台仍处于停用状态，代理服务暂未启动'
+                        elif failed_units:
+                            msg = '配置已保存并解除本机熔断，但部分服务恢复失败（%s）' % '、'.join(failed_units)
+                        else:
+                            msg = '配置已保存，本机熔断已解除并恢复代理服务'
+                    else:
+                        msg = '节点总流量限额配置已保存并生效'
+
+                return self.reply_json(200, {
+                    'ok': True,
+                    'message': msg,
+                    'quota': summary,
+                    'suspended': summary['suspended'],
+                    'units': suspend_results,
+                    'failed': failed_units,
+                })
+
+    return NodeRoutes
+
+
+def _make_maintenance_routes(
+    *, data, data_lock, save_data, portal_path, meta_path, unit_suspended, PORTAL_SELF,
+    _active_anytls_config, _active_tuic_config, _core_ver_cache, _remote_root_shas, _usage_runtime,
+    _ver_cache, _version_triple, awg_run, portal_upgrade_lock, reality_apply_lock, usage_meter,
+    usage_summary,
+):
+    """版本检查、门户升级和核心生命周期。"""
+    class MaintenanceRoutes:
+        def _h_post_do_upgrade(self, prefix):
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            if not portal_upgrade_lock.acquire(blocking=False):
+                return self.reply_json(409, {'ok': False, 'error': '已有门户更新在执行，请等待核验'})
+            try:
+                return self._h_post_do_upgrade_impl(prefix)
+            finally:
+                portal_upgrade_lock.release()
+
+        def _h_post_do_upgrade_impl(self, prefix):
+            """POST /do-upgrade 的处理逻辑（从 do_POST 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            update_lock_fd = None
+            _heavy_slots = None
+            _core_slot_claimed = False
+            _slot_handed_off = False
+            try:
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                form = parse_qs(body)
+                target = form.get('target', [''])[0]
+                if target not in ('core', 'portal', 'awg', 'reality-online'):
+                    return self.reply_json(400, {'ok': False, 'error': '不支持的更新目标，请刷新页面后重试'})
+
+                if target == 'reality-online':
+                    # 开启在线统计要重启 xray；流量超额停用期间重启等于替 Reality 解除停用。
+                    if unit_suspended('xray'):
+                        return self.reply_json(409, {'ok': False, 'error': '节点因流量超额停用中，请在控制台恢复节点后再开启'})
+                    self._extend_deadline(60)
+                    cfg_path = portal_path.parent / 'usage-meter-config.json'
+                    try:
+                        if cfg_path.is_symlink():
+                            raise OSError('配置文件不允许为符号链接')
+                        if cfg_path.lstat().st_size > 1024 * 1024:
+                            raise ValueError('配置文件超过 1 MiB 上限')
+                        raw_meter_cfg = json.loads(cfg_path.read_bytes().decode('utf-8', errors='replace'))
+                    except (OSError, ValueError) as exc:
+                        return self.reply_json(500, {'ok': False,
+                            'error': '读取 usage-meter-config.json 失败：%s' % exc})
+                    cfg = raw_meter_cfg.get('reality') if isinstance(raw_meter_cfg, dict) else None
+                    if (not isinstance(cfg, dict)
+                            or not isinstance(cfg.get('binary'), str) or not cfg['binary'].strip()
+                            or not isinstance(cfg.get('address'), str) or not cfg['address'].strip()):
+                        return self.reply_json(500, {'ok': False,
+                            'error': 'usage-meter-config.json 缺少有效的 reality 配置（binary/address）'})
+                    spec = importlib.util.spec_from_file_location('reality_online_config', Path(__file__).parent / 'usage-meter-xray-config-20261007-v1.py')
+                    if spec is None or spec.loader is None:
+                        return self.reply_json(500, {'ok': False,
+                            'error': '缺少计量配置模块 usage-meter-xray-config-20261007-v1.py'})
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                        _require_owned_xray_unit()
+                        if unit_suspended('xray'):
+                            raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再开启')
+                        outcome = module.enable_reality_online(str(portal_path.parent / 'xray.json'), cfg['binary'], cfg['address'])
+                    return self.reply_json(200, {'ok': True, 'reality_online': outcome})
+
+                if target in ('portal', 'awg'):
+                    # 核心后台升级运行中禁止并发执行面板热更新或混淆隧道升级，避免打断核心替换事务
+                    _core_running = False
+                    try:
+                        with data_lock:
+                            _core_job_cur = data.get('core_upgrade')
+                            _core_running = isinstance(_core_job_cur, dict) and _core_job_cur.get('state') == 'running'
+                    except NameError:
+                        _core_running = False
+                    if _core_running:
+                        return self.reply_json(409, {'ok': False,
+                            'error': '核心更新正在运行中，禁止并发执行面板或引擎热更新，请等待完成后再试'})
+
+                if target == 'portal':
+                    ref = form.get('ref', ['main'])[0]
+                    if ref != 'main' and not re.fullmatch(r'[0-9a-f]{40}', ref):
+                        return self.reply_json(400, {'ok': False, 'error': '更新版本标识不合法（仅支持 main 或 40 位提交哈希）'})
+                    try:
+                        update_lock_fd = portal_update_process_lock(PORTAL_SELF.parent)
+                    except BlockingIOError:
+                        return self.reply_json(409, {'ok': False, 'error': '已有门户更新在执行，请等待核验'})
+                    restart_prefix = portal_update_restart_prefix()
+                    # 六个文件 × 三个源 × 30 秒超时 + blob 校验，最坏远超
+                    # 30 秒默认死线：不抬死线，更新结果永远送不回浏览器
+                    # （副作用照常发生，面板却显示失败/无响应，2026-10-28 修）。
+                    if not self._extend_deadline(600, heavy=True):
+                        return self.reply_json(409, {'ok': False, 'error':
+                            '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
+                    # 门户前后端与四个计量模块必须一起更新，避免新旧回调接口不兼容。
+                    # Teyir 会下发两轮。每轮都核对六份内容，只编译、备份和替换变化的文件。
+                    # 即便主程序相同也要继续验证其余文件，全部通过后才允许写盘。
+                    #
+                    # 自更新不走 do_upgrade.sh：那个脚本从 raw.githubusercontent.com
+                    # 拉文件，会踩 raw 的 CDN 缓存（实测 push 后数分钟仍返回旧内容），
+                    # 表现为"更新完还是旧版"。这里用多源回退直接取。
+                    transaction = PortalBundleTransaction(PORTAL_SELF.parent)
+                    try:
+                        with verified_portal_update(PORTAL_SELF, ref) as (ref, fetched):
+                            changed = transaction.publish(fetched)
+                        if changed:
+                            backups, created = transaction.backups, transaction.created
+                            _prune_portal_backups(transaction.directory,
+                                                  protected=[str(b) for _, b in backups])
+                            # 全部文件就绪后才交给持锁子进程，交接失败时本进程负责还原。
+                            with data_lock:
+                                restart_script = portal_update_restart_script(data['port'], backups, created)
+                            portal_start_update(restart_prefix, restart_script, update_lock_fd)
+                    except Exception as exc:
+                        failures = transaction.rollback()
+                        if failures:
+                            message = '回滚不完整（%s），请检查本轮备份 .bak-%s' % (
+                                '、'.join(failures), transaction.stamp)
+                        elif transaction.backups or transaction.created:
+                            message = '已回滚到原版本'
+                        else:
+                            message = '原文件未改动'
+                        return self.reply_json(500, {'ok': False, 'error':
+                            '更新过程中出错，%s：%s' % (message, exc)})
+
+                    if not changed:
+                        return self.reply_json(200, {'ok': True, 'target': target,
+                                                     'message': '面板已是最新，无需更新'})
+                    # 已就绪的独立 scope 子脚本持锁至重启、核验与回滚结束。
+                    # 父 handler 的 finally 只关闭自己的 fd，绝不 LOCK_UN。
+                    return self.reply_json(200, {'ok': True, 'target': target,
+                                                 'message': '面板已更新（后端 + 前端资源），服务重启中'})
+
+                if target == 'awg':
+                    if not awg_installed():
+                        return self.reply_json(400, {'ok': False,
+                                                     'error': 'AmneziaWG 尚未安装'})
+                    # awgctl update 结尾会重启服务：停用期间同样不能做（见 manage-amneziawg）。
+                    if unit_suspended(AWG_SVC_NAME):
+                        return self.reply_json(409, {'ok': False, 'error':
+                            '节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复'})
+                    # awgctl update 要联网刷新脚本并下载核验二进制（超时 420 秒），先申请重型死线槽。
+                    if not self._extend_deadline(480, heavy=True):
+                        return self.reply_json(409, {'ok': False, 'error':
+                            '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
+                    # 先刷新控制脚本自身，再更新二进制。不需要重启面板。
+                    if not ensure_awgctl(force=True):
+                        return self.reply_json(500, {'ok': False,
+                            'error': 'AmneziaWG 管理脚本刷新失败，已中止更新，请检查网络或查看门户日志'})
+                    try:
+                        rc, out, err = awg_run(['update'], timeout=420, refuse_if_suspended=True)
+                    except TypeError:
+                        if unit_suspended(AWG_SVC_NAME):
+                            raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
+                        rc, out, err = awg_run(['update'], timeout=420)
+                    if rc != 0:
+                        return self.reply_json(500, {'ok': False,
+                            'error': 'AWG 更新失败：' + awg_err_tail(rc, out, err)})
+                    return self.reply_json(200, {'ok': True, 'target': target,
+                                                 'message': 'AmneziaWG 引擎已更新，客户端无需重新导入'})
+
+                # core 仍交给 do_upgrade.sh：下载的是 Hysteria 官方发布，
+                # 与 raw 的 CDN 缓存无关。启动后台升级线程前先非阻塞申领重型槽位，避免与重启或热更并发打断。
+                allow_custom = form.get('allow_custom', ['0'])[0] == '1'
+                _heavy_slots = getattr(getattr(self, 'server', None), 'heavy_slots', None)
+                if _heavy_slots is not None:
+                    if not _heavy_slots.acquire(blocking=False):
+                        return self.reply_json(409, {'ok': False, 'error':
+                            '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
+                    _core_slot_claimed = True
+                with data_lock:
+                    _job_now = data.get('core_upgrade')
+                    _busy = isinstance(_job_now, dict) and _job_now.get('state') == 'running'
+                    _previous_core_job_exists = 'core_upgrade' in data
+                    _previous_core_job = copy.deepcopy(_job_now)
+                    if not _busy:
+                        data['core_upgrade'] = {'state': 'running', 'started_at': int(time.time())}
+                if _busy:
+                    # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                    return self.reply_json(409, {'ok': False, 'error': '核心更新仍在运行，请等待完成'})
+                try:
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    # The running marker was replaced; continue the worker so the
+                    # persisted state cannot remain stuck at running forever.
+                    pass
+                except OSError:
+                    with data_lock:
+                        if _previous_core_job_exists:
+                            data['core_upgrade'] = _previous_core_job
+                        else:
+                            data.pop('core_upgrade', None)
+                    return self.reply_json(503, {'ok': False,
+                        'error': '无法保存核心更新任务状态；未启动更新，请重试'})
+                def upgrade_worker():
+                    try:
+                        try:
+                            result = upgrade_core_binary(allow_custom=allow_custom)
+                            job = dict(result, state='completed')
+                        except Exception as exc:
+                            job = {'state': 'failed', 'error': str(exc)[:300]}
+                        with data_lock:
+                            data['core_upgrade'] = dict(job, finished_at=int(time.time()))
+                        try:
+                            with _ver_cache_lock:
+                                _core_ver_cache['t'] = 0.0
+                        except NameError:
+                            _core_ver_cache['t'] = 0.0
+                        # 结果已在内存，界面能读到；落盘失败只记日志（2026-11-04 修）：旧实现让
+                        # 线程带着 traceback 死掉，磁盘上的任务一直是 running，重启后被当成中断任务。
+                        try:
+                            save_data()
+                        except (OSError, AtomicWriteDurabilityError) as exc:
+                            print('[portal] core upgrade result not saved: %s' % type(exc).__name__,
+                                  file=sys.stderr, flush=True)
+                    finally:
+                        try:
+                            if _core_slot_claimed and _heavy_slots is not None:
+                                _heavy_slots.release()
+                        except (NameError, ValueError):
+                            pass
+                try:
+                    threading.Thread(target=upgrade_worker, daemon=True).start()
+                    _slot_handed_off = True
+                except Exception as thr_exc:
+                    err_msg = '启动核心更新工作线程失败: %s' % str(thr_exc)[:160]
+                    with data_lock:
+                        data['core_upgrade'] = {
+                            'state': 'failed',
+                            'error': err_msg,
+                            'finished_at': int(time.time()),
+                        }
+                    try:
+                        save_data()
+                    except Exception as save_exc:
+                        print('[portal] core upgrade thread start failure not saved: %s'
+                              % type(save_exc).__name__, file=sys.stderr, flush=True)
+                    return self.reply_json(503, {'ok': False, 'error': err_msg})
+                try:
+                    self.reply_json(200, {'ok': True, 'target': 'core', 'applying': True,
+                        'message': '核心更新任务已接受，下载、应用和回滚结果将单独核验'})
+                except OSError:
+                    pass
+            except (_UnitSuspendedError, _ForeignUnitError) as e:
+                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
+            except Exception as e:
+                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
+            finally:
+                if _core_slot_claimed and not _slot_handed_off and _heavy_slots is not None:
+                    try:
+                        _heavy_slots.release()
+                    except ValueError:
+                        pass
+                if update_lock_fd is not None:
+                    try:
+                        os.close(update_lock_fd)
+                    except OSError:
+                        pass
+
+        def _h_get_cores_status(self, subpath):
+            """GET /cores-status —— 核心管理页：各核心装没装、版本、服务状态、被谁依赖。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            self._extend_deadline(45)
+
+            def version_of(binary, args, pattern):
+                if not Path(binary).exists():
+                    return ''
+                try:
+                    out = subprocess.run([binary] + args, capture_output=True, text=True, errors='replace', timeout=5)
+                    m = re.search(pattern, (out.stdout or '') + (out.stderr or ''))
+                    if not m:
+                        return '已安装'
+                    clean_v = ''.join(ch for ch in m.group(1) if ord(ch) >= 32 and ord(ch) != 127).strip()[:64]
+                    return clean_v or '已安装'
+                except Exception:
+                    return '已安装'
+
+            def state_of(unit):
+                if not Path('/etc/systemd/system/%s.service' % unit).exists() and \
+                        not Path('/lib/systemd/system/%s.service' % unit).exists():
+                    return 'none'
+                return _systemd_state(unit) or 'unknown'
+
+            def combined_state(units):
+                # sing-box 一个核心承载 AnyTLS / TUIC 两个单元（2026-11-12 修）：旧实现只看
+                # hy2-anytls，只开 TUIC 时卡片显示「无服务」。有一个失败就报失败，最需要人处理。
+                states = [state_of(u) for u in units]
+                for wanted in ('failed', 'activating', 'active', 'inactive', 'unknown'):
+                    if wanted in states:
+                        return wanted
+                return next((s for s in states if s != 'none'), 'none')
+
+            singbox = _singbox_version()
+            cores = [
+                {'id': 'hysteria', 'name': 'Hysteria 2', 'used_by': ['Hysteria 2 主协议'],
+                 'version': version_of('/usr/local/bin/hysteria', ['version'], r'Version:\s*v?([\w.\-]+)'),
+                 'service': 'hysteria-server', 'installable': False,
+                 'manage': 'configs', 'note': '主协议核心，升级请在「系统与版本」'},
+                {'id': 'xray', 'name': 'Xray-core', 'used_by': ['VLESS-Reality', 'VMess', 'VLESS Encryption'],
+                 'version': version_of('/usr/local/bin/xray', ['version'], r'Xray\s+v?([\w.\-]+)'),
+                 'service': 'xray', 'installable': True, 'manage': 'reality/reality-node'},
+                {'id': 'sing-box', 'name': 'sing-box', 'used_by': ['AnyTLS', 'TUIC'],
+                 'version': '.'.join(map(str, singbox)) if singbox else '',
+                 'service': '%s / %s' % (ANYTLS_SERVICE, TUIC_SERVICE),
+                 'units': [ANYTLS_SERVICE, TUIC_SERVICE], 'installable': True, 'manage': 'reality/anytls'},
+                {'id': 'gost', 'name': 'GOST', 'used_by': ['SOCKS5 / HTTP 入站代理'],
+                 'version': version_of('/usr/local/bin/gost', ['-V'], r'gost\s+v?([\w.\-]+)'),
+                 'service': 'gost', 'installable': False, 'manage': 'proxies/ingress',
+                 'note': '安装时会同时生成代理配置，请在「扩展服务 → 入站代理」中安装'},
+                {'id': 'warp', 'name': 'WARP (wgcf + wireproxy)', 'used_by': ['WARP 分流'],
+                 'version': '已安装' if Path('/usr/local/bin/wireproxy').exists() else '',
+                 'service': 'wireproxy', 'installable': False, 'manage': 'proxies/warp',
+                 'note': '安装需要注册 WARP 账户，请在「扩展服务 → WARP 分流」中安装'},
+                {'id': 'amneziawg', 'name': 'AmneziaWG', 'used_by': ['AmneziaWG VPN'],
+                 'version': '已安装' if awg_installed() else '',
+                 'service': AWG_SVC_NAME, 'installable': False, 'manage': 'proxies/awg',
+                 'note': '安装需要选择协议版本与端点，请在「扩展服务 → AmneziaWG」中安装'},
+            ]
+            for core in cores:
+                core['installed'] = bool(core['version'])
+                core['state'] = combined_state(core.pop('units', None) or [core['service']])
+            return self.reply_json(200, {'ok': True, 'cores': cores})
+
+        def _h_post_install_core(self, prefix):
+            """POST /install-core —— 只安装核心二进制，不启用任何协议。
+
+            Xray / sing-box 是纯核心：装好后由各协议页的开关去生成配置并启动。
+            GOST / WARP / AmneziaWG 的安装本身带配置，仍在各自页面完成。
+            """
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                name = parse_qs(body).get('name', [''])[0]
+                if name not in ('xray', 'sing-box'):
+                    return self.reply_json(400, {'ok': False, 'error': '不支持在这里安装该核心'})
+                if not self._extend_deadline(420, heavy=True):
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
+                with core_operation_lock:
+                    try:
+                        core_lock_fd = acquire_core_operation_lock()
+                    except RuntimeError as exc:
+                        if str(exc) == 'another core operation is running':
+                            return self.reply_json(409, {'ok': False, 'error': '另一个核心操作正在进行，请稍后再试'})
+                        raise
+                    try:
+                        if name == 'xray' and xray_unit_foreign():
+                            return self.reply_json(409, {'ok': False, 'error': XRAY_FOREIGN_ERROR})
+                        if name == 'sing-box' and singbox_unit_foreign():
+                            return self.reply_json(409, {'ok': False, 'error': SINGBOX_FOREIGN_ERROR})
+                        if name == 'xray':
+                            ok, msg = install_xray_binary()
+                            if ok:
+                                write_xray_unit()
+                        else:
+                            ok, msg = install_singbox()
+                    finally:
+                        os.close(core_lock_fd)
+                if ok:
+                    # 正在跑的进程还是旧二进制（2026-11-13 修）：卡片上的版本读的是磁盘上的新文件，
+                    # 旧提示只说「安装完成」，像是新核心已经在用。不替管理员重启，免得断开所有用户。
+                    units = ['xray'] if name == 'xray' else [ANYTLS_SERVICE, TUIC_SERVICE]
+                    running = [u for u in units if _systemd_state(u) == 'active']
+                    if running:
+                        msg += '；正在运行的 %s 仍是旧核心，下次重启该服务（或在协议页关闭再开启）后才换成新版本' % '、'.join(running)
+                return self.reply_json(200 if ok else 500, {'ok': ok, ('message' if ok else 'error'): msg})
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(exc).__name__, str(exc)))[:160]})
+
+        def _core_users(self, name):
+            """返回仍在使用该核心的协议名列表；非空时拒绝卸载。"""
+            if name == 'sing-box':
+                in_use = []
+                with data_lock:
+                    _raw_anytls = data.get('anytls_config')
+                    _raw_tuic = data.get('tuic_config')
+                    anytls_enabled = isinstance(_raw_anytls, dict) and _raw_anytls.get('enabled') is True
+                    tuic_enabled = isinstance(_raw_tuic, dict) and _raw_tuic.get('enabled') is True
+                _cfg_root = portal_path.parent
+                _st_mod = globals().get('stat')
+                for label, active_fn, enabled_flag, svc_name, cfg_name in (
+                    ('AnyTLS', _active_anytls_config, anytls_enabled, ANYTLS_SERVICE, ANYTLS_CONFIG_NAME),
+                    ('TUIC', _active_tuic_config, tuic_enabled, TUIC_SERVICE, TUIC_CONFIG_NAME),
+                ):
+                    if active_fn() or enabled_flag or _systemd_state(svc_name) == 'active':
+                        in_use.append(label)
+                        continue
+                    # 故障关闭：对应配置文件若存在于磁盘但为软链、非常规文件、超限或损坏，拒绝卸载核心。
+                    cfg_path = _cfg_root / cfg_name
+                    try:
+                        cst = cfg_path.lstat()
+                        raw_mode = getattr(cst, 'st_mode', 0)
+                        if (cfg_path.is_symlink()
+                                or (raw_mode and _st_mod is not None and _st_mod.S_IFMT(raw_mode) and not _st_mod.S_ISREG(raw_mode))
+                                or not cfg_path.is_file()
+                                or cst.st_size > 4 * 1024 * 1024):
+                            raise ValueError('%s 非法或过大' % cfg_name)
+                        parsed = json.loads(cfg_path.read_bytes().decode('utf-8', errors='replace'))
+                        if not isinstance(parsed, dict):
+                            raise ValueError('%s 顶层非对象' % cfg_name)
+                    except FileNotFoundError:
+                        pass
+                    except (OSError, ValueError):
+                        in_use.append('%s（%s 无法解析，请先修复）' % (label, cfg_name))
+                return in_use
+            try:
+                xp = Path('/etc/hysteria/xray.json')
+                xst = xp.lstat()
+                if xp.is_symlink() or not xp.is_file() or xst.st_size > 4 * 1024 * 1024:
+                    raise ValueError('xray.json 非法或过大')
+                cfg = json.loads(xp.read_bytes().decode('utf-8', errors='replace'))
+                if not isinstance(cfg, dict):
+                    raise ValueError('xray.json 顶层非对象')
+            except FileNotFoundError:
+                # 没有配置文件 = 确实没有任何 Xray 协议在用，可以卸载。
+                return []
+            except (OSError, ValueError):
+                # 配置存在但读不出来时**不能**当成「没人用」：旧实现返回 []，
+                # 于是卸载会直接停服务删二进制，所有 Reality/VMess/VLESS-Enc
+                # 用户当场断线且无法自愈（2026-10-29 修，fail-closed）。
+                return ['（xray.json 无法解析，请先修复）']
+            labels = {REALITY_INBOUND_TAG: 'VLESS-Reality', VMESS_INBOUND_TAG: 'VMess',
+                      VLESSENC_INBOUND_TAG: 'VLESS Encryption'}
+            return [labels[tag] for tag in MANAGED_INBOUND_TAGS if has_managed_inbound(cfg, tag)]
+
+        def _h_post_uninstall_core(self, prefix):
+            """POST /uninstall-core —— 卸载 Xray / sing-box 核心。
+
+            有协议还在用就拒绝：直接删核心会让这些协议的用户全部断线，
+            而协议页仍显示「已启用」。先去协议页关掉，再回来卸载。
+            协议的配置（密钥、端口、secret）保留，重装核心后再开启即可沿用。
+            """
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                name = parse_qs(body).get('name', [''])[0]
+                units = {'xray': (('xray',), '/usr/local/bin/xray'),
+                         'sing-box': ((ANYTLS_SERVICE, TUIC_SERVICE), ANYTLS_BINARY)}
+                if name not in units:
+                    return self.reply_json(400, {'ok': False, 'error': '不支持在这里卸载该核心'})
+                if not self._extend_deadline(120, heavy=True):
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
+                unit_names, binary = units[name]
+                with core_operation_lock:
+                    try:
+                        core_lock_fd = acquire_core_operation_lock()
+                    except RuntimeError as exc:
+                        if str(exc) == 'another core operation is running':
+                            return self.reply_json(409, {'ok': False, 'error': '另一个核心操作正在进行，请稍后再试'})
+                        raise
+                    try:
+                        if name == 'xray' and xray_unit_foreign():
+                            return self.reply_json(409, {'ok': False, 'error': XRAY_FOREIGN_ERROR})
+                        if name == 'sing-box' and singbox_unit_foreign():
+                            return self.reply_json(409, {'ok': False, 'error': SINGBOX_FOREIGN_ERROR})
+                        # 在跨进程核心锁内检查在用协议，防止并发启用与删除二进制竞态
+                        in_use = self._core_users(name)
+                        if in_use:
+                            return self.reply_json(409, {'ok': False, 'error':
+                                '以下协议仍在使用 %s：%s。请先到对应协议页关闭后再卸载' % (name, '、'.join(in_use))})
+                        unit_states = {}
+                        for unit in unit_names:
+                            active = _systemd_state(unit) == 'active'
+                            try:
+                                is_en = subprocess.run(
+                                    ['systemctl', 'is-enabled', unit], capture_output=True,
+                                    text=True, encoding='utf-8', errors='replace', timeout=5)
+                                enabled_state = is_en.stdout.strip()
+                                is_en_rc = is_en.returncode
+                            except (OSError, subprocess.SubprocessError):
+                                enabled_state = ''
+                                is_en_rc = 1
+                            unit_absent = (
+                                not active
+                                and not Path('/etc/systemd/system/%s.service' % unit).exists()
+                                and (enabled_state == 'not-found' or (is_en_rc != 0 and not enabled_state))
+                            )
+                            unit_states[unit] = (active, enabled_state == 'enabled', unit_absent)
+                        for unit in unit_names:
+                            _, _, unit_absent = unit_states[unit]
+                            if unit_absent:
+                                continue
+                            try:
+                                stop_result = subprocess.run(
+                                    ['systemctl', 'disable', '--now', unit],
+                                    capture_output=True, timeout=30)
+                            except (OSError, subprocess.SubprocessError):
+                                stop_result = None
+                            state = _systemd_state(unit)
+                            if not (stop_result is not None and _service_stop_confirmed(stop_result, state)):
+                                # 恢复每个原本存在单元的激活与开机自启状态（逐单元隔离超时/异常）
+                                restore_failed = []
+                                for restore_unit, (was_active, was_enabled, restore_absent) in unit_states.items():
+                                    if restore_absent:
+                                        continue
+                                    try:
+                                        enable_result = subprocess.run(
+                                            ['systemctl', 'enable' if was_enabled else 'disable', restore_unit],
+                                            capture_output=True, timeout=30)
+                                        if was_active:
+                                            try:
+                                                subprocess.run(['systemctl', 'reset-failed', restore_unit],
+                                                               capture_output=True, timeout=5)
+                                            except (OSError, subprocess.SubprocessError):
+                                                pass
+                                        action_result = subprocess.run(
+                                            ['systemctl', 'start' if was_active else 'stop', restore_unit],
+                                            capture_output=True, timeout=30)
+                                        restored_state = _systemd_state(restore_unit)
+                                        active_ok = restored_state == ('active' if was_active else 'inactive')
+                                        if enable_result.returncode != 0 or action_result.returncode != 0 or not active_ok:
+                                            restore_failed.append(restore_unit)
+                                    except Exception:
+                                        restore_failed.append(restore_unit)
+                                if restore_failed:
+                                    return self.reply_json(500, {'ok': False, 'error':
+                                        '核心服务 %s 未能停止；保留了所有文件，但服务状态恢复未确认：%s'
+                                        % (unit, ', '.join(restore_failed))})
+                                return self.reply_json(500, {'ok': False, 'error':
+                                    '核心服务 %s 未能确认停止；已恢复原服务状态并保留所有文件' % unit})
+                        for unit in unit_names:
+                            Path('/etc/systemd/system/%s.service' % unit).unlink(missing_ok=True)
+                        try:
+                            subprocess.run(['systemctl', 'daemon-reload'], capture_output=True, timeout=30)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                        for unit in unit_names:
+                            try:
+                                subprocess.run(['systemctl', 'reset-failed', unit], capture_output=True, timeout=5)
+                            except (OSError, subprocess.SubprocessError):
+                                pass
+                        Path(binary).unlink(missing_ok=True)
+                    finally:
+                        os.close(core_lock_fd)
+                return self.reply_json(200, {'ok': True, 'message': '%s 已卸载' % name})
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(exc).__name__, str(exc)))[:160]})
+
+        def _h_post_reboot_server(self, prefix):
+            """POST /reboot-server 的处理逻辑（从 do_POST 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                # 🔴 2026-10-31：两处修正。
+                #  1) `Popen(...)` 没有 start_new_session —— 它挂在门户的
+                #     进程组里。`systemctl restart hysteria-portal` 或门户自身
+                #     退出时，systemd 会连这个还在 sleep 的子进程一起收掉，
+                #     于是「点了重启但机器没重启」，而接口已经回了 ok。
+                #     其它延迟任务（更新重启、清理）都用了 start_new_session，
+                #     这里漏了。
+                #  2) 重启会掐断门户，属于重型操作，先申领重型槽：
+                #     避免与 install/update 并发（它们正在改配置，重启会打断）。
+                _core_running = False
+                try:
+                    with data_lock:
+                        _core_job_cur = data.get('core_upgrade')
+                        _core_running = isinstance(_core_job_cur, dict) and _core_job_cur.get('state') == 'running'
+                except NameError:
+                    _core_running = False
+                if _core_running:
+                    return self.reply_json(409, {'ok': False,
+                        'error': '核心更新正在运行中，禁止并发重启服务器，请等待完成后再试'})
+                if not self._extend_deadline(30, heavy=True):
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
+                systemctl_bin = shutil.which('systemctl')
+                reboot_bin = shutil.which('reboot') or (
+                    '/sbin/reboot' if Path('/sbin/reboot').exists() else '')
+                if systemctl_bin:
+                    reboot_cmd = [systemctl_bin, 'reboot']
+                elif reboot_bin:
+                    reboot_cmd = [reboot_bin]
+                else:
+                    return self.reply_json(500, {'ok': False, 'error': '未找到可用的重启命令（systemctl / reboot）'})
+                subprocess.Popen(['bash', '-c', 'sleep 1 && exec "$@"', '_', *reboot_cmd],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+                return self.reply_json(200, {'ok': True, 'message': '服务器正在重启中'})
+            except Exception as e:
+                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
+
+        def _h_get_check_version(self, subpath):
+            """GET /check-version 的处理逻辑（从 do_GET 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            if hasattr(self, '_extend_deadline'):
+                self._extend_deadline(45)
+            query = parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
+            if query.get('force', ['0'])[0] == '1':
+                try:
+                    with _ver_cache_lock:
+                        _ver_cache['t'] = 0.0
+                        _core_ver_cache['t'] = 0.0
+                except NameError:
+                    _ver_cache['t'] = 0.0
+                    _core_ver_cache['t'] = 0.0
+            core_curr, core_latest, core_has_update = '未知', '', False
+            try:
+                out = subprocess.run(['/usr/local/bin/hysteria', 'version'], capture_output=True, text=True, errors='replace', timeout=3).stdout
+                for line in out.splitlines():
+                    if line.strip().startswith('Version:'):
+                        core_curr = line.split(':', 1)[1].strip().removeprefix('v')
+                        break
+            except Exception as exc:
+                _log_ignored('core_version', exc)
+            now = time.time()
+            try:
+                with _ver_cache_lock:
+                    core_cached_t = _core_ver_cache['t']
+                    core_cached_tag = _core_ver_cache['tag']
+            except NameError:
+                core_cached_t = _core_ver_cache['t']
+                core_cached_tag = _core_ver_cache['tag']
+            if now - core_cached_t >= (300 if core_cached_tag else 30):
+                try:
+                    req = urllib.request.Request('https://api.github.com/repos/HyNetworks/hysteria/releases/latest',
+                                                 headers={'User-Agent': 'hysteria2-installer'})
+                    with urllib.request.urlopen(req, timeout=5) as response:
+                        release = json.loads(_read_bounded_bytes(response).decode('utf-8', errors='replace'))
+                    raw_tag = release.get('tag_name') if isinstance(release, dict) else None
+                    new_tag = (
+                        raw_tag.strip().removeprefix('app/').removeprefix('v')
+                        if isinstance(raw_tag, str) else ''
+                    )
+                except Exception:
+                    new_tag = ''
+                if not new_tag:
+                    # 接口匿名限流或临时异常时，回退至官方发布页重定向仅头探测（不下载正文）。
+                    try:
+                        req_web = urllib.request.Request(
+                            'https://github.com/HyNetworks/hysteria/releases/latest',
+                            headers={'User-Agent': 'hysteria2-installer'},
+                            method='HEAD')
+                        with urllib.request.urlopen(req_web, timeout=5) as response:
+                            final_url = response.geturl() if hasattr(response, 'geturl') else ''
+                        if isinstance(final_url, str) and (
+                                final_url.startswith('https://') or final_url.startswith('http://')):
+                            marker = '/releases/tag/'
+                            idx = final_url.find(marker)
+                            if idx != -1:
+                                tail = final_url[idx + len(marker):].split('?', 1)[0].split('#', 1)[0]
+                                tail = tail.replace('%2F', '/').replace('%2f', '/').strip('/')
+                                tail = tail.removeprefix('app/').removeprefix('v')
+                                if tail and '/' not in tail and '..' not in tail and len(tail) <= 64:
+                                    new_tag = tail
+                    except Exception:
+                        new_tag = ''
+                try:
+                    with _ver_cache_lock:
+                        _core_ver_cache['tag'] = new_tag
+                        _core_ver_cache['t'] = now
+                except NameError:
+                    _core_ver_cache['tag'] = new_tag
+                    _core_ver_cache['t'] = now
+                core_latest = new_tag
+            else:
+                core_latest = core_cached_tag
+            if core_version_key(core_curr) and core_version_key(core_latest):
+                core_has_update = core_version_key(core_latest) > core_version_key(core_curr)
+
+            # 面板自身与 AWG 引擎：用 git blob sha 比对文件内容。
+            # 原实现依赖 data['portal_sha']，但那个字段从来没被写入过，
+            # 导致 portal_has_update 恒为 False、「更新面板」按钮永远不显示。
+            local_bundle = {name: _local_blob_sha(PORTAL_SELF.parent / name)
+                            for name in PORTAL_BUNDLE_FILES}
+            bundle_version = portal_bundle_version(local_bundle, _remote_root_shas())
+            portal_curr = bundle_version['current']
+            portal_latest = bundle_version['latest']
+            portal_has_update = bundle_version['has_update']
+            awg_curr, awg_latest, awg_has_update = _version_triple(
+                AWG_CTL, 'awgctl.sh')
+
+            return self.reply_json(200, {
+                'ok': True,
+                'core_current': core_curr,
+                'core_custom': '+' in core_curr,
+                'core_latest': core_latest,
+                'core_has_update': core_has_update,
+                'portal_current': portal_curr,
+                'portal_latest': portal_latest,
+                'portal_has_update': portal_has_update,
+                'portal_update_status': bundle_version['status'],
+                'portal_bundle': {
+                    'files': local_bundle,
+                    'status': bundle_version['status'],
+                    'changed_files': bundle_version['changed_files'],
+                    'unknown_files': bundle_version['unknown_files'],
+                    'runtime_revision': getattr(_usage_runtime, 'ACCOUNTING_REVISION', '')
+                                        if usage_meter is not None else '',
+                    'meter_initialized': usage_meter is not None,
+                    'measurement': usage_summary(MASTER_USER_ID),
+                },
+                'awg_installed': Path(AWG_CTL).exists(),
+                'awg_current': awg_curr,
+                'awg_latest': awg_latest,
+                'awg_has_update': awg_has_update,
+            })
+
+        def _h_get_cert_status(self, subpath):
+            """GET /cert-status —— 证书当前状态 + 到期倒计时 + 上次自愈痕迹。
+
+            🔴 这个端点存在的理由：证书过期是「昨天还好好的、今天突然连不上」
+            这类故障里最高频的真凶，而自愈体系**只对齐信任模型、不会去续期证书**。
+            把剩余天数摆到界面上，是让这类故障在到期前而不是掉线后被看见的唯一办法。
+            """
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            if hasattr(self, '_extend_deadline'):
+                self._extend_deadline(30)
+            try:
+                meta = read_meta_file(meta_path)
+            except Exception:
+                meta = {}
+            root = meta_path.parent
+            try:
+                info = cert_status(root, meta,
+                                   selfheal_state_path=str(root / 'cert-selfheal.json'))
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False, 'error': str(exc)})
+
+            # 与门户实际下发给客户端的 sni 对照：不一致说明又发生了漂移
+            # （自愈单元没装 / 装的是旧版 / 证书刚换还没跑到）。
+            live_sn = ''
+            _raw_meta_sn = info.get('server_name')
+            meta_sn = _raw_meta_sn.strip() if isinstance(_raw_meta_sn, str) else ''
+            _raw_sans = info.get('sans')
+            _clean_sans = [s for s in (_raw_sans if isinstance(_raw_sans, (list, tuple)) else [])
+                           if isinstance(s, str)]
+            _raw_cn = info.get('common_name')
+            _clean_cn = _raw_cn if isinstance(_raw_cn, str) else ''
+            if certificate_covers_domain(meta_sn, _clean_sans, _clean_cn):
+                live_sn = meta_sn
+            else:
+                for san in _clean_sans:
+                    if not san.startswith('*.') and _is_dns_name(san):
+                        live_sn = san
+                        break
+                if not live_sn and _is_dns_name(_clean_cn):
+                    live_sn = _clean_cn
+            info['live_server_name'] = live_sn
+            info['meta_matches_cert'] = bool(meta_sn) and certificate_covers_domain(
+                meta_sn, _clean_sans, _clean_cn)
+            info['warn_days'] = CERT_EXPIRY_WARN_DAYS
+            info['critical_days'] = CERT_EXPIRY_CRITICAL_DAYS
+            return self.reply_json(200, info)
+
+    return MaintenanceRoutes
+
+
+def _make_proxy_routes(
+    *, data, data_lock, save_data, portal_path, meta_path, unit_suspended, close_protocol_port,
+    gost_operation_lock, reload_gost,
+):
+    """代理服务的读取、配置与安装。"""
+    class ProxyRoutes:
+        def _route_proxy_list(self):
+            with data_lock:
+                items = [dict(s) for s in proxy_services(data) if isinstance(s, dict)]
+            m = read_meta_file(meta_path)
+            host = meta_display_host(m)
+            # 不脱敏 password, 调用方是受信 API key
+            return self.reply_json(200, {
+                'ok': True,
+                'count': len(items),
+                'gost_installed': Path('/usr/local/bin/gost').exists(),
+                'gost_active': gost_status(),
+                'host': host,
+                'services': items,
+            })
+
+        def _manage_proxy_operation(self, action, params):
+            # 报错在页面上原样弹给管理员（控制台也原样转给操作者），一律中文并说明怎么办（2026-11-13 修）。
+            if action not in ('create', 'delete'):
+                return 400, {'ok': False, 'error': '请求无效，请刷新页面后重试'}
+            with gost_operation_lock:
+                if not Path('/usr/local/bin/gost').exists():
+                    return 409, {'ok': False, 'error': '请先安装 GOST，再创建代理服务'}
+                if not gost_owned():
+                    return 409, {'ok': False, 'error':
+                        '本机的 GOST 不是本工具安装的（无法确认归属），为避免覆盖宿主服务，不在这里管理代理'}
+                with data_lock:
+                    # 保留原始值用于回滚；工作副本只取合法条目，
+                    # 否则容器被改坏后追加/筛选都会抛异常。
+                    previous = copy.deepcopy(data.get('proxy_services', []))
+                    working = proxy_services(data)
+                if action == 'create':
+                    if len(working) >= 128:
+                        return 400, {'ok': False, 'error': '代理服务数量已达上限（最多 128 个），请先删除不用的代理'}
+                    ptype = str(params.get('protocol') or params.get('type') or 'socks5').lower()
+                    if ptype not in ('socks5', 'http', 'https'):
+                        return 400, {'ok': False, 'error': '代理类型只能是 SOCKS5、HTTP 或 HTTPS'}
+                    raw_port_in = params.get('port')
+                    if raw_port_in is not None and (isinstance(raw_port_in, bool) or not isinstance(raw_port_in, (int, str))):
+                        return 400, {'ok': False, 'error': '端口必须是 1-65535 之间的整数；留空则自动选择'}
+                    raw_port = str(raw_port_in if raw_port_in is not None else '').strip()
+                    if raw_port:
+                        if not re.fullmatch(r'[1-9][0-9]{0,4}', raw_port):
+                            return 400, {'ok': False, 'error': '端口必须是 1-65535 之间的整数；留空则自动选择'}
+                        port = int(raw_port)
+                        if not 1 <= port <= 65535:
+                            return 400, {'ok': False, 'error': '端口必须是 1-65535 之间的整数；留空则自动选择'}
+                    else:
+                        port = 0
+                    if ptype == 'https':
+                        # 没有可用证书时给 400 + 可读原因，而不是 500 的
+                        # 「proxy add failed: ...」（2026-10-30 修）。
+                        try:
+                            gost_tls_paths(portal_path.parent)
+                        except RuntimeError as exc:
+                            return 400, {'ok': False, 'error': str(exc)}
+                    existing = set()
+                    # 用已清洗的工作副本（2026-11-03 修）：previous 是原始值，容器是
+                    # null / 数字时 `for item in previous` 抛 TypeError，新增代理一律 500。
+                    for item in working:
+                        raw_item_port = item.get('port')
+                        if isinstance(raw_item_port, bool):
+                            continue
+                        try:
+                            existing.add(int(raw_item_port))
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                    # 自动选端口时必须避开本机已知的端口：
+                    # Hy2 主端口、订阅端口、各协议端口、已在监听的端口。
+                    # 旧实现只在 12000-58000 里随机，撞上订阅端口就会
+                    # 「保存成功但 gost 起不来」，然后回滚（2026-10-30 修）。
+                    _meta_now = read_meta_file(meta_path)
+                    _rx = globals().get('_read_xray_json')
+                    if _rx is not None:
+                        _cfg_now = _rx('/etc/hysteria/xray.json')
+                    else:
+                        _xp = Path('/etc/hysteria/xray.json')
+                        try:
+                            _cfg_now = (json.loads(_xp.read_bytes().decode('utf-8', errors='replace'))
+                                        if _xp.exists() and not _xp.is_symlink() and _xp.lstat().st_size <= 4 * 1024 * 1024
+                                        else None)
+                        except (OSError, ValueError):
+                            _cfg_now = None
+                        if not isinstance(_cfg_now, dict):
+                            _cfg_now = None
+                    _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
+                                       'anytls_config', 'tuic_config', 'warp_config', 'port')
+                    with data_lock:
+                        _data_now = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
+                    _avoid = managed_reserved_ports(_meta_now, _data_now, _cfg_now, keep_disabled=True)
+                    _avoid |= _listening_ports()
+                    _in_hop = globals().get('_port_in_hop_range')
+                    _hop_blocked = (lambda _p: _in_hop(_p, _meta_now)) if callable(_in_hop) else (lambda _p: False)
+                    if port and port in _avoid:
+                        # 显式端口也要检查：否则 gost 起不来 → 回滚 →
+                        # 用户只看到「应用失败」（2026-10-30 修）。
+                        return 400, {'ok': False, 'error':
+                            '端口 %d 已被本机占用（Hy2 / 订阅 / 其它服务），请换一个' % port}
+                    if port and _hop_blocked(port):
+                        return 400, {'ok': False, 'error':
+                            '端口 %d 落在 Hysteria2 端口跳跃区间内，请换一个端口' % port}
+                    candidates = [port] if port else [random.randint(12000, 58000) for _ in range(100)]
+                    selected = 0
+                    for candidate in candidates:
+                        # 不再用 socket.bind 探测：本文件别处（gost 段）明确记着
+                        # 「bind 探测在某些环境会卡住」。_avoid 已经包含 `ss`
+                        # 读到的监听端口，判断它即可（2026-10-30 修）。
+                        if (candidate in existing or candidate in _avoid
+                                or (not port and (20000 <= candidate <= 40000 or _hop_blocked(candidate)))):
+                            continue
+                        selected = candidate
+                        break
+                    if not selected:
+                        return 400, {'ok': False, 'error': '指定端口已占用，或无法找到空闲端口'}
+                    port = selected
+                    raw_user_in = params.get('username')
+                    raw_pass_in = params.get('password')
+                    raw_note_in = params.get('note')
+                    if (raw_user_in is not None and not isinstance(raw_user_in, str)) or (
+                            raw_pass_in is not None and not isinstance(raw_pass_in, str)) or (
+                            raw_note_in is not None and not isinstance(raw_note_in, str)):
+                        return 400, {'ok': False, 'error': '代理账号、密码与备注必须是字符串'}
+                    raw_user = raw_user_in or ''
+                    raw_pass = raw_pass_in or ''
+                    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw_user + raw_pass):
+                        return 400, {'ok': False, 'error': '代理账号或密码不能包含换行或控制字符'}
+                    username = raw_user.strip()[:64] or ('user_' + secrets.token_hex(4))
+                    password = raw_pass.strip() or secrets.token_hex(12)
+                    if ptype in ('http', 'https') and ':' in username:
+                        return 400, {'ok': False, 'error': 'HTTP Basic 认证用户名不能包含冒号'}
+                    if len(password) > 256:
+                        return 400, {'ok': False, 'error': '代理密码长度不能超过 256 个字符'}
+                    if ptype == 'socks5' and (len(username.encode('utf-8')) > 255 or len(password.encode('utf-8')) > 255):
+                        return 400, {'ok': False, 'error': 'SOCKS5 账号或密码不能超过 255 字节'}
+                    _clean_note = ''.join(ch for ch in (raw_note_in or '') if ord(ch) >= 0x20 and ord(ch) != 0x7f).strip()[:200]
+                    entry = {'id': 'proxy_' + secrets.token_hex(6), 'type': ptype, 'port': port,
+                             'username': username, 'password': password, 'created_at': int(time.time()),
+                             'note': _clean_note}
+                    with data_lock:
+                        data['proxy_services'] = working + [entry]
+                else:
+                    proxy_id = str(params.get('id') or '').strip()
+                    if not proxy_id:
+                        return 400, {'ok': False, 'error': '请求缺少代理编号，请刷新页面后重试'}
+                    remaining = [item for item in working if isinstance(item, dict) and item.get('id') != proxy_id]
+                    if len(remaining) == len(working):
+                        return 404, {'ok': False, 'error': '这个代理服务已经不存在（可能已被删除），请刷新页面'}
+                    with data_lock:
+                        data['proxy_services'] = remaining
+                try:
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    if action == 'delete':
+                        try:
+                            reload_gost()
+                        except Exception as rel_exc:
+                            _log_ignored('proxy_durability_reload', rel_exc)
+                    return 503, {'ok': False, 'error': '代理配置已替换但目录刷盘状态不确定，请刷新确认后重试'}
+                except OSError:
+                    with data_lock:
+                        data['proxy_services'] = previous
+                    raise
+                try:
+                    reloaded = reload_gost()
+                except Exception as exc:
+                    _log_ignored('proxy_reload', exc)
+                    reloaded = False
+                if not reloaded:
+                    with data_lock:
+                        data['proxy_services'] = previous
+                    try:
+                        save_data()
+                    except Exception as rb_exc:
+                        _log_ignored('proxy_rollback_save', rb_exc)
+                    try:
+                        reload_gost()
+                    except Exception as rb_exc:
+                        _log_ignored('proxy_rollback_reload', rb_exc)
+                    return 500, {'ok': False, 'applied': False,
+                        'error': 'GOST 配置未成功应用或端口未监听，代理记录已恢复；请检查服务日志'}
+                if action == 'delete':
+                    _close_proto_port = None
+                    try:
+                        _close_proto_port = close_protocol_port
+                    except NameError:
+                        _close_proto_port = None
+                    if callable(_close_proto_port):
+                        for item in working:
+                            if item.get('id') == proxy_id:
+                                # 不排除 proxy_services，让关闭端口逻辑同时核查其余同端口代理与核心/射线端口。
+                                if not _close_proto_port(item.get('port'), 'tcp', None):
+                                    return 500, {'ok': False, 'applied': True,
+                                        'error': '代理已删除，但端口防火墙规则未能回收'}
+                    else:
+                        _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
+                                           'anytls_config', 'tuic_config', 'warp_config', 'port')
+                        with data_lock:
+                            data_snapshot = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
+                        _protected_ports = set(_PROTECTED_FIREWALL_CLOSE_PORTS)
+                        _portal_p = _strict_port(data_snapshot.get('port'))
+                        if _portal_p:
+                            _protected_ports.add(_portal_p)
+                        try:
+                            _meta_del = read_meta_file(meta_path)
+                        except NameError:
+                            _meta_del = {}
+                        if isinstance(_meta_del, dict):
+                            for _mk in ('listen_port', 'subscription_port'):
+                                _mp = _strict_port(_meta_del.get(_mk))
+                                if _mp:
+                                    _protected_ports.add(_mp)
+                        try:
+                            _awg_meta_del = AWG_META_PATH
+                        except NameError:
+                            _awg_meta_del = Path('/etc/amnezia/amneziawg/awg_meta.json')
+                        try:
+                            if (_awg_meta_del.exists() and not _awg_meta_del.is_symlink()
+                                    and _awg_meta_del.is_file() and _awg_meta_del.lstat().st_size <= 1024 * 1024):
+                                _awg_del_obj = json.loads(_awg_meta_del.read_bytes().decode('utf-8', errors='replace'))
+                                if isinstance(_awg_del_obj, dict):
+                                    _awg_del_p = _strict_port(_awg_del_obj.get('port') or _awg_del_obj.get('listen_port'))
+                                    if _awg_del_p:
+                                        _protected_ports.add(_awg_del_p)
+                        except (OSError, ValueError):
+                            pass
+                        try:
+                            _xray_del_path = portal_path.parent / 'xray.json'
+                        except NameError:
+                            _xray_del_path = Path('/etc/hysteria/xray.json')
+                        _rx_del = globals().get('_read_xray_json')
+                        _xray_del_cfg = _rx_del(_xray_del_path) if callable(_rx_del) else None
+                        for item in working:
+                            if item.get('id') != proxy_id:
+                                continue
+                            _del_port = _strict_port(item.get('port'))
+                            if not _del_port or _del_port in _protected_ports:
+                                continue
+                            # data_snapshot 已剔除被删除的代理；不传 exclude_key 以免跳过其余仍在运行的同端口代理，
+                            # 同时透传射线配置以防误关活跃射线端口。
+                            if not protocol_port_in_use(_del_port, 'tcp', data_snapshot, xray_config=_xray_del_cfg):
+                                if not firewall_port(item.get('port'), 'tcp', open_=False):
+                                    return 500, {'ok': False, 'applied': True,
+                                        'error': '代理已删除，但端口防火墙规则未能回收'}
+                    return 200, {'ok': True, 'applied': True, 'message': '代理服务已删除'}
+                # 开着防火墙的机器，端口放行失败时不能报成服务完全可用。
+                if not firewall_port(port, 'tcp', open_=True):
+                    with data_lock:
+                        data['proxy_services'] = previous
+                    try:
+                        save_data()
+                    except Exception as rb_exc:
+                        _log_ignored('proxy_fw_rollback_save', rb_exc)
+                    try:
+                        reload_gost()
+                    except Exception as rb_exc:
+                        _log_ignored('proxy_fw_rollback_reload', rb_exc)
+                    return 500, {'ok': False, 'applied': False,
+                        'error': '防火墙放行失败，代理记录已恢复；请检查本机防火墙状态'}
+                m = read_meta_file(meta_path)
+                host = meta_display_host(m)
+                host_part = '[' + host + ']' if ':' in host and not host.startswith('[') else host
+                uri = '%s://%s:%s@%s:%s' % (ptype, quote(username, safe=''), quote(password, safe=''), host_part, port)
+                qr_svg = ''
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    qr_svg, _ = _qr_helper(uri, timeout=3, acquire_timeout=0.2, log_tag='qr_svg', run_fn=subprocess.run)
+                else:
+                    try:
+                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(),
+                                            capture_output=True, timeout=3)
+                        if qr.returncode == 0:
+                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
+                            _svg_ok = globals().get('_is_safe_svg_payload')
+                            if _svg_ok is None or not _svg_ok(qr_svg):
+                                qr_svg = ''
+                            if qr_svg:
+                                _norm_svg = globals().get('_normalize_qr_svg')
+                                if _norm_svg is not None:
+                                    qr_svg = _norm_svg(qr_svg)
+                    except Exception as exc:
+                        _log_ignored('qr_svg', exc)
+                return 200, dict(entry, ok=True, applied=True, host=host, url=uri, qr=qr_svg,
+                                 format='%s:%s:%s:%s' % (host, port, username, password), gost_active=True)
+
+        def _h_post_manage_proxy(self, prefix):
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                form = parse_qs(body)
+                params = {key: values[0] for key, values in form.items()}
+                status, payload = self._manage_proxy_operation(params.pop('action', ''), params)
+                return self.reply_json(status, payload)
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False, 'error': str(exc)})
+
+        def _h_post_install_gost(self, prefix):
+            """POST /install-gost 的处理逻辑（从 do_POST 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            gost_lock_held = False
+            try:
+                # 下载走多源回退、单源 180 秒超时：默认 30 秒连接死线
+                # 会先一步关掉连接（2026-10-28 修，见 _extend_deadline）。
+                if not self._extend_deadline(600, heavy=True):
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
+                if unit_suspended('gost'):
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '节点因流量超额停用中，暂不允许安装或修复 GOST，请在控制台恢复节点后再操作'})
+                gost_binary = Path('/usr/local/bin/gost')
+                gost_unit = Path('/etc/systemd/system/gost.service')
+                gost_owner = Path('/etc/hysteria/.hy2-gost-owned')
+                if gost_binary.is_symlink() or gost_unit.is_symlink() or gost_owner.is_symlink():
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '检测到 GOST 相关路径为符号链接，已拒绝安装以防覆写宿主文件'})
+                if gost_binary.exists() or gost_unit.exists():
+                    managed_unit = False
+                    try:
+                        managed_unit = (gost_unit.is_file() and not gost_unit.is_symlink()
+                            and gost_unit.lstat().st_size <= 1024 * 1024
+                            and 'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s'
+                            in gost_unit.read_bytes().decode('utf-8', errors='replace'))
+                    except (OSError, UnicodeDecodeError):
+                        pass
+                    if not (gost_owner.is_file() and managed_unit):
+                        return self.reply_json(409, {'ok': False, 'error':
+                            '检测到已有 GOST 文件或服务但无法确认归属；为避免覆盖宿主服务，已停止安装'})
+                    try:
+                        version = subprocess.run(['/usr/local/bin/gost', '-V'], capture_output=True, timeout=5)
+                        old_bin_ok = version.returncode == 0
+                    except Exception:
+                        old_bin_ok = False
+                    if old_bin_ok:
+                        with gost_operation_lock:
+                            if unit_suspended('gost'):
+                                return self.reply_json(409, {'ok': False, 'error':
+                                    '节点因流量超额停用中，暂不允许安装或修复 GOST，请在控制台恢复节点后再操作'})
+                            if not reload_gost():
+                                return self.reply_json(500, {'ok': False, 'error': 'GOST 修复失败或端口未就绪，请检查日志'})
+                            return self.reply_json(200, {'ok': True, 'applied': True, 'message': 'GOST 已恢复运行，监听端口已核对'})
+                machine = platform.machine().lower()
+                if 'x86_64' in machine or 'amd64' in machine:
+                    arch = 'linux_amd64'
+                elif 'aarch64' in machine or 'arm64' in machine:
+                    arch = 'linux_arm64'
+                elif 'armv7' in machine or 'armhf' in machine:
+                    arch = 'linux_armv7'
+                else:
+                    return self.reply_json(400, {'ok': False, 'error': '不支持的 CPU 架构，无法安装 GOST: %s' % machine})
+
+                # 动态探测最新版本（严格校验版本号格式，防止异常响应注入路径段）
+                tag = 'v3.3.0'
+                try:
+                    req = urllib.request.Request('https://api.github.com/repos/go-gost/gost/releases/latest', headers={'User-Agent': 'Mozilla/5.0'})
+                    with urllib.request.urlopen(req, timeout=8) as r:
+                        rel_data = json.loads(_read_bounded_bytes(r).decode('utf-8', errors='replace'))
+                        raw_tag = rel_data.get('tag_name').strip() if (isinstance(rel_data, dict) and isinstance(rel_data.get('tag_name'), str)) else ''
+                        if raw_tag and '..' not in raw_tag and re.fullmatch(r'v?[0-9A-Za-z][0-9A-Za-z._-]{0,63}', raw_tag) and raw_tag.lstrip('v'):
+                            tag = raw_tag
+                except Exception:
+                    tag = 'v3.3.0'
+
+                ver = tag.lstrip('v')
+                pkg_name = f"gost_{ver}_{arch}.tar.gz"
+
+                # 先从该版本的**官方** checksums.txt 取预期摘要；取不到就不装。
+                # 第三方镜像（ghfast / moeyy）只能作传输候选，不能提供可信摘要：
+                # 它们必须与官方摘要逐字节一致才会被接受。
+                expected = fetch_expected_sha256(
+                    f"https://github.com/go-gost/gost/releases/download/{tag}/checksums.txt",
+                    pkg_name)
+                if not expected:
+                    return self.reply_json(500, {'ok': False, 'error':
+                        '取不到 gost %s 的官方校验清单（checksums.txt）或其中没有 %s —— '
+                        '无法验证下载内容，已放弃安装' % (tag, pkg_name)})
+
+                download_urls = [
+                    f"https://github.com/go-gost/gost/releases/download/{tag}/{pkg_name}",
+                    f"https://ghfast.top/https://github.com/go-gost/gost/releases/download/{tag}/{pkg_name}",
+                    f"https://github.moeyy.xyz/https://github.com/go-gost/gost/releases/download/{tag}/{pkg_name}"
+                ]
+
+                installed = False
+                assets_modified = False
+                proxy_services_mutated = False
+                suspend_rejected = False
+                snapshot_conflict = None
+                errors = []
+                gost_unit_path = Path('/etc/systemd/system/gost.service')
+                gost_check_path = Path('/usr/local/lib/hy2-gost-selfcheck')
+                owner_marker_path = Path('/etc/hysteria/.hy2-gost-owned')
+                gost_config_path = Path('/etc/hysteria/gost.yml')
+                cert_dir = Path('/etc/hysteria/gost-cert')
+                cert_files = (cert_dir / 'cert.pem', cert_dir / 'key.pem')
+                had_cert_dir = cert_dir.exists()
+                old_gost_active = False
+                old_gost_enabled = False
+                had_proxy_services = False
+                previous_proxy_services = None
+                _stat = globals().get('stat')
+                old_assets = {}
+
+                def _snapshot_gost_assets():
+                    nonlocal had_cert_dir, old_gost_active, old_gost_enabled, old_assets
+                    had_cert_dir = cert_dir.exists()
+                    old_gost_active = _systemd_state('gost') == 'active'
+                    try:
+                        old_gost_enabled = subprocess.run(
+                            ['systemctl', 'is-enabled', 'gost'], capture_output=True,
+                            text=True, encoding='utf-8', errors='replace', timeout=5).stdout.strip() == 'enabled'
+                    except Exception:
+                        old_gost_enabled = False
+                    snap = {}
+                    old_assets = snap
+                    for asset_path in (gost_binary, gost_unit_path, gost_check_path,
+                                       owner_marker_path, gost_config_path, *cert_files):
+                        if asset_path.is_symlink():
+                            return (409, '检测到 GOST 资产路径为符号链接，已拒绝安装：%s' % asset_path)
+                        try:
+                            _ast = asset_path.lstat()
+                        except FileNotFoundError:
+                            old_assets[asset_path] = None
+                            continue
+                        _max_asset_bytes = 128 * 1024 * 1024 if asset_path == gost_binary else 4 * 1024 * 1024
+                        _ast_is_reg = _stat.S_ISREG(_ast.st_mode) if _stat is not None else ((_ast.st_mode & 0o170000) == 0o100000)
+                        if not _ast_is_reg or _ast.st_size > _max_asset_bytes:
+                            return (409, '检测到 GOST 资产路径不是常规文件或体积异常，已拒绝安装：%s' % asset_path)
+                        old_assets[asset_path] = (asset_path.read_bytes(), _ast.st_mode & 0o777)
+                    return None
+
+                # 下载前先快速检查现有资产无符号链接与体积异常；真正落盘替换前会在 gost_operation_lock 内重新快照。
+                precheck_err = _snapshot_gost_assets()
+                if precheck_err is not None:
+                    return self.reply_json(precheck_err[0], {'ok': False, 'error': precheck_err[1]})
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    archive_path = Path(tmpdir) / 'gost.tar.gz'
+                    for u in download_urls:
+                        host = u.split('/')[2] if '//' in u else u
+                        try:
+                            req = urllib.request.Request(u, headers={'User-Agent': 'Mozilla/5.0'})
+                            # 超时给足：包有 ~17MB，30 秒在慢线路上不够（网络下载保持在 gost_operation_lock 之外）
+                            with urllib.request.urlopen(req, timeout=180) as resp, open(archive_path, 'wb') as out_f:
+                                _copy_stream_bounded(resp, out_f, _MAX_BINARY_ARCHIVE_BYTES)
+                            if not verify_sha256(archive_path, expected):
+                                errors.append('%s: SHA256 与官方 checksums.txt 不一致' % host)
+                                continue
+                            if not tarfile.is_tarfile(str(archive_path)):
+                                errors.append('%s: 内容不是有效 tar.gz' % host)
+                                continue
+                            src_bin = Path(tmpdir) / 'gost'
+                            with tarfile.open(str(archive_path), 'r:gz') as tar:
+                                # 全量校验成员路径并拦截符号/硬链接与特殊设备节点，再只接受唯一精确同名的常规成员
+                                all_members = tar.getmembers()
+                                regular_names = []
+                                for m in all_members:
+                                    mname = m.name or ''
+                                    clean = mname
+                                    while clean.startswith('./'):
+                                        clean = clean[2:]
+                                    if (not clean or mname.startswith('/') or clean.startswith('/')
+                                            or '\\' in mname or ':' in clean
+                                            or any(ord(ch) < 32 or ord(ch) == 127 for ch in mname)
+                                            or '..' in clean.split('/')):
+                                        raise ValueError('tar 包内含不安全路径成员: %s' % mname)
+                                    if m.issym() or m.islnk() or m.isfifo() or m.ischr() or m.isblk() or m.isdev():
+                                        raise ValueError('tar 包内含不允许的链接或特殊设备成员: %s' % mname)
+                                    if m.isfile():
+                                        regular_names.append(mname)
+                                member_name = safe_tar_members(regular_names, 'gost')
+                                member = next(m for m in all_members
+                                              if m.name == member_name and m.isfile())
+                                extracted = tar.extractfile(member)
+                                if extracted is None:
+                                    raise ValueError('tar 包内无法读取 gost 成员')
+                                with extracted as source, open(src_bin, 'wb') as dest:
+                                    _copy_stream_bounded(source, dest, _MAX_BINARY_EXTRACT_BYTES)
+                            if src_bin.exists():
+                                staged = Path('/usr/local/bin/gost.new.%s' % os.urandom(6).hex())
+                                replaced = False
+                                _acquired_lock_here = False
+                                _sfd = None
+                                try:
+                                    _sflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+                                    _sfd = os.open(str(staged), _sflags, 0o755)
+                                    with open(src_bin, 'rb') as src_f, os.fdopen(_sfd, 'wb') as dst_f:
+                                        _sfd = None
+                                        shutil.copyfileobj(src_f, dst_f)
+                                        dst_f.flush()
+                                        os.fsync(dst_f.fileno())
+                                    os.chmod(str(staged), 0o755)
+                                    # 先确认新文件能跑再加锁替换（2026-11-04 修，与 Xray 安装一致）：
+                                    # 网络下载与可执行探测留在 gost_operation_lock 之外，确认可执行后持锁快照并原子替换。
+                                    try:
+                                        probe = subprocess.run([str(staged), '-V'], capture_output=True,
+                                                               text=True, encoding='utf-8', errors='replace', timeout=10)
+                                        runs = probe.returncode == 0 and 'gost' in (probe.stdout + probe.stderr).lower()
+                                    except (OSError, subprocess.SubprocessError):
+                                        runs = False
+                                    if not runs:
+                                        errors.append('%s: 下载的 gost 无法在本机运行，未替换现有版本' % host)
+                                        continue
+                                    try:
+                                        gost_operation_lock.acquire()
+                                        _acquired_lock_here = True
+                                        gost_lock_held = True
+                                    except NameError:
+                                        pass
+                                    try:
+                                        if unit_suspended('gost'):
+                                            suspend_rejected = True
+                                            break
+                                    except NameError:
+                                        pass
+                                    try:
+                                        snapshot_conflict = _snapshot_gost_assets()
+                                        if snapshot_conflict is not None:
+                                            break
+                                    except NameError:
+                                        pass
+                                    os.replace(str(staged), '/usr/local/bin/gost')
+                                    replaced = True
+                                    assets_modified = True
+                                    installed = True
+                                    break
+                                finally:
+                                    if not replaced and _acquired_lock_here:
+                                        gost_lock_held = False
+                                        gost_operation_lock.release()
+                                    if _sfd is not None:
+                                        try:
+                                            os.close(_sfd)
+                                        except OSError:
+                                            pass
+                                    if not replaced:
+                                        staged.unlink(missing_ok=True)
+                            errors.append('%s: 包内没有 gost 可执行文件' % host)
+                        except Exception as e:
+                            errors.append('%s: %s: %s' % (host, type(e).__name__, e))
+
+                def restore_gost_assets():
+                    nonlocal assets_modified
+                    assets_modified = True
+                    first_restore_error = None
+                    for asset_path, old_asset in old_assets.items():
+                        if old_asset is None:
+                            try:
+                                asset_path.unlink(missing_ok=True)
+                            except OSError as exc:
+                                if first_restore_error is None:
+                                    first_restore_error = exc
+                        else:
+                            contents, mode = old_asset
+                            tmp_asset = asset_path.with_name(
+                                asset_path.name + '.rollback.' + os.urandom(4).hex())
+                            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                            if hasattr(os, 'O_NOFOLLOW'):
+                                flags |= os.O_NOFOLLOW
+                            try:
+                                asset_path.parent.mkdir(parents=True, exist_ok=True)
+                                # 同目录私有临时文件 + 刷盘 + 原子替换：避免覆写运行中二进制报 ETXTBSY，
+                                # 同时消除敏感配置文件与私钥的默认 umask 暴露窗口。
+                                fd = os.open(str(tmp_asset), flags, 0o600)
+                                with os.fdopen(fd, 'wb') as fh:
+                                    fh.write(contents)
+                                    fh.flush()
+                                    os.fsync(fh.fileno())
+                                os.chmod(str(tmp_asset), mode)
+                                os.replace(str(tmp_asset), str(asset_path))
+                            except Exception as exc:
+                                try:
+                                    tmp_asset.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                                if first_restore_error is None:
+                                    first_restore_error = exc
+                    if not had_cert_dir and cert_dir.exists():
+                        try:
+                            cert_dir.rmdir()
+                        except OSError:
+                            pass
+                    # 本安装流程未修改 proxy_services，绝不用下载前陈旧快照覆写并发增删的代理记录；
+                    # 仅当孤立历史单测未声明 proxy_services_mutated 或显式标为 True 时保留兼容。
+                    try:
+                        _should_restore_proxies = proxy_services_mutated
+                    except NameError:
+                        _should_restore_proxies = True
+                    if _should_restore_proxies:
+                        with data_lock:
+                            if had_proxy_services:
+                                data['proxy_services'] = previous_proxy_services
+                            else:
+                                data.pop('proxy_services', None)
+                    try:
+                        subprocess.run(['systemctl', 'daemon-reload'], capture_output=True, timeout=30)
+                    except Exception:
+                        pass
+                    if old_assets[gost_binary] is None:
+                        try:
+                            subprocess.run(['systemctl', 'disable', '--now', 'gost'],
+                                           capture_output=True, timeout=30)
+                        except Exception:
+                            pass
+                        try:
+                            subprocess.run(['systemctl', 'stop', 'gost'],
+                                           capture_output=True, timeout=30)
+                        except Exception:
+                            pass
+                    else:
+                        # 独立还原原有开机自启与运行状态，重启前先清理失败计数防撞上限。
+                        try:
+                            if old_gost_enabled:
+                                subprocess.run(['systemctl', 'enable', 'gost'], capture_output=True, timeout=30)
+                            else:
+                                subprocess.run(['systemctl', 'disable', 'gost'], capture_output=True, timeout=30)
+                        except Exception:
+                            pass
+                        if old_gost_active:
+                            try:
+                                subprocess.run(['systemctl', 'reset-failed', 'gost'], capture_output=True, timeout=15)
+                            except Exception:
+                                pass
+                            try:
+                                subprocess.run(['systemctl', 'restart', 'gost'], capture_output=True, timeout=30)
+                            except Exception:
+                                pass
+                        else:
+                            try:
+                                subprocess.run(['systemctl', 'stop', 'gost'], capture_output=True, timeout=30)
+                            except Exception:
+                                pass
+                    if first_restore_error is not None:
+                        raise first_restore_error
+
+                if not installed:
+                    if suspend_rejected:
+                        return self.reply_json(409, {'ok': False, 'error':
+                            '节点因流量超额停用中，暂不允许安装或修复 GOST，请在控制台恢复节点后再操作'})
+                    if snapshot_conflict is not None:
+                        return self.reply_json(snapshot_conflict[0], {'ok': False, 'error': snapshot_conflict[1]})
+                    # 把【每个源】的错误都报出来。
+                    # 只显示最后一个源的错误会掩盖真正原因 —— 例如首个源超时、
+                    # 末个源 DNS 失败时，用户只会看到 DNS 错误，完全被带偏。
+                    return self.reply_json(500, {'ok': False,
+                                                 'error': '下载或解压 GOST 失败 —— ' + ' ｜ '.join(errors)})
+
+                # 以下写单元、重载、校验与异常回滚全程处于已持有的 gost_operation_lock 内，
+                # 直至外层 finally 统一释放锁，彻底杜绝并发代理增删竞态与陈旧快照覆写。
+                try:
+                    # 确保 systemd 服务存在
+                    # 先落地启动自检脚本 (unit 的 ExecStartPost 会调用它), 再写 unit.
+                    assets_modified = True
+                    if not write_gost_selfcheck():
+                        raise RuntimeError('无法写入启动自检脚本 %s（单元的 ExecStartPost 依赖它，写不进去 gost 必然启动失败）'
+                                           % GOST_SELFCHECK_PATH)
+                    service_content = GOST_UNIT_CONTENT
+                    _atomic_write_text(Path('/etc/systemd/system/gost.service'), service_content, mode=0o644)
+                    owner_marker = Path('/etc/hysteria/.hy2-gost-owned')
+                    owner_marker.touch(mode=0o600, exist_ok=True)
+                    owner_marker.chmod(0o600)
+                    subprocess.run(['systemctl', 'daemon-reload'], capture_output=True, timeout=30)
+                    subprocess.run(['systemctl', 'enable', 'gost'], capture_output=True, timeout=30)
+
+                    # 重新生成 gost.yml 并启动服务
+                    try:
+                        reloaded = reload_gost()
+                    except Exception as exc:
+                        _log_ignored('proxy_reload', exc)
+                        reloaded = False
+                    if not reloaded:
+                        restore_gost_assets()
+                        if old_gost_active:
+                            reload_gost()
+                        return self.reply_json(500, {'ok': False, 'error': 'GOST 已安装，但服务或监听端口未就绪；已恢复原资产'})
+
+                    # 核实真的起来了 —— 不谎报成功 (见技能 §12).
+                    # `is-active` 为 active 但端口未绑定, 是本项目踩过的静默故障.
+                    if not gost_status():
+                        restore_gost_assets()
+                        if old_gost_active:
+                            reload_gost()
+                        return self.reply_json(500, {'ok': False,
+                            'error': 'GOST 服务未启动成功；已恢复原资产，请查看 journalctl -u gost -n 20'})
+                    return self.reply_json(200, {'ok': True, 'message': f'GOST {tag} 官方核心安装成功，服务已自动配置并启动！'})
+                except Exception as e:
+                    if assets_modified:
+                        try:
+                            restore_gost_assets()
+                            if old_gost_active:
+                                reload_gost()
+                        except Exception as rollback_error:
+                            return self.reply_json(500, {'ok': False, 'error':
+                                'GOST 安装失败且恢复旧资产也失败：%s；%s' % (e, rollback_error)})
+                    return self.reply_json(500, {'ok': False, 'error': f'执行异常: {str(e)}；已恢复安装前资产'})
+            except Exception as e:
+                return self.reply_json(500, {'ok': False, 'error': f'执行异常: {str(e)}'})
+            finally:
+                if gost_lock_held:
+                    gost_operation_lock.release()
+
+        def _h_get_proxy_services(self, subpath):
+            """GET /proxy-services 的处理逻辑（从 do_GET 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            with data_lock:
+                services = [dict(s) for s in proxy_services(data) if isinstance(s, dict)]
+            m = read_meta_file(meta_path)
+            host = meta_display_host(m)
+            return self.reply_json(200, {
+                'ok': True,
+                'gost_installed': Path('/usr/local/bin/gost').exists(),
+                'gost_active': gost_status(),
+                # 前端把它直接拼进 socks5:// / http:// 链接：IPv6 要带方括号（2026-11-04 修），
+                # 与新增代理时返回的 url 同一写法。
+                'host': _host_for_url(host),
+                'services': services
+            })
+
+    return ProxyRoutes
+
+
+def _make_amnezia_routes(
+    *, data, data_lock, meta_path, unit_suspended, awg_run,
+):
+    """AmneziaWG 管理和客户端文件。"""
+    class AmneziaRoutes:
+        def _h_post_install_amneziawg(self, prefix):
+            """POST /install-amneziawg 的处理逻辑（从 do_POST 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                form = parse_qs(body)
+                # 先去空白再取默认值：写成 (value or '3').strip() 的话，
+                # 纯空格能通过 or 判定、再被 strip 成空串，导致误判为非法协议线。
+                line = (form.get('line', [''])[0] or '').strip() or '3'
+                endpoint = (form.get('endpoint', [''])[0] or '').strip()
+                port = (form.get('port', [''])[0] or '').strip()
+
+                if line not in ('2', '3'):
+                    return self.reply_json(400, {'ok': False, 'error': '协议线只能是 2 或 3'})
+                if not endpoint:
+                    return self.reply_json(400, {'ok': False, 'error': '必须提供客户端连接地址（域名或公网 IP）'})
+                # 连接地址必须是「域名或 IP:端口」形态：含换行/空白会让
+                # render_client_config 把任意行注入客户端配置文件（2026-10-28 修）。
+                endpoint_error = awg_endpoint_error(endpoint)
+                if endpoint_error:
+                    return self.reply_json(400, {'ok': False, 'error': endpoint_error})
+                # 端口若由用户指定，提前拦掉非 ASCII 数字及会与 Hysteria2/TUIC 冲突的取值
+                port_num = None
+                if port:
+                    if len(port) > 10 or not (port.isascii() and port.isdigit()) or not (1 <= int(port) <= 65535):
+                        return self.reply_json(400, {'ok': False, 'error': '端口必须是 1-65535 的数字'})
+                    port_num = int(port)
+                    if 20000 <= port_num <= 40000:
+                        return self.reply_json(400, {'ok': False, 'error': '该端口落在 Hysteria2 的端口跳跃区间 20000-40000 内，会导致 AWG 收不到握手包，请改用 50000-59000'})
+                    try:
+                        m_now = read_meta_file(meta_path)
+                    except Exception:
+                        m_now = {}
+                    if isinstance(m_now, dict):
+                        hy2_listen = _valid_port(m_now.get('listen_port'))
+                        if hy2_listen and port_num == hy2_listen:
+                            return self.reply_json(400, {'ok': False, 'error': f'端口 {port_num} 已被 Hysteria2 主监听端口占用，请更换其它 UDP 端口'})
+                        try:
+                            _hop_pair = clean_hop_range(m_now.get('hop_port_range'))
+                        except NameError:
+                            hop_range = str(m_now.get('hop_port_range') or '').strip()
+                            hop_match = re.fullmatch(r'([1-9][0-9]{0,4})-([1-9][0-9]{0,4})', hop_range)
+                            _hop_pair = (int(hop_match.group(1)), int(hop_match.group(2))) if hop_match else None
+                        if _hop_pair:
+                            hs, he = _hop_pair
+                            if 1 <= hs <= he <= 65535 and hs <= port_num <= he:
+                                return self.reply_json(400, {'ok': False, 'error': f'端口 {port_num} 落在当前 Hysteria2 端口跳跃区间 {hs}-{he} 内，请更换其它 UDP 端口'})
+                    try:
+                        with data_lock:
+                            tuic_cfg = config_section(data, 'tuic_config')
+                            tuic_port = _valid_port(tuic_cfg.get('port')) if tuic_cfg.get('enabled') else 0
+                    except NameError:
+                        tuic_port = 0
+                    if tuic_port and port_num == tuic_port:
+                        return self.reply_json(400, {'ok': False, 'error': f'端口 {port_num} 已被 TUIC 协议占用，请更换其它 UDP 端口'})
+                if unit_suspended(AWG_SVC_NAME):
+                    return self.reply_json(409, {'ok': False, 'error': '节点因流量超额停用中，请在控制台恢复节点后再安装 AmneziaWG'})
+                # 安装要下载控制脚本与校验两个二进制（总超时 420 秒），先申请重型死线槽再联网。
+                if not self._extend_deadline(480, heavy=True):
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
+                if not ensure_awgctl():
+                    return self.reply_json(500, {'ok': False, 'error': '无法获取 hy2-awgctl（服务器可能无法访问 github.com），请手动执行 install.sh 的 AmneziaWG 菜单'})
+
+                args = ['install', '--line', line, '--endpoint', endpoint]
+                if port_num is not None:
+                    args += ['--port', str(port_num)]
+                try:
+                    rc, out, err = awg_run(args, timeout=420, refuse_if_suspended=True)
+                except TypeError:
+                    if unit_suspended(AWG_SVC_NAME):
+                        raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
+                    rc, out, err = awg_run(args, timeout=420)
+                if rc != 0:
+                    return self.reply_json(500, {'ok': False, 'error': '安装失败：' + awg_err_tail(rc, out, err)})
+                return self.reply_json(200, {'ok': True, 'message': f'AmneziaWG（协议线 AWG {line}.x）安装成功，服务已启动。'})
+            except (_UnitSuspendedError, _ForeignUnitError) as e:
+                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
+            except subprocess.TimeoutExpired:
+                return self.reply_json(500, {'ok': False, 'error': '安装超时（超过 420 秒），请查看服务器上的 journalctl -u amneziawg-server'})
+            except Exception as e:
+                return self.reply_json(500, {'ok': False, 'error': f'执行异常: {str(e)}'})
+
+        def _h_post_manage_amneziawg(self, prefix):
+            """POST /manage-amneziawg 的处理逻辑（从 do_POST 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                form = parse_qs(body)
+                action = (form.get('action', [''])[0] or '').strip()
+
+                if action == 'state':
+                    if hasattr(self, '_extend_deadline'):
+                        self._extend_deadline(30)
+                    return self.reply_json(200, awg_state())
+
+                # 先校验动作名再检查安装状态 —— 否则未知动作会拿到
+                # "尚未安装" 这种误导性的报错，排障时容易被带偏。
+                known_actions = ('peer_add', 'peer_del', 'set_line', 'update',
+                                 'start', 'stop', 'restart')
+                if action not in known_actions:
+                    return self.reply_json(400, {'ok': False, 'error': '未知操作: ' + (action or '(空)')})
+
+                # peer_add / peer_del / set_line 的参数同理先于安装状态与重型槽校验：
+                # 输入本身非法时应直接 400 指出哪里错，而不是笼统报「尚未安装」或空占重型槽。
+                if action == 'peer_add':
+                    name = (form.get('name', [''])[0] or '').strip()
+                    endpoint = (form.get('endpoint', [''])[0] or '').strip()
+                    if name.startswith('-') or name in ('.', '..') or not VALID_AWG_NAME_RE.match(name):
+                        return self.reply_json(400, {'ok': False, 'error': '客户端名称须以字母或数字开头，只允许字母、数字、点、下划线、连字符，长度 1-32'})
+                    if not endpoint:
+                        return self.reply_json(400, {'ok': False, 'error': '必须提供连接地址'})
+                    endpoint_error = awg_endpoint_error(endpoint)
+                    if endpoint_error:
+                        return self.reply_json(400, {'ok': False, 'error': endpoint_error})
+                elif action == 'peer_del':
+                    name = (form.get('name', [''])[0] or '').strip()
+                    if name.startswith('-') or name in ('.', '..') or not VALID_AWG_NAME_RE.match(name):
+                        return self.reply_json(400, {'ok': False, 'error': '客户端名称非法：须以字母或数字开头，只允许字母、数字、点、下划线、连字符，长度 1-32'})
+                elif action == 'set_line':
+                    target = (form.get('line', [''])[0] or '').strip()
+                    if target not in ('2', '3'):
+                        return self.reply_json(400, {'ok': False, 'error': '协议线只能是 2 或 3'})
+
+                if not awg_installed():
+                    return self.reply_json(400, {'ok': False, 'error': 'AmneziaWG 尚未安装'})
+                # 整机流量超额停用期间不能拉起 AWG（2026-11-03 修，与其它协议一致）：
+                # update / set_line 结尾会 systemctl restart，start / restart 更是直接启动，
+                # 停用就形同虚设。peer 增删只改文件、服务没跑时不碰接口，可以照常做。
+                if action in ('set_line', 'update', 'start', 'restart') and unit_suspended(AWG_SVC_NAME):
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复'})
+
+                # start / stop / restart 直接调 systemctl，不依赖 hy2-awgctl，断网环境也可启停。
+                if action in ('start', 'stop', 'restart'):
+                    label = {'start': '启动', 'stop': '停止', 'restart': '重启'}.get(action, action)
+                    # 等 awg_operation_lock 与 30 秒 systemctl 合计可能超过默认 30 秒连接死线，先续期。
+                    self._extend_deadline(120)
+                    # 与 peer 增删 / 更新串行（2026-11-04 修）：在它们中途停掉接口，热添加会
+                    # 落在正在关闭的接口上，更新自己的重启也会和这里打架。
+                    with awg_operation_lock:
+                        if action != 'stop' and unit_suspended(AWG_SVC_NAME):
+                            raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
+                        if action != 'stop':
+                            # 先清失败计数（2026-11-13 修，同终端菜单与 awgctl）：单元是 StartLimitBurst=5 /
+                            # 300 秒，连续加客户端（热加入失败会兜底重启）再点几次重启就撞上限，之后 5 分钟内
+                            # 点「启动」只会拿到 start of the service was attempted too often。
+                            try:
+                                subprocess.run(['systemctl', 'reset-failed', AWG_SVC_NAME],
+                                               capture_output=True, timeout=5)
+                            except (OSError, subprocess.SubprocessError):
+                                pass
+                        proc = subprocess.run(['systemctl', action, AWG_SVC_NAME],
+                                              capture_output=True, text=True, errors='replace', timeout=30)
+                    if proc.returncode != 0:
+                        return self.reply_json(500, {'ok': False, 'error': '服务' + label + '失败：' + (proc.stderr or '').strip()[-400:]})
+                    return self.reply_json(200, {'ok': True, 'message': '服务已' + label})
+
+                # 其余动作依赖 hy2-awgctl：先申请重型死线槽，再调用 ensure_awgctl（避免联网拉脚本超 30 秒被掐断）。
+                if action in ('set_line', 'update'):
+                    if not self._extend_deadline(480, heavy=True):
+                        return self.reply_json(409, {'ok': False, 'error':
+                            '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
+                else:
+                    if not self._extend_deadline(120, heavy=True):
+                        return self.reply_json(409, {'ok': False, 'error':
+                            '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
+
+                if not ensure_awgctl():
+                    return self.reply_json(500, {'ok': False, 'error': 'hy2-awgctl 不可用'})
+
+                if action == 'peer_add':
+                    rc, out, err = awg_run(['peer-add', name, '--endpoint', endpoint], timeout=90)
+                    if rc != 0:
+                        return self.reply_json(500, {'ok': False, 'error': '创建失败：' + awg_err_tail(rc, out, err, 400)})
+                    return self.reply_json(200, {'ok': True, 'message': f'客户端 {name} 已创建'})
+
+                if action == 'peer_del':
+                    rc, out, err = awg_run(['peer-del', name], timeout=90)
+                    if rc != 0:
+                        return self.reply_json(500, {'ok': False, 'error': '删除失败：' + awg_err_tail(rc, out, err, 400)})
+                    return self.reply_json(200, {'ok': True, 'message': f'客户端 {name} 已删除'})
+
+                if action == 'set_line':
+                    if target == awg_state()['line']:
+                        return self.reply_json(200, {'ok': True, 'message': f'已经是 AWG {target}.x，无需切换。'})
+                    try:
+                        rc, out, err = awg_run(['update', '--line', target], timeout=420, refuse_if_suspended=True)
+                    except TypeError:
+                        if unit_suspended(AWG_SVC_NAME):
+                            raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
+                        rc, out, err = awg_run(['update', '--line', target], timeout=420)
+                    if rc != 0:
+                        return self.reply_json(500, {'ok': False, 'error': '切换失败：' + awg_err_tail(rc, out, err)})
+                    return self.reply_json(200, {'ok': True, 'message': f'已切换到 AWG {target}.x。⚠️ 所有客户端必须重新导入配置。'})
+
+                if action == 'update':
+                    # 先把控制工具自身刷新到最新，刷新失败则明确中止而非静默继续跑旧版本。
+                    if not ensure_awgctl(force=True):
+                        return self.reply_json(500, {'ok': False, 'error': '刷新最新 hy2-awgctl 失败，已中止更新，请检查网络后重试'})
+                    try:
+                        rc, out, err = awg_run(['update'], timeout=420, refuse_if_suspended=True)
+                    except TypeError:
+                        if unit_suspended(AWG_SVC_NAME):
+                            raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
+                        rc, out, err = awg_run(['update'], timeout=420)
+                    if rc != 0:
+                        return self.reply_json(500, {'ok': False, 'error': '更新失败：' + awg_err_tail(rc, out, err)})
+                    return self.reply_json(200, {'ok': True, 'message': '二进制已更新，协议线与参数保持不变，客户端无需重新导入。'})
+            except (_UnitSuspendedError, _ForeignUnitError) as e:
+                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
+            except subprocess.TimeoutExpired:
+                return self.reply_json(500, {'ok': False, 'error': '操作超时，请查看服务器日志'})
+            except Exception as e:
+                return self.reply_json(500, {'ok': False, 'error': f'执行异常: {str(e)}'})
+
+        def _route_awg_file(self, awg_route):
+            if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply(429, '尝试次数过多，请 10 分钟后再试'.encode('utf-8'))
+                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                    self.record_failure()
+                return self.reply(401, b'Authentication required', www_auth=True)
+            # awg_run 先排 awg_operation_lock：AWG 更新 / 换协议线持锁可达数分钟，
+            # 默认 30 秒死线一到连接就被掐断（2026-11-06 修，与 peer_del 同理）。
+            self._extend_deadline(120)
+            query = parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
+            name = (query.get('name', [''])[0] or '').strip()
+            # 这两个地址由「下载配置」「二维码」在新标签页里直接打开，报错原样显示给管理员，
+            # 所以写中文并说明怎么办（2026-11-13 修）；状态码不变，控制台按状态码判断。
+            if name.startswith('-') or name in ('.', '..') or not VALID_AWG_NAME_RE.match(name):
+                return self.reply(400, '客户端名称不合法：须以字母或数字开头，只允许字母、数字、点、下划线、连字符，最长 32 个字符'
+                                  .encode('utf-8'))
+            if not awg_installed():
+                return self.reply(404, 'AmneziaWG 未安装'.encode('utf-8'))
+            if not ensure_awgctl():
+                return self.reply(500, 'AmneziaWG 管理脚本 hy2-awgctl 不可用，原因见门户日志：'
+                                       'journalctl -u hysteria-portal -e'.encode('utf-8'))
+
+            # 客户端不存在时给 404，而不是让底层命令失败后统一报 500 ——
+            # 前端需要能区分「查无此人」与「服务端出错」。
+            peers_now = awg_peers()
+            if not any(p.get('name') == name for p in peers_now):
+                return self.reply(404, ('客户端「%s」不存在，可能已被删除，请刷新页面' % name).encode('utf-8'))
+
+            # 连接地址优先用查询参数，其次用安装时记录的 endpoint（过滤非字符串脏值）
+            endpoint = ((query.get('endpoint', [''])[0] or '').strip()
+                        or next((p.get('endpoint').strip() for p in peers_now
+                                 if p.get('name') == name and isinstance(p.get('endpoint'), str)
+                                 and p.get('endpoint').strip()), '')
+                        or awg_state()['endpoint'])
+            if not endpoint:
+                return self.reply(400, '没有可用的连接地址：请在新增客户端时填写连接地址，'
+                                       '或重新安装 AmneziaWG 时设置默认地址'.encode('utf-8'))
+            endpoint_error = awg_endpoint_error(endpoint)
+            if endpoint_error:
+                return self.reply(400, endpoint_error.encode('utf-8'))
+
+            try:
+                rc, out, err = awg_run(['client-conf', name, '--endpoint', endpoint], timeout=60)
+            except Exception as exc:
+                return self.reply(500, ('生成客户端配置失败：' + str(exc)).encode('utf-8'))
+            if rc != 0 or not out.strip():
+                return self.reply(500, awg_err_tail(rc, out, err, 400).encode('utf-8'))
+
+            if awg_route == 'awg-conf':
+                body = out.encode('utf-8')
+                self.send_response(200)
+                self._responded = True
+                self.send_header('Content-Type', 'text/plain; charset=utf-8')
+                # 名称虽已过 VALID_AWG_NAME_RE，仍是全文件唯一一处把变量
+                # 直接拼进响应头的位置。统一再白名单过滤一遍，杜绝 CRLF。
+                safe_name = re.sub(r'[^A-Za-z0-9_.\-]', '_', str(name))[:64] or 'client'
+                self.send_header('Content-Disposition',
+                                 'attachment; filename="' + safe_name + '.conf"')
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('X-Frame-Options', 'DENY')
+                self.send_header('Referrer-Policy', 'no-referrer')
+                self._send_transport_security_headers()
+                self.send_header('X-Robots-Tag', 'noindex, nofollow, noarchive')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.wfile.write(body)
+                try:
+                    self.wfile.flush()
+                except Exception:
+                    pass
+                try:
+                    self.connection.shutdown(socket.SHUT_WR)
+                except Exception:
+                    pass
+                return
+
+            # 二维码走与门户其它二维码相同的缓存与信号量实现（qrencode 直接输出 SVG）
+            _qr_helper = globals().get('_render_qr_svg_cached')
+            if _qr_helper is not None:
+                _qr_text, _qr_status = _qr_helper(out, timeout=20, acquire_timeout=0.2, log_tag='awg_qr', run_fn=subprocess.run)
+                if _qr_status == 'busy':
+                    return self.reply(429, '二维码生成繁忙，请稍后重试'.encode('utf-8'),
+                                      'text/plain; charset=utf-8',
+                                      extra_headers=(('Retry-After', '2'),))
+                if not _qr_text:
+                    return self.reply(500, '二维码生成失败（服务器可能未安装 qrencode），请改用「下载配置」导入'
+                                      .encode('utf-8'))
+                qr_bytes = _qr_text.encode('utf-8')
+            else:
+                try:
+                    qr_bytes = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
+                                              input=out.encode('utf-8'),
+                                              capture_output=True, check=True, timeout=20).stdout
+                except Exception:
+                    return self.reply(500, '二维码生成失败（服务器可能未安装 qrencode），请改用「下载配置」导入'
+                                      .encode('utf-8'))
+                if not _is_safe_svg_payload(qr_bytes):
+                    return self.reply(500, '二维码内容异常，请改用「下载配置」导入'.encode('utf-8'))
+                _norm_svg = globals().get('_normalize_qr_svg')
+                if _norm_svg is not None:
+                    _norm_qr = _norm_svg(qr_bytes)
+                    if not _norm_qr:
+                        return self.reply(500, '二维码内容异常，请改用「下载配置」导入'.encode('utf-8'))
+                    qr_bytes = _norm_qr.encode('utf-8')
+            return self.reply(200, qr_bytes, 'image/svg+xml')
+
+        def _h_get_awg_state(self, subpath):
+            """GET /awg-state 的处理逻辑（从 do_GET 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            if hasattr(self, '_extend_deadline'):
+                self._extend_deadline(30)
+            return self.reply_json(200, awg_state())
+
+    return AmneziaRoutes
+
+
+def _make_egress_routes(
+    *, data, data_lock, save_data, unit_suspended, _ob_probe_sem, egress_mutate_lock, warp_apply_lock,
+):
+    """出站配置、探测和 WARP 管理。"""
+    class EgressRoutes:
+        def _reply_with_egress_apply(self, payload, kind='outbound'):
+            with data_lock:
+                data['egress_applying'] = True
+                data['_egress_pending'] = _egress_pending_count(data.get('_egress_pending')) + 1
+            try:
+                save_data()
+            except AtomicWriteDurabilityError as exc:
+                # 配置变更已由调用方持久化，队列标记耐久性不确定时保持内存引用计数并继续异步应用
+                print('[portal] egress queue durability uncertain: %s' % exc,
+                      file=sys.stderr, flush=True)
+            except OSError as exc:
+                # 队列标记写盘失败时绝不回滚内存中的 _egress_pending 与 egress_applying，
+                # 避免并发请求回滚破坏引用计数，交由工作线程退出时精确递减 1
+                print('[portal] egress queue marker not saved; applying anyway: %s' % exc,
+                      file=sys.stderr, flush=True)
+            def worker():
+                with warp_apply_lock:
+                    try:
+                        applied, error = apply_egress_config(data, data_lock)
+                    except Exception as exc:
+                        applied, error = False, '应用出站失败: %s' % type(exc).__name__
+                    with data_lock:
+                        # 不再整份快照、保存失败时整份回滚（2026-11-04 修）：旧实现
+                        # data.clear(); data.update(旧快照)，把这期间别的线程的改动
+                        # （删用户、待撤销名单）一起抹掉，应用结果也被撤回、界面卡在「应用中」。
+                        pending = max(0, _egress_pending_count(data.get('_egress_pending')) - 1)
+                        if pending:
+                            data['_egress_pending'] = pending
+                        else:
+                            data.pop('_egress_pending', None)
+                            data.pop('egress_applying', None)
+                            data.pop('warp_applying', None)
+                        key = 'warp_apply_error' if kind == 'warp' else 'outbound_apply_error'
+                        if error:
+                            data[key] = error
+                            data['egress_apply_error'] = error
+                        else:
+                            data.pop(key, None)
+                            data.pop('egress_apply_error', None)
+                    try:
+                        save_data()
+                    except AtomicWriteDurabilityError as exc:
+                        print('[portal] egress result durability uncertain: %s' % exc,
+                              file=sys.stderr, flush=True)
+                    except OSError as exc:
+                        # 内存里保留应用结果：配置已经生效，界面不该一直停在「应用中」。
+                        # 只记日志、不 re-raise，worker 线程不必带着 traceback 死掉。
+                        print('[portal] egress result not saved: %s' % exc, file=sys.stderr, flush=True)
+                    if not applied:
+                        print('[portal] egress apply failed: %s' % error, file=sys.stderr, flush=True)
+            try:
+                threading.Thread(target=worker, daemon=True).start()
+            except (RuntimeError, OSError) as thr_exc:
+                err_msg = ('启动出站应用线程失败: %s: %s' % (type(thr_exc).__name__, str(thr_exc)))[:160]
+                with data_lock:
+                    pending = max(0, _egress_pending_count(data.get('_egress_pending')) - 1)
+                    if pending:
+                        data['_egress_pending'] = pending
+                    else:
+                        data.pop('_egress_pending', None)
+                        data.pop('egress_applying', None)
+                        data.pop('warp_applying', None)
+                    key = 'warp_apply_error' if kind == 'warp' else 'outbound_apply_error'
+                    data[key] = err_msg
+                    data['egress_apply_error'] = err_msg
+                try:
+                    save_data()
+                except (OSError, AtomicWriteDurabilityError) as save_exc:
+                    print('[portal] egress thread start failure not saved: %s' % type(save_exc).__name__,
+                          file=sys.stderr, flush=True)
+                return self.reply_json(503, {'ok': False, 'error': err_msg})
+            return self.reply_json(200, dict(payload, ok=True, applying=True, applied=False))
+
+        def _reply_with_warp_apply(self, payload):
+            return self._reply_with_egress_apply(payload, kind='warp')
+
+        def _h_post_manage_warp(self, prefix):
+            """POST /manage-warp 的处理逻辑（从 do_POST 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                body, code, message = _read_admin_body(self, over_limit_msg='请求体过大')
+                if code is not None:
+                    self.close_connection = True
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                form = parse_qs(body)
+                action = form.get('action', ['toggle'])[0]
+                if action not in ('toggle', 'enable', 'disable', 'apply',
+                                  'add_rule', 'del_rule', 'reset_rules'):
+                    return self.reply_json(400, {'ok': False, 'error': '未知 WARP 操作'})
+
+                bad_domain = False
+                too_many_rules = False
+                warp_not_installed = False
+                # 文件系统探测放在互斥锁与 data_lock 外执行，避免磁盘抖动阻塞其他请求或 /auth 鉴权。
+                warp_installed = warp_backend_installed() if action in ('toggle', 'enable') else True
+                try:
+                    _mutate_lock = egress_mutate_lock
+                except NameError:
+                    _mutate_lock = globals().get('egress_mutate_lock')
+                _lock_acquired = False
+                if _mutate_lock is not None:
+                    if not _mutate_lock.acquire(blocking=False):
+                        return self.reply_json(409, {'ok': False, 'error': '另一项出站或 WARP 配置修改正在保存中，请稍后重试'})
+                    _lock_acquired = True
+                _durability_err = False
+                try:
+                    with data_lock:
+                        previous_warp_state_exists = 'warp_enabled' in data
+                        previous_warp_rules_exists = 'warp_rules' in data
+                        previous_warp_state = copy.deepcopy(data.get('warp_enabled', False))
+                        previous_warp_rules = copy.deepcopy(data.get('warp_rules', DEFAULT_WARP_DOMAINS))
+                        if action == 'toggle':
+                            data['warp_enabled'] = not bool(data.get('warp_enabled'))
+                        elif action in ('enable', 'disable'):
+                            data['warp_enabled'] = action == 'enable'
+                        # 没装 WARP 就不能开（2026-11-04 修）：旧实现照样置 True，渲染出指向
+                        # 127.0.0.1:19898 的 warp_socks 出站，AI 等默认分流域名全部发往一个没人
+                        # 监听的端口，用户只看到这些网站打不开。关闭始终允许。
+                        warp_not_installed = (data.get('warp_enabled') and not previous_warp_state
+                                              and not warp_installed)
+                        if warp_not_installed:
+                            if previous_warp_state_exists:
+                                data['warp_enabled'] = previous_warp_state
+                            else:
+                                data.pop('warp_enabled', None)
+                        # 没保存过名单时与页面显示同一口径（routing_state）：WARP 开着、或这次被打开 /
+                        # 关掉，才落成默认名单。旧实现无条件从默认名单起步 —— WARP 关着时页面显示
+                        # 「0 个已配置」，点「+ Netflix」后却冒出整套默认域名（2026-11-12 修）。
+                        defaults_apply = bool(previous_warp_state) or bool(data.get('warp_enabled'))
+                        rules = normalize_route_rules(
+                            routing_state(dict(data, warp_enabled=defaults_apply))['warp_rules'])
+                        if action == 'add_rule':
+                            domain = _clean_route_domain(form.get('domain', [''])[0])
+                            if not _valid_route_domain(domain):
+                                bad_domain = True
+                            elif not any(r['domain'] == domain for r in rules) and len(rules) >= 500:
+                                too_many_rules = True
+                            else:
+                                rules = [r for r in rules if r['domain'] != domain]
+                                rules.append({'domain': domain, 'outbound': 'warp_socks'})
+                        elif action == 'del_rule':
+                            raw = form.get('domain', [''])[0].strip().lower()
+                            domain = _clean_route_domain(raw) or raw
+                            rules = [r for r in rules if not (r['domain'] in (domain, raw) and r['outbound'] in ('warp', 'warp_socks'))]
+                        elif action == 'reset_rules':
+                            rules = [r for r in rules if r['outbound'] not in ('warp', 'warp_socks')]
+                            keep = {r['domain'] for r in rules}
+                            rules.extend({'domain': d, 'outbound': 'warp_socks'} for d in DEFAULT_WARP_DOMAINS if d not in keep)
+                        # 域名不合法、规则超上限或未安装 WARP 时直接拒绝、不落盘，锁内也不能先写脏规则。
+                        if not bad_domain and not too_many_rules and not warp_not_installed and (rules or previous_warp_rules_exists):
+                            data['warp_rules'] = rules
+                        new_state = bool(data.get('warp_enabled'))
+                        current_rules = [r['domain'] for r in rules if r['outbound'] in ('warp', 'warp_socks')]
+
+                    if not bad_domain and not too_many_rules and not warp_not_installed:
+                        try:
+                            save_data()
+                        except AtomicWriteDurabilityError:
+                            _durability_err = True
+                        except OSError:
+                            with data_lock:
+                                if previous_warp_state_exists:
+                                    data['warp_enabled'] = previous_warp_state
+                                else:
+                                    data.pop('warp_enabled', None)
+                                if previous_warp_rules_exists:
+                                    data['warp_rules'] = previous_warp_rules
+                                else:
+                                    data.pop('warp_rules', None)
+                            raise
+                finally:
+                    if _lock_acquired:
+                        _mutate_lock.release()
+
+                if bad_domain:
+                    # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                    return self.reply_json(400, {'ok': False, 'error': '域名格式不正确'})
+                if too_many_rules:
+                    return self.reply_json(400, {'ok': False, 'error': '分流规则数量已达上限（最多 500 条），请先删除不需要的规则'})
+                if warp_not_installed:
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '本机尚未安装 WARP（wireproxy），请先在「出站分流」里安装 WARP 再开启'})
+                if _durability_err:
+                    return self.reply_json(503, {'ok': False,
+                        'error': 'WARP 设置已落盘，但目录持久化同步不确定，请刷新页面核对后重试'})
+
+                return self._reply_with_warp_apply({
+                    'enabled': new_state,
+                    'rules': current_rules,
+                })
+            except Exception as e:
+                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
+
+        def _h_post_install_warp(self, prefix):
+            """POST /install-warp 的处理逻辑（从 do_POST 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            if not _warp_install_lock.acquire(blocking=False):
+                return self.reply_json(409, {'ok': False, 'error': 'WARP 正在安装中，请等待当前任务完成'})
+            try:
+                def _warp_install_suspended():
+                    try:
+                        if unit_suspended('wireproxy'):
+                            return True
+                    except NameError:
+                        _g_us = globals().get('_unit_suspended')
+                        if callable(_g_us) and _g_us('wireproxy'):
+                            return True
+                    _g_tsa = globals().get('traffic_suspension_active')
+                    if callable(_g_tsa) and _g_tsa():
+                        return True
+                    _g_ss = globals().get('suspend_state')
+                    with data_lock:
+                        if callable(_g_ss):
+                            return _g_ss(data).get('suspended') is True
+                        _ts = data.get('traffic_suspend')
+                        return isinstance(_ts, dict) and _ts.get('suspended') is True
+
+                if _warp_install_suspended():
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '节点因流量超额停用中，请在控制台恢复节点后再安装 WARP'})
+                # 安装脚本 subprocess 超时 180 秒，必须同步抬连接死线。
+                if not self._extend_deadline(240, heavy=True):
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
+                install_warp_sh = r'''
+set -eo pipefail
+export DEBIAN_FRONTEND=noninteractive
+WARP_SOCKS_ADDR="127.0.0.1:19898"
+WGCF_BIN="/usr/local/bin/wgcf"
+WP_BIN="/usr/local/bin/wireproxy"
+WG_DIR="/etc/wireguard"
+WGCF_ACCT="${WG_DIR}/wgcf-account.toml"
+WGCF_CONF="${WG_DIR}/wgcf.conf"
+WP_CFG="${WG_DIR}/wp.conf"
+HY2_CONF="/etc/hysteria/config.yaml"
+log() { echo "[warp] $*"; }
+
+for t in curl jq; do
+    command -v "$t" >/dev/null 2>&1 && continue
+    if command -v apt-get >/dev/null 2>&1; then
+        # 等 dpkg 锁（与 install.sh 同理，2026-11-12）；整个脚本 180 秒超时，这里只等 60 秒。
+        apt-get -o DPkg::Lock::Timeout=60 update -qq >/dev/null 2>&1 || true
+        apt-get -o DPkg::Lock::Timeout=60 install -y -qq "$t" >/dev/null 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y "$t" >/dev/null 2>&1 || true
+    fi
+done
+command -v curl >/dev/null 2>&1 || { echo "缺少 curl，无法继续" >&2; exit 1; }
+
+# 归属检查，与 install.sh 的 install_warp_local_proxy 同一规则（2026-11-03 修）。
+# 旧版网页安装不查也不写归属标记：机器上已有别人的 wireproxy 时直接覆盖它的
+# unit 与 wp.conf；而 install.sh 卸载只认 .hy2-warp-owned，网页装的 WARP 卸载后
+# 还在跑、开机自启、watchdog 每 3 分钟拉起一次，wp.conf 里的私钥也留在盘上。
+WARP_OWNED_MARKER="/etc/hysteria/.hy2-warp-owned"
+WGCF_OWNED_MARKER="/etc/hysteria/.hy2-wgcf-owned"
+if [ -L "$WARP_OWNED_MARKER" ] || [ -L "$WP_BIN" ] || [ -L /etc/systemd/system/wireproxy.service ] || [ -L "$WP_CFG" ] || [ -L "$WGCF_OWNED_MARKER" ] || [ -L "$WGCF_BIN" ]; then
+    echo "检测到 WARP 相关路径为符号链接，已拒绝安装以防覆盖宿主文件。" >&2
+    exit 1
+fi
+if [ ! -f "$WARP_OWNED_MARKER" ]; then
+    if [ -f /etc/systemd/system/wireproxy.service ] && [ -f "$WP_CFG" ] \
+            && grep -qF '# wireproxy config (managed by hysteria2-installer, do not edit)' "$WP_CFG" \
+            && grep -qF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' \
+                /etc/systemd/system/wireproxy.service; then
+        :  # 旧版本装的，按我们的认领
+    elif [ -e "$WP_BIN" ] || [ -e /etc/systemd/system/wireproxy.service ] || [ -e "$WP_CFG" ]; then
+        echo "wireproxy 资产已存在但归属无法确认；为避免覆盖宿主服务，已停止 WARP 安装。" >&2
+        exit 1
+    fi
+fi
+# 标记在真正写入第一个 wireproxy 资产前才落（2026-11-04 修，与 install.sh 一致）：
+# 旧实现在下载之前就写，下载失败退出后标记留着，之后机主自己装的 wireproxy
+# 会被下次网页安装直接覆盖、被卸载当成本项目的删掉。
+claim_warp_assets() {
+    if [ -L "$WARP_OWNED_MARKER" ]; then
+        echo "WARP 归属标记不允许为符号链接" >&2
+        exit 1
+    fi
+    if [ ! -f "$WARP_OWNED_MARKER" ]; then
+        (umask 077; : > "$WARP_OWNED_MARKER" && chmod 600 "$WARP_OWNED_MARKER")
+    fi
+}
+claim_wgcf_asset() {
+    if [ -L "$WGCF_OWNED_MARKER" ]; then
+        echo "wgcf 归属标记不允许为符号链接" >&2
+        exit 1
+    fi
+    if [ ! -f "$WGCF_OWNED_MARKER" ]; then
+        (umask 077; : > "$WGCF_OWNED_MARKER" && chmod 600 "$WGCF_OWNED_MARKER")
+    fi
+}
+atomic_write_mode() {
+    local dst="$1" mode="$2" tmp=""
+    if [ -L "$dst" ]; then
+        echo "${dst} 不允许为符号链接" >&2
+        return 1
+    fi
+    trap 'trap - RETURN; rm -f -- "${tmp:-}"' RETURN
+    tmp=$(umask 077; mktemp "${dst}.XXXXXX") || return 1
+    if ! cat > "$tmp" || ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$dst"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+}
+
+ARCH=$(uname -m)
+case "$ARCH" in
+    x86_64|amd64)   WG_A="amd64"; WP_A="amd64" ;;
+    aarch64|arm64)  WG_A="arm64"; WP_A="arm64" ;;
+    armv7l|armv7)   WG_A="armv7"; WP_A="arm"   ;;
+    *) echo "不支持的 CPU 架构: $ARCH" >&2; exit 1 ;;
+esac
+
+# ---- 完整性校验辅助（与 install.sh / portal.py 主流程同一套规则）----
+# 从 `<sha256>  <name>` 清单里取唯一匹配摘要；忽略注释行、要求严格双列 NF==2，无匹配/多条/畸形 => 失败。
+manifest_sha256() {
+    awk -v f="$2" '
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        NF != 2 { next }
+        {
+            n = $2
+            sub(/^\*/, "", n)
+            while (index(n, "./") == 1) n = substr(n, 3)
+            b = n
+            sub(/.*\//, "", b)
+            if (n == f || b == f) print $1
+        }
+    ' "$1" | tr 'A-F' 'a-f' | sort -u |
+    awk 'NR==1{d=$0} END{if (NR==1 && d ~ /^[0-9a-f]{64}$/) print d; else exit 1}'
+}
+verify_sha() {
+    [[ "$2" =~ ^[0-9a-f]{64}$ ]] || return 1
+    [[ "$(sha256sum "$1" | awk '{print $1}')" == "$2" ]]
+}
+tar_member() {
+    local listing vlisting m clean vline n=0 hit=""
+    listing=$(tar -tzf - <"$2" 2>/dev/null) || return 1
+    while IFS= read -r m; do
+        m="${m%$'\r'}"
+        clean="$m"
+        while [[ "$clean" == ./* ]]; do clean="${clean#./}"; done
+        case "$m" in /*|*\\*|*:* ) return 2 ;; esac
+        [[ "$m" =~ [[:cntrl:]] ]] && return 2
+        case "$clean" in ""|/*|..|../*|*/../*|*/.. ) return 2 ;; esac
+        if [[ "$clean" == "$1" ]]; then n=$((n + 1)); hit="$m"; fi
+    done <<<"$listing"
+    vlisting=$(tar -tvzf - <"$2" 2>/dev/null) || return 1
+    while IFS= read -r vline; do
+        case "$vline" in -*|d*) ;; *) return 2 ;; esac
+    done <<<"$vlisting"
+    [[ $n -eq 1 ]] || return 3
+    echo "$hit"
+}
+
+if [ ! -x "$WGCF_BIN" ]; then
+    [ -L "$WGCF_BIN" ] && { echo "${WGCF_BIN} 不允许为符号链接" >&2; exit 1; }
+    log "下载 wgcf 二进制..."
+    RAW=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 20 --max-filesize 2097152 https://api.github.com/repos/ViRb3/wgcf/releases/latest 2>/dev/null || true)
+    if command -v jq >/dev/null 2>&1; then
+        TAG=$(printf '%s' "$RAW" | jq -r '.tag_name // empty' 2>/dev/null || true)
+    else
+        TAG=$(printf '%s' "$RAW" | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4)
+    fi
+    VER="${TAG#v}"
+    if [[ -z "$VER" || "$VER" == "null" || "$VER" == *..* || ! "$VER" =~ ^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]]; then
+        VER="2.3.0"
+    fi
+    WG_DL="wgcf_${VER}_linux_${WG_A}"
+    TD=$(umask 077; mktemp -d)
+    trap 'rm -rf "$TD"' EXIT
+    # 先取该版本官方 checksums.txt，取不到就放弃（不做无校验下载）。
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --max-filesize 2097152 --retry 2 -o "${TD}/checksums.txt" \
+            "https://github.com/ViRb3/wgcf/releases/download/v${VER}/checksums.txt" 2>/dev/null; then
+        rm -rf "$TD"; echo "取不到 wgcf v${VER} 的官方 checksums.txt，已放弃安装" >&2; exit 1
+    fi
+    WANT=$(manifest_sha256 "${TD}/checksums.txt" "$WG_DL") || WANT=""
+    if [ -z "$WANT" ]; then
+        rm -rf "$TD"; echo "checksums.txt 中 ${WG_DL} 的摘要缺失或不唯一，已放弃安装" >&2; exit 1
+    fi
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 90 --max-filesize 167772160 -o "${TD}/${WG_DL}" "https://github.com/ViRb3/wgcf/releases/download/v${VER}/${WG_DL}"; then
+        rm -rf "$TD"; echo "wgcf 下载失败 (v${VER}/${WG_A})" >&2; exit 1
+    fi
+    if ! verify_sha "${TD}/${WG_DL}" "$WANT"; then
+        rm -rf "$TD"; echo "wgcf 校验失败：SHA256 与官方 checksums.txt 不一致" >&2; exit 1
+    fi
+    WGCF_STAGE=$(umask 077; mktemp "${WGCF_BIN}.new.XXXXXX") || { rm -rf "$TD"; exit 1; }
+    install -m 755 "${TD}/${WG_DL}" "$WGCF_STAGE" || { rm -rf "$TD" "$WGCF_STAGE"; exit 1; }
+    rm -rf "$TD"; trap - EXIT
+    mv -f "$WGCF_STAGE" "$WGCF_BIN" || { rm -f "$WGCF_STAGE"; exit 1; }
+    claim_wgcf_asset
+fi
+
+if [ ! -x "$WP_BIN" ]; then
+    [ -L "$WP_BIN" ] && { echo "${WP_BIN} 不允许为符号链接" >&2; exit 1; }
+    log "下载 wireproxy 二进制..."
+    RAW=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 20 --max-filesize 2097152 https://api.github.com/repos/whyvl/wireproxy/releases/latest 2>/dev/null || true)
+    if command -v jq >/dev/null 2>&1; then
+        TAG=$(printf '%s' "$RAW" | jq -r '.tag_name // empty' 2>/dev/null || true)
+    else
+        TAG=$(printf '%s' "$RAW" | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4)
+    fi
+    case "$TAG" in ""|null) TAG="v1.1.3" ;; esac
+    if [[ "$TAG" == *..* || ! "$TAG" =~ ^v?[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]]; then
+        TAG="v1.1.3"
+    fi
+    WP_DL="wireproxy_linux_${WP_A}.tar.gz"
+    # 先清掉上一个临时目录：旧 trap 只认当前的 $TD，直接重新赋值会让
+    # wgcf 那次 mktemp 的目录永远留在 /tmp（2026-10-30 修）。
+    rm -rf "$TD"
+    TD=$(umask 077; mktemp -d)
+    trap 'rm -rf "$TD"' EXIT
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --max-filesize 2097152 --retry 2 -o "${TD}/checksums.txt" \
+            "https://github.com/whyvl/wireproxy/releases/download/${TAG}/checksums.txt" 2>/dev/null; then
+        rm -rf "$TD"; echo "取不到 wireproxy ${TAG} 的官方 checksums.txt，已放弃安装" >&2; exit 1
+    fi
+    WANT=$(manifest_sha256 "${TD}/checksums.txt" "$WP_DL") || WANT=""
+    if [ -z "$WANT" ]; then
+        rm -rf "$TD"; echo "checksums.txt 中 ${WP_DL} 的摘要缺失或不唯一，已放弃安装" >&2; exit 1
+    fi
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 90 --max-filesize 167772160 -o "${TD}/${WP_DL}" "https://github.com/whyvl/wireproxy/releases/download/${TAG}/${WP_DL}"; then
+        rm -rf "$TD"; echo "wireproxy 下载失败 (${TAG}/${WP_A})" >&2; exit 1
+    fi
+    if ! verify_sha "${TD}/${WP_DL}" "$WANT"; then
+        rm -rf "$TD"; echo "wireproxy 校验失败：SHA256 与官方 checksums.txt 不一致" >&2; exit 1
+    fi
+    MEMBER=$(tar_member wireproxy "${TD}/${WP_DL}") || {
+        rm -rf "$TD"; echo "wireproxy 包内含不安全路径或成员不唯一，已放弃安装" >&2; exit 1; }
+    mkdir -p "${TD}/x"
+    if ! tar -xzf "${TD}/${WP_DL}" -C "${TD}/x" "$MEMBER" 2>/dev/null; then
+        rm -rf "$TD"; echo "wireproxy 解压失败" >&2; exit 1
+    fi
+    if [ ! -f "${TD}/x/${MEMBER}" ] || [ -L "${TD}/x/${MEMBER}" ]; then
+        rm -rf "$TD"; echo "wireproxy 解压成员非法，已放弃安装" >&2; exit 1
+    fi
+    WP_STAGE=$(umask 077; mktemp "${WP_BIN}.new.XXXXXX") || { rm -rf "$TD"; exit 1; }
+    install -m 755 "${TD}/x/${MEMBER}" "$WP_STAGE" || { rm -rf "$TD" "$WP_STAGE"; exit 1; }
+    rm -rf "$TD"; trap - EXIT
+    claim_warp_assets
+    mv -f "$WP_STAGE" "$WP_BIN" || { rm -f "$WP_STAGE"; exit 1; }
+fi
+
+if [ -L "$WG_DIR" ] || [ -L "$WGCF_ACCT" ] || [ -L "$WGCF_CONF" ] || [ -L "$WP_CFG" ]; then
+    echo "WireGuard 配置目录或文件不允许为符号链接" >&2
+    exit 1
+fi
+mkdir -p "$WG_DIR"
+chmod 700 "$WG_DIR" 2>/dev/null || true
+if [ ! -f "$WGCF_ACCT" ]; then
+    log "匿名注册 Cloudflare WARP 设备..."
+    WGCF_LOG=$(umask 077; mktemp)
+    if ! (umask 077; "$WGCF_BIN" --config "$WGCF_ACCT" register --accept-tos >"$WGCF_LOG" 2>&1); then
+        tail -n 20 "$WGCF_LOG" >&2 || true
+        rm -f "$WGCF_LOG"
+        echo "WARP 匿名注册失败" >&2
+        exit 1
+    fi
+    rm -f "$WGCF_LOG"
+fi
+chmod 600 "$WGCF_ACCT" 2>/dev/null || true
+if [ ! -f "$WGCF_CONF" ]; then
+    WGCF_LOG=$(umask 077; mktemp)
+    if ! (umask 077; cd "$WG_DIR" && "$WGCF_BIN" --config "$WGCF_ACCT" generate >"$WGCF_LOG" 2>&1); then
+        tail -n 20 "$WGCF_LOG" >&2 || true
+        rm -f "$WGCF_LOG"
+        echo "WARP 配置生成失败" >&2
+        exit 1
+    fi
+    rm -f "$WGCF_LOG"
+fi
+if [ -L "$WGCF_OWNED_MARKER" ] || [ -L "${WG_DIR}/wgcf-profile.conf" ] || [ -L /root/wgcf-profile.conf ] || [ -L "$WGCF_CONF" ]; then
+    echo "检测到 wgcf 配置或归属标记路径为符号链接，已中止以防篡改宿主文件权限。" >&2
+    exit 1
+fi
+if [ ! -L "${WG_DIR}/wgcf-profile.conf" ] && [ -f "${WG_DIR}/wgcf-profile.conf" ] && [ ! -f "$WGCF_CONF" ]; then
+    mv -f -- "${WG_DIR}/wgcf-profile.conf" "$WGCF_CONF"
+fi
+if [ ! -L /root/wgcf-profile.conf ] && [ -f /root/wgcf-profile.conf ] && [ ! -f "$WGCF_CONF" ]; then
+    mv -f -- /root/wgcf-profile.conf "$WGCF_CONF"
+fi
+if [ -L "$WGCF_CONF" ] || [ ! -f "$WGCF_CONF" ]; then
+    echo "未找到 wgcf 生成的 WireGuard 配置或路径为符号链接" >&2
+    exit 1
+fi
+[ ! -L "$WGCF_CONF" ] || { echo "WireGuard 配置文件不允许为符号链接" >&2; exit 1; }
+chmod 600 "$WGCF_CONF" 2>/dev/null || true
+
+WG_PRIV=$(awk '/^PrivateKey/{print $3; exit}' "$WGCF_CONF" | tr -d '\r')
+WG_PUB=$(awk -F'= ' '/^PublicKey/{print $2; exit}' "$WGCF_CONF" | tr -d '\r')
+WG_EP=$(awk -F'= ' '/^Endpoint/{print $2; exit}' "$WGCF_CONF" | tr -d '\r')
+# 与 install.sh 一致：用 wgcf 下发的双栈地址，否则解析到 IPv6 的 WARP 域名连不上。
+WG_ADDR=$(awk -F'= ' '/^Address/{print $2; exit}' "$WGCF_CONF" | tr -d '\r')
+[ -n "$WG_ADDR" ] || WG_ADDR="172.16.0.2/32"
+case "$WG_ADDR" in *:*) WG_ALLOWED="0.0.0.0/0, ::/0" ;; *) WG_ALLOWED="0.0.0.0/0" ;; esac
+if [ -z "$WG_PRIV" ] || [ -z "$WG_PUB" ] || [ -z "$WG_EP" ] \
+        || [[ "$WG_PRIV$WG_PUB$WG_EP$WG_ADDR" =~ [[:cntrl:]] ]]; then
+    echo "WireGuard 配置解析失败 (PrivateKey/PublicKey/Endpoint 缺失或含控制字符)" >&2
+    exit 1
+fi
+
+claim_warp_assets
+(
+    umask 077
+    WP_TMP=$(mktemp "${WP_CFG}.XXXXXX")
+    trap 'rm -f "${WP_TMP:-}"' EXIT
+    cat > "$WP_TMP" <<WPEOF
+# wireproxy config (managed by hysteria2-installer, do not edit)
+[Interface]
+Address = ${WG_ADDR}
+PrivateKey = ${WG_PRIV}
+DNS = 1.1.1.1
+
+[Peer]
+PublicKey = ${WG_PUB}
+Endpoint = ${WG_EP}
+AllowedIPs = ${WG_ALLOWED}
+PersistentKeepalive = 25
+
+[Socks5]
+BindAddress = ${WARP_SOCKS_ADDR}
+WPEOF
+    chmod 600 "$WP_TMP"
+    mv -f "$WP_TMP" "$WP_CFG"
+    trap - EXIT
+)
+
+atomic_write_mode /etc/systemd/system/wireproxy.service 644 <<'WPSVCEOF'
+[Unit]
+Description=WireProxy (Cloudflare WARP SOCKS5)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+WPSVCEOF
+systemctl daemon-reload
+if ! systemctl enable wireproxy >/dev/null 2>&1; then
+    echo "wireproxy 开机自启配置失败" >&2
+    exit 1
+fi
+systemctl reset-failed wireproxy >/dev/null 2>&1 || true
+if ! systemctl restart wireproxy >/dev/null 2>&1 || [ "$(systemctl is-active wireproxy 2>/dev/null || true)" != "active" ]; then
+    echo "wireproxy 启动失败，请检查 journalctl -u wireproxy -n 30" >&2
+    exit 1
+fi
+sleep 3
+
+if ! curl --proto '=https' --proto-redir '=https' --proxy "socks5h://${WARP_SOCKS_ADDR}" --silent --fail --max-time 10 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
+    echo "wireproxy 已启动但 WARP socks5 探活失败（上游可能受限或被封禁）" >&2
+    exit 1
+fi
+log "WARP socks5 探活成功"
+
+# config.yaml 里旧 40000 端口的 WARP 出站不在这里 sed（2026-11-04 修）：脚本在出站
+# 应用锁之外，与正在进行的应用 / 回滚互相覆盖，且原地改写不落盘同步。脚本成功后
+# 由门户在 warp_apply_lock 内改写并原子落盘。
+
+if systemctl list-unit-files 2>/dev/null | grep -q '^warp-svc'; then
+    log "检测到旧的 cloudflare-warp 客户端，已停用（统一走 wireproxy 出口）"
+    systemctl disable --now warp-svc >/dev/null 2>&1 || true
+fi
+
+atomic_write_mode /usr/local/bin/hy2-warp-watchdog.sh 755 <<'WDE'
+#!/usr/bin/env bash
+set -u
+# 两个探测点都不通才重启：只看 ipify 的话，ipify 自己故障会让 wireproxy 每 3 分钟被白白重启一次。
+probe() { curl --proto '=https' --proto-redir '=https' --proxy socks5h://127.0.0.1:19898 --silent --fail --max-time 6 --max-filesize 65536 "$1" >/dev/null 2>&1; }
+if ! probe https://api4.ipify.org && ! probe https://www.cloudflare.com/cdn-cgi/trace; then
+    logger -t hy2-warp-watchdog "WARP local proxy failed. Restarting wireproxy..."
+    systemctl reset-failed wireproxy >/dev/null 2>&1 || true
+    systemctl restart wireproxy >/dev/null 2>&1 || true
+fi
+WDE
+
+atomic_write_mode /etc/systemd/system/hy2-warp-watchdog.service 644 <<'WDSE'
+[Unit]
+Description=Cloudflare WARP Watchdog for Hysteria 2
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/hy2-warp-watchdog.sh
+WDSE
+
+atomic_write_mode /etc/systemd/system/hy2-warp-watchdog.timer 644 <<'WDTE'
+[Unit]
+Description=Run WARP Watchdog every 3 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=3min
+Unit=hy2-warp-watchdog.service
+
+[Install]
+WantedBy=timers.target
+WDTE
+systemctl daemon-reload
+if ! systemctl enable --now hy2-warp-watchdog.timer >/dev/null 2>&1; then
+    echo "WARP 守护定时器 hy2-warp-watchdog.timer 启用失败" >&2
+    exit 1
+fi
+log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
+'''
+                res = subprocess.run(['bash', '-c', install_warp_sh], capture_output=True, text=True, errors='replace', timeout=180)
+                if res.returncode != 0:
+                    err_detail = (res.stderr or res.stdout or '').strip()
+                    # 🔴 2026-10-28 修：裸 bash -c 脚本失败时 stderr 常为空
+                    # （set -e 中断、无 trap），旧代码会回一句「安装失败: 安装失败」
+                    # —— 与没说一样，且没有任何落盘日志可查。
+                    # 现在：a) 兜底文案写明最常见根因与排查命令；
+                    # b) 尾部输出写进 stderr 日志（journalctl -u hysteria-portal 可见）。
+                    if not err_detail:
+                        print('[portal] install-warp failed rc=%d stdout_tail=%r' % (
+                            res.returncode, (res.stdout or '')[-500:]), file=sys.stderr, flush=True)
+                        err_detail = ('脚本中断且无错误输出（rc=%d）。常见原因：apt 源不可达、'
+                                      'wgcf 注册接口被限流。排查：journalctl -u hysteria-portal -n 50'
+                                      % res.returncode)
+                    return self.reply_json(500, {'ok': False, 'error': f'安装失败: {err_detail[-400:]}'})
+
+                # 安装脚本运行期间若并发触发整机流量停用，严禁改写 config.yaml / data['warp_enabled'] 或保留活跃服务。
+                if _warp_install_suspended():
+                    for _stop_cmd in (
+                        ['systemctl', 'stop', 'hy2-warp-watchdog.timer'],
+                        ['systemctl', 'stop', 'wireproxy'],
+                    ):
+                        try:
+                            subprocess.run(_stop_cmd, capture_output=True, timeout=15)
+                        except Exception:
+                            pass
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '节点因流量超额停用中，已中止启用 WARP，请在控制台恢复节点后再试'})
+
+                # 旧版官方 cloudflare-warp 客户端监听 40000：wireproxy 装好后把 config.yaml
+                # 里指向它的出站改成 19898。在出站应用锁内改，并原子落盘（2026-11-04 修）：
+                # 旧实现由安装脚本在锁外 sed -i，与正在进行的应用 / 回滚互相覆盖。
+                with warp_apply_lock:
+                    hy2_conf = Path('/etc/hysteria/config.yaml')
+                    try:
+                        if hy2_conf.is_symlink() or not hy2_conf.is_file() or hy2_conf.lstat().st_size > 4 * 1024 * 1024:
+                            conf_text = None
+                        else:
+                            conf_text = hy2_conf.read_bytes().decode('utf-8', errors='replace')
+                    except OSError:
+                        conf_text = None
+                    if conf_text is not None:
+                        migrated = re.sub(r'(?m)^(\s+addr:\s*)127\.0\.0\.1:40000\s*$',
+                                          r'\g<1>127.0.0.1:19898', conf_text)
+                        if migrated != conf_text:
+                            atomic_write_private(hy2_conf, migrated.encode('utf-8'))
+                # Install success is not routing success: apply the domain ACL
+                # directly, never call the legacy script with mismatched arguments.
+                with data_lock:
+                    previous_warp_enabled_exists = 'warp_enabled' in data
+                    previous_warp_rules_exists = 'warp_rules' in data
+                    previous_warp_enabled = copy.deepcopy(data.get('warp_enabled'))
+                    previous_warp_rules = copy.deepcopy(data.get('warp_rules'))
+                    data['warp_enabled'] = True
+                    if not isinstance(data.get('warp_rules'), list):
+                        data['warp_rules'] = list(DEFAULT_WARP_DOMAINS)
+                try:
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    raise
+                except OSError:
+                    with data_lock:
+                        if previous_warp_enabled_exists:
+                            data['warp_enabled'] = previous_warp_enabled
+                        else:
+                            data.pop('warp_enabled', None)
+                        if previous_warp_rules_exists:
+                            data['warp_rules'] = previous_warp_rules
+                        else:
+                            data.pop('warp_rules', None)
+                    raise
+                return self._reply_with_warp_apply({
+                    'message': 'WARP 通道安装完成，正在应用分流配置。',
+                })
+            except AtomicWriteDurabilityError as e:
+                return self.reply_json(503, {'ok': False, 'error': f'状态落盘不确定: {str(e)}'})
+            except Exception as e:
+                return self.reply_json(500, {'ok': False, 'error': f'执行异常: {str(e)}'})
+            finally:
+                _warp_install_lock.release()
+
+        def _ob_list(self):
+            """GET <prefix>outbounds/list —— 出站列表 + 模式 + 内建出站。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            with data_lock:
+                # 走 routing_state 的清洗（2026-11-04 修）：custom_outbounds / warp_rules 被写成
+                # null 或数字时 list() 抛 TypeError，连接被掐断，出口编辑器整块空白。
+                state = routing_state(data)
+                outs = state['custom_outbounds']
+                mode = state['outbound_mode']
+                rules = [r for r in state['warp_rules'] if isinstance(r, (str, dict))]
+                applying = bool(data.get('egress_applying'))
+                _raw_err = data.get('egress_apply_error') or data.get('outbound_apply_error', '')
+                error = (re.sub(r'[\x00-\x1f\x7f]', ' ', _raw_err).strip()[:300]
+                         if isinstance(_raw_err, str) else '')
+            try:
+                _cfg_p = Path('/etc/hysteria/config.yaml')
+                _cfg_st = _cfg_p.lstat()
+                if _cfg_p.is_symlink() or not _cfg_p.is_file() or _cfg_st.st_size > 4 * 1024 * 1024:
+                    raise ValueError('config.yaml 非法或过大')
+                text = _cfg_p.read_bytes().decode('utf-8', errors='replace')
+                applied = text == render_egress_config(text, state) and _hy2_config_loaded('/etc/hysteria/config.yaml')
+            except Exception:
+                applied = False
+
+            _san_ob_fn = globals().get('_sanitize_outbound_for_client')
+            if callable(_san_ob_fn):
+                safe_outs = [_san_ob_fn(o) for o in outs if isinstance(o, dict)]
+            else:
+                safe_outs = []
+                for _o in outs:
+                    if not isinstance(_o, dict):
+                        continue
+                    _copy_o = dict(_o)
+                    _ot = str(_copy_o.get('type') or '').strip().lower()
+                    if _ot == 'socks5':
+                        _copy_o['has_password'] = isinstance(_copy_o.get('password'), str) and bool(_copy_o.get('password'))
+                        _copy_o['password'] = ''
+                    elif _ot == 'http':
+                        _u = _copy_o.get('url') if isinstance(_copy_o.get('url'), str) else ''
+                        if '@' in _u and '://' in _u:
+                            _sch, _rest = _u.split('://', 1)
+                            _head, _, _tail = _rest.partition('/')
+                            if '@' in _head:
+                                _ui, _hp = _head.rsplit('@', 1)
+                                _user = (_ui.split(':', 1)[0] + ':******') if ':' in _ui else '******'
+                                _copy_o['url'] = '%s://%s@%s%s' % (_sch, _user, _hp, ('/' + _tail) if _tail else '')
+                                _copy_o['has_password'] = True
+                            else:
+                                _copy_o['has_password'] = False
+                        else:
+                            _copy_o['has_password'] = False
+                    safe_outs.append(_copy_o)
+            return self.reply_json(200, {
+                'ok': True,
+                'mode': mode,
+                'applying': applying, 'applied': applied and not applying, 'apply_error': error,
+                'outbounds': safe_outs,
+                # 规则里的旧格式是纯字符串（只有域名），前端需要渲染成对象
+                'rules': [({'domain': r, 'outbound': 'warp_socks'} if isinstance(r, str)
+                           else dict(r)) for r in rules],
+                'builtin': _existing_outbound_names(),
+                'types': [{'id': k, 'label': v[0]} for k, v in OUTBOUND_TYPES.items()],
+            })
+
+        def _read_ob_probe_params(self):
+            """解析出站探测请求参数并按需加载已保存自定义出站凭据。"""
+            try:
+                length, _len_err_code, _len_err_msg = _parse_request_body_length(
+                    self.headers, max_bytes=8192, over_limit_code=413,
+                    over_limit_msg='探测请求过大，请刷新页面后重试',
+                    invalid_msg='探测请求无效，请刷新页面后重试')
+                if _len_err_code is not None:
+                    self.close_connection = True
+                    return _len_err_code, _len_err_msg, None
+                form = parse_qs(self.rfile.read(length).decode('utf-8', errors='replace'))
+            except (ValueError, TypeError, OSError):
+                return 400, '探测请求无效，请刷新页面后重试', None
+            kind = (form.get('kind', ['direct'])[0] or 'direct').strip().lower()
+            addr = (form.get('addr', [''])[0] or '').strip()
+            form_user = (form.get('username', [''])[0] or '').strip()
+            form_pass = (form.get('password', [''])[0] or '').strip()
+            insecure = (form.get('insecure', [''])[0] or '').strip().lower() in ('1', 'true', 'yes')
+            outbound_name = (form.get('outbound_name', [''])[0] or '').strip()
+            if not outbound_name and kind == 'socks5' and addr and '@' not in addr and (form_user or form_pass):
+                addr = quote(form_user, safe='') + ':' + quote(form_pass, safe='') + '@' + addr
+            if outbound_name:
+                if len(outbound_name) > 64 or not OUTBOUND_NAME_RE.match(outbound_name):
+                    return 400, '出站名称格式不合法', None
+                saved_ob = None
+                try:
+                    with data_lock:
+                        for _ob in clean_outbounds(routing_state(data)['custom_outbounds']):
+                            if _ob.get('name') == outbound_name:
+                                saved_ob = dict(_ob)
+                                break
+                except NameError:
+                    saved_ob = None
+                if not saved_ob:
+                    return 404, '未找到指定的自定义出站，请刷新列表后重试', None
+                kind = (saved_ob.get('type') or 'direct').strip().lower()
+                if kind == 'socks5':
+                    _raw_host_port = (saved_ob.get('addr') or '').strip()
+                    _u = saved_ob.get('username') if isinstance(saved_ob.get('username'), str) else ''
+                    _p = saved_ob.get('password') if isinstance(saved_ob.get('password'), str) else ''
+                    addr = (quote(_u, safe='') + ':' + quote(_p, safe='') + '@' + _raw_host_port) if (_u or _p) else _raw_host_port
+                    insecure = False
+                elif kind == 'http':
+                    addr = (saved_ob.get('url') or '').strip()
+                    insecure = bool(saved_ob.get('insecure'))
+                else:
+                    kind, addr, insecure = 'direct', '', False
+            if kind not in ('direct', 'auto', 'warp', 'socks5', 'http'):
+                return 400, '未知的出站类型，请刷新页面后重试', None
+            if kind in ('socks5', 'http') and not addr:
+                return 400, '探测代理需要先填写代理地址', None
+            if len(addr) > 512 or any(ord(ch) < 32 or ord(ch) == 127 for ch in addr):
+                return 400, '代理地址格式不合法或长度超限', None
+            return None, '', (kind, addr, insecure, outbound_name)
+
+        def _ob_probe(self):
+            """探测真实出口地址：先经公网目标校验阻断内网与重绑定，再调用受限探测。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            err_code, err_msg, parsed_probe = self._read_ob_probe_params()
+            if err_code is not None:
+                return self.reply_json(err_code, {'ok': False, 'error': err_msg})
+            kind, addr, insecure, outbound_name = parsed_probe
+            ok_probe, clean_probe_addr, err_probe = validate_outbound_probe_target(kind, addr)
+            if not ok_probe:
+                return self.reply_json(400, {'ok': False, 'error': err_probe})
+            try:
+                _probe_sem = _ob_probe_sem
+            except NameError:
+                _probe_sem = None
+            if _probe_sem is not None and not _probe_sem.acquire(blocking=False):
+                return self.reply_json(429, {'ok': False, 'error': '出站探测并发过多，请稍后再试'})
+            try:
+                if hasattr(self, '_extend_deadline'):
+                    self._extend_deadline(45)
+                ip = detect_outbound_ip(kind, clean_probe_addr, proxy_insecure=insecure)
+                if kind == 'warp' and not ip:
+                    # 兼容尚未升级的旧官方守护进程回环端口
+                    ip = detect_outbound_ip('socks5', '127.0.0.1:40000', proxy_insecure=insecure, _allow_loopback_warp=True)
+            finally:
+                if _probe_sem is not None:
+                    _probe_sem.release()
+            return self.reply_json(200, {'ok': True, 'ip': ip, 'kind': kind})
+
+        def _ob_manage(self):
+            """POST <prefix>manage-outbounds —— 出站增删改 / 模式切换 / 规则增删。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                body, code, message = _read_admin_body(self, over_limit_msg='请求体过大')
+                if code is not None:
+                    self.close_connection = True
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                form = parse_qs(body)
+            except Exception:
+                return self.reply_json(400, {'ok': False, 'error': '请求格式无效，请刷新页面后重试'})
+            action = (form.get('action', [''])[0] or '').strip().lower()
+            if not action:
+                return self.reply_json(400, {'ok': False, 'error': '缺少 action 参数'})
+            if action not in ('save', 'delete', 'mode', 'rule-add', 'rule-del'):
+                safe_action = ''.join(ch for ch in action if ord(ch) >= 32 and ord(ch) != 127)[:64]
+                return self.reply_json(400, {'ok': False, 'error': '未知的操作类型：' + safe_action})
+
+            try:
+                _mutate_lock = egress_mutate_lock
+            except NameError:
+                _mutate_lock = globals().get('egress_mutate_lock')
+            _lock_acquired = False
+            if _mutate_lock is not None:
+                if not _mutate_lock.acquire(blocking=False):
+                    return self.reply_json(409, {'ok': False, 'error': '另一项出站或 WARP 配置修改正在保存中，请稍后重试'})
+                _lock_acquired = True
+
+            msg = ''
+            previous_egress = {}
+            _early_resp = None
+            try:
+                # ---------- 出站增删改 ----------
+                if action in ('save', 'delete'):
+                    if action == 'save':
+                        clear_password = (form.get('clear_password', [''])[0] or '').strip().lower() in ('1', 'true', 'yes', 'on')
+                        entry = {
+                            'name': (form.get('name', [''])[0] or '').strip(),
+                            'type': (form.get('type', [''])[0] or '').strip().lower(),
+                            'addr': (form.get('addr', [''])[0] or '').strip(),
+                            'url': (form.get('url', [''])[0] or '').strip(),
+                            'username': (form.get('username', [''])[0] or '').strip(),
+                            'password': (form.get('password', [''])[0] or '').strip(),
+                            'insecure': (form.get('insecure', [''])[0] or '').strip(),
+                            # 🔴 键名必须与 validate_outbound / render_outbound_yaml 一致。
+                            #   原来这里读 form 的 'ob_mode' 写进 'mode'，
+                            #   而 validate 里只认 entry['mode']（表单里没有这个字段名），
+                            #   导致 direct 的 mode **永远校验不到** —— 用户填任何值都被当作
+                            #   "未填"而放行，错值直接进 config.yaml ⇒ hysteria 起不来。
+                            #   表单侧按type 切换字段，两个键名现已统一为 mode。
+                            'mode': (form.get('mode', [''])[0] or '').strip(),
+                        }
+                        # 同名编辑已存在出站时，留空 SOCKS5 密码或保留 HTTP 脱敏掩码且主机未变则沿用已存凭据。
+                        _san_name_fn = globals().get('sanitize_outbound_name')
+                        _norm_name = _san_name_fn(entry['name']) if callable(_san_name_fn) else entry['name'].strip()
+                        if _norm_name:
+                            with data_lock:
+                                _cur_outs = [o for o in routing_state(data)['custom_outbounds'] if isinstance(o, dict)]
+                                _existing_ob = next(
+                                    (dict(o) for o in _cur_outs if o.get('name') == _norm_name),
+                                    None,
+                                )
+                            if _existing_ob is not None and _existing_ob.get('type') == entry['type']:
+                                if entry['type'] == 'socks5' and not entry['password'] and not clear_password:
+                                    _saved_pw = _existing_ob.get('password')
+                                    if isinstance(_saved_pw, str) and _saved_pw:
+                                        entry['password'] = _saved_pw
+                                elif entry['type'] == 'http' and entry['url']:
+                                    _saved_url = _existing_ob.get('url')
+                                    _keep_http_fn = globals().get('_preserve_masked_http_url')
+                                    if isinstance(_saved_url, str) and _saved_url and callable(_keep_http_fn):
+                                        entry['url'] = _keep_http_fn(entry['url'], _saved_url)
+                        ok, cleaned, err = validate_outbound(entry)
+                        if not ok:
+                            _early_resp = (400, {'ok': False, 'error': err})
+                        else:
+                            too_many_outbounds = False
+                            with data_lock:
+                                previous_egress = {'custom_outbounds': ('custom_outbounds' in data,
+                                                                        copy.deepcopy(data.get('custom_outbounds')))}
+                                # 容器被改坏成 null / 数字时按空表处理（2026-11-04 修，与删除一致）：
+                                # 旧写法 list(None) 在 data_lock 内抛 TypeError，新增出站一律失败。
+                                outs = [o for o in routing_state(data)['custom_outbounds'] if isinstance(o, dict)]
+                                existing_index = next(
+                                    (i for i, outbound in enumerate(outs)
+                                     if isinstance(outbound, dict) and outbound.get('name') == cleaned['name']),
+                                    None)
+                                if existing_index is None:
+                                    if len(outs) >= 64:
+                                        too_many_outbounds = True
+                                    else:
+                                        outs.append(cleaned)
+                                else:
+                                    outs[existing_index] = cleaned
+                                if not too_many_outbounds:
+                                    data['custom_outbounds'] = outs
+                            if too_many_outbounds:
+                                _early_resp = (400, {'ok': False, 'error': '自定义出站数量已达上限（最多 64 个），请先删除不需要的出站'})
+                            else:
+                                msg = '出站「%s」已保存' % cleaned['name']
+                    else:
+                        name = (form.get('name', [''])[0] or '').strip()
+                        if not name:
+                            _early_resp = (400, {'ok': False, 'error': '缺少 name 参数'})
+                        else:
+                            missing_outbound = False
+                            with data_lock:
+                                # 容器或条目被改坏时只丢坏条目（2026-11-03 修）：旧写法 o.get 遇到
+                                # 字符串条目、`for r in 7` 遇到数字容器都在 data_lock 内抛异常，
+                                # 连接被掐断，这个出站从面板上永远删不掉。
+                                state = routing_state(data)
+                                outs = [o for o in state['custom_outbounds'] if isinstance(o, dict)]
+                                if not any(o.get('name') == name for o in outs):
+                                    missing_outbound = True
+                                else:
+                                    previous_egress = {key: (key in data, copy.deepcopy(data.get(key))) for key in
+                                                       ('custom_outbounds', 'warp_rules', 'outbound_mode')}
+                                    data['custom_outbounds'] = [o for o in outs if o.get('name') != name]
+                                    # 删光最后一个可渲染自定义出站时同步切回按域名分流，避免持久化留下 global + 无可用出站。
+                                    _remain_valid = [o for o in clean_outbounds(data['custom_outbounds']) if validate_outbound(o)[0]]
+                                    if not _remain_valid and data.get('outbound_mode') == 'global':
+                                        data['outbound_mode'] = 'rules'
+                                    # 🔴 必须同步清理引用它的分流规则，否则 ACL 里会留下
+                                    #    不存在的出站名 ⇒ Hysteria 启动失败（且用户毫无察觉）。
+                                    data['warp_rules'] = [r for r in normalize_route_rules(state['warp_rules'])
+                                                          if r.get('outbound') != name]
+                            if missing_outbound:
+                                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                                _early_resp = (404, {'ok': False, 'error': '出站不存在'})
+                            else:
+                                msg = '出站「%s」已删除' % name
+
+                # ---------- 模式切换 ----------
+                elif action == 'mode':
+                    mode = (form.get('mode', [''])[0] or '').strip().lower()
+                    if mode not in ('rules', 'global'):
+                        _early_resp = (400, {
+                            'ok': False,
+                            'error': '模式只能是 rules（按域名分流）或 global（全局出口）'})
+                    else:
+                        no_valid_outbounds = False
+                        with data_lock:
+                            valid_outs = clean_outbounds(routing_state(data)['custom_outbounds'])
+                            valid_outs = [o for o in valid_outs if validate_outbound(o)[0]]
+                            if mode == 'global' and not valid_outs:
+                                no_valid_outbounds = True
+                            else:
+                                previous_egress = {'outbound_mode': ('outbound_mode' in data,
+                                                                     copy.deepcopy(data.get('outbound_mode')))}
+                                data['outbound_mode'] = mode
+                        if no_valid_outbounds:
+                            _early_resp = (400, {'ok': False, 'error': '请先新增一个出站，再切换全局出口'})
+                        else:
+                            msg = '已切换到' + ('全局出口' if mode == 'global' else '按域名分流')
+
+                # ---------- 分流规则增删 ----------
+                elif action in ('rule-add', 'rule-del'):
+                    dom = (form.get('domain', [''])[0] or '').strip().lower()
+                    if not dom:
+                        _early_resp = (400, {'ok': False, 'error': '缺少 domain 参数'})
+                    else:
+                        rule_error = None
+                        with data_lock:
+                            # 与 render_egress_config 同一套归一化：缺 domain 的对象、数字等坏条目
+                            # 在这里 r['domain'] 抛 KeyError，所有规则增删都 500（2026-11-03 修）。
+                            state = routing_state(data)
+                            rules = normalize_route_rules(state['warp_rules'])
+                            if action == 'rule-add':
+                                cleaned = _clean_route_domain(dom)
+                                target = (form.get('outbound', ['warp_socks'])[0] or 'warp_socks').strip()
+                                _usable_outs = [o for o in clean_outbounds(state['custom_outbounds']) if validate_outbound(o)[0]]
+                                if not _valid_route_domain(cleaned):
+                                    rule_error = '域名格式不正确'
+                                elif not outbound_target_exists(target, _usable_outs):
+                                    rule_error = '所选出站不存在，请刷新页面后重新选择已配置的出站'
+                                elif not any(r['domain'] == cleaned for r in rules) and len(rules) >= 500:
+                                    rule_error = '分流规则数量已达上限（最多 500 条），请先删除不需要的规则'
+                                else:
+                                    rules = [r for r in rules if r['domain'] != cleaned]
+                                    rules.append({'domain': cleaned, 'outbound': target})
+                                    msg = '规则「%s」→ %s 已添加' % (cleaned, target)
+                            else:
+                                cleaned = _clean_route_domain(dom) or dom
+                                rules = [r for r in rules if r['domain'] not in (cleaned, dom)]
+                                msg = '规则「%s」已删除' % cleaned
+                            if rule_error is None:
+                                previous_egress = {'warp_rules': ('warp_rules' in data,
+                                                                  copy.deepcopy(data.get('warp_rules')))}
+                                data['warp_rules'] = rules
+                        if rule_error is not None:
+                            # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                            _early_resp = (400, {'ok': False, 'error': rule_error})
+
+                if _early_resp is None:
+                    try:
+                        save_data()
+                    except AtomicWriteDurabilityError:
+                        _early_resp = (503, {'ok': False,
+                            'error': '出站设置已落盘，但目录持久化同步不确定，请刷新页面核对后重试'})
+                    except OSError as exc:
+                        with data_lock:
+                            for key, (existed, value) in previous_egress.items():
+                                if existed:
+                                    data[key] = value
+                                else:
+                                    data.pop(key, None)
+                        _early_resp = (500, {'ok': False, 'error':
+                            '保存出站设置失败：%s' % exc})
+            finally:
+                if _lock_acquired:
+                    _mutate_lock.release()
+
+            if _early_resp is not None:
+                return self.reply_json(_early_resp[0], _early_resp[1])
+            return self._reply_with_egress_apply({'message': msg}, kind='outbound')
+
+        def _h_get_warp_status(self, subpath):
+            """GET /warp-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            if hasattr(self, '_extend_deadline'):
+                self._extend_deadline(30)
+            with data_lock:
+                state = routing_state(data)
+                enabled = state['warp_enabled']
+                rules = [r['domain'] for r in normalize_route_rules(state['warp_rules']) if r['outbound'] in ('warp', 'warp_socks')]
+                overridden = state['outbound_mode'] == 'global' and bool(_renderable_outbounds(clean_outbounds(state['custom_outbounds'])))
+            # 统一到 wgcf + wireproxy(127.0.0.1:19898)；同时兼容尚未升级、
+            # 仍跑官方 cloudflare-warp(127.0.0.1:40000) 的旧节点，避免误报「未安装」
+            is_installed = warp_backend_installed()
+            connected = False
+            outbound_ip = ''
+            if is_installed and enabled:
+                # 出口 IP 探测要真的走一次外网（实测 150-300 ms），而前端每 10 秒
+                # 轮询一次状态。加 30 秒缓存：状态变化本来也不是秒级的，
+                # 且每次探测都占一个并发槽，会拖慢真正需要响应的请求。
+                with _warp_probe_lock:
+                    cached = _warp_probe_cache.get('value')
+                    cached_at = _warp_probe_cache.get('at', 0)
+                now_mono = time.monotonic()
+                if cached and 0 <= now_mono - cached_at < 30:
+                    outbound_ip, connected = cached
+                else:
+                    for warp_addr in ('127.0.0.1:19898', '127.0.0.1:40000'):
+                        outbound_ip = detect_outbound_ip('socks5', warp_addr, timeout=3)
+                        if outbound_ip:
+                            connected = True
+                            break
+                    with _warp_probe_lock:
+                        _warp_probe_cache['value'] = (outbound_ip, connected)
+                        _warp_probe_cache['at'] = time.monotonic()
+            try:
+                _stat = globals().get('stat')
+                _wcfg_p = Path('/etc/hysteria/config.yaml')
+                _wcfg_st = _wcfg_p.lstat()
+                _wcfg_is_reg = _stat.S_ISREG(_wcfg_st.st_mode) if _stat is not None else ((_wcfg_st.st_mode & 0o170000) == 0o100000)
+                if not _wcfg_is_reg or _wcfg_st.st_size > 4 * 1024 * 1024:
+                    raise ValueError('config.yaml 非法或过大')
+                cfg_text = _wcfg_p.read_bytes().decode('utf-8', errors='replace')
+                applied = cfg_text == render_egress_config(cfg_text, state)
+                applied = applied and _hy2_config_loaded('/etc/hysteria/config.yaml')
+            except Exception:
+                applied = False
+            with data_lock:
+                _raw_err = data.get('egress_apply_error') or data.get('warp_apply_error', '')
+                apply_error = (
+                    _raw_err.strip()
+                    if isinstance(_raw_err, str) and not any(ord(c) < 32 or ord(c) == 127 for c in _raw_err)
+                    else ''
+                )
+                applying = bool(data.get('egress_applying') or data.get('warp_applying'))
+            return self.reply_json(200, {
+                'ok': True,
+                'installed': is_installed,
+                'enabled': enabled,
+                'connected': connected,
+                'applied': applied and not applying,
+                'applying': applying,
+                'apply_error': apply_error,
+                'overridden': overridden,
+                'ip': outbound_ip,
+                'rules': rules
+            })
+
+    return EgressRoutes
+
+
+def _make_xray_routes(
+    *, data, data_lock, save_data, portal_path, meta_path, regenerate_page, unit_suspended,
+    close_protocol_port, reality_apply_lock,
+):
+    """共享 Xray 进程的托管入站和协议状态。"""
+    class XrayRoutes:
+        def _generate_and_apply_reality(self, restart=True, force=False, refuse_if_suspended=False):
+            """生成（或刷新）Reality 的服务端配置。
+
+            ⚠️ 2026-10-03 关键修正：**密钥对与 clients 都必须稳定**。
+            旧实现每次调用都 `uuid.uuid4()` 重新生成 UUID 并把 clients 写死成
+            1 个元素，于是：
+              * 每刷新一次 Reality，**所有客户端的链接全部失效**；
+              * 多用户共用同一个 UUID —— 任何一个人销户都会连累所有人。
+
+            现在：密钥对只在「首次」生成（已有且合法就复用，损坏则重生成），clients 由
+            reality_clients(data) 从 data['users'] 派生，一个用户一个 UUID。
+            旧配置读取、密钥校验与生成、xray.json 读盘、保留端口汇总与选口全部纳入
+            reality_apply_lock 临界区，并在写盘前于 data_lock 内提前发布启用态与同步构造
+            最新客户端列表，彻底消除锁外竞态、撤权逃逸与过期返回值。
+
+            force=True —— 只给「重置密钥对」按钮用：
+            强制重新生成 private/public key 与 short_id。
+            ⚠️ 仍然**不会**改任何用户的 UUID（那是 uuid5 派生的），
+            所以重置密钥不会让已发出去的链接全挂 —— 只有私钥变了，
+            客户端的 pbk（公钥）需要更新。
+            """
+            def _valid_reality_key(val):
+                return (
+                    isinstance(val, str)
+                    and bool(val)
+                    and len(val) <= 128
+                    and all(
+                        ('A' <= ch <= 'Z') or ('a' <= ch <= 'z') or ('0' <= ch <= '9') or ch in '+/_=-'
+                        for ch in val
+                    )
+                )
+
+            def _valid_reality_short_id(val):
+                return (
+                    isinstance(val, str)
+                    and bool(val)
+                    and len(val) <= 16
+                    and (len(val) % 2 == 0)
+                    and all(ch in '0123456789abcdefABCDEF' for ch in val)
+                )
+
+            xray_path = Path('/etc/hysteria/xray.json')
+            # 🔴 读旧配置、密钥校验/生成、读 xray.json、选口与写回必须整体在 reality_apply_lock 内：
+            # 防止双请求锁外撞口或用旧快照覆盖并发写入，并在写盘前提前发布启用态防撤权逃逸。
+            with reality_apply_lock:
+                _require_owned_xray_unit()
+                if refuse_if_suspended and unit_suspended('xray'):
+                    raise _UnitSuspendedError('节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动')
+                with data_lock:
+                    rcfg_old = copy.deepcopy(config_section(data, 'reality_config'))
+                    _data_now = dict(data)
+                old_port = _valid_port(rcfg_old.get('port')) or 0
+
+                raw_priv = '' if force else rcfg_old.get('private_key', '')
+                raw_pub = '' if force else rcfg_old.get('public_key', '')
+                priv_key = raw_priv if _valid_reality_key(raw_priv) else ''
+                pub_key = raw_pub if _valid_reality_key(raw_pub) else ''
+                if not (priv_key and pub_key):
+                    # 生成失败就停止，不能让不同节点共用硬编码私钥。
+                    p = None
+                    try:
+                        p = subprocess.run(['/usr/local/bin/xray', 'x25519'],
+                                           capture_output=True, text=True, errors='replace', timeout=5)
+                        for line in p.stdout.splitlines():
+                            if 'PrivateKey:' in line:
+                                priv_key = line.split('PrivateKey:', 1)[1].strip()
+                            elif 'Password (PublicKey):' in line or 'PublicKey:' in line:
+                                pub_key = line.split(':', 1)[1].strip()
+                    except Exception:
+                        priv_key = pub_key = ''
+                    if (not _valid_reality_key(priv_key) or not _valid_reality_key(pub_key)
+                            or p is None or p.returncode != 0):
+                        raise RuntimeError('X25519 密钥生成失败，原密钥和配置未修改')
+
+                raw_short_id = '' if force else rcfg_old.get('short_id', '')
+                short_id = raw_short_id if _valid_reality_short_id(raw_short_id) else secrets.token_hex(4)
+                dest_sni = _clean_host_scalar(rcfg_old.get('dest_sni')) or 'www.apple.com'
+
+                if xray_path.is_symlink():
+                    raise RuntimeError('xray.json 不允许为符号链接')
+                if xray_path.exists():
+                    if xray_path.lstat().st_size > 4 * 1024 * 1024:
+                        raise RuntimeError('xray.json 超过 4 MiB 上限')
+                    previous_xray_bytes = xray_path.read_bytes()
+                    previous_xray = json.loads(previous_xray_bytes.decode('utf-8', errors='replace'))
+                    if not isinstance(previous_xray, dict):
+                        raise ValueError('xray.json 顶层必须为 JSON 对象')
+                else:
+                    previous_xray_bytes = None
+                    previous_xray = None
+
+                # ---- 端口：在协议锁内自动避让，绝不硬塞 ----
+                m = read_meta_file(meta_path)
+                _avoid = set()
+                for _k in ('listen_port', 'subscription_port'):
+                    _p = _valid_port(m.get(_k))
+                    if _p:
+                        _avoid.add(_p)
+                _avoid |= managed_reserved_ports(m, _data_now, previous_xray, exclude_key='reality_config', keep_disabled=True)
+                listen_port, port_reason = _pick_reality_port(
+                    preferred=rcfg_old.get('port'), extra_blocked=_avoid,
+                    own_active=has_managed_inbound(previous_xray or {}, REALITY_INBOUND_TAG))
+                if not listen_port:
+                    raise RuntimeError(port_reason)
+                # 端口发生了变更才提示；复用上方经 _valid_port 校验的 old_port 防止非法/非有限值崩溃。
+                if old_port and old_port != listen_port:
+                    print('[portal] Reality 端口变更: %s' % port_reason,
+                          file=sys.stderr)
+
+                _resolve_host = globals().get('_resolve_node_public_host')
+                if callable(_resolve_host):
+                    public_ip = _resolve_host(m)
+                else:
+                    _cni = globals().get('clean_node_identity')
+                    _chs = globals().get('_clean_host_scalar')
+                    _has_ident = bool(
+                        (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
+                        or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
+                    ) if isinstance(m, dict) else False
+                    if _has_ident and callable(_cni):
+                        public_ip = _cni(m)[2]
+                    elif isinstance(m, dict):
+                        _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
+                        _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
+                        public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
+                    else:
+                        public_ip = '127.0.0.1'
+
+                new_rcfg = {
+                    'private_key': priv_key, 'public_key': pub_key, 'short_id': short_id,
+                    'dest_sni': dest_sni, 'port': listen_port, 'enabled': True,
+                }
+                new_rcfg['uuid'] = reality_uuid_for_user(MASTER_USER_ID)
+                new_rcfg['uri'] = reality_uri_for_user(new_rcfg, MASTER_USER_ID, public_ip,
+                                                       label='Teyir-VLESS-Reality')
+
+                _, _prev_in = (managed_inbound_index(previous_xray, REALITY_INBOUND_TAG)
+                               if previous_xray is not None else (-1, None))
+                prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
+                previous_service_state = _systemd_service_snapshot('xray')
+
+                # 写入 xray.json 前在 data_lock 内深拷贝旧配置并提前发布启用态，同时同步构造最新客户端列表，
+                # 确保并发删号/停权立即观测到启用态并在 reality_apply_lock 上排队补同步。
+                with data_lock:
+                    previous_cfg_exists = 'reality_config' in data
+                    previous_cfg = copy.deepcopy(config_section(data, 'reality_config'))
+                    data['reality_config'] = new_rcfg
+                    clients = reality_clients(data)
+
+                desired_inbound = {
+                    "tag": "vless-reality-in",
+                    "port": listen_port,
+                    "protocol": "vless",
+                    "settings": {
+                        "clients": clients,
+                        "decryption": "none"
+                    },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "reality",
+                        "realitySettings": {
+                            "show": False,
+                            "dest": f"{dest_sni}:443",
+                            "xver": 0,
+                            "serverNames": [dest_sni],
+                            "privateKey": priv_key,
+                            "shortIds": [short_id]
+                        }
+                    },
+                    "sniffing": {
+                        "enabled": True,
+                        "destOverride": ["http", "tls", "quic"]
+                    }
+                }
+                xray_json = {
+                    "log": {"loglevel": "warning"},
+                    "inbounds": [desired_inbound],
+                    "outbounds": [{"protocol": "freedom", "tag": "direct"}]
+                }
+
+                xray_applied = False
+                try:
+                    if previous_xray is not None:
+                        # 只按 tag 替换 Reality 自己那一条；VMess 入站、统计 api 入站、
+                        # routing、outbounds 一律原样保留。旧版无 tag 的 Reality 由
+                        # managed_inbound_index 的 legacy 匹配接住，写入时补上 tag。
+                        xray_json = upsert_managed_inbound(copy.deepcopy(previous_xray), REALITY_INBOUND_TAG, desired_inbound)
+
+                    # 重生成 Reality 配置时保留计量能力；仅添加回环 StatsService。
+                    # add_stats 是幂等的，且**不改任何 clients**（有断言兜底），
+                    # 所以 VMess / VLESS Encryption 入站及其 clients 不会被它重置。
+                    _meter_config_path = portal_path.parent / 'usage-meter-config.json'
+                    if _meter_config_path.exists():
+                        if _meter_config_path.is_symlink() or _meter_config_path.lstat().st_size > 1024 * 1024:
+                            raise RuntimeError('计量配置文件非法或超过 1 MiB 上限')
+                        _meter_config = json.loads(_meter_config_path.read_bytes().decode('utf-8', errors='replace'))
+                        _meter_reality = _meter_config.get('reality') if isinstance(_meter_config, dict) else None
+                        if isinstance(_meter_reality, dict):
+                            _address = _meter_reality.get('address')
+                            if not isinstance(_address, str) or not _address.startswith('127.0.0.1:'):
+                                raise ValueError('统计接口必须为回环地址')
+                            _stats_port = _valid_port(_address.rsplit(':', 1)[1])
+                            if not _stats_port:
+                                raise ValueError('统计接口端口不合法')
+                            _stats_path = Path(__file__).parent / 'usage-meter-xray-config-20261007-v1.py'
+                            _stats_spec = importlib.util.spec_from_file_location('portal_stats_cfg', _stats_path)
+                            if _stats_spec is None or _stats_spec.loader is None:
+                                raise RuntimeError('无法加载计量配置模块')
+                            _stats_mod = importlib.util.module_from_spec(_stats_spec)
+                            _stats_spec.loader.exec_module(_stats_mod)
+                            xray_json = _stats_mod.add_stats(xray_json, _stats_port)
+                    # 统一补内网 / 云元数据拦截（Reality 入站同样适用）。
+                    xray_json = add_private_network_guard(xray_json)
+                    # 流量超额停用期间只落配置、不重启，否则等于替 Reality 解除了停用。
+                    apply_xray_config_transaction(xray_json, config_path=str(xray_path),
+                                                  binary=str(Path('/usr/local/bin/xray')),
+                                                  restart=restart and not unit_suspended('xray'))
+                    xray_applied = True
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    raise
+                except Exception:
+                    with data_lock:
+                        if previous_cfg_exists:
+                            data['reality_config'] = previous_cfg
+                        else:
+                            data.pop('reality_config', None)
+                    if xray_applied:
+                        if previous_xray is None:
+                            xray_path.unlink(missing_ok=True)
+                        else:
+                            # 仅增量恢复本协议入站并叠加最新准入名单，绝不整文件覆盖并发新增入站或复活已撤销用户。
+                            with data_lock:
+                                _latest_clients = reality_clients(data)
+                            rollback_cfg = _build_xray_inbound_rollback_config(
+                                xray_path, REALITY_INBOUND_TAG, prev_inbound,
+                                previous_xray, latest_clients=_latest_clients)
+                            if rollback_cfg is not None:
+                                apply_xray_config_transaction(
+                                    rollback_cfg, config_path=str(xray_path),
+                                    binary='/usr/local/bin/xray', restart=False, enable=False)
+                        if not _restore_systemd_service_state('xray', previous_service_state):
+                            raise RuntimeError('Reality 保存失败，且 Xray 原服务状态未能完整恢复')
+                    raise
+            # 先放行新端口再回收旧端口：避免放行新端口失败时旧端口已被提前关闭导致节点失联。
+            if not firewall_port(new_rcfg.get('port'), 'tcp', open_=True):
+                raise RuntimeError('Reality 已配置，但防火墙放行端口失败')
+            if old_port and old_port != new_rcfg.get('port'):
+                close_protocol_port(old_port, 'tcp', 'reality_config')
+            return desired_inbound['settings']['clients']
+
+        def _h_post_install_xray(self, prefix):
+            """POST /install-xray 的处理逻辑（从 do_POST 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            binary_replaced = False
+            try:
+                if unit_suspended('xray'):
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '节点因流量超额停用中，请在控制台恢复节点后再安装并启用 Reality'})
+                # 三个下载源 × 45 秒 + 校验/解压，全程远超 30 秒默认死线。
+                if not self._extend_deadline(300, heavy=True):
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
+                with core_operation_lock:
+                    try:
+                        core_lock_fd = acquire_core_operation_lock()
+                    except RuntimeError as exc:
+                        if str(exc) == 'another core operation is running':
+                            return self.reply_json(409, {'ok': False, 'error': '另一个核心操作正在进行，请稍后再试'})
+                        raise
+                    try:
+                        if unit_suspended('xray'):
+                            raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再安装并启用 Reality')
+                        if xray_unit_foreign():
+                            return self.reply_json(409, {'ok': False, 'error': XRAY_FOREIGN_ERROR})
+                        ok, msg = install_xray_binary()
+                        if not ok:
+                            return self.reply_json(500, {'ok': False, 'error': msg})
+                        binary_replaced = True
+
+                        # 下载二进制耗时较长，写入服务单元与配置前必须在锁内再次复核停用态。
+                        if unit_suspended('xray'):
+                            raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再安装并启用 Reality')
+                        write_xray_unit()
+                        enable_result = subprocess.run(
+                            ['systemctl', 'enable', 'xray'], capture_output=True,
+                            text=True, errors='replace', timeout=30)
+                        if enable_result.returncode != 0:
+                            return self.reply_json(500, {'ok': False, 'error':
+                                'Xray 已安装，但开机自启设置失败：%s' %
+                                ((enable_result.stderr or '').strip()[-300:] or
+                                 'systemctl enable xray exited with %d' % enable_result.returncode)})
+                        self._generate_and_apply_reality(True, refuse_if_suspended=True)
+                        if not self._sync_reality_clients(core_lock_fd=core_lock_fd):
+                            return self.reply_json(503, {'ok': False,
+                                'error': 'Reality client synchronization failed; retry required'})
+                    finally:
+                        os.close(core_lock_fd)
+
+                # 不要谎报成功：xray 默认监听 TCP 443，若该端口已被别的服务
+                # （Caddy / Nginx 等）占用就根本起不来。必须核实服务状态 ——
+                # 否则用户只会看到"安装成功"却怎么都用不了，且不知道该查什么。
+                time.sleep(2)
+                xr_state = subprocess.run(['systemctl', 'is-active', 'xray'],
+                                          capture_output=True, text=True, errors='replace', timeout=5).stdout.strip()
+                if xr_state != 'active':
+                    xr_log = subprocess.run(['journalctl', '-u', 'xray', '-n', '8', '--no-pager'],
+                                            capture_output=True, text=True, errors='replace', timeout=5).stdout
+                    return self.reply_json(500, {'ok': False, 'error':
+                        'Xray 已安装但服务未能启动（当前状态 %s）。'
+                            '最常见原因是 TCP 443 已被其他服务（如 Caddy / Nginx）占用。'
+                            '日志尾部：%s' % (xr_state, xr_log.strip()[-400:])})
+
+                with data_lock:
+                    reality_port = config_section(data, 'reality_config').get('port', '')
+                return self.reply_json(200, {'ok': True, 'message': 'Xray-core 安装成功，VLESS-Reality 已在 TCP %s 端口就绪！' % reality_port})
+            except (_UnitSuspendedError, _ForeignUnitError) as e:
+                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
+            except Exception as e:
+                # 二进制已经换成新版后，后续配置一步失败（例如找不到空闲端口）时要说清楚：
+                # 旧回复只有「安装执行异常」，管理员不知道正在跑的协议下次重启就会用新核心。
+                if binary_replaced:
+                    return self.reply_json(500, {'ok': False, 'error':
+                        'Xray 核心已替换为新版本，但 Reality 配置未完成：%s' % str(e)})
+                return self.reply_json(500, {'ok': False, 'error': f'安装执行异常: {str(e)}'})
+
+        def _h_post_manage_reality(self, prefix):
+            """POST /manage-reality 的处理逻辑（从 do_POST 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                form = parse_qs(body)
+                action = form.get('action', ['toggle'])[0]
+
+                if action in ('toggle', 'enable', 'disable'):
+                    # 与另外四个协议保持同样的操作期限，覆盖配置落盘、重启和健康检查。
+                    if hasattr(self, '_extend_deadline'):
+                        self._extend_deadline(120)
+                    # 🔴 只动 Reality 自己的入站（2026-10-24 修）。
+                    # 旧实现用 `systemctl stop xray` 关闭 Reality —— 那会把
+                    # 同一进程里的 VMess / VLESS Encryption 一起停掉；
+                    # 而开启时又直接 restart，会把用户先前**主动关掉**的
+                    # 其它协议一并复活。现在与另两个协议同一套语义：
+                    # 移除/写回自己的入站，再重启一次（restart，不是 stop）。
+                    xray_path = Path('/etc/hysteria/xray.json')
+                    try:
+                        cfg_now = _read_xray_json(xray_path, strict=True)
+                    except (OSError, ValueError) as _xerr:
+                        return self.reply_json(500, {'ok': False, 'error':
+                            str(_xerr) if '未做任何修改' in str(_xerr) else 'xray.json 不是合法 JSON，未做任何修改'})
+                    if cfg_now is not None and not isinstance(cfg_now, dict):
+                        return self.reply_json(500, {'ok': False, 'error':
+                            'xray.json 不是合法 JSON 对象，未做任何修改'})
+                    reality_on = bool(cfg_now) and has_managed_inbound(cfg_now, REALITY_INBOUND_TAG)
+                    # 也接受明确的 enable / disable（2026-11-13 加，与 VMess 等协议一致）：调用方按自己看到的
+                    # 状态下指令，状态已经符合时什么都不动。页面停留久了或在别处改过时，toggle 会把「想开」变成关掉。
+                    if action == 'toggle':
+                        action = 'disable' if reality_on else 'enable'
+                    if action == 'disable' and not reality_on:
+                        return self.reply_json(200, {'ok': True, 'active': False, 'message': 'Reality 本来就没有启用'})
+                    if action == 'enable' and reality_on:
+                        return self.reply_json(200, {'ok': True, 'active': True, 'message': 'Reality 已经开启'})
+                    if action == 'disable':
+                        old_reality_port = 0
+                        # 将配置移除、更新 data['reality_config']、save_data() 及异常回滚整体纳入三把锁作用域，
+                        # 严守 data_lock 绝不包住 save_data()，且回滚仅按最新准入名单恢复本协议入站。
+                        with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                            _require_owned_xray_unit()
+                            current = _read_xray_json(xray_path) or cfg_now
+                            if not isinstance(current, dict):
+                                current = cfg_now
+                            original_config = copy.deepcopy(current)
+                            _, _prev_in = managed_inbound_index(current, REALITY_INBOUND_TAG)
+                            prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
+                            with data_lock:
+                                old_state = copy.deepcopy(data.get('reality_config'))
+                                _cfg_port = _valid_port(config_section(data, 'reality_config').get('port')) or 0
+                            _inbound_port = _valid_port(prev_inbound.get('port')) if isinstance(prev_inbound, dict) else 0
+                            old_reality_port = _inbound_port or _cfg_port or 0
+                            remove_managed_inbound(current, REALITY_INBOUND_TAG)
+                            apply_xray_config_transaction(
+                                current, config_path=str(xray_path),
+                                binary='/usr/local/bin/xray',
+                                restart=not unit_suspended('xray'))
+                            with data_lock:
+                                _kept = dict(config_section(data, 'reality_config'))
+                                _kept['enabled'] = False
+                                data['reality_config'] = _kept
+                            try:
+                                save_data()
+                            except AtomicWriteDurabilityError:
+                                raise
+                            except OSError:
+                                try:
+                                    with data_lock:
+                                        _latest_clients = reality_clients(data)
+                                    rollback_cfg = _build_xray_inbound_rollback_config(
+                                        xray_path, REALITY_INBOUND_TAG, prev_inbound,
+                                        original_config, latest_clients=_latest_clients)
+                                    if rollback_cfg is not None:
+                                        apply_xray_config_transaction(
+                                            rollback_cfg, config_path=str(xray_path),
+                                            binary='/usr/local/bin/xray',
+                                            restart=not unit_suspended('xray'))
+                                finally:
+                                    with data_lock:
+                                        if old_state is not None:
+                                            data['reality_config'] = old_state
+                                        else:
+                                            data.pop('reality_config', None)
+                                raise
+                        # 停用后重建连接页与订阅缓存，避免订阅中残留已关闭的 Reality 节点。
+                        regenerate_page()
+                        new_active = False
+                        if old_reality_port and not close_protocol_port(
+                                old_reality_port, 'tcp', 'reality_config'):
+                            return self.reply_json(500, {'ok': False, 'error':
+                                'Reality 已关闭，但旧端口防火墙规则未能回收'})
+                    else:
+                        if unit_suspended('xray'):
+                            return self.reply_json(409, {'ok': False, 'error': '节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动'})
+                        with core_operation_lock, core_operation_file_lock():
+                            _require_owned_xray_unit()
+                            if unit_suspended('xray'):
+                                raise _UnitSuspendedError('节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动')
+                            self._generate_and_apply_reality(True, refuse_if_suspended=True)
+                        if not Path('/usr/local/bin/xray').exists():
+                            return self.reply_json(500, {'ok': False, 'error': 'Xray 未安装'})
+                        try:
+                            actual = subprocess.run(['systemctl', 'is-active', 'xray'],
+                                                    capture_output=True, text=True,
+                                                    encoding='utf-8', errors='replace', timeout=3).stdout.strip()
+                        except (OSError, subprocess.SubprocessError):
+                            actual = ''
+                        if actual != 'active':
+                            return self.reply_json(500, {'ok': False, 'error': 'Reality 尚未运行，不能报告已开启'})
+                        # 启用成功后重建管理页摘要与订阅缓存，立即体现新开启的 Reality 节点。
+                        regenerate_page()
+                        new_active = True
+                    return self.reply_json(200, {'ok': True, 'active': new_active})
+
+                elif action == 'reset':
+                    # Reality 已关闭时不能借「重置密钥」把它重新打开（2026-11-04 修）：重建会
+                    # 写回入站、重启 Xray、重新放行端口，而回复只说「已重置密钥」。
+                    xray_path = Path('/etc/hysteria/xray.json')
+                    cfg_now = _read_xray_json(xray_path)
+                    if not (isinstance(cfg_now, dict) and has_managed_inbound(cfg_now, REALITY_INBOUND_TAG)):
+                        return self.reply_json(409, {'ok': False, 'error':
+                            'Reality 当前未开启；请先开启 Reality，再重置密钥'})
+                    # force=True：只有「重置密钥」按钮才真的换密钥对。
+                    # 用户的 UUID 是 uuid5 派生的，不受密钥轮换影响。
+                    # 入锁后严格复核 xray.json 防止与并发 disable 交错复活已停用入站（严禁在锁内发响应）。
+                    _reset_still_active = False
+                    _reset_read_err = ''
+                    with core_operation_lock, core_operation_file_lock():
+                        _require_owned_xray_unit()
+                        try:
+                            cfg_locked = _read_xray_json(xray_path, strict=True)
+                        except (OSError, ValueError) as _xerr:
+                            _reset_read_err = (
+                                str(_xerr) if '未做任何修改' in str(_xerr) else 'xray.json 不是合法 JSON，未做任何修改'
+                            )
+                            cfg_locked = None
+                        if not _reset_read_err:
+                            if cfg_locked is not None and not isinstance(cfg_locked, dict):
+                                _reset_read_err = 'xray.json 不是合法 JSON 对象，未做任何修改'
+                            elif isinstance(cfg_locked, dict) and has_managed_inbound(cfg_locked, REALITY_INBOUND_TAG):
+                                _reset_still_active = True
+                                self._generate_and_apply_reality(True, force=True)
+                    if _reset_read_err:
+                        return self.reply_json(500, {'ok': False, 'error': _reset_read_err})
+                    if not _reset_still_active:
+                        return self.reply_json(409, {'ok': False, 'error':
+                            'Reality 当前未开启；请先开启 Reality，再重置密钥'})
+                    # 密钥重置成功后重建管理页摘要与订阅缓存，避免页面内嵌公钥滞后。
+                    regenerate_page()
+                    # 整机超额停用时 _generate_and_apply_reality 只写配置不重启（2026-11-03 修）：
+                    # 旧回复一律写「已重启生效」，而节点仍在用旧密钥、订阅里已经是新 pbk。
+                    if unit_suspended('xray'):
+                        return self.reply_json(200, {'ok': True, 'message':
+                            '已重置密钥；节点因流量超额停用中，新密钥将在控制台恢复节点时生效'})
+                    return self.reply_json(200, {'ok': True, 'message': '已重置密钥并重启生效'})
+
+                return self.reply_json(400, {'ok': False, 'error': '未知的 Reality 操作类型，请刷新页面后重试'})
+            except (_UnitSuspendedError, _ForeignUnitError) as e:
+                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
+            except AtomicWriteDurabilityError as e:
+                return self.reply_json(503, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
+            except Exception as e:
+                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
+
+        def _vmess_certificate(self, domain, protocol='VMess'):
+            """挑一张**能对外出示**的证书给 TLS 协议用，返回 (cert, key, sni)。
+
+            与 Reality 不同，VMess-WS 与 VLESS Encryption 都是真正的 TLS 服务端，
+            必须出示一张客户端能验证通过的证书。这里只认「有 SAN 且覆盖域名」的证书：
+              * 自签证书在多数客户端会直接报错，不静默降级成 insecure；
+              * 证书与私钥必须配对，否则 Xray 预检会失败。
+            做不到就抛异常，让调用方明确拒绝启用，而不是生成一份必然连不上的配置。
+
+            protocol 只影响错误文案：两个协议共用同一套校验，但报错必须说清
+            是哪个协议启用失败，否则用户会去查错地方。
+            """
+            cfg_dir = Path('/etc/hysteria')
+            cert_file, cn, sans, self_signed = _resolve_live_cert(cfg_dir)
+            if not cert_file or not Path(cert_file).is_file():
+                raise RuntimeError('找不到可用 TLS 证书，%s 需要先配置证书' % protocol)
+            if self_signed:
+                raise RuntimeError('当前为自签证书，%s 客户端无法校验；请先配置域名证书' % protocol)
+            cert_path_str = str(cert_file)
+            if cert_path_str.startswith('-') or any(ord(c) < 32 or ord(c) == 127 for c in cert_path_str):
+                raise RuntimeError('证书路径不合法，%s 不能启用' % protocol)
+            validity = subprocess.run(['openssl', 'x509', '-in', cert_path_str, '-noout',
+                                       '-checkend', '0'], capture_output=True,
+                                      text=True, encoding='utf-8', errors='replace', timeout=5)
+            if validity.returncode != 0:
+                raise RuntimeError('证书已过期或无效，%s 不能启用' % protocol)
+            starts = subprocess.run(['openssl', 'x509', '-in', cert_path_str, '-noout',
+                                     '-startdate'], capture_output=True,
+                                    text=True, encoding='utf-8', errors='replace', timeout=5)
+            if starts.returncode != 0 or not starts.stdout.startswith('notBefore='):
+                raise RuntimeError('无法读取证书生效时间，%s 不能启用' % protocol)
+            try:
+                not_before = datetime.datetime.strptime(
+                    starts.stdout.strip().split('=', 1)[1], '%b %d %H:%M:%S %Y %Z'
+                ).replace(tzinfo=datetime.timezone.utc).timestamp()
+            except (ValueError, OverflowError):
+                raise RuntimeError('无法解析证书生效时间，%s 不能启用' % protocol)
+            if not_before > time.time():
+                raise RuntimeError('证书尚未生效，%s 不能启用' % protocol)
+            _clean_sans_set = {n.strip() for n in (sans or []) if isinstance(n, str) and n.strip()}
+            names = _clean_sans_set if _clean_sans_set else ({cn.strip()} if isinstance(cn, str) and cn.strip() else set())
+            if not certificate_covers_domain(domain, sans, cn):
+                raise RuntimeError('证书不包含域名 %s（现有: %s）' % (
+                    domain, ', '.join(sorted(names)) or '无'))
+            key_file = _find_cert_key(Path(cert_file), cfg_dir)
+            if key_file is None:
+                raise RuntimeError(
+                    '找不到与证书 %s 配对的私钥；%s 需要证书与私钥成对可用'
+                    % (cert_file, protocol))
+            # 证书链必须完整（至少叶证书 + 中间证书）。Go 系客户端
+            # （Xray / v2rayN / hysteria）不会通过 AIA 补齐中间证书，
+            # 只给叶证书时握手会报 x509: certificate signed by unknown authority。
+            # 以非阻塞方式打开并经 fstat 严格核验常规文件（允许证书续签软链，杜绝 FIFO 阻塞与句柄泄漏），
+            # 体积上限收敛至 256 KiB（不超过 4 MiB 全局上界）。
+            _cert_max_bytes = min(256 * 1024, 4 * 1024 * 1024)
+            _cf_fd = None
+            try:
+                _cf_fd = os.open(cert_path_str, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0))
+                _cf_st = os.fstat(_cf_fd)
+                _stat_mod = globals().get('stat')
+                _cf_is_reg = (
+                    _stat_mod.S_ISREG(_cf_st.st_mode)
+                    if _stat_mod is not None else ((_cf_st.st_mode & 0o170000) == 0o100000)
+                )
+                if not _cf_is_reg:
+                    raise RuntimeError('证书 %s 不是常规文件，%s 不能启用' % (cert_file, protocol))
+                if _cf_st.st_size > _cert_max_bytes:
+                    raise RuntimeError('证书 %s 体积超过 256 KiB 上限，%s 不能启用' % (cert_file, protocol))
+                _chunks = []
+                _total = 0
+                while True:
+                    _chunk = os.read(_cf_fd, min(65536, _cert_max_bytes - _total + 1))
+                    if not _chunk:
+                        break
+                    _total += len(_chunk)
+                    if _total > _cert_max_bytes:
+                        raise RuntimeError('证书 %s 体积超过 256 KiB 上限，%s 不能启用' % (cert_file, protocol))
+                    _chunks.append(_chunk)
+                pem_text = b''.join(_chunks).decode('utf-8', errors='ignore')
+            except OSError:
+                pem_text = ''
+            finally:
+                if _cf_fd is not None:
+                    try:
+                        os.close(_cf_fd)
+                    except OSError:
+                        pass
+            _cert_blocks = sum(1 for _ln in pem_text.splitlines() if _ln.strip() == '-----BEGIN CERTIFICATE-----')
+            if _cert_blocks < 2:
+                raise RuntimeError(
+                    '证书 %s 只有叶证书、缺少中间证书链；客户端会报 unknown authority。'
+                    '请使用 fullchain 或包含完整链的证书文件' % cert_file)
+            return str(cert_file), str(key_file), domain
+
+        def _vmess_ws_path(self):
+            """随机且**持久**的 WS 路径。路径本身不是机密，但随机值能挡掉
+            按固定路径扫描的主动探测；它写在订阅里，所以必须稳定。"""
+            with data_lock:
+                existing = config_section(data, 'vmess_config').get('ws_path')
+            if isinstance(existing, str) and re.fullmatch(r'/[A-Za-z0-9_\-]{8,48}', existing):
+                return existing
+            return '/' + secrets.token_urlsafe(18).replace('=', '')
+
+        def _apply_vmess_enable(self):
+            """启用 VMess：写托管入站 → 事务替换 → 重启 xray → 落配置。
+
+            顺序刻意如此：**配置先落地、数据后写入**。反过来一旦事务失败，
+            data 里就留下一个「显示已启用、实际没有」的状态。
+            """
+            m = read_meta_file(meta_path)
+            _resolve_host = globals().get('_resolve_node_public_host')
+            if callable(_resolve_host):
+                public_ip = _resolve_host(m)
+            else:
+                _cni = globals().get('clean_node_identity')
+                _chs = globals().get('_clean_host_scalar')
+                _has_ident = bool(
+                    (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
+                    or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
+                ) if isinstance(m, dict) else False
+                if _has_ident and callable(_cni):
+                    public_ip = _cni(m)[2]
+                elif isinstance(m, dict):
+                    _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
+                    _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
+                    public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
+                else:
+                    public_ip = '127.0.0.1'
+            raw_sn = m.get('server_name')
+            domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
+            if not domain or not _is_dns_name(domain):
+                raise RuntimeError('VMess 需要先绑定域名（当前无可用 server_name）')
+            cert_file, key_file, sni = self._vmess_certificate(domain)
+            xray_path = Path('/etc/hysteria/xray.json')
+            if not Path('/usr/local/bin/xray').exists():
+                raise RuntimeError('Xray 核心未安装')
+            # 核心锁必须先于协议锁，避免与撤销路径形成反向锁序；
+            # 将读 old / 读 xray.json / 选口 / 生成或复用 ws_path / 写配置 / save_data() 与异常回滚
+            # 整体纳入三锁作用域（严守 data_lock 仅短暂包裹内存读写，绝不包磁盘或子进程）。
+            with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                _require_owned_xray_unit()
+                try:
+                    _vmess_susp = unit_suspended('xray')
+                except NameError:
+                    _vmess_susp = False
+                if _vmess_susp:
+                    raise _UnitSuspendedError('节点因流量超额停用中，VMess 将在控制台恢复节点时一并恢复')
+                if xray_path.is_symlink():
+                    raise RuntimeError('xray.json 不允许为符号链接')
+                if xray_path.exists():
+                    if xray_path.lstat().st_size > 4 * 1024 * 1024:
+                        raise RuntimeError('xray.json 超过 4 MiB 上限')
+                    original_config = json.loads(xray_path.read_bytes().decode('utf-8', errors='replace'))
+                    if not isinstance(original_config, dict):
+                        raise ValueError('xray.json 顶层必须为 JSON 对象')
+                else:
+                    original_config = None
+                _cfg_now = original_config
+                with data_lock:
+                    old = dict(config_section(data, 'vmess_config'))
+                    reality_port = config_section(data, 'reality_config').get('port')
+                    _data_now = dict(data)
+                # 必须显式避开 Reality 的端口：它可能刚写进配置、尚未重启，
+                # 监听表里还看不到，只靠 ss 探测会让两者撞同一个端口。
+                blocked = managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='vmess_config', keep_disabled=True)
+                _rp_valid = _valid_port(reality_port)
+                if _rp_valid:
+                    blocked.add(_rp_valid)
+                listen_port, reason = _pick_reality_port(
+                    preferred=old.get('port'), default=2087,
+                    extra_blocked=blocked,
+                    own_active=has_managed_inbound(_cfg_now or {}, VMESS_INBOUND_TAG))
+                if not listen_port:
+                    raise RuntimeError(reason)
+                ws_path = self._vmess_ws_path()
+                was_active = _systemd_state('xray') == 'active'
+                previous_service_state = _systemd_service_snapshot('xray')
+                inbound = {
+                    'tag': VMESS_INBOUND_TAG,
+                    'port': listen_port,
+                    'protocol': 'vmess',
+                    'settings': {'clients': []},
+                    'streamSettings': {
+                        'network': 'ws',
+                        'security': 'tls',
+                        'tlsSettings': {
+                            'serverName': sni,
+                            'certificates': [{'certificateFile': cert_file,
+                                              'keyFile': key_file}],
+                        },
+                        'wsSettings': {'path': ws_path},
+                    },
+                    'sniffing': {'enabled': True,
+                                 'destOverride': ['http', 'tls', 'quic']},
+                }
+                with data_lock:
+                    inbound['settings']['clients'] = vmess_clients(data)
+                _, _prev_in = managed_inbound_index(original_config, VMESS_INBOUND_TAG) if original_config is not None else (-1, None)
+                prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
+                config = (copy.deepcopy(original_config) if original_config is not None else
+                          {'log': {'loglevel': 'warning'},
+                           'outbounds': [{'protocol': 'freedom', 'tag': 'direct'}]})
+                config = upsert_managed_inbound(config, VMESS_INBOUND_TAG, inbound)
+                apply_xray_config_with_meter(
+                    config, xray_path, portal_path.parent / 'usage-meter-config.json',
+                    Path(__file__).parent)
+                new_cfg = {'enabled': True, 'port': listen_port, 'domain': domain, 'sni': sni,
+                           'ws_path': ws_path, 'uuid': vmess_uuid_for_user(MASTER_USER_ID)}
+                new_cfg['uri'] = vmess_uri_for_user(new_cfg, MASTER_USER_ID, public_ip,
+                                                    label='VMess-WS-' + domain)
+                with data_lock:
+                    old_state = data.get('vmess_config')
+                    data['vmess_config'] = new_cfg
+                try:
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    raise
+                except OSError:
+                    try:
+                        if original_config is None:
+                            xray_path.unlink(missing_ok=True)
+                            if (isinstance(previous_service_state, dict)
+                                    and previous_service_state.get('active') in ('active', 'inactive', 'failed')
+                                    and previous_service_state.get('enabled') in (
+                                        'enabled', 'disabled', 'enabled-runtime', 'static', 'indirect', 'not-found')):
+                                if not _restore_systemd_service_state('xray', previous_service_state):
+                                    raise RuntimeError('VMess 保存失败，且 Xray 原服务状态未能完整恢复')
+                            else:
+                                try:
+                                    subprocess.run(['systemctl', 'stop', 'xray'], capture_output=True, timeout=30)
+                                except (OSError, subprocess.SubprocessError):
+                                    pass
+                        else:
+                            with data_lock:
+                                _latest_clients = vmess_clients(data)
+                            rollback_cfg = _build_xray_inbound_rollback_config(
+                                xray_path, VMESS_INBOUND_TAG, prev_inbound,
+                                original_config, latest_clients=_latest_clients)
+                            if rollback_cfg is not None:
+                                apply_xray_config_transaction(
+                                    rollback_cfg, config_path=str(xray_path),
+                                    binary='/usr/local/bin/xray', restart=was_active and not unit_suspended('xray'),
+                                    enable=False)
+                    finally:
+                        with data_lock:
+                            if old_state is None:
+                                data.pop('vmess_config', None)
+                            else:
+                                data['vmess_config'] = old_state
+                    raise
+            # 启用后重建页面：连接页的 Clash/sing-box 文本与二维码要立刻
+            # 包含新协议，否则要手动刷新页面才看得到（2026-10-29 修）。
+            regenerate_page()
+            if not firewall_port(listen_port, 'tcp', open_=True):
+                raise RuntimeError('VMess 配置已保存，但防火墙放行端口失败')
+            # 换了端口要收回旧端口的放行规则，与 Reality 一致（2026-11-03 修）：旧实现只放行
+            # 新端口，旧端口的入站规则一直留着，之后别的服务监听在那里就直接暴露在公网。
+            _old_port = _valid_port(old.get('port'))
+            if _old_port and _old_port != listen_port:
+                close_protocol_port(_old_port, 'tcp', 'vmess_config')
+            return new_cfg
+
+        def _apply_vlessenc_enable(self):
+            """启用 VLESS Encryption：生成/复用密钥对 → 写托管入站 → 事务重启。
+
+            与 VMess 一样需要域名 + 可信证书（它是真正的 TLS 服务端）。
+            密钥对只在**首次**生成：换掉 decryption 会让所有已下发的
+            encryption 立刻失效，等于把在用的用户全部踢下线。
+            """
+            m = read_meta_file(meta_path)
+            _resolve_host = globals().get('_resolve_node_public_host')
+            if callable(_resolve_host):
+                public_ip = _resolve_host(m)
+            else:
+                _cni = globals().get('clean_node_identity')
+                _chs = globals().get('_clean_host_scalar')
+                _has_ident = bool(
+                    (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
+                    or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
+                ) if isinstance(m, dict) else False
+                if _has_ident and callable(_cni):
+                    public_ip = _cni(m)[2]
+                elif isinstance(m, dict):
+                    _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
+                    _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
+                    public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
+                else:
+                    public_ip = '127.0.0.1'
+            raw_sn = m.get('server_name')
+            domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
+            if not domain or not _is_dns_name(domain):
+                raise RuntimeError('VLESS Encryption 需要先绑定域名（当前无可用 server_name）')
+            cert_file, key_file, sni = self._vmess_certificate(domain, 'VLESS Encryption')
+            xray_path = Path('/etc/hysteria/xray.json')
+            if not Path('/usr/local/bin/xray').exists():
+                raise RuntimeError('Xray 核心未安装')
+            # 读 old / 读 xray.json / 选口 / 生成或复用后量子密钥对 / 读-改-写与 save_data() / 回滚
+            # 统一纳入三锁作用域，防止并发启用撞口或互相覆写已下发密钥。
+            with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                _require_owned_xray_unit()
+                try:
+                    _vle_susp = unit_suspended('xray')
+                except NameError:
+                    _vle_susp = False
+                if _vle_susp:
+                    raise _UnitSuspendedError('节点因流量超额停用中，VLESS Encryption 将在控制台恢复节点时一并恢复')
+                if xray_path.is_symlink():
+                    raise RuntimeError('xray.json 不允许为符号链接')
+                if xray_path.exists():
+                    if xray_path.lstat().st_size > 4 * 1024 * 1024:
+                        raise RuntimeError('xray.json 超过 4 MiB 上限')
+                    original_config = json.loads(xray_path.read_bytes().decode('utf-8', errors='replace'))
+                    if not isinstance(original_config, dict):
+                        raise ValueError('xray.json 顶层必须为 JSON 对象')
+                else:
+                    original_config = None
+                _cfg_now = original_config
+                with data_lock:
+                    old = dict(config_section(data, 'vlessenc_config'))
+                    blocked_ports = {
+                        _valid_port(_cand_p) or None
+                        for _cand_p in (
+                            m.get('listen_port'),
+                            m.get('subscription_port'),
+                            config_section(data, 'reality_config').get('port'),
+                            config_section(data, 'vmess_config').get('port'),
+                        )
+                    }
+                    _data_now = dict(data)
+                blocked_ports |= managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='vlessenc_config', keep_disabled=True)
+                listen_port, reason = _pick_reality_port(
+                    preferred=old.get('port'), default=2088, extra_blocked=blocked_ports,
+                    own_active=has_managed_inbound(_cfg_now or {}, VLESSENC_INBOUND_TAG))
+                if not listen_port:
+                    raise RuntimeError(reason)
+                decryption = old.get('decryption', '')
+                encryption = old.get('encryption', '')
+                if not (isinstance(decryption, str) and decryption and not any(ord(c) < 32 or ord(c) == 127 for c in decryption)
+                        and isinstance(encryption, str) and encryption and not any(ord(c) < 32 or ord(c) == 127 for c in encryption)):
+                    decryption, encryption = generate_vless_encryption_pair()
+                was_active = _systemd_state('xray') == 'active'
+                previous_service_state = _systemd_service_snapshot('xray')
+                inbound = {
+                    'tag': VLESSENC_INBOUND_TAG,
+                    'port': listen_port,
+                    'protocol': 'vless',
+                    'settings': {'clients': [], 'decryption': decryption},
+                    'streamSettings': {
+                        'network': 'tcp',
+                        'security': 'tls',
+                        'tlsSettings': {
+                            'serverName': sni,
+                            'certificates': [{'certificateFile': cert_file,
+                                              'keyFile': key_file}],
+                        },
+                    },
+                    'sniffing': {'enabled': True,
+                                 'destOverride': ['http', 'tls', 'quic']},
+                }
+                with data_lock:
+                    inbound['settings']['clients'] = vlessenc_clients(data)
+                _, _prev_in = managed_inbound_index(original_config, VLESSENC_INBOUND_TAG) if original_config is not None else (-1, None)
+                prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
+                config = (copy.deepcopy(original_config) if original_config is not None else
+                          {'log': {'loglevel': 'warning'},
+                           'outbounds': [{'protocol': 'freedom', 'tag': 'direct'}]})
+                config = upsert_managed_inbound(config, VLESSENC_INBOUND_TAG, inbound)
+                apply_xray_config_with_meter(
+                    config, xray_path, portal_path.parent / 'usage-meter-config.json',
+                    Path(__file__).parent)
+                new_cfg = {'enabled': True, 'port': listen_port, 'domain': domain, 'sni': sni,
+                           'decryption': decryption, 'encryption': encryption}
+                new_cfg['uri'] = vlessenc_uri_for_user(new_cfg, MASTER_USER_ID, public_ip,
+                                                       label='VLESS-Enc-' + domain)
+                with data_lock:
+                    old_state = data.get('vlessenc_config')
+                    data['vlessenc_config'] = new_cfg
+                try:
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    raise
+                except OSError:
+                    try:
+                        if original_config is None:
+                            xray_path.unlink(missing_ok=True)
+                            if (isinstance(previous_service_state, dict)
+                                    and previous_service_state.get('active') in ('active', 'inactive', 'failed')
+                                    and previous_service_state.get('enabled') in (
+                                        'enabled', 'disabled', 'enabled-runtime', 'static', 'indirect', 'not-found')):
+                                if not _restore_systemd_service_state('xray', previous_service_state):
+                                    raise RuntimeError('VLESS Encryption 保存失败，且 Xray 原服务状态未能完整恢复')
+                            else:
+                                try:
+                                    subprocess.run(['systemctl', 'stop', 'xray'], capture_output=True, timeout=30)
+                                except (OSError, subprocess.SubprocessError):
+                                    pass
+                        else:
+                            with data_lock:
+                                _latest_clients = vlessenc_clients(data)
+                            rollback_cfg = _build_xray_inbound_rollback_config(
+                                xray_path, VLESSENC_INBOUND_TAG, prev_inbound,
+                                original_config, latest_clients=_latest_clients)
+                            if rollback_cfg is not None:
+                                apply_xray_config_transaction(
+                                    rollback_cfg, config_path=str(xray_path),
+                                    binary='/usr/local/bin/xray', restart=was_active and not unit_suspended('xray'),
+                                    enable=False)
+                    finally:
+                        with data_lock:
+                            if old_state is None:
+                                data.pop('vlessenc_config', None)
+                            else:
+                                data['vlessenc_config'] = old_state
+                    raise
+            # 启用后重建页面：连接页的 Clash/sing-box 文本与二维码要立刻
+            # 包含新协议，否则要手动刷新页面才看得到（2026-10-29 修）。
+            regenerate_page()
+            if not firewall_port(listen_port, 'tcp', open_=True):
+                raise RuntimeError('VLESS Encryption 配置已保存，但防火墙放行端口失败')
+            # 换了端口要收回旧端口的放行规则，与 Reality 一致（2026-11-03 修）：旧实现只放行
+            # 新端口，旧端口的入站规则一直留着，之后别的服务监听在那里就直接暴露在公网。
+            _old_port = _valid_port(old.get('port'))
+            if _old_port and _old_port != listen_port:
+                close_protocol_port(_old_port, 'tcp', 'vlessenc_config')
+            return new_cfg
+
+        def _h_post_manage_vmess(self, prefix):
+            return self._route_manage_xray_tls('vmess')
+
+        def _h_get_vmess_status(self, subpath):
+            """GET /vmess-status —— 状态以**实际入站**为准，不看 data 里的残留配置。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            self._extend_deadline(30)
+            installed = Path('/usr/local/bin/xray').exists()
+            xray_path = Path('/etc/hysteria/xray.json')
+            cfg = _read_xray_json(xray_path)
+            active = cfg is not None and managed_inbound_active(cfg, VMESS_INBOUND_TAG)
+            with data_lock:
+                # 配置可能被改成数字/字符串：dict(7) 抛 TypeError，
+                # 整个 /vmess-status 500，协议卡片整块空白。
+                _v = data.get('vmess_config')
+                vcfg = dict(_v) if isinstance(_v, dict) else {}
+            _clean_text = lambda v: (
+                v.strip()
+                if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
+                else ''
+            )
+            qr_svg = ''
+            _uri = _clean_text(vcfg.get('uri'))
+            if active and _uri:
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    qr_svg, _ = _qr_helper(_uri, timeout=3, acquire_timeout=0.2, log_tag='vmess_qr', run_fn=subprocess.run)
+                else:
+                    try:
+                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
+                                            input=_uri.encode('utf-8'),
+                                            capture_output=True, timeout=3)
+                        if qr.returncode == 0:
+                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
+                            _svg_ok = globals().get('_is_safe_svg_payload')
+                            if _svg_ok is None or not _svg_ok(qr_svg):
+                                qr_svg = ''
+                            if qr_svg:
+                                _norm_svg = globals().get('_normalize_qr_svg')
+                                if _norm_svg is not None:
+                                    qr_svg = _norm_svg(qr_svg)
+                    except Exception as exc:
+                        _log_ignored('vmess_qr', exc)
+            return self.reply_json(200, {
+                'ok': True, 'installed': installed, 'active': active,
+                'config': {
+                    'uri': _uri if active else '',
+                    'uuid': _clean_text(vcfg.get('uuid')) if active else '',
+                    'domain': _clean_text(vcfg.get('domain')),
+                    'sni': _clean_text(vcfg.get('sni')),
+                    'ws_path': _clean_text(vcfg.get('ws_path')),
+                    'port': (_valid_port(vcfg.get('port')) or 0) if active else 0,
+                    'qr_svg': qr_svg,
+                },
+            })
+
+        def _h_post_manage_vlessenc(self, prefix):
+            return self._route_manage_xray_tls('vlessenc')
+
+        def _route_manage_xray_tls(self, protocol):
+            """VMess 和 VLESS Encryption 共用请求校验与停用流程，各自处理启用。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                action = parse_qs(body).get('action', ['toggle'])[0]
+                is_vmess = protocol == 'vmess'
+                label = 'VMess' if is_vmess else 'VLESS Encryption'
+                if action not in ('toggle', 'enable', 'disable'):
+                    return self.reply_json(400, {'ok': False, 'error': f'未知的 {label} 操作类型，请刷新页面后重试'})
+                if hasattr(self, '_extend_deadline'):
+                    self._extend_deadline(120)
+                xray_path = Path('/etc/hysteria/xray.json')
+                try:
+                    config = _read_xray_json(xray_path, strict=True)
+                except (OSError, ValueError) as exc:
+                    return self.reply_json(500, {'ok': False, 'error':
+                        str(exc) if '未做任何修改' in str(exc) else 'xray.json 不是合法 JSON，未做任何修改'})
+                if config is not None and not isinstance(config, dict):
+                    return self.reply_json(500, {'ok': False, 'error':
+                        'xray.json 不是合法 JSON 对象，未做任何修改'})
+                tag = VMESS_INBOUND_TAG if is_vmess else VLESSENC_INBOUND_TAG
+                enabled = bool(config) and has_managed_inbound(config, tag)
+                if action == 'toggle':
+                    action = 'disable' if enabled else 'enable'
+                if action == 'enable':
+                    if unit_suspended('xray'):
+                        return self.reply_json(409, {'ok': False, 'error':
+                            f'节点因流量超额停用中，{label} 将在控制台恢复节点时一并恢复'})
+                    # 两个启用方法都自行按「核心锁 → 文件锁 → 协议锁」取锁，外层再拿会自锁。
+                    cfg = self._apply_vmess_enable() if is_vmess else self._apply_vlessenc_enable()
+                    return self.reply_json(200, {'ok': True, 'active': True,
+                                                 'port': cfg['port'], 'uri': cfg['uri']})
+                if not enabled:
+                    return self.reply_json(200, {'ok': True, 'active': False,
+                                                 'message': f'{label} 本来就没有启用'})
+                config_key = protocol + '_config'
+                make_clients = vmess_clients if is_vmess else vlessenc_clients
+                closed_port = self._route_disable_xray_tls(xray_path, config, tag, config_key, make_clients)
+                regenerate_page()
+                if closed_port and not close_protocol_port(closed_port, 'tcp', config_key):
+                    return self.reply_json(500, {'ok': False, 'active': False,
+                        'error': f'{label} 已停用，但端口防火墙规则未能回收'})
+                return self.reply_json(200, {'ok': True, 'active': False})
+            except (_UnitSuspendedError, _ForeignUnitError) as exc:
+                return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
+            except AtomicWriteDurabilityError as exc:
+                return self.reply_json(503, {'ok': False, 'error': str(exc)})
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False, 'error': str(exc)})
+
+        def _route_disable_xray_tls(self, xray_path, config, tag, config_key, make_clients):
+            """只移除本协议入站并重载共享 Xray。停机期间只写配置，避免重新拉起服务。"""
+            with data_lock:
+                closed_port = _valid_port(config_section(data, config_key).get('port')) or 0
+            with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                _require_owned_xray_unit()
+                current = _read_xray_json(xray_path) or config
+                if not isinstance(current, dict):
+                    current = config
+                original_config = copy.deepcopy(current)
+                _, inbound = managed_inbound_index(current, tag)
+                prev_inbound = copy.deepcopy(inbound) if isinstance(inbound, dict) else None
+                with data_lock:
+                    old_state = copy.deepcopy(data.get(config_key))
+                remove_managed_inbound(current, tag)
+                apply_xray_config_transaction(
+                    current, config_path=str(xray_path),
+                    binary='/usr/local/bin/xray', restart=not unit_suspended('xray'))
+                with data_lock:
+                    # 只标停用，保留端口、VMess 路径或 VLESS 密钥对，避免再次启用时旧订阅失效。
+                    section = dict(config_section(data, config_key))
+                    section['enabled'] = False
+                    data[config_key] = section
+                try:
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    raise
+                except OSError:
+                    try:
+                        with data_lock:
+                            latest_clients = make_clients(data)
+                        rollback_cfg = _build_xray_inbound_rollback_config(
+                            xray_path, tag, prev_inbound, original_config, latest_clients=latest_clients)
+                        if rollback_cfg is not None:
+                            apply_xray_config_transaction(
+                                rollback_cfg, config_path=str(xray_path),
+                                binary='/usr/local/bin/xray', restart=not unit_suspended('xray'))
+                    finally:
+                        with data_lock:
+                            if old_state is not None:
+                                data[config_key] = old_state
+                            else:
+                                data.pop(config_key, None)
+                    raise
+            return closed_port
+
+        def _h_get_vlessenc_status(self, subpath):
+            """GET /vlessenc-status —— 与 VMess 一致，以实际入站为准。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            self._extend_deadline(30)
+            installed = Path('/usr/local/bin/xray').exists()
+            xray_path = Path('/etc/hysteria/xray.json')
+            _vle_cfg = _read_xray_json(xray_path)
+            active = _vle_cfg is not None and managed_inbound_active(_vle_cfg, VLESSENC_INBOUND_TAG)
+            with data_lock:
+                # 同 /vmess-status：非 dict 配置会让 dict() 抛异常。
+                _e = data.get('vlessenc_config')
+                ecfg = dict(_e) if isinstance(_e, dict) else {}
+            _clean_text = lambda v: (
+                v.strip()
+                if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
+                else ''
+            )
+            qr_svg = ''
+            _euri = _clean_text(ecfg.get('uri'))
+            if active and _euri:
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    qr_svg, _ = _qr_helper(_euri, timeout=3, acquire_timeout=0.2, log_tag='vlessenc_qr', run_fn=subprocess.run)
+                else:
+                    try:
+                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
+                                            input=_euri.encode('utf-8'),
+                                            capture_output=True, timeout=3)
+                        if qr.returncode == 0:
+                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
+                            _svg_ok = globals().get('_is_safe_svg_payload')
+                            if _svg_ok is None or not _svg_ok(qr_svg):
+                                qr_svg = ''
+                            if qr_svg:
+                                _norm_svg = globals().get('_normalize_qr_svg')
+                                if _norm_svg is not None:
+                                    qr_svg = _norm_svg(qr_svg)
+                    except Exception as exc:
+                        _log_ignored('vlessenc_qr', exc)
+            return self.reply_json(200, {
+                'ok': True, 'installed': installed, 'active': active,
+                'config': {
+                    'uri': _euri if active else '',
+                    'uuid': reality_uuid_for_user(MASTER_USER_ID) if active else '',
+                    'domain': _clean_text(ecfg.get('domain')),
+                    'sni': _clean_text(ecfg.get('sni')),
+                    'port': (_valid_port(ecfg.get('port')) or 0) if active else 0,
+                    'qr_svg': qr_svg,
+                },
+            })
+
+        def _h_get_reality_status(self, subpath):
+            """GET /reality-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            # 🔴 2026-10-31：本端点在**认证之后**跑 `qrencode` 子进程（超时 3 秒）。
+            # 默认连接死线只有 30 秒，本不该被误杀；但 qrencode 在多租户/低配机上
+            # 偶发卡满 3 秒，叠加同时进行的其它慢端点（BoundedSemaphore(8) 限制
+            # 并发），排队后仍可能越过死线 → 用户看到 "Empty reply from server"。
+            # 与其它带子进程的端点保持一致，先把自己的死线抬到覆盖它。
+            self._extend_deadline(30)
+            is_installed = Path('/usr/local/bin/xray').exists()
+            # 判据必须是「Reality 入站是否存在」，不能只看 Xray 进程：
+            # VMess 上线后，只开 VMess 的节点上 Xray 同样是 active，
+            # 按进程判断会让 Reality 卡片显示「运行中」，而用户拿到的
+            # Reality 链接根本连不上（2026-10-24 接入 VMess 时暴露）。
+            is_active = False
+            if is_installed:
+                _rcfg_disk = _read_xray_json(Path('/etc/hysteria/xray.json'))
+                is_active = _rcfg_disk is not None and managed_inbound_active(_rcfg_disk, REALITY_INBOUND_TAG)
+
+            with data_lock:
+                rcfg = dict(config_section(data, 'reality_config'))
+
+            _clean_text = lambda v, default='': (
+                v.strip()
+                if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
+                else default
+            )
+            qr_svg = ''
+            _ruri = _clean_text(rcfg.get('uri'))
+            if is_active and _ruri:
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    qr_svg, _ = _qr_helper(_ruri, timeout=3, acquire_timeout=0.2, log_tag='reality_qr', run_fn=subprocess.run)
+                else:
+                    try:
+                        qr_res = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
+                                                input=_ruri.encode('utf-8'), capture_output=True, timeout=3)
+                        if qr_res.returncode == 0:
+                            qr_svg = qr_res.stdout.decode('utf-8', errors='replace')
+                            _svg_ok = globals().get('_is_safe_svg_payload')
+                            if _svg_ok is None or not _svg_ok(qr_svg):
+                                qr_svg = ''
+                            if qr_svg:
+                                _norm_svg = globals().get('_normalize_qr_svg')
+                                if _norm_svg is not None:
+                                    qr_svg = _norm_svg(qr_svg)
+                    except Exception:
+                        qr_svg = ''
+
+            return self.reply_json(200, {
+                'ok': True,
+                'installed': is_installed,
+                'active': is_active,
+                'config': {
+                    # 停用后不再下发 URI（与 VMess / VLESS Encryption 对齐）：
+                    # 前端虽已隐藏内容区，但接口仍返回可用链接会误导脚本调用方。
+                    'uri': _ruri if is_active else '',
+                    'uuid': _clean_text(rcfg.get('uuid')),
+                    'pub_key': _clean_text(rcfg.get('public_key')),
+                    'short_id': _clean_text(rcfg.get('short_id')),
+                    'flow': 'xtls-rprx-vision',
+                    'sni': _clean_text(rcfg.get('dest_sni'), 'www.apple.com') or 'www.apple.com',
+                    'port': (_valid_port(rcfg.get('port')) or 443) if is_active else 0,
+                    'qr_svg': qr_svg if is_active else ''
+                }
+            })
+
+    return XrayRoutes
+
+
+def _make_singbox_routes(
+    *, data, data_lock, save_data, portal_path, meta_path, regenerate_page, unit_suspended,
+    close_protocol_port, _active_anytls_config, _active_tuic_config,
+):
+    """独立 sing-box 服务的启停与状态。"""
+    class SingBoxRoutes:
+        def _apply_anytls_enable(self):
+            """启用 AnyTLS：锁内读取旧配置与选口 → 提前发布启用态 → 写配置并重启 → 落盘。
+
+            读取旧配置、避让端口集合、选口及密钥复用全部在 anytls_apply_lock 内执行，
+            并在启动前于 data_lock 内先发布启用态再取用户表，确保并发删号/停权立即看到启用态
+            并在协议锁上排队补同步；若后续任一步失败则完整回滚内存、配置、单元与服务状态。
+            """
+            m = read_meta_file(meta_path)
+            raw_sn = m.get('server_name')
+            domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
+            if not domain or not _is_dns_name(domain):
+                raise RuntimeError('AnyTLS 需要先绑定域名（当前无可用 server_name）')
+            cert_file, key_file, sni = self._vmess_certificate(domain, 'AnyTLS')
+            version = _singbox_version()
+            if not version or version < ANYTLS_MIN_SINGBOX:
+                raise RuntimeError('sing-box 核心未安装或版本低于 1.12，请先在「核心管理」中安装')
+            _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
+                               'anytls_config', 'tuic_config', 'warp_config', 'port')
+            unit_path = Path('/etc/systemd/system/%s.service' % ANYTLS_SERVICE)
+            with anytls_apply_lock:
+                # 临界区内先核验 sing-box 单元归属，发现第三方单元拒绝覆写或操作。
+                _require_owned_singbox_units()
+                # 临界区内复查整机停用态，阻断获取锁期间与并发停服交错导致的越权拉起。
+                try:
+                    _anytls_susp = unit_suspended(ANYTLS_SERVICE)
+                except NameError:
+                    _anytls_susp = False
+                if _anytls_susp:
+                    raise RuntimeError('节点因流量超额停用中，请在控制台恢复节点后再启用 AnyTLS')
+                # 在协议锁内读取旧配置与端口避让快照，杜绝锁外旧值污染选口与回滚。
+                with data_lock:
+                    previous_cfg = copy.deepcopy(config_section(data, 'anytls_config'))
+                    old = previous_cfg
+                    _data_now = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
+                try:
+                    _xp_cfg = Path('/etc/hysteria/xray.json')
+                    if _xp_cfg.exists() and not _xp_cfg.is_symlink() and _xp_cfg.is_file() and _xp_cfg.lstat().st_size <= 4 * 1024 * 1024:
+                        _parsed_xcfg = json.loads(_xp_cfg.read_bytes().decode('utf-8', errors='replace'))
+                        _cfg_now = _parsed_xcfg if isinstance(_parsed_xcfg, dict) else None
+                    else:
+                        _cfg_now = None
+                except (OSError, ValueError):
+                    _cfg_now = None
+                blocked = managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='anytls_config', keep_disabled=True)
+                listen_port, reason = _pick_reality_port(
+                    preferred=old.get('port'), default=2096, extra_blocked=blocked,
+                    own_active=_systemd_state(ANYTLS_SERVICE) == 'active')
+                if not listen_port:
+                    raise RuntimeError(reason)
+                _old_secret = old.get('secret') if (
+                    isinstance(old.get('secret'), str) and old.get('secret').strip()
+                    and not any(ord(c) < 32 or ord(c) == 127 for c in old.get('secret'))
+                ) else ''
+                new_cfg = {'enabled': True, 'port': listen_port, 'domain': domain, 'sni': sni,
+                           'secret': _old_secret or secrets.token_hex(32)}
+                # 先在 data_lock 内发布启用态再计算用户名单，确保并发撤权线程拍到的快照可见 enabled=True
+                # 并排队等待 anytls_apply_lock 补同步，彻底消除撤权逃逸窗口。
+                with data_lock:
+                    data['anytls_config'] = new_cfg
+                    users = anytls_users(data)
+                try:
+                    _stat = globals().get('stat')
+                    if unit_path.is_symlink():
+                        raise RuntimeError('AnyTLS 服务单元不允许为符号链接')
+                    previous_unit = None
+                    unit_mode = 0o644
+                    if unit_path.exists():
+                        _au_st = unit_path.lstat()
+                        _au_is_reg = _stat.S_ISREG(_au_st.st_mode) if _stat is not None else ((_au_st.st_mode & 0o170000) == 0o100000)
+                        if not _au_is_reg or _au_st.st_size > 1024 * 1024:
+                            raise RuntimeError('AnyTLS 服务单元不是常规文件或超过 1 MiB 上限')
+                        previous_unit = unit_path.read_bytes()
+                        unit_mode = _au_st.st_mode & 0o777
+                    unit_changed = previous_unit != ANYTLS_UNIT_CONTENT.encode('utf-8')
+                    cfg_path = portal_path.parent / ANYTLS_CONFIG_NAME
+                    if cfg_path.is_symlink():
+                        raise RuntimeError('anytls.json 不允许为符号链接')
+                    previous_file = None
+                    if cfg_path.exists():
+                        _ac_st = cfg_path.lstat()
+                        _ac_is_reg = _stat.S_ISREG(_ac_st.st_mode) if _stat is not None else ((_ac_st.st_mode & 0o170000) == 0o100000)
+                        if not _ac_is_reg or _ac_st.st_size > 4 * 1024 * 1024:
+                            raise RuntimeError('anytls.json 不是常规文件或超过 4 MiB 上限')
+                        previous_file = cfg_path.read_bytes()
+                    service_state = _systemd_service_snapshot(ANYTLS_SERVICE)
+                    if previous_unit != ANYTLS_UNIT_CONTENT.encode('utf-8'):
+                        _restore_systemd_unit_file(unit_path, ANYTLS_UNIT_CONTENT.encode('utf-8'), 0o644)
+                        unit_changed = True
+                        subprocess.run(['systemctl', 'daemon-reload'], capture_output=True, timeout=30, check=True)
+                    apply_anytls_config(build_anytls_config(new_cfg, users, cert_file, key_file),
+                                        cfg_path, restart=True)
+                    subprocess.run(['systemctl', 'enable', ANYTLS_SERVICE],
+                                   capture_output=True, timeout=30, check=True)
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    # 磁盘文件已替换但目录刷盘状态不确定，保持内存与在跑服务配置一致。
+                    raise
+                except Exception:
+                    with data_lock:
+                        if previous_cfg:
+                            data['anytls_config'] = previous_cfg
+                        else:
+                            data.pop('anytls_config', None)
+                    if 'service_state' in locals():
+                        rollback_failed = False
+                        try:
+                            if previous_file is None:
+                                cfg_path.unlink(missing_ok=True)
+                            else:
+                                _restore_config_atomically(cfg_path, previous_file)
+                        except OSError as rb_exc:
+                            rollback_failed = True
+                            _log_ignored('anytls_enable_rollback_cfg', rb_exc)
+                        if unit_changed:
+                            try:
+                                _restore_systemd_unit_file(unit_path, previous_unit, unit_mode)
+                            except OSError as rb_exc:
+                                rollback_failed = True
+                                _log_ignored('anytls_enable_rollback_unit', rb_exc)
+                            try:
+                                subprocess.run(['systemctl', 'daemon-reload'], capture_output=True,
+                                               timeout=30, check=True)
+                            except Exception as rb_exc:
+                                rollback_failed = True
+                                _log_ignored('anytls_enable_rollback_reload', rb_exc)
+                        if not _restore_systemd_service_state(ANYTLS_SERVICE, service_state) or rollback_failed:
+                            raise RuntimeError('AnyTLS 启用失败，且原服务状态未能完整恢复')
+                    raise
+            # 启用后重建页面：连接页的 Clash/sing-box 文本与二维码要立刻
+            # 包含新协议，否则要手动刷新页面才看得到（2026-10-29 修）。
+            regenerate_page()
+            if not firewall_port(listen_port, 'tcp', open_=True):
+                raise RuntimeError('AnyTLS 配置已保存，但防火墙放行端口失败')
+            # 换了端口要收回旧端口的放行规则，严格按锁内快照 previous_cfg 判定旧端口。
+            _old_port = _valid_port(previous_cfg.get('port'))
+            if _old_port and _old_port != listen_port:
+                close_protocol_port(_old_port, 'tcp', 'anytls_config')
+            return new_cfg
+
+        def _h_post_manage_anytls(self, prefix):
+            return self._route_manage_singbox('anytls')
+
+        def _h_get_anytls_status(self, subpath):
+            return self._route_singbox_status('anytls')
+
+        def _apply_tuic_enable(self):
+            """启用 TUIC：锁内深拷贝旧配置、汇总保留端口与自定义跳跃区间选口 → 提前发布启用态 → 写配置并重启 → 落盘。"""
+            m = read_meta_file(meta_path)
+            raw_sn = m.get('server_name')
+            domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
+            if not domain or not _is_dns_name(domain):
+                raise RuntimeError('TUIC 需要先绑定域名（当前无可用 server_name）')
+            cert_file, key_file, sni = self._vmess_certificate(domain, 'TUIC')
+            version = _singbox_version()
+            if not version or version < ANYTLS_MIN_SINGBOX:
+                raise RuntimeError('sing-box 核心未安装或版本低于 1.12，请先在「核心管理」中安装')
+            _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
+                               'anytls_config', 'tuic_config', 'warp_config', 'port')
+            with tuic_apply_lock:
+                # 临界区内先核验 sing-box 单元归属，发现第三方单元拒绝覆写或操作。
+                _require_owned_singbox_units()
+                # 临界区内复查整机停用态，阻断获取锁期间与并发停服交错导致的越权拉起。
+                try:
+                    _tuic_susp = unit_suspended(TUIC_SERVICE)
+                except NameError:
+                    _tuic_susp = False
+                if _tuic_susp:
+                    raise RuntimeError('节点因流量超额停用中，请在控制台恢复节点后再启用 TUIC')
+                # 在协议锁内深拷贝旧配置与保留端口快照，防止锁外读旧值污染选口与回滚。
+                with data_lock:
+                    previous_cfg = copy.deepcopy(config_section(data, 'tuic_config'))
+                    old = previous_cfg
+                    _data_now = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
+                _mrp = globals().get('managed_reserved_ports')
+                if callable(_mrp):
+                    blocked = _mrp(m, _data_now, exclude_key='tuic_config', keep_disabled=True)
+                else:
+                    blocked = set()
+                    _vp = _valid_port(m.get('listen_port'))
+                    if _vp:
+                        blocked.add(_vp)
+                _chr = globals().get('clean_hop_range')
+                _hop_range = _chr(m.get('hop_port_range')) if callable(_chr) else None
+                # 在服务锁内选口、发布启用状态并读取最新用户表：并发撤销线程要么已反映于此快照，
+                # 要么看到 enabled=True 并在 tuic_apply_lock 上排队补同步。
+                if _hop_range is not None:
+                    listen_port = pick_tuic_port(
+                        old.get('port'), blocked,
+                        own_port_active=_systemd_state(TUIC_SERVICE) == 'active',
+                        hop_range=_hop_range)
+                else:
+                    listen_port = pick_tuic_port(
+                        old.get('port'), blocked,
+                        own_port_active=_systemd_state(TUIC_SERVICE) == 'active')
+                if not listen_port:
+                    raise RuntimeError('在 %d-%d 内找不到空闲的 UDP 端口' % TUIC_PORT_RANGE)
+                _old_tuic_secret = old.get('secret') if (
+                    isinstance(old.get('secret'), str) and old.get('secret').strip()
+                    and not any(ord(c) < 32 or ord(c) == 127 for c in old.get('secret'))
+                ) else ''
+                new_cfg = {'enabled': True, 'port': listen_port, 'domain': domain, 'sni': sni,
+                           'secret': _old_tuic_secret or secrets.token_hex(32)}
+                with data_lock:
+                    data['tuic_config'] = new_cfg
+                    users = tuic_users(data)
+                try:
+                    _stat = globals().get('stat')
+                    unit_path = Path('/etc/systemd/system/%s.service' % TUIC_SERVICE)
+                    _u_sym = getattr(unit_path, 'is_symlink', None)
+                    if callable(_u_sym) and _u_sym():
+                        raise RuntimeError('TUIC 服务单元不允许为符号链接')
+                    _u_lstat = getattr(unit_path, 'lstat', None)
+                    if unit_path.exists() and callable(_u_lstat):
+                        _tu_st = _u_lstat()
+                        _tu_is_reg = (
+                            (_stat.S_ISREG(_tu_st.st_mode) if _stat is not None else ((_tu_st.st_mode & 0o170000) == 0o100000))
+                            if hasattr(_tu_st, 'st_mode') else True
+                        )
+                        if not _tu_is_reg or _tu_st.st_size > 1024 * 1024:
+                            raise RuntimeError('TUIC 服务单元不是常规文件或超过 1 MiB 上限')
+                    previous_unit = unit_path.read_bytes() if unit_path.exists() else None
+                    unit_mode = unit_path.stat().st_mode & 0o777 if previous_unit is not None else 0o644
+                    unit_changed = previous_unit != TUIC_UNIT_CONTENT.encode('utf-8')
+                    cfg_path = portal_path.parent / TUIC_CONFIG_NAME
+                    _c_sym = getattr(cfg_path, 'is_symlink', None)
+                    if callable(_c_sym) and _c_sym():
+                        raise RuntimeError('tuic.json 不允许为符号链接')
+                    _c_lstat = getattr(cfg_path, 'lstat', None)
+                    if cfg_path.exists() and callable(_c_lstat):
+                        _tc_st = _c_lstat()
+                        _tc_is_reg = (
+                            (_stat.S_ISREG(_tc_st.st_mode) if _stat is not None else ((_tc_st.st_mode & 0o170000) == 0o100000))
+                            if hasattr(_tc_st, 'st_mode') else True
+                        )
+                        if not _tc_is_reg or _tc_st.st_size > 4 * 1024 * 1024:
+                            raise RuntimeError('tuic.json 不是常规文件或超过 4 MiB 上限')
+                    previous_file = cfg_path.read_bytes() if cfg_path.exists() else None
+                    service_state = _systemd_service_snapshot(TUIC_SERVICE)
+                    if unit_changed:
+                        _restore_systemd_unit_file(unit_path, TUIC_UNIT_CONTENT.encode('utf-8'), 0o644)
+                        subprocess.run(['systemctl', 'daemon-reload'], capture_output=True, timeout=30, check=True)
+                    apply_anytls_config(build_tuic_config(new_cfg, users, cert_file, key_file),
+                                        cfg_path, restart=True, service=TUIC_SERVICE)
+                    subprocess.run(['systemctl', 'enable', TUIC_SERVICE],
+                                   capture_output=True, timeout=30, check=True)
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    # 磁盘文件已替换但目录刷盘状态不确定，保持内存与在跑 TUIC 配置一致。
+                    raise
+                except Exception:
+                    with data_lock:
+                        if previous_cfg:
+                            data['tuic_config'] = previous_cfg
+                        else:
+                            data.pop('tuic_config', None)
+                    if 'cfg_path' in locals():
+                        if 'previous_file' not in locals():
+                            raise
+                        rollback_failed = False
+                        try:
+                            if previous_file is None:
+                                cfg_path.unlink(missing_ok=True)
+                            else:
+                                _restore_config_atomically(cfg_path, previous_file)
+                        except OSError as rb_exc:
+                            rollback_failed = True
+                            _log_ignored('tuic_enable_rollback_cfg', rb_exc)
+                        if unit_changed:
+                            try:
+                                _restore_systemd_unit_file(unit_path, previous_unit, unit_mode)
+                            except OSError as rb_exc:
+                                rollback_failed = True
+                                _log_ignored('tuic_enable_rollback_unit', rb_exc)
+                            try:
+                                subprocess.run(['systemctl', 'daemon-reload'], capture_output=True,
+                                               timeout=30, check=True)
+                            except Exception as rb_exc:
+                                rollback_failed = True
+                                _log_ignored('tuic_enable_rollback_reload', rb_exc)
+                        if not _restore_systemd_service_state(TUIC_SERVICE, service_state) or rollback_failed:
+                            raise RuntimeError('TUIC 启用失败，且原服务状态未能完整恢复')
+                    raise
+            regenerate_page()
+            if not firewall_port(listen_port, 'udp', open_=True):
+                raise RuntimeError('TUIC 配置已保存，但防火墙放行端口失败')
+            # 换了端口要收回旧端口的放行规则，严格按锁内快照 previous_cfg 判定旧端口。
+            _old_port = _valid_port(previous_cfg.get('port'))
+            if _old_port and _old_port != listen_port:
+                close_protocol_port(_old_port, 'udp', 'tuic_config')
+            return new_cfg
+
+        def _h_post_manage_tuic(self, prefix):
+            return self._route_manage_singbox('tuic')
+
+        def _h_get_tuic_status(self, subpath):
+            return self._route_singbox_status('tuic')
+
+        def _route_manage_singbox(self, protocol):
+            """保留独立的协议启用事务，共用请求校验、停用回滚和响应。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                action = parse_qs(body).get('action', ['toggle'])[0]
+                is_tuic = protocol == 'tuic'
+                label = 'TUIC' if is_tuic else 'AnyTLS'
+                config_key = protocol + '_config'
+                active_config = _active_tuic_config if is_tuic else _active_anytls_config
+                enabled = active_config() is not None
+                if action == 'toggle':
+                    action = 'disable' if enabled else 'enable'
+                if action not in ('enable', 'disable'):
+                    return self.reply_json(400, {'ok': False, 'error': f'未知的 {label} 操作类型，请刷新页面后重试'})
+                if hasattr(self, '_extend_deadline'):
+                    self._extend_deadline(120)
+                service = TUIC_SERVICE if is_tuic else ANYTLS_SERVICE
+                if action == 'disable' and not enabled:
+                    # 配置文件丢了但 data 里仍是 enabled、或服务还在跑（2026-11-03 修）：
+                    # 旧实现回「本来就没有启用」，服务停不掉、enabled 也清不掉，
+                    # 而撤销同步正卡在「配置缺失、服务在跑」上。
+                    with data_lock:
+                        flagged = config_section(data, config_key).get('enabled') is True
+                    enabled = flagged or _systemd_state(service) == 'active'
+                if action == 'enable':
+                    with data_lock:
+                        suspended = suspend_state(data).get('suspended') is True
+                    if suspended:
+                        return self.reply_json(409, {'ok': False, 'error':
+                            f'节点因流量超额停用中，请在控制台恢复节点后再启用 {label}'})
+                    with core_operation_lock, core_operation_file_lock():
+                        _require_owned_singbox_units()
+                        cfg = self._apply_tuic_enable() if is_tuic else self._apply_anytls_enable()
+                    make_uri = tuic_uri_for_user if is_tuic else anytls_uri_for_user
+                    return self.reply_json(200, {'ok': True, 'active': True, 'port': cfg['port'],
+                                                 'uri': make_uri(cfg, MASTER_USER_ID,
+                                                                            label=label + '-' + cfg['domain'])})
+                if not enabled:
+                    return self.reply_json(200, {'ok': True, 'active': False,
+                                                 'message': f'{label} 本来就没有启用'})
+                protocol_lock = tuic_apply_lock if is_tuic else anytls_apply_lock
+                config_name = TUIC_CONFIG_NAME if is_tuic else ANYTLS_CONFIG_NAME
+                transport = 'udp' if is_tuic else 'tcp'
+                with core_operation_lock, core_operation_file_lock(), protocol_lock:
+                    _require_owned_singbox_units()
+                    cfg_path = portal_path.parent / config_name
+                    if cfg_path.is_symlink():
+                        return self.reply_json(500, {'ok': False, 'error': f'{config_name} 不允许为符号链接，未做任何修改'})
+                    if cfg_path.exists() and cfg_path.lstat().st_size > 4 * 1024 * 1024:
+                        return self.reply_json(500, {'ok': False, 'error': f'{config_name} 超过 4 MiB 上限，未做任何修改'})
+                    previous_file = cfg_path.read_bytes() if cfg_path.exists() else None
+                    service_state = _systemd_service_snapshot(service)
+                    try:
+                        stop_result = subprocess.run(['systemctl', 'disable', '--now', service],
+                                                      capture_output=True, timeout=30)
+                    except (OSError, subprocess.SubprocessError):
+                        stop_result = None
+                    # 命令失败、超时或状态查询无结果时无法证明旧进程退出；保留配置并恢复原服务状态，
+                    # 不能误报已关闭，否则撤销用户仍可能用内存中的旧名单连接。
+                    state = _systemd_state(service)
+                    if stop_result is None or not _service_stop_confirmed(stop_result, state):
+                        if not _restore_systemd_service_state(service, service_state):
+                            return self.reply_json(500, {'ok': False, 'error':
+                                f'{label} 停止失败且原服务状态未能恢复；配置已保留，请检查 systemctl status %s'
+                                % service})
+                        return self.reply_json(500, {'ok': False, 'error':
+                            f'{label} 服务未能停止，配置已保留，请重试或查看 systemctl status %s'
+                            % service})
+                    cfg_path.unlink(missing_ok=True)
+                    with data_lock:
+                        section = dict(config_section(data, config_key))
+                        previous_section = copy.deepcopy(section)
+                        closed_port = _valid_port(section.get('port')) or 0
+                        # secret 与端口保留：再次启用时沿用，已下发的订阅不失效。
+                        section['enabled'] = False
+                        data[config_key] = section
+                    try:
+                        save_data()
+                    except AtomicWriteDurabilityError:
+                        raise
+                    except OSError:
+                        with data_lock:
+                            data[config_key] = previous_section
+                        rollback_failed = False
+                        try:
+                            if previous_file is None:
+                                cfg_path.unlink(missing_ok=True)
+                            else:
+                                _restore_config_atomically(cfg_path, previous_file)
+                        except OSError as rb_exc:
+                            rollback_failed = True
+                            _log_ignored(protocol + '_disable_rollback_cfg', rb_exc)
+                        if not _restore_systemd_service_state(service, service_state) or rollback_failed:
+                            raise RuntimeError(f'{label} 停用保存失败，且原服务状态未能完整恢复')
+                        raise
+                # 停用后同样重建连接页：否则订阅里仍带着已关闭的节点。
+                regenerate_page()
+                if closed_port and not close_protocol_port(closed_port, transport, config_key):
+                    return self.reply_json(500, {'ok': False, 'active': False,
+                        'error': f'{label} 已停用，但端口防火墙规则未能回收'})
+                return self.reply_json(200, {'ok': True, 'active': False})
+            except (_UnitSuspendedError, _ForeignUnitError) as exc:
+                return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
+            except AtomicWriteDurabilityError as exc:
+                return self.reply_json(503, {'ok': False, 'error': str(exc)})
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False, 'error': str(exc)})
+
+        def _route_singbox_status(self, protocol):
+            """已启用与正在运行分别上报，停用时隐藏连接材料。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            self._extend_deadline(30)
+            _clean_text = lambda v: (
+                v.strip()
+                if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
+                else ''
+            )
+            is_tuic = protocol == 'tuic'
+            label = 'TUIC' if is_tuic else 'AnyTLS'
+            active_config = _active_tuic_config if is_tuic else _active_anytls_config
+            service = TUIC_SERVICE if is_tuic else ANYTLS_SERVICE
+            cfg = active_config() or {}
+            if not isinstance(cfg, dict):
+                cfg = {}
+            running = bool(cfg) and _systemd_state(service) == 'active'
+            version = _singbox_version()
+            domain = _clean_text(cfg.get('domain'))
+            try:
+                uri = _clean_text((tuic_uri_for_user if is_tuic else anytls_uri_for_user)(
+                    cfg, MASTER_USER_ID, label=label + '-' + domain
+                )) if cfg else ''
+            except Exception as exc:
+                _log_ignored(protocol + '_status_uri', exc)
+                uri = ''
+            qr_svg = ''
+            if running and uri:
+                _qr_helper = globals().get('_render_qr_svg_cached')
+                if _qr_helper is not None:
+                    qr_svg, _ = _qr_helper(uri, timeout=3, acquire_timeout=0.2, log_tag=protocol + '_qr', run_fn=subprocess.run)
+                else:
+                    try:
+                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode('utf-8'),
+                                            capture_output=True, timeout=3)
+                        if qr.returncode == 0:
+                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
+                            _svg_ok = globals().get('_is_safe_svg_payload')
+                            if _svg_ok is None or not _svg_ok(qr_svg):
+                                qr_svg = ''
+                            if qr_svg:
+                                _norm_svg = globals().get('_normalize_qr_svg')
+                                if _norm_svg is not None:
+                                    qr_svg = _norm_svg(qr_svg)
+                    except Exception as exc:
+                        _log_ignored(protocol + '_qr', exc)
+            return self.reply_json(200, {
+                'ok': True,
+                'installed': bool(version),
+                'version': '.'.join(map(str, version)) if version else '',
+                'enabled': bool(cfg),
+                'active': running,
+                'config': {
+                    'uri': uri if running else '',
+                    'domain': domain,
+                    'sni': _clean_text(cfg.get('sni')),
+                    'port': (_valid_port(cfg.get('port')) or 0) if running else 0,
+                    'qr_svg': qr_svg,
+                },
+            })
+
+    return SingBoxRoutes
+
+
+def _make_network_routes(
+    *, data, data_lock, save_data, SPEEDTEST_TARGETS, speedtest_lock, unlock_check_lock,
+):
+    """网络诊断、测速和系统拥塞控制。"""
+    class NetworkRoutes:
+        def _h_post_set_bbr(self, prefix):
+            """Apply only an available kernel algorithm, verify it, and restore on failure."""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            # 串行化（2026-11-06 修）：两个请求同时改时，后一个把前一个写的文件当成「原状」快照，
+            # 失败回滚就停在前一个的状态，文件与 bbr_target_version 对不上。
+            if not bbr_apply_lock.acquire(blocking=False):
+                return self.reply_json(409, {'ok': False, 'error': '另一个 BBR 设置正在应用，请稍后再试'})
+            try:
+                return self._set_bbr_locked()
+            finally:
+                bbr_apply_lock.release()
+
+        def _set_bbr_locked(self):
+            try:
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                form = parse_qs(body)
+                ver = form.get('version', ['v1'])[0].lower()
+                if ver not in ('v1', 'v2', 'v3'):
+                    return self.reply_json(400, {'ok': False, 'error': '不支持的 BBR 版本（仅支持 v1、v2 或 v3）'})
+                target = {'v1': 'bbr', 'v2': 'bbr2', 'v3': 'bbr3'}[ver]
+                try:
+                    subprocess.run(['modprobe', 'tcp_' + target], capture_output=True, timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                available = subprocess.run(['sysctl', '-n', 'net.ipv4.tcp_available_congestion_control'],
+                                           capture_output=True, text=True, errors='replace', timeout=3)
+                if available.returncode != 0:
+                    return self.reply_json(500, {'ok': False, 'error': '无法读取内核可用拥塞算法'})
+                if target not in available.stdout.split():
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '当前内核未提供 %s，不能通过 sysctl 切换到 BBR %s；原配置保持不变' % (target, ver.upper())})
+                settings = {'net.core.default_qdisc': 'fq',
+                            'net.ipv4.tcp_congestion_control': target,
+                            'net.ipv4.tcp_notsent_lowat': '16384',
+                            'net.ipv4.tcp_slow_start_after_idle': '0'}
+                runtime = {}
+                # 两个调优项是锦上添花（2026-11-04 修）：容器或老内核没有 tcp_notsent_lowat 时，
+                # 旧实现整个拒绝开 BBR，而真正要的 qdisc / 拥塞算法两项完全可用。读不到的调优项
+                # 直接不写；必需的两项读不到才拒绝。
+                required = ('net.core.default_qdisc', 'net.ipv4.tcp_congestion_control')
+                for key in list(settings):
+                    result = subprocess.run(['sysctl', '-n', key], capture_output=True, text=True, errors='replace', timeout=3)
+                    if result.returncode != 0 or not result.stdout.strip():
+                        if key in required:
+                            return self.reply_json(500, {'ok': False, 'error': '读取 sysctl 失败，未修改配置'})
+                        settings.pop(key)
+                        continue
+                    runtime[key] = result.stdout.strip()
+                paths = [Path('/etc/modules-load.d/bbr.conf'), Path('/etc/sysctl.d/99-bbr.conf')]
+                originals = {}
+                for path in paths:
+                    if path.is_symlink():
+                        return self.reply_json(500, {'ok': False, 'error': '%s 不允许为符号链接，未修改 BBR 配置' % path.name})
+                    if path.exists():
+                        if path.lstat().st_size > 1024 * 1024:
+                            return self.reply_json(500, {'ok': False, 'error': '%s 超过 1 MiB 上限，未修改 BBR 配置' % path.name})
+                        originals[path] = path.read_bytes()
+                    else:
+                        originals[path] = None
+
+                def _write_bbr_file(target_path, raw_bytes):
+                    if target_path.is_symlink():
+                        raise OSError('%s 不允许为符号链接' % target_path.name)
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_path = target_path.with_name(target_path.name + '.tmp.' + secrets.token_hex(4))
+                    try:
+                        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+                        fd = os.open(str(tmp_path), flags, 0o644)
+                        with os.fdopen(fd, 'wb') as fh:
+                            fh.write(raw_bytes)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        os.chmod(str(tmp_path), 0o644)
+                        os.replace(str(tmp_path), str(target_path))
+                        try:
+                            dir_fd = os.open(str(target_path.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+                            try:
+                                os.fsync(dir_fd)
+                            finally:
+                                try:
+                                    os.close(dir_fd)
+                                except OSError:
+                                    pass
+                        except OSError:
+                            pass
+                    except BaseException:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
+
+                def _rollback_bbr_files_and_runtime():
+                    for path, content in originals.items():
+                        try:
+                            if content is None:
+                                path.unlink(missing_ok=True)
+                            else:
+                                _write_bbr_file(path, content)
+                        except OSError as rb_exc:
+                            _log_ignored('bbr_rollback_file', rb_exc)
+                    for key, value in runtime.items():
+                        try:
+                            subprocess.run(['sysctl', '-w', key + '=' + value],
+                                           capture_output=True, timeout=3)
+                        except Exception as rb_exc:
+                            _log_ignored('bbr_rollback_sysctl', rb_exc)
+
+                try:
+                    # 带上归属标记，卸载时据此认出并删除（2026-11-03 修）：旧文件没有标记，
+                    # 卸载后重启仍加载 BBR 模块、套用这些 sysctl。
+                    _write_bbr_file(paths[0], (BBR_FILE_MARKER + '\ntcp_' + target + '\n').encode('utf-8'))
+                    _write_bbr_file(
+                        paths[1],
+                        (BBR_FILE_MARKER + '\n'
+                         + '\n'.join('%s = %s' % item for item in settings.items()) + '\n').encode('utf-8'),
+                    )
+                    applied = subprocess.run(['sysctl', '-p', str(paths[1])], capture_output=True, text=True, errors='replace', timeout=5)
+                    if applied.returncode != 0:
+                        raise RuntimeError('sysctl 应用失败')
+                    for key in ('net.ipv4.tcp_congestion_control', 'net.core.default_qdisc'):
+                        actual = subprocess.run(['sysctl', '-n', key], capture_output=True, text=True, errors='replace', timeout=3)
+                        if actual.returncode != 0 or actual.stdout.strip() != settings[key]:
+                            raise RuntimeError('sysctl 读回与目标不一致')
+                except Exception:
+                    _rollback_bbr_files_and_runtime()
+                    return self.reply_json(500, {'ok': False, 'error': 'BBR 应用失败，已恢复原文件并尝试恢复原运行参数'})
+                with data_lock:
+                    old_target = data.get('bbr_target_version')
+                    had_target = 'bbr_target_version' in data
+                    data['bbr_target_version'] = ver
+                try:
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    return self.reply_json(503, {'ok': False,
+                        'error': 'BBR 已应用，但状态持久化确认不确定，请稍后刷新核对'})
+                except OSError:
+                    # 先还原内存目标版本，再逐项隔离恢复文件与运行参数，避免某次 sysctl 超时导致内存残留脏版本。
+                    with data_lock:
+                        if had_target:
+                            data['bbr_target_version'] = old_target
+                        else:
+                            data.pop('bbr_target_version', None)
+                    _rollback_bbr_files_and_runtime()
+                    return self.reply_json(500, {'ok': False,
+                        'error': 'BBR 状态保存失败，已恢复原配置并尝试恢复原运行参数'})
+                return self.reply_json(200, {'ok': True, 'applied': True, 'current': target,
+                    'message': 'BBR %s 已应用并核对实际算法为 %s，无需重启整机' % (ver.upper(), target)})
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False, 'error': 'BBR 操作失败: ' + type(exc).__name__})
+
+        def _h_api_unlock_check(self):
+            """GET /api/v1/unlock-check —— 在节点本机检测流媒体 / AI 服务解锁情况（2.8 加）。
+
+            与 /api/v1/speedtest 同一安全边界：检测目标**完全硬编码**在
+            UNLOCK_CHECKS 里，调用方传不进任何 URL —— 否则这就是一个
+            以节点 IP 出口的任意 HTTP 代理。
+            各项并发执行、单项 8 秒超时，整体约 10 秒内返回。
+            """
+            # 与测速同理只跑一轮（2026-11-04 修）：每轮十几个并发外连，重叠请求只会
+            # 互相拖慢、占满 quick 槽，结果也不会更新。
+            if not unlock_check_lock.acquire(blocking=False):
+                return self.reply_json(429, {'ok': False, 'error': 'UNLOCK_CHECK_BUSY'})
+            try:
+                self._extend_deadline(60)
+                results = run_unlock_checks()
+            finally:
+                unlock_check_lock.release()
+            return self.reply_json(200, {'ok': True, 'results': results, 'time': int(time.time())})
+
+        def _h_api_speedtest(self):
+            """GET /api/v1/speedtest —— 在**节点本机**测到大陆三网的 ICMP 延迟。
+
+            为什么需要这个端点
+            ------------------
+            运维面板原先只能 SSH 到节点跑探针脚本。没绑 SSH 凭据的节点压根测不了，
+            页面上是四行「未测得」—— 而那不是线路问题，是没通道。
+            节点本来就有 Bearer 鉴权的 /api/v1/ 通道，于是把测速放这里。
+
+            与 SSH 通道的关系
+            ----------------
+            这是**补充**，不是取代：
+              - SSH 通道：节点零改动即可用，靶点表在面板侧可配，
+                但需要主机凭据，凭据失效就整台没数据。
+              - 本通道：不需要任何主机凭据，但要求 portal ≥ 本版本。
+            面板侧按「有 SSH 走 SSH，没有才走 portal」的顺序自动选择。
+
+            安全边界（这是本端点最要紧的部分）
+            ------------------------------------
+            **靶点完全硬编码，调用方一个字节都传不进来。**
+            最初的设想是让面板传一串目标过来，理由是"靶点可配"。
+            那等于开了一个任意 ICMP 探测器 —— 而更糟的是：
+            本 portal 跑在 root 下、subprocess 直接拼命令，
+            一旦目标串逃逸出引号就是本机 RCE。
+            代价是"改靶点要改 portal"，这个代价**故意要付**：
+            靶点表在面板侧（speedtest_targets），走 SSH 通道调整即可，
+            而这条无凭据通道保持最小权限。
+
+            并发与耗时
+            ----------
+            串行 ping：并发会互相推高延迟、测出来的数不可复现。
+            18 个靶点 × 3 包 × 2 秒 ≈ 最坏 108 秒。本 portal 是
+            ThreadingMixIn，不阻塞其他请求，但自己这条连接会等那么久。
+            超时给 10 秒（单个 ping），整体由调用方的 HTTP 超时兜底。
+
+            返回字段与面板 node_speedtests 对齐：
+            icmp_avg_ms / icmp_loss_pct 为 null 表示"没测到"，
+            与 0 区分 —— 0ms 和测不到是完全不同的意思。
+            """
+            # 依赖自检：没装 ping 就明确报 NO_PING，让上层知道
+            # "这台机器测不了"而不是"靶点全不通"（两者含义完全不同）。
+            if not shutil.which('ping'):
+                return self.reply_json(200, {
+                    'ok': False, 'error': 'NO_PING',
+                    'error_label': '节点未安装 ping，无法测速',
+                    'results': [],
+                })
+            # 同一时刻只跑一轮（2026-11-04 修）：每轮最长约 60 秒、占 8 个 ping 子进程。
+            # 控制台重试或多个面板同时点「测速」时，并发请求各占一个 quick 槽一分钟，
+            # 32 个槽被占满后 /auth 也拿不到槽，新连接全部鉴权失败。后来者直接 429。
+            if not speedtest_lock.acquire(blocking=False):
+                return self.reply_json(429, {'ok': False, 'error': 'SPEEDTEST_BUSY',
+                                             'error_label': '已有一轮测速在进行，请稍后再试'})
+            try:
+                return self._run_speedtest()
+            finally:
+                speedtest_lock.release()
+
+        def _run_speedtest(self):
+            # 18 个靶点 × 10 包，单个 ping 约 11 秒、最坏 20 秒：8 路并行共 3 批，
+            # 约 35 秒、最坏 60 秒，30 秒死线不够。
+            self._extend_deadline(120)
+
+            # 并行探测（2026-10-25 修）。旧实现串行 ping 18 个靶点，
+            # 每个最坏 10 秒 → 单请求可达 180 秒；而门户只有 8 个并发槽、
+            # 连接期限 30 秒，期限只关 socket 不终止线程，槽位仍被占住。
+            # 8 个这样的请求就能让 /auth 也拿不到槽位，所有用户掉线重连失败。
+            # 并行后整体耗时约等于最慢的单个靶点。
+            results = []
+            with ThreadPoolExecutor(max_workers=min(8, len(SPEEDTEST_TARGETS))) as pool:
+                measured_pairs = list(pool.map(lambda t: self._ping_one(t[2]),
+                                               SPEEDTEST_TARGETS))
+            for (key, name, host, carrier), (avg, loss) in zip(SPEEDTEST_TARGETS, measured_pairs):
+                results.append({
+                    'target_key': key,
+                    'target_name': name,
+                    'target_host': host,
+                    'carrier': carrier,
+                    'icmp_avg_ms': avg,
+                    'icmp_loss_pct': loss,
+                })
+
+            measured = sum(1 for r in results if r['icmp_avg_ms'] is not None)
+            return self.reply_json(200, {
+                'ok': True,
+                'results': results,
+                'measured_targets': measured,
+                'total_targets': len(results),
+                'time': int(time.time()),
+            })
+
+        def _ping_one(self, host):
+            """ping 一个靶点，返回 (avg_ms, loss_pct)，测不到时都是 None。
+
+            解析要同时认两种 ping 实现：
+              iputils:  rtt min/avg/max/mdev = 1.2/3.4/5.6/0.7 ms
+              BusyBox:  round-trip min/avg/max = 1.2/3.4/5.6 ms
+            共同点是 `= a/b/c` 且 avg 是第二项 —— 只锚定这个形状，
+            不锚定前缀名。只认一种会让精简镜像的节点永远"未测得"，
+            而界面上看不出原因。
+            """
+            if (not isinstance(host, str) or not host.strip()
+                    or host.strip().startswith('-')
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in host)):
+                return None, None
+            try:
+                # ⚠️ LC_ALL=C 是必需的（2026-10-09 修）：下面两个正则只认英文输出
+                # （'% packet loss' / 小数点分隔的 `= a/b/c`）。在本地化 locale 下
+                # 解析会全面失效 —— 实测 zh_CN 下丢包率解析不到，
+                # de_DE 下连 avg 都解析不到（逗号当小数点），测速永远显示「未测得」。
+                # -n 与 -- 保证 host 不会被当成命令选项。
+                # 10 个包（2026-11-01 由 3 包改）：3 包时丢包率只有 0/33/67/100%
+                # 四档，丢一个包就跳 33%。10 包间隔 1 秒约 11 秒，超时给 20 秒。
+                proc = subprocess.run(
+                    ['ping', '-n', '-c', '10', '-W', '2', '--', host.strip()],
+                    capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20,
+                    env={**os.environ, 'LC_ALL': 'C', 'LANG': 'C'})
+            except Exception:
+                return None, None
+            out = proc.stdout or ''
+
+            loss = None
+            m = re.search(r'([0-9]+(?:\.[0-9]+)?)%\s*packet loss', out)
+            if m:
+                try:
+                    val = float(m.group(1))
+                    if math.isfinite(val):
+                        loss = min(100.0, max(0.0, val))
+                except ValueError:
+                    loss = None
+
+            avg = None
+            m = re.search(r'=\s*[0-9]+(?:\.[0-9]+)?/([0-9]+(?:\.[0-9]+)?)/[0-9]+(?:\.[0-9]+)?', out)
+            if m:
+                try:
+                    val = float(m.group(1))
+                    if math.isfinite(val):
+                        avg = min(60000.0, max(0.0, val))
+                except ValueError:
+                    avg = None
+            return avg, loss
+
+        def _h_get_bbr_status(self, subpath):
+            """GET /bbr-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                kernel_ver = platform.release()
+                def _sysctl_read(param):
+                    try:
+                        raw = subprocess.run(['sysctl', '-n', param],
+                                             capture_output=True, text=True,
+                                             encoding='utf-8', errors='replace',
+                                             timeout=2).stdout.strip()
+                        return ''.join(ch for ch in raw if ord(ch) >= 32 and ord(ch) != 127)
+                    except (OSError, subprocess.SubprocessError):
+                        return ''
+                cc_out = _sysctl_read('net.ipv4.tcp_congestion_control')
+                qdisc_out = _sysctl_read('net.core.default_qdisc')
+
+                conf_path = Path('/etc/sysctl.d/99-bbr.conf')
+                configured_bbr = ''
+                if conf_path.exists():
+                    try:
+                        _stat = globals().get('stat')
+                        c_st = conf_path.lstat()
+                        _c_is_reg = _stat.S_ISREG(c_st.st_mode) if _stat is not None else ((c_st.st_mode & 0o170000) == 0o100000)
+                        if _c_is_reg and c_st.st_size <= 1024 * 1024:
+                            c_text = conf_path.read_bytes().decode('utf-8', errors='replace')
+                        else:
+                            c_text = ''
+                    except OSError:
+                        c_text = ''
+                    for line in c_text.splitlines():
+                        stripped = line.strip()
+                        if not stripped or stripped.startswith('#') or stripped.startswith(';'):
+                            continue
+                        if '=' not in stripped:
+                            continue
+                        k_part, v_part = stripped.split('=', 1)
+                        if k_part.strip() == 'net.ipv4.tcp_congestion_control':
+                            raw_cfg_bbr = v_part.split('#', 1)[0].split(';', 1)[0].strip()
+                            configured_bbr = ''.join(ch for ch in raw_cfg_bbr if ord(ch) >= 32 and ord(ch) != 127)
+
+                need_reboot = False
+                if configured_bbr and configured_bbr != cc_out:
+                    need_reboot = True
+                # /etc/sysctl.conf 经 99-sysctl.conf 在 99-bbr.conf 之后加载（2026-11-04 修）：
+                # 里面另写了拥塞算法 / qdisc 时，开机后它覆盖我们的设置，重启永远消不掉
+                # need_reboot。把冲突的那一行指出来，而不是让用户一遍遍重启。
+                overridden_by = sysctl_conf_overrides(
+                    {'net.ipv4.tcp_congestion_control': configured_bbr} if configured_bbr else {})
+                if overridden_by:
+                    need_reboot = False
+
+                with data_lock:
+                    raw_target_ver = data.get('bbr_target_version', '')
+                target_ver = (''.join(ch for ch in raw_target_ver if ord(ch) >= 32 and ord(ch) != 127)
+                              if isinstance(raw_target_ver, str) else '')
+
+                # tcp_available_congestion_control 只列出**已加载**的模块：新机器上
+                # tcp_bbr 还没 modprobe，只会看到 "reno cubic"，前端据此把按钮全禁用。
+                # 所以把「内核里装了、可被 modprobe 的模块」也算作可用；未装 modinfo 时平稳跳过。
+                available = _sysctl_read('net.ipv4.tcp_available_congestion_control').split()
+                for algo in ('bbr', 'bbr2', 'bbr3'):
+                    if algo in available:
+                        continue
+                    try:
+                        if subprocess.run(
+                                ['modinfo', '-n', 'tcp_' + algo], capture_output=True, timeout=2).returncode == 0:
+                            available.append(algo)
+                    except (OSError, subprocess.SubprocessError):
+                        continue
+
+                return self.reply_json(200, {
+                    'ok': True,
+                    'current': cc_out or '未知',
+                    'available': available,
+                    'qdisc': qdisc_out or 'fq_codel',
+                    'kernel': kernel_ver,
+                    'configured': configured_bbr or target_ver or cc_out,
+                    'need_reboot': need_reboot,
+                    'overridden_by': overridden_by,
+                })
+            except Exception as e:
+                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
+
+    return NetworkRoutes
+
+
 def serve(path):
     # 以本次服务启动时的程序位置为准，配置目录可能由调用方另行指定。
     PORTAL_SELF = Path(__file__).resolve()
@@ -13424,26 +21287,80 @@ def serve(path):
         ('dns-cnnic',        'CNNIC DNS',    '1.2.4.8',         'other'),
     )
 
-    class Handler(BaseHTTPRequestHandler):
-        def _kick_old_password_sessions(self, user_id):
-            """改密码后断开该用户的 Hy2 会话（2026-11-03 修）。
+    # 每个处理组只构造一次，实例由 HTTPServer 按连接创建。
+    SessionRoutes = _make_session_routes(
+        data=data, data_lock=data_lock, SESSION_MAX_AGE=SESSION_MAX_AGE,
+        VALID_USER_ID_RE=VALID_USER_ID_RE, current_session_secret=current_session_secret,
+        sign_session=sign_session, verify_session=verify_session,
+    )
+    UserRoutes = _make_user_routes(
+        data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
+        meta_path=meta_path, regenerate_page=regenerate_page, apply_access=apply_access,
+        VALID_USER_ID_RE=VALID_USER_ID_RE, _active_anytls_config=_active_anytls_config,
+        _active_reality_config=_active_reality_config, _active_tuic_config=_active_tuic_config,
+        _active_vlessenc_config=_active_vlessenc_config, _active_vmess_config=_active_vmess_config,
+        _served_singbox_config=_served_singbox_config, global_ip_deny=global_ip_deny,
+        ip_tracker=ip_tracker, live_online_ips=live_online_ips, speed_tracker=speed_tracker,
+        usage_list_summary=usage_list_summary,
+    )
+    SubscriptionRoutes = _make_subscription_routes(
+        data=data, data_lock=data_lock, portal_path=portal_path, meta_path=meta_path,
+        VALID_USER_ID_RE=VALID_USER_ID_RE, _active_anytls_config=_active_anytls_config,
+        _active_reality_config=_active_reality_config, _active_tuic_config=_active_tuic_config,
+        _active_vlessenc_config=_active_vlessenc_config, _active_vmess_config=_active_vmess_config,
+        _served_singbox_config=_served_singbox_config, current_session_secret=current_session_secret,
+        ip_tracker=ip_tracker,
+    )
+    NodeRoutes = _make_node_routes(
+        data=data, data_lock=data_lock, save_data=save_data, meta_path=meta_path,
+        SPEED_WINDOW_SECONDS=SPEED_WINDOW_SECONDS, _active_anytls_config=_active_anytls_config,
+        _active_tuic_config=_active_tuic_config, _node_quota_last_save=_node_quota_last_save,
+        node_quota_lock=node_quota_lock, set_traffic_suspension=set_traffic_suspension,
+        speed_tracker=speed_tracker, usage_hot_summary=usage_hot_summary, usage_meter=usage_meter,
+    )
+    MaintenanceRoutes = _make_maintenance_routes(
+        data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
+        meta_path=meta_path, unit_suspended=unit_suspended, PORTAL_SELF=PORTAL_SELF,
+        _active_anytls_config=_active_anytls_config, _active_tuic_config=_active_tuic_config,
+        _core_ver_cache=_core_ver_cache, _remote_root_shas=_remote_root_shas,
+        _usage_runtime=_usage_runtime, _ver_cache=_ver_cache, _version_triple=_version_triple,
+        awg_run=awg_run, portal_upgrade_lock=portal_upgrade_lock,
+        reality_apply_lock=reality_apply_lock, usage_meter=usage_meter, usage_summary=usage_summary,
+    )
+    ProxyRoutes = _make_proxy_routes(
+        data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
+        meta_path=meta_path, unit_suspended=unit_suspended, close_protocol_port=close_protocol_port,
+        gost_operation_lock=gost_operation_lock, reload_gost=reload_gost,
+    )
+    AmneziaRoutes = _make_amnezia_routes(
+        data=data, data_lock=data_lock, meta_path=meta_path, unit_suspended=unit_suspended,
+        awg_run=awg_run,
+    )
+    EgressRoutes = _make_egress_routes(
+        data=data, data_lock=data_lock, save_data=save_data, unit_suspended=unit_suspended,
+        _ob_probe_sem=_ob_probe_sem, egress_mutate_lock=egress_mutate_lock,
+        warp_apply_lock=warp_apply_lock,
+    )
+    XrayRoutes = _make_xray_routes(
+        data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
+        meta_path=meta_path, regenerate_page=regenerate_page, unit_suspended=unit_suspended,
+        close_protocol_port=close_protocol_port, reality_apply_lock=reality_apply_lock,
+    )
+    SingBoxRoutes = _make_singbox_routes(
+        data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
+        meta_path=meta_path, regenerate_page=regenerate_page, unit_suspended=unit_suspended,
+        close_protocol_port=close_protocol_port, _active_anytls_config=_active_anytls_config,
+        _active_tuic_config=_active_tuic_config,
+    )
+    NetworkRoutes = _make_network_routes(
+        data=data, data_lock=data_lock, save_data=save_data, SPEEDTEST_TARGETS=SPEEDTEST_TARGETS,
+        speedtest_lock=speedtest_lock, unlock_check_lock=unlock_check_lock,
+    )
 
-            用户仍然允许接入，不在撤销名单里：旧实现下用泄露的旧密码连着的会话
-            一直保持到自然断开。只踢 Hy2 —— 走 apply_access(force_ids) 会重启
-            Xray，把所有人的 Reality / VMess 会话一起断掉。踢失败不影响改密结果，
-            断线重连时 /auth 已经只认新密码。
-            """
-            try:
-                return kick_hy2_users(portal_path.parent, [user_id])
-            except Exception as exc:
-                _log_ignored('password_change_kick', exc)
-                return False
-
-        def _sync_reality_clients(self, core_lock_fd=None):
-            # 名字保留（调用点很多），实际语义已扩展为「同步所有托管入站」：
-            # Reality 与 VMess 的 clients 都由 enforce_node_access 一并收回。
-            return apply_access(core_lock_fd=core_lock_fd)
-
+    class Handler(
+        SessionRoutes, UserRoutes, SubscriptionRoutes, NodeRoutes, MaintenanceRoutes, ProxyRoutes,
+        AmneziaRoutes, EgressRoutes, XrayRoutes, SingBoxRoutes, NetworkRoutes, BaseHTTPRequestHandler,
+    ):
         def _extend_deadline(self, seconds, heavy=False):
             """为本连接延长死线（见 ThreadingHTTPServer.extend_deadline 的说明）。
 
@@ -13463,327 +21380,16 @@ def serve(path):
             except Exception:
                 return True  # 续期本身失败不该阻断业务（保持旧行为）
 
-        def _generate_and_apply_reality(self, restart=True, force=False, refuse_if_suspended=False):
-            """生成（或刷新）Reality 的服务端配置。
-
-            ⚠️ 2026-10-03 关键修正：**密钥对与 clients 都必须稳定**。
-            旧实现每次调用都 `uuid.uuid4()` 重新生成 UUID 并把 clients 写死成
-            1 个元素，于是：
-              * 每刷新一次 Reality，**所有客户端的链接全部失效**；
-              * 多用户共用同一个 UUID —— 任何一个人销户都会连累所有人。
-
-            现在：密钥对只在「首次」生成（已有且合法就复用，损坏则重生成），clients 由
-            reality_clients(data) 从 data['users'] 派生，一个用户一个 UUID。
-            旧配置读取、密钥校验与生成、xray.json 读盘、保留端口汇总与选口全部纳入
-            reality_apply_lock 临界区，并在写盘前于 data_lock 内提前发布启用态与同步构造
-            最新客户端列表，彻底消除锁外竞态、撤权逃逸与过期返回值。
-
-            force=True —— 只给「重置密钥对」按钮用：
-            强制重新生成 private/public key 与 short_id。
-            ⚠️ 仍然**不会**改任何用户的 UUID（那是 uuid5 派生的），
-            所以重置密钥不会让已发出去的链接全挂 —— 只有私钥变了，
-            客户端的 pbk（公钥）需要更新。
-            """
-            def _valid_reality_key(val):
-                return (
-                    isinstance(val, str)
-                    and bool(val)
-                    and len(val) <= 128
-                    and all(
-                        ('A' <= ch <= 'Z') or ('a' <= ch <= 'z') or ('0' <= ch <= '9') or ch in '+/_=-'
-                        for ch in val
-                    )
-                )
-
-            def _valid_reality_short_id(val):
-                return (
-                    isinstance(val, str)
-                    and bool(val)
-                    and len(val) <= 16
-                    and (len(val) % 2 == 0)
-                    and all(ch in '0123456789abcdefABCDEF' for ch in val)
-                )
-
-            xray_path = Path('/etc/hysteria/xray.json')
-            # 🔴 读旧配置、密钥校验/生成、读 xray.json、选口与写回必须整体在 reality_apply_lock 内：
-            # 防止双请求锁外撞口或用旧快照覆盖并发写入，并在写盘前提前发布启用态防撤权逃逸。
-            with reality_apply_lock:
-                _xfn = globals().get('xray_unit_foreign')
-                if callable(_xfn) and _xfn():
-                    _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                    raise _fcls(globals().get(
-                        'XRAY_FOREIGN_ERROR',
-                        '本机已有不归本工具管理的 xray.service，为免覆盖或控制其服务，已拒绝操作',
-                    ))
-                if refuse_if_suspended and unit_suspended('xray'):
-                    raise _UnitSuspendedError('节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动')
-                with data_lock:
-                    rcfg_old = copy.deepcopy(config_section(data, 'reality_config'))
-                    _data_now = dict(data)
-                old_port = _valid_port(rcfg_old.get('port')) or 0
-
-                raw_priv = '' if force else rcfg_old.get('private_key', '')
-                raw_pub = '' if force else rcfg_old.get('public_key', '')
-                priv_key = raw_priv if _valid_reality_key(raw_priv) else ''
-                pub_key = raw_pub if _valid_reality_key(raw_pub) else ''
-                if not (priv_key and pub_key):
-                    # 生成失败就停止，不能让不同节点共用硬编码私钥。
-                    p = None
-                    try:
-                        p = subprocess.run(['/usr/local/bin/xray', 'x25519'],
-                                           capture_output=True, text=True, errors='replace', timeout=5)
-                        for line in p.stdout.splitlines():
-                            if 'PrivateKey:' in line:
-                                priv_key = line.split('PrivateKey:', 1)[1].strip()
-                            elif 'Password (PublicKey):' in line or 'PublicKey:' in line:
-                                pub_key = line.split(':', 1)[1].strip()
-                    except Exception:
-                        priv_key = pub_key = ''
-                    if (not _valid_reality_key(priv_key) or not _valid_reality_key(pub_key)
-                            or p is None or p.returncode != 0):
-                        raise RuntimeError('X25519 密钥生成失败，原密钥和配置未修改')
-
-                raw_short_id = '' if force else rcfg_old.get('short_id', '')
-                short_id = raw_short_id if _valid_reality_short_id(raw_short_id) else secrets.token_hex(4)
-                dest_sni = _clean_host_scalar(rcfg_old.get('dest_sni')) or 'www.apple.com'
-
-                if xray_path.is_symlink():
-                    raise RuntimeError('xray.json 不允许为符号链接')
-                if xray_path.exists():
-                    if xray_path.lstat().st_size > 4 * 1024 * 1024:
-                        raise RuntimeError('xray.json 超过 4 MiB 上限')
-                    previous_xray_bytes = xray_path.read_bytes()
-                    previous_xray = json.loads(previous_xray_bytes.decode('utf-8', errors='replace'))
-                    if not isinstance(previous_xray, dict):
-                        raise ValueError('xray.json 顶层必须为 JSON 对象')
-                else:
-                    previous_xray_bytes = None
-                    previous_xray = None
-
-                # ---- 端口：在协议锁内自动避让，绝不硬塞 ----
-                m = read_meta_file(meta_path)
-                _avoid = set()
-                for _k in ('listen_port', 'subscription_port'):
-                    _p = _valid_port(m.get(_k))
-                    if _p:
-                        _avoid.add(_p)
-                _avoid |= managed_reserved_ports(m, _data_now, previous_xray, exclude_key='reality_config', keep_disabled=True)
-                listen_port, port_reason = _pick_reality_port(
-                    preferred=rcfg_old.get('port'), extra_blocked=_avoid,
-                    own_active=has_managed_inbound(previous_xray or {}, REALITY_INBOUND_TAG))
-                if not listen_port:
-                    raise RuntimeError(port_reason)
-                # 端口发生了变更才提示；复用上方经 _valid_port 校验的 old_port 防止非法/非有限值崩溃。
-                if old_port and old_port != listen_port:
-                    print('[portal] Reality 端口变更: %s' % port_reason,
-                          file=sys.stderr)
-
-                _resolve_host = globals().get('_resolve_node_public_host')
-                if callable(_resolve_host):
-                    public_ip = _resolve_host(m)
-                else:
-                    _cni = globals().get('clean_node_identity')
-                    _chs = globals().get('_clean_host_scalar')
-                    _has_ident = bool(
-                        (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
-                        or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
-                    ) if isinstance(m, dict) else False
-                    if _has_ident and callable(_cni):
-                        public_ip = _cni(m)[2]
-                    elif isinstance(m, dict):
-                        _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
-                        _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
-                        public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
-                    else:
-                        public_ip = '127.0.0.1'
-
-                new_rcfg = {
-                    'private_key': priv_key, 'public_key': pub_key, 'short_id': short_id,
-                    'dest_sni': dest_sni, 'port': listen_port, 'enabled': True,
-                }
-                new_rcfg['uuid'] = reality_uuid_for_user(MASTER_USER_ID)
-                new_rcfg['uri'] = reality_uri_for_user(new_rcfg, MASTER_USER_ID, public_ip,
-                                                       label='Teyir-VLESS-Reality')
-
-                _, _prev_in = (managed_inbound_index(previous_xray, REALITY_INBOUND_TAG)
-                               if previous_xray is not None else (-1, None))
-                prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
-                previous_service_state = _systemd_service_snapshot('xray')
-
-                # 写入 xray.json 前在 data_lock 内深拷贝旧配置并提前发布启用态，同时同步构造最新客户端列表，
-                # 确保并发删号/停权立即观测到启用态并在 reality_apply_lock 上排队补同步。
-                with data_lock:
-                    previous_cfg_exists = 'reality_config' in data
-                    previous_cfg = copy.deepcopy(config_section(data, 'reality_config'))
-                    data['reality_config'] = new_rcfg
-                    clients = reality_clients(data)
-
-                desired_inbound = {
-                    "tag": "vless-reality-in",
-                    "port": listen_port,
-                    "protocol": "vless",
-                    "settings": {
-                        "clients": clients,
-                        "decryption": "none"
-                    },
-                    "streamSettings": {
-                        "network": "tcp",
-                        "security": "reality",
-                        "realitySettings": {
-                            "show": False,
-                            "dest": f"{dest_sni}:443",
-                            "xver": 0,
-                            "serverNames": [dest_sni],
-                            "privateKey": priv_key,
-                            "shortIds": [short_id]
-                        }
-                    },
-                    "sniffing": {
-                        "enabled": True,
-                        "destOverride": ["http", "tls", "quic"]
-                    }
-                }
-                xray_json = {
-                    "log": {"loglevel": "warning"},
-                    "inbounds": [desired_inbound],
-                    "outbounds": [{"protocol": "freedom", "tag": "direct"}]
-                }
-
-                xray_applied = False
-                try:
-                    if previous_xray is not None:
-                        # 只按 tag 替换 Reality 自己那一条；VMess 入站、统计 api 入站、
-                        # routing、outbounds 一律原样保留。旧版无 tag 的 Reality 由
-                        # managed_inbound_index 的 legacy 匹配接住，写入时补上 tag。
-                        xray_json = upsert_managed_inbound(copy.deepcopy(previous_xray), REALITY_INBOUND_TAG, desired_inbound)
-
-                    # 重生成 Reality 配置时保留计量能力；仅添加回环 StatsService。
-                    # add_stats 是幂等的，且**不改任何 clients**（有断言兜底），
-                    # 所以 VMess / VLESS Encryption 入站及其 clients 不会被它重置。
-                    _meter_config_path = portal_path.parent / 'usage-meter-config.json'
-                    if _meter_config_path.exists():
-                        if _meter_config_path.is_symlink() or _meter_config_path.lstat().st_size > 1024 * 1024:
-                            raise RuntimeError('计量配置文件非法或超过 1 MiB 上限')
-                        _meter_config = json.loads(_meter_config_path.read_bytes().decode('utf-8', errors='replace'))
-                        _meter_reality = _meter_config.get('reality') if isinstance(_meter_config, dict) else None
-                        if isinstance(_meter_reality, dict):
-                            _address = _meter_reality.get('address')
-                            if not isinstance(_address, str) or not _address.startswith('127.0.0.1:'):
-                                raise ValueError('统计接口必须为回环地址')
-                            _stats_port = _valid_port(_address.rsplit(':', 1)[1])
-                            if not _stats_port:
-                                raise ValueError('统计接口端口不合法')
-                            _stats_path = Path(__file__).parent / 'usage-meter-xray-config-20261007-v1.py'
-                            _stats_spec = importlib.util.spec_from_file_location('portal_stats_cfg', _stats_path)
-                            if _stats_spec is None or _stats_spec.loader is None:
-                                raise RuntimeError('无法加载计量配置模块')
-                            _stats_mod = importlib.util.module_from_spec(_stats_spec)
-                            _stats_spec.loader.exec_module(_stats_mod)
-                            xray_json = _stats_mod.add_stats(xray_json, _stats_port)
-                    # 统一补内网 / 云元数据拦截（Reality 入站同样适用）。
-                    xray_json = add_private_network_guard(xray_json)
-                    # 流量超额停用期间只落配置、不重启，否则等于替 Reality 解除了停用。
-                    apply_xray_config_transaction(xray_json, config_path=str(xray_path),
-                                                  binary=str(Path('/usr/local/bin/xray')),
-                                                  restart=restart and not unit_suspended('xray'))
-                    xray_applied = True
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    raise
-                except Exception:
-                    with data_lock:
-                        if previous_cfg_exists:
-                            data['reality_config'] = previous_cfg
-                        else:
-                            data.pop('reality_config', None)
-                    if xray_applied:
-                        if previous_xray is None:
-                            xray_path.unlink(missing_ok=True)
-                        else:
-                            # 仅增量恢复本协议入站并叠加最新准入名单，绝不整文件覆盖并发新增入站或复活已撤销用户。
-                            with data_lock:
-                                _latest_clients = reality_clients(data)
-                            rollback_cfg = _build_xray_inbound_rollback_config(
-                                xray_path, REALITY_INBOUND_TAG, prev_inbound,
-                                previous_xray, latest_clients=_latest_clients)
-                            if rollback_cfg is not None:
-                                apply_xray_config_transaction(
-                                    rollback_cfg, config_path=str(xray_path),
-                                    binary='/usr/local/bin/xray', restart=False, enable=False)
-                        if not _restore_systemd_service_state('xray', previous_service_state):
-                            raise RuntimeError('Reality 保存失败，且 Xray 原服务状态未能完整恢复')
-                    raise
-            # 先放行新端口再回收旧端口：避免放行新端口失败时旧端口已被提前关闭导致节点失联。
-            if not firewall_port(new_rcfg.get('port'), 'tcp', open_=True):
-                raise RuntimeError('Reality 已配置，但防火墙放行端口失败')
-            if old_port and old_port != new_rcfg.get('port'):
-                close_protocol_port(old_port, 'tcp', 'reality_config')
-            return desired_inbound['settings']['clients']
-
         server_version = 'Gateway'
+
         sys_version = ''
+
         def setup(self):
             super().setup()
             self.connection.settimeout(5)
+
         def log_message(self, *args):
             pass
-
-        def verify_api_key(self):
-            auth_header = self.headers.get('Authorization') or ''
-            if not isinstance(auth_header, str) or len(auth_header) > 1024:
-                return False
-            # api_key 为空/非字符串/含空白或控制字符时一律拒绝（2026-10-29 修）：
-            # 旧实现拼出常量 "Bearer "，而 HTTP 头允许尾随空格，
-            # 一个 `Authorization: Bearer ` 就能通过 —— 等于 API 全开。
-            with data_lock:
-                key = data.get('api_key')
-            if (not isinstance(key, str) or not key or not key.isascii()
-                    or any(ord(ch) <= 32 or ord(ch) == 127 for ch in key)):
-                return False
-            expected = 'Bearer ' + key
-            # ⚠️ 必须先挡非 ASCII（2026-10-09 修）：hmac.compare_digest 遇到
-            # 含非 ASCII 字符的 str 会抛 TypeError（只支持 bytes 或纯 ASCII str）。
-            # 一个 `Authorization: Bearer 中文` 的请求就会在处理函数里抛未捕获异常
-            # → 连接被掐断、浏览器只看到通用错误，还分不清是「鉴权失败」还是「服务端坏了」。
-            if not auth_header.isascii():
-                return False
-            return hmac.compare_digest(auth_header, expected)
-
-        def is_authenticated(self):
-            self._auth_rate_limited = False
-            self._auth_failed_counted = False
-            auth = self.headers.get('Authorization') or ''
-            if not isinstance(auth, str):
-                return False
-            # 携带基础认证头时须先检登录防爆破锁，阻断经管理接口绕过 10 次/10 分钟登录锁；
-            # 验密失败或超长基础认证头同时记入登录失败与网页失败桶。
-            if auth.startswith('Basic '):
-                if hasattr(self, 'login_rate_limited') and self.login_rate_limited():
-                    self._auth_rate_limited = True
-                    return False
-                if len(auth) > 1024:
-                    if hasattr(self, 'record_login_failure'):
-                        self.record_login_failure()
-                    if hasattr(self, 'record_failure'):
-                        self.record_failure()
-                    self._auth_failed_counted = True
-                    return False
-                with data_lock:
-                    stored_hash = data.get('auth_hash')
-                if isinstance(stored_hash, str) and stored_hash and stored_hash.isascii():
-                    digest = hashlib.sha256(auth.removeprefix('Basic ').encode()).hexdigest()
-                    if hmac.compare_digest(digest, stored_hash):
-                        return True
-                if hasattr(self, 'record_login_failure'):
-                    self.record_login_failure()
-                if hasattr(self, 'record_failure'):
-                    self.record_failure()
-                self._auth_failed_counted = True
-                return False
-            # 头部长度上限防护：超长非基础认证头直接拒绝，避免无意义解析开销。
-            if len(auth) > 1024:
-                return False
-            return verify_session(self.headers.get('Cookie', ''))
 
         def reply_json(self, code, payload):
             try:
@@ -13858,293 +21464,6 @@ def serve(path):
                 'Permissions-Policy',
                 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
             )
-
-        def _has_valid_web_credential(self, prefix, allow_share_key=False):
-            """无副作用轻量凭据预判：仅用于区分受保护网页速率桶与匿名网页速率桶。
-
-            严禁在此处调用带失败计数与登录锁副作用的鉴权方法，避免错基础认证凭据重复累记失败。
-            """
-            if not isinstance(prefix, str) or not prefix or not self.path.startswith(prefix):
-                return False
-            headers = getattr(self, 'headers', None)
-            if headers is None:
-                return False
-            auth = headers.get('Authorization') or ''
-            if isinstance(auth, str) and auth.startswith('Basic '):
-                if not (hasattr(self, 'login_rate_limited') and self.login_rate_limited()) and len(auth) <= 1024:
-                    with data_lock:
-                        stored_hash = data.get('auth_hash')
-                    if isinstance(stored_hash, str) and stored_hash and stored_hash.isascii():
-                        digest = hashlib.sha256(auth.removeprefix('Basic ').encode()).hexdigest()
-                        if hmac.compare_digest(digest, stored_hash):
-                            return True
-            elif isinstance(auth, str) and len(auth) <= 1024:
-                if verify_session(headers.get('Cookie', '')):
-                    return True
-            if allow_share_key:
-                subpath = self.path[len(prefix):].split('?', 1)[0]
-                if subpath.startswith('u/') and '?' in self.path:
-                    target_uid = subpath[2:].split('/', 1)[0]
-                    if VALID_USER_ID_RE.match(target_uid):
-                        query = parse_qs(self.path.split('?', 1)[1])
-                        k_val = query.get('k', [''])[0]
-                        if isinstance(k_val, str) and k_val and k_val.isascii():
-                            with data_lock:
-                                u = user_table(data).get(target_uid)
-                                u_nonce = u.get('view_nonce', '') if isinstance(u, dict) else None
-                            if u_nonce is not None:
-                                try:
-                                    _sec = current_session_secret()
-                                except NameError:
-                                    with data_lock:
-                                        _raw_sec = data.get('session_secret')
-                                        if (isinstance(_raw_sec, str) and _raw_sec.strip()
-                                                and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in _raw_sec)):
-                                            _sec = _raw_sec
-                                        else:
-                                            _fb_sec = data.get('auth_hash')
-                                            _sec = (_fb_sec if isinstance(_fb_sec, str) and _fb_sec
-                                                    else str(globals().get('session_secret') or ''))
-                                expected_k = user_view_key(_sec, target_uid, u_nonce)
-                                if (isinstance(expected_k, str) and expected_k
-                                        and expected_k.isascii() and hmac.compare_digest(k_val, expected_k)):
-                                    return True
-            return False
-
-        def check_rate_limit(self, bucket='web'):
-            now = time.monotonic()
-            with data_lock:
-                if bucket == 'api':
-                    self.server.api_requests[:] = [t for t in self.server.api_requests if 0 <= now - t < 1]
-                    if len(self.server.api_requests) >= 50:
-                        return False
-                    self.server.api_requests.append(now)
-                    return True
-                elif bucket == 'api_anon':
-                    # 没带有效 key 的 API 请求单独计数，打满也不影响控制台。
-                    anon = getattr(self.server, 'api_anon_requests', None)
-                    if anon is None:
-                        anon = self.server.api_anon_requests = []
-                    anon[:] = [t for t in anon if 0 <= now - t < 1]
-                    if len(anon) >= 50:
-                        return False
-                    anon.append(now)
-                    return True
-                elif bucket == 'web_anon':
-                    # 未命中秘密前缀或未携带合法网页凭据/分享密钥的匿名请求独立计数，
-                    # 匿名 404 洪泛打满此桶也绝不挤占已认证管理会话与合法客户订阅/分享页。
-                    anon = getattr(self.server, 'web_anon_requests', None)
-                    if anon is None:
-                        anon = self.server.web_anon_requests = []
-                    anon[:] = [t for t in anon if 0 <= now - t < 1]
-                    if len(anon) >= 50:
-                        return False
-                    limiter = getattr(self.server, 'web_failure_limiter', None)
-                    if limiter is not None and limiter.limited(self._web_source_key(), now):
-                        return False
-                    anon.append(now)
-                    return True
-                elif bucket == 'auth':
-                    # 🔴 /auth 专用桶（真实漏洞，2026-10-09 修）：
-                    # 原来 /auth 完全不限流，理由写的是「来自 127.0.0.1 豁免」——
-                    # 但 config.yaml 的 masquerade 把**公网 HTTPS 流量代理进本机
-                    # 127.0.0.1:PORTAL**（type: proxy → http://127.0.0.1:PORT/），
-                    # 于是公网攻击者打到的仍是这个 loopback 端口，那条假设不成立。
-                    # 实测：经 masquerade 打 /auth 连发 20 次全部 200，
-                    # 且四种可区分回复（User not found / inactive / expired /
-                    # Traffic quota exceeded）构成完美的密码 oracle，可无限爆破。
-                    # 桶要小得多：/auth 只有 hysteria 握手才会调，QPS 天然很低。
-                    self.server.auth_requests[:] = [t for t in self.server.auth_requests if 0 <= now - t < 1]
-                    if len(self.server.auth_requests) >= 20:
-                        return False
-                    self.server.auth_requests.append(now)
-                    return True
-                else:
-                    self.server.requests[:] = [t for t in self.server.requests if 0 <= now - t < 1]
-                    if len(self.server.requests) >= 50:
-                        return False
-                    # 失败按来源计（2026-11-03 修）：旧实现是进程全局桶，拿到分享链接
-                    # 的人每分钟发 60 次不带凭据的 clash.yaml，管理页与所有人的订阅
-                    # 更新就全部 429。来源取 masquerade 写入的 X-Forwarded-For。
-                    limiter = self.server.web_failure_limiter
-                    if limiter.limited(self._web_source_key(), now):
-                        return False
-                    self.server.requests.append(now)
-                    return True
-
-        def login_rate_limited(self):
-            """Web 登录的暴力破解防护。
-
-            🔴 2026-10-25 修：原来登录失败记在通用的 `failures` 桶里，而该桶
-            每次 check_rate_limit 都会把 60 秒以外的条目剪掉，并在 `>= 60`
-            时拒绝 —— 60 秒内既要有 60 次请求、又要达到 60 次失败，
-            实际上永远触发不了。攻击者每秒试一次密码可以无限进行。
-            这里改成独立的 10 分钟滑窗失败桶：10 次失败后进入冷却。
-            """
-            now = time.monotonic()
-            with data_lock:
-                self.server.login_failures[:] = [
-                    t for t in self.server.login_failures if 0 <= now - t < 600]
-                # 按来源计 10 次 / 10 分钟（2026-11-03 修）：旧实现全局 10 次，知道
-                # token 的人刷 10 次错误密码就把管理员锁在门外。全局保留 200 次作
-                # 兜底，换来源爆破的总尝试次数仍然有界。
-                source = self._web_source_key()
-                per_source = self.server.login_source_failures.get(source)
-                if per_source is not None:
-                    per_source[:] = [t for t in per_source if 0 <= now - t < 600]
-                    if not per_source:
-                        self.server.login_source_failures.pop(source, None)
-                        per_source = []
-                else:
-                    per_source = []
-                global_locked = len(self.server.login_failures) >= 200
-                if len(per_source) >= 10 or global_locked:
-                    # 🔴 2026-10-31：锁定必须留痕。旧实现静默返回 True，
-                    # 管理员只会看到「尝试次数过多，请 10 分钟后再试」，
-                    # 而日志里查不到是谁、什么时候开始的 —— 分不清是自己
-                    # 输错了还是有人在刷。
-                    # 每个来源每轮锁定记一条并写明来源（2026-11-13 修）：旧实现全局只记一次、
-                    # 有人登录成功才重置，之后别的来源被锁、同一来源过了 10 分钟再被锁都没有日志，
-                    # 而那唯一一条里也没有来源。
-                    logged = self.server.__dict__.setdefault('_login_lock_logged_at', {})
-                    key = '全局' if global_locked else source
-                    if now - logged.get(key, now - 600) >= 600 or now < logged.get(key, now):
-                        for old_key in [k for k, t in logged.items() if now - t >= 600 or now < t]:
-                            del logged[old_key]
-                        # 同步限制锁定日志去重表容量，防止海量来源在同一窗口撑爆内存。
-                        while len(logged) >= 4096:
-                            oldest_key = min(logged, key=logged.get)
-                            del logged[oldest_key]
-                        logged[key] = now
-                        print('[portal] 登录失败达上限，%s已锁定 600 秒（该来源 %d 次、全局 %d 次失败）'
-                              % ('所有来源' if global_locked else '来源 %s ' % source,
-                                 len(per_source), len(self.server.login_failures)), file=sys.stderr)
-                    return True
-                return False
-
-        def record_login_failure(self):
-            now = time.monotonic()
-            with data_lock:
-                self.server.login_failures[:] = [
-                    t for t in self.server.login_failures if 0 <= now - t < 600]
-                self.server.login_failures.append(now)
-                if len(self.server.login_failures) > 1000:
-                    del self.server.login_failures[:-1000]
-                table = self.server.login_source_failures
-                key = self._web_source_key()
-                bucket = [t for t in table.get(key, []) if 0 <= now - t < 600]
-                bucket.append(now)
-                if len(bucket) > 200:
-                    bucket = bucket[-200:]
-                table[key] = bucket
-                table.move_to_end(key)
-                while len(table) > 4096:
-                    table.popitem(last=False)
-
-        def clear_login_failures(self):
-            """登录成功后仅清除当前来源的失败记录，并按数量剔除全局对应条目。
-
-            严禁清空其他被锁攻击者来源桶与全局防分布式爆破累计计数，防止管理员每次成功登录
-            顺手替全网已锁定攻击者解封。
-            """
-            now = time.monotonic()
-            with data_lock:
-                source = self._web_source_key()
-                removed = self.server.login_source_failures.pop(source, None) or []
-                removed_active = [t for t in removed if 0 <= now - t < 600]
-                self.server.login_failures[:] = [
-                    t for t in self.server.login_failures if 0 <= now - t < 600]
-                drop_count = len(removed_active)
-                if drop_count > 0 and self.server.login_failures:
-                    to_drop = list(removed_active)
-                    kept = []
-                    for ts in self.server.login_failures:
-                        if to_drop and ts in to_drop:
-                            to_drop.remove(ts)
-                            drop_count -= 1
-                        else:
-                            kept.append(ts)
-                    if drop_count > 0:
-                        kept = kept[drop_count:]
-                    self.server.login_failures[:] = kept
-                logged = self.server.__dict__.get('_login_lock_logged_at')
-                if isinstance(logged, dict):
-                    logged.pop(source, None)
-                    if len(self.server.login_failures) < 200:
-                        logged.pop('全局', None)
-
-        def _web_source_key(self):
-            """提取网页与接口失败计数的来源键：回环反代下仅当末跳匹配可信外层网关 172.19.0.7 时采信真实客户地址。"""
-            headers = getattr(self, 'headers', None)
-            addr = getattr(self, 'client_address', None)
-            peer = addr[0] if isinstance(addr, (tuple, list)) and addr else ''
-            if _is_trusted_proxy_peer(self) and headers is not None:
-                return auth_rate_key(_extract_web_source_ip(headers, peer))
-            return auth_rate_key(peer)
-
-        def _verify_web_same_origin(self):
-            """网页写路由同源校验：拦截跨站写请求并兼容运维面板纯基础认证无会话凭证直调。"""
-            return _check_web_same_origin(self.headers, self._is_https_request())
-
-        def record_failure(self):
-            now = time.monotonic()
-            with data_lock:
-                self.server.web_failure_limiter.record_failure(self._web_source_key(), now)
-
-        def api_auth_rate_limited(self, has_auth=True):
-            """检查集群接口当前来源是否已因鉴权失败过多进入冷却（每来源 60 秒 30 次）。"""
-            now = time.monotonic()
-            with data_lock:
-                source = self._web_source_key()
-                limiter = getattr(self.server, 'api_failure_limiter', None)
-                if limiter is None:
-                    limiter = self.server.api_failure_limiter = AuthLimiter(
-                        per_ip_rate=10**6, per_ip_failures=30, failure_window=60, global_rate=10**6)
-                if limiter.limited(source, now):
-                    return True
-                if not has_auth:
-                    anon_limiter = getattr(self.server, 'api_anon_failure_limiter', None)
-                    if anon_limiter is None:
-                        anon_limiter = self.server.api_anon_failure_limiter = AuthLimiter(
-                            per_ip_rate=10**6, per_ip_failures=30, failure_window=60, global_rate=10**6)
-                    return anon_limiter.limited(source, now)
-                return False
-
-        def record_api_auth_failure(self, has_auth=True):
-            """记录一次集群接口按来源鉴权失败，阻断持续密钥枚举而不影响其他合法来源。"""
-            now = time.monotonic()
-            with data_lock:
-                source = self._web_source_key()
-                if has_auth:
-                    limiter = getattr(self.server, 'api_failure_limiter', None)
-                    if limiter is None:
-                        limiter = self.server.api_failure_limiter = AuthLimiter(
-                            per_ip_rate=10**6, per_ip_failures=30, failure_window=60, global_rate=10**6)
-                    limiter.record_failure(source, now)
-                else:
-                    anon_limiter = getattr(self.server, 'api_anon_failure_limiter', None)
-                    if anon_limiter is None:
-                        anon_limiter = self.server.api_anon_failure_limiter = AuthLimiter(
-                            per_ip_rate=10**6, per_ip_failures=30, failure_window=60, global_rate=10**6)
-                    anon_limiter.record_failure(source, now)
-
-        def auth_rate_limited(self):
-            """/auth 专用限流 + 失败累计。
-
-            为什么不用 check_rate_limit('auth') 就完事：那个桶只挡**速率**，
-            挡不住低速爆破（每秒 1 次可以试 3 小时不停）。
-            这里再叠一个 60 秒滑窗的**失败**计数，
-            累计到阈值就短暂拒绝，逼迫爆破者付出时间成本。
-            按 /auth 分支里写入的 self._auth_key（客户端地址）分桶，见 AuthLimiter。
-            """
-            now = time.monotonic()
-            with data_lock:
-                return self.server.auth_limiter.limited(getattr(self, '_auth_key', ''), now)
-
-        def record_auth_failure(self):
-            now = time.monotonic()
-            with data_lock:
-                self.server.auth_limiter.record_failure(getattr(self, '_auth_key', ''), now)
 
         def handle_one_request(self):
             """兜住所有未捕获异常：转成 500 JSON 并记录，而不是掐断连接。
@@ -14553,5057 +21872,6 @@ def serve(path):
 
             return self.reply(404, b'Not found')
 
-        # 账号管理及节点停用。入口已统一完成鉴权、速率与请求参数检查。
-        def _route_users_create(self, params, now_ts):
-            user_id = ('' if params.get('user_id') is not None and not isinstance(params.get('user_id'), str)
-                       else ((params.get('user_id') or '') or ('hy2_' + secrets.token_hex(6)))).strip()
-            if not VALID_USER_ID_RE.match(user_id):
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid managed user_id'})
-            if not user_id_shareable(user_id):
-                return self.reply_json(400, {'ok': False, 'error':
-                    'user_id 不能只由点组成（分享链接 /u/../ 会被浏览器折叠成别的地址）'})
-            if user_id in RESERVED_USER_IDS:
-                # 分开提示：机主账号是节点主密码，placeholder 是计量占位名。
-                # 旧文案把它们混成「ID 格式错误」，排查时会被带偏。
-                return self.reply_json(400, {'ok': False, 'error':
-                    'user_id 是保留名称（机主账号 / 计量占位），不能用于开户'})
-
-            pwd = params.get('password') or secrets.token_hex(16)
-            # 密码必须是字符串：数字/数组会原样落盘，/auth 与 Xray 同步各自
-            # str() 后的形态不一致，用户拿到的连接参数就对不上。
-            if not isinstance(pwd, str) or not pwd.strip():
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid user parameter: password must be a non-empty string'})
-            if pwd != pwd.strip():
-                return self.reply_json(400, {'ok': False, 'error':
-                    'Invalid user parameter: password must not start or end with whitespace'})
-            if len(pwd) > 256:
-                return self.reply_json(400, {'ok': False, 'error':
-                    'Invalid user parameter: password length must be <= 256'})
-            if any(ord(ch) < 32 or ord(ch) == 127 for ch in pwd):
-                return self.reply_json(400, {'ok': False, 'error':
-                    'Invalid user parameter: password must not contain control characters'})
-            # 🔴 2026-10-25 修：这些值直接来自请求体，`int('abc')` 会抛
-            # ValueError。该分支不在任何 try 里，异常会穿透 do_POST →
-            # 连接被掐断，客户端只看到 "Remote end closed connection"，
-            # 完全看不出是参数问题。这里统一解析并给出 400。
-            try:
-                _raw_days = params.get('duration_days', 30)
-                _raw_ipl = params.get('ip_limit', 0)
-                _raw_tgb = params.get('traffic_gb', 0)
-                _raw_exp = params.get('expires_at')
-                _raw_lb = params.get('limit_bytes')
-                _raw_ub = params.get('used_bytes', 0)
-                if any(isinstance(_v, bool) for _v in (_raw_days, _raw_ipl, _raw_tgb, _raw_exp, _raw_lb, _raw_ub)):
-                    raise ValueError()
-                days = int(_raw_days)
-                ip_limit = int(_raw_ipl)
-                traffic_gb = float(_raw_tgb)
-                expires = int(_raw_exp) if _raw_exp is not None else int(now_ts + days * 86400)
-            except (ValueError, TypeError, OverflowError):
-                return self.reply_json(400, {'ok': False, 'error':
-                    'Invalid user parameter: duration_days / ip_limit / traffic_gb / expires_at must be numeric'})
-            if not math.isfinite(traffic_gb):
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid user parameter: traffic_gb must be finite'})
-            if not 1 <= days <= 36500:
-                return self.reply_json(400, {'ok': False, 'error':
-                    'Invalid user parameter: duration_days must be 1..36500'})
-            if not 0 <= ip_limit <= 1000:  # 与 users/update 的取值范围一致
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid user parameter'})
-            # 上限与 users/renew 一致（1e6 GB）。没有上限时 1e308 能通过
-            # isfinite 检查，却在 int() 转换处抛 OverflowError 掐断连接。
-            if not 0 <= traffic_gb <= 1000000:
-                return self.reply_json(400, {'ok': False, 'error':
-                    'Invalid user parameter: traffic_gb must be 0..1000000'})
-            # 与 users/renew 同一上界：无上界时能写入无意义的到期时间。
-            if not 0 <= expires <= 253402300799:
-                return self.reply_json(400, {'ok': False, 'error':
-                    'Invalid user parameter: expires_at out of range'})
-            limit_bytes = int(traffic_gb * (1024**3)) if traffic_gb > 0 else 0
-            # limit_bytes / used_bytes 显式传入时以它为准（控制台对账时
-            # 会带上这两个字段）。旧实现只校验不使用，调用静默失效
-            # （2026-10-29 修）。
-            if 'limit_bytes' in params:
-                limit_bytes = int(params['limit_bytes'])
-            initial_used = int(params.get('used_bytes', 0))
-            # 与 users/renew 同一上界：超过 int64 的额度能开户，之后却永远续不了期
-            # （renew 拒绝 new_limit > 2**63-1），用量计数也会溢出 Hysteria 侧（2026-11-04 修）。
-            if not 0 <= limit_bytes <= 2**63 - 1 or not 0 <= initial_used <= 2**63 - 1:
-                return self.reply_json(400, {'ok': False, 'error':
-                    'Invalid user parameter: limit_bytes / used_bytes out of range'})
-            # active 同理：旧实现校验了却始终写 status=active，
-            # 控制台传 {"active": false} 开户会拿到 200 但用户照样能连。
-            want_active = params.get('active', True)
-            _raw_note = params.get('note')
-            note = ('' if _raw_note is None else re.sub(r'[\x00-\x1f\x7f]', ' ', str(_raw_note))).strip()[:200]
-
-            # 🔴 判定必须在锁内、回包必须在锁外：data_lock 是全局锁，
-            # /auth 每个新连接都要拿它；在锁内写 socket（慢客户端/缓冲区满
-            # 时会阻塞到连接超时）等于把全节点的鉴权一起卡住。
-            conflict = None
-            durability_uncertain = False
-            password_changed = False
-            existing_revoked = False
-            save_err_msg = ''
-            _missing_meter = object()
-            previous_record = None
-            previous_meter = _missing_meter
-            previous_reality_users = _missing_meter
-            with data_lock:
-                _raw_users = data.get('users')
-                users_map = _raw_users if isinstance(_raw_users, dict) else {}
-                existing = users_map.get(user_id)
-                # 条目被改坏时按「不存在」覆盖掉（2026-11-06 修）：否则
-                # `'view_nonce' in existing` / existing.get 抛 TypeError/AttributeError，
-                # 坏条目也没法通过重建修复。
-                if not isinstance(existing, dict):
-                    existing = None
-                # 只认明确的真值：字符串 "0"/"false" 不该被当成 true。
-                _create_only = str(params.get('create_only', '')).strip().lower() in ('1', 'true', 'yes', 'on')
-                if _create_only and existing is not None:
-                    conflict = (409, 'User already exists')
-                elif existing is None and user_id in pending_revocations(data):
-                    # 同名旧账号的收回还没完成（2026-11-04 修）：此时重建，worker 每 5 秒
-                    # 会把新账号当成待收回对象踢下线，故障不消失就一直踢。
-                    conflict = (409, 'Revocation of the previous account with this user_id is still pending; retry later')
-                elif params.get('password') and password_taken(users_map, pwd, user_id):
-                    conflict = (409, 'Password already in use by another user')
-                if conflict is None:
-                    record = {
-                        'password': pwd,
-                        'expires_at': expires,
-                        'ip_limit': ip_limit,
-                        'limit_bytes': limit_bytes,
-                        'used_bytes': initial_used,
-                        'status': 'active' if want_active else 'disabled',
-                        'created_at': now_ts,
-                        'note': note,
-                        'view_nonce': secrets.token_hex(8),
-                    }
-                    if existing is not None:
-                        # 更新已有用户不能换 nonce，否则发出去的分享链接会失效。
-                        if 'view_nonce' in existing:
-                            record['view_nonce'] = existing['view_nonce']
-                        else:
-                            record.pop('view_nonce')
-                        # 显式传入的字段以本次请求为准；没传才保留旧值
-                        # （2026-10-29 修：旧实现无条件保留旧 status/用量，
-                        # 控制台对账时传 active=false 或 limit_bytes 会被静默忽略）。
-                        if 'used_bytes' not in params:
-                            _old_used = existing.get('used_bytes')
-                            if isinstance(_old_used, bool):
-                                record['used_bytes'] = 0
-                            else:
-                                try:
-                                    record['used_bytes'] = max(0, int(_old_used or 0))
-                                except (TypeError, ValueError, OverflowError):
-                                    record['used_bytes'] = 0
-                        record['created_at'] = existing.get('created_at', now_ts)
-                        if 'legacy_auth_value' in existing:
-                            record['legacy_auth_value'] = existing['legacy_auth_value']
-                        if 'active' not in params:
-                            record['status'] = existing.get('status', 'active')
-                        for param, field in (('password', 'password'), ('ip_limit', 'ip_limit'),
-                                             ('traffic_gb', 'limit_bytes'), ('note', 'note')):
-                            if ((param not in params and not (param == 'traffic_gb' and 'limit_bytes' in params))
-                                    or (param == 'password' and not params.get(param))):
-                                record[field] = existing.get(field, record[field])
-                        # traffic_gb 与 limit_bytes 都没传时才沿用旧配额，损坏非数值时回退 0。
-                        if 'traffic_gb' not in params and 'limit_bytes' not in params:
-                            _old_lim = existing.get('limit_bytes')
-                            if isinstance(_old_lim, bool):
-                                record['limit_bytes'] = 0
-                            else:
-                                try:
-                                    record['limit_bytes'] = max(0, int(_old_lim or 0))
-                                except (TypeError, ValueError, OverflowError):
-                                    record['limit_bytes'] = 0
-                        if 'duration_days' not in params and 'expires_at' not in params:
-                            record['expires_at'] = existing.get('expires_at', record['expires_at'])
-                    if existing is not None:
-                        rotate_user_view_key_on_change(existing, record)
-                        password_changed = (isinstance(existing, dict)
-                                            and existing.get('password') != record.get('password'))
-                    previous_record = copy.deepcopy(existing)
-                    previous_meter = (copy.deepcopy(data['usage_meter'])
-                                      if 'usage_meter' in data else _missing_meter)
-                    previous_reality_users = (copy.deepcopy(data['reality_users'])
-                                              if 'reality_users' in data else _missing_meter)
-                    if conflict is None and 'used_bytes' in params:
-                        save_err_msg = 'Reconciliation save failed; disk state may require verification'
-                        try:
-                            reconcile_meter_usage(data, user_id, initial_used)
-                            restore_meter_user(data, user_id)
-                            if not isinstance(data.get('users'), dict):
-                                data['users'] = {}
-                            data['users'][user_id] = record
-                        except ValueError:
-                            if previous_meter is _missing_meter:
-                                data.pop('usage_meter', None)
-                            else:
-                                data['usage_meter'] = previous_meter
-                            conflict = (409, 'Invalid meter ledger; reconciliation not applied')
-                    elif conflict is None:
-                        save_err_msg = 'User save failed; disk state may require verification'
-                        restore_meter_user(data, user_id)
-                        if not isinstance(data.get('users'), dict):
-                            data['users'] = {}
-                        data['users'][user_id] = record
-                    if conflict is None:
-                        pwd, expires = record['password'], record['expires_at']
-                        ip_limit, limit_bytes = record['ip_limit'], record['limit_bytes']
-                        status_after = record.get('status', 'active')
-                        _uaa = globals().get('user_access_allowed')
-                        if callable(_uaa):
-                            _access_ok = _uaa(record, now=now_ts)
-                        else:
-                            _exp_val = record.get('expires_at')
-                            _lim_val = record.get('limit_bytes')
-                            _used_val = record.get('used_bytes')
-                            _exp_over = (
-                                isinstance(_exp_val, (int, float)) and not isinstance(_exp_val, bool)
-                                and _exp_val > 0 and _exp_val <= now_ts
-                            )
-                            _quota_over = (
-                                isinstance(_lim_val, (int, float)) and not isinstance(_lim_val, bool)
-                                and isinstance(_used_val, (int, float)) and not isinstance(_used_val, bool)
-                                and _lim_val > 0 and _used_val >= _lim_val
-                            )
-                            _access_ok = (status_after == 'active') and not _exp_over and not _quota_over
-                        existing_revoked = (existing is not None) and (
-                            status_after != 'active' or not _access_ok
-                        )
-                        # 同步 Reality 账号表（2026-10-03）：一个 Hy2 用户
-                        # 对应一个 VLESS UUID，开户即生效。
-                        reality_registry(data)
-                        rcfg = dict(config_section(data, 'reality_config'))
-                        vcfg_active = dict(config_section(data, 'vmess_config'))
-                        ecfg_active = dict(config_section(data, 'vlessenc_config'))
-            if conflict is not None:
-                # 锁已释放，现在才写响应。
-                return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
-            # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
-            try:
-                save_data()
-            except AtomicWriteDurabilityError:
-                # 文件已替换：保留新值并继续同步协议，随后返回不确定状态。
-                durability_uncertain = True
-            except OSError:
-                with data_lock:
-                    if previous_record is None:
-                        if isinstance(data.get('users'), dict):
-                            data['users'].pop(user_id, None)
-                    else:
-                        if not isinstance(data.get('users'), dict):
-                            data['users'] = {}
-                        data['users'][user_id] = previous_record
-                    if previous_meter is _missing_meter:
-                        data.pop('usage_meter', None)
-                    else:
-                        data['usage_meter'] = previous_meter
-                    if previous_reality_users is _missing_meter:
-                        data.pop('reality_users', None)
-                    else:
-                        data['reality_users'] = previous_reality_users
-                return self.reply_json(503, {'ok': False, 'error': save_err_msg})
-            if not durability_uncertain:
-                regenerate_page()
-            # 新密码或既有账号对账停权已落盘：在备用协议同步之前即刻踢断旧主协议会话，
-            # 防止备用协议返回 503 且重试后因密码或状态差分归零导致永久漏踢。
-            if (password_changed or existing_revoked) and hasattr(self, '_kick_old_password_sessions'):
-                if self._kick_old_password_sessions(user_id) is False:
-                    try:
-                        _need_pending_kick = False
-                        _pk_fn = globals().get('pending_password_kicks')
-                        with data_lock:
-                            _cur_pending = pending_revocations(data)
-                            if user_id not in _cur_pending:
-                                data['_pending_revocations'] = sorted(_cur_pending | {user_id})
-                                _need_pending_kick = True
-                            if password_changed:
-                                _cur_pk = _pk_fn(data) if callable(_pk_fn) else set()
-                                if user_id not in _cur_pk:
-                                    data['_pending_password_kicks'] = sorted(_cur_pk | {user_id})
-                                    _need_pending_kick = True
-                        if _need_pending_kick:
-                            save_data()
-                    except Exception as _kerr:
-                        _log_ignored('create_kick_queue', _kerr)
-
-            # 受控对账开户必须确认Reality生效；失败可GET→update同值重试。
-            if _create_only and Path('/etc/hysteria/xray.json').exists():
-                if not self._sync_reality_clients():
-                    return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
-            else:
-                if not self._sync_reality_clients():
-                    return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
-            if durability_uncertain:
-                return self.reply_json(503, {'ok': False,
-                    'error': 'Reconciliation saved but durability uncertain; verify and retry'})
-
-            rcfg = _active_reality_config()
-            vcfg_active = _active_vmess_config()
-            ecfg_active = _active_vlessenc_config()
-            acfg_active = _served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE)
-            tcfg_active = _served_singbox_config(_active_tuic_config(), TUIC_SERVICE)
-            m = read_meta_file(meta_path)
-            # artifacts 传入 reality + user_id ⇒ 输出「Hy2 + Reality」双节点
-            # 且 Clash / Sing-box 的策略组变成 url-test（自动择优）。
-            uri, clash_yaml, sing_json = artifacts(
-                m, auth_override=pwd, name_override=f"Teyir-Hy2-{user_id}",
-                reality=rcfg, user_id=user_id, vmess=vcfg_active,
-                vlessenc=ecfg_active, anytls=acfg_active, tuic=tcfg_active)
-            _resolve_host = globals().get('_resolve_node_public_host')
-            if callable(_resolve_host):
-                public_ip = _resolve_host(m)
-            else:
-                _cni = globals().get('clean_node_identity')
-                _chs = globals().get('_clean_host_scalar')
-                _has_ident = bool(
-                    (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
-                    or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
-                ) if isinstance(m, dict) else False
-                if _has_ident and callable(_cni):
-                    public_ip = _cni(m)[2]
-                elif isinstance(m, dict):
-                    _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
-                    _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
-                    public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
-                else:
-                    public_ip = '127.0.0.1'
-            reality_uri = reality_uri_for_user(
-                rcfg, user_id, public_ip, label=f"Teyir-Reality-{user_id}")
-            vmess_uri = vmess_uri_for_user(
-                vcfg_active, user_id, public_ip,
-                label=f"Teyir-VMess-{user_id}") if vcfg_active else ''
-            vlessenc_uri = vlessenc_uri_for_user(
-                ecfg_active, user_id, public_ip,
-                label=f"Teyir-VLESS-Enc-{user_id}") if ecfg_active else ''
-            anytls_uri = anytls_uri_for_user(
-                acfg_active, user_id, label=f"Teyir-AnyTLS-{user_id}") if acfg_active else ''
-            tuic_uri = tuic_uri_for_user(
-                tcfg_active, user_id, label=f"Teyir-TUIC-{user_id}") if tcfg_active else ''
-            return self.reply_json(200, {
-                'ok': True,
-                'user_id': user_id,
-                'password': pwd,
-                'ip_limit': ip_limit,
-                # 用落盘后的真实配额回报。旧实现回的是本次请求解析出的
-                # traffic_gb（未传时是 0），同名更新保留旧配额时会误导
-                # 控制台（2026-10-29 修）。
-                'traffic_gb': round(limit_bytes / (1024**3), 3),
-                'limit_bytes': limit_bytes,
-                'status': status_after,
-                'expires_at': expires,
-                'uri': uri,
-                'reality_uri': reality_uri,
-                'reality_uuid': reality_uuid_for_user(user_id),
-                'vmess_uri': vmess_uri,
-                'vmess_uuid': vmess_uuid_for_user(user_id) if vcfg_active else '',
-                'vlessenc_uri': vlessenc_uri,
-                'vlessenc_uuid': reality_uuid_for_user(user_id) if ecfg_active else '',
-                'anytls_uri': anytls_uri,
-                'tuic_uri': tuic_uri,
-                'clash': clash_yaml,
-                'sing_box': sing_json
-            })
-
-        def _route_users_update(self, params):
-            # 安全属性更新：不接收用量/创建时间/流量额度，不覆盖用户对象。
-            user_id = str(params.get('user_id', '')).strip()
-            if not VALID_USER_ID_RE.match(user_id):
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid managed user_id'})
-            if user_id == MASTER_USER_ID:
-                return self.reply_json(400, {'ok': False, 'error':
-                    '机主账号不通过本接口修改（主密码即节点鉴权密码）；'
-                    '如需更换请使用终端菜单或在面板中操作'})
-            if user_id in RESERVED_USER_IDS:
-                return self.reply_json(400, {'ok': False, 'error':
-                    'user_id 是保留名称，不能用于修改'})
-            allowed = {'user_id', 'password', 'expires_at', 'ip_limit', 'status'}
-            if set(params) - allowed:
-                return self.reply_json(400, {'ok': False, 'error': 'Unsupported attribute'})
-            try:
-                changes = {}
-                if 'password' in params:
-                    # 与 users/create 同一判据：纯空白也算空（2026-11-04 修），且拒绝控制字符与超长密码。
-                    if (not isinstance(params['password'], str) or not params['password'].strip()
-                            or params['password'] != params['password'].strip()
-                            or len(params['password']) > 256
-                            or any(ord(ch) < 32 or ord(ch) == 127 for ch in params['password'])):
-                        raise ValueError()
-                    changes['password'] = params['password']
-                if 'expires_at' in params:
-                    raw_exp = params['expires_at']
-                    if isinstance(raw_exp, bool) or isinstance(raw_exp, float):
-                        raise ValueError()
-                    if isinstance(raw_exp, str) and (not raw_exp.isascii() or not raw_exp.isdigit()):
-                        raise ValueError()
-                    changes['expires_at'] = int(raw_exp)
-                    # 与 create / renew 使用同一上界（9999-12-31）。
-                    if not 0 <= changes['expires_at'] <= 253402300799: raise ValueError()
-                if 'ip_limit' in params:
-                    raw_ipl = params['ip_limit']
-                    if isinstance(raw_ipl, bool) or isinstance(raw_ipl, float):
-                        raise ValueError()
-                    if isinstance(raw_ipl, str) and (not raw_ipl.isascii() or not raw_ipl.isdigit()):
-                        raise ValueError()
-                    changes['ip_limit'] = int(raw_ipl)
-                    if not 0 <= changes['ip_limit'] <= 1000: raise ValueError()
-                if 'status' in params:
-                    if params['status'] not in ('active', 'disabled'): raise ValueError()
-                    changes['status'] = params['status']
-            except (ValueError, TypeError, OverflowError):
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid attribute'})
-            conflict = None
-            durability_uncertain = False
-            password_changed = False
-            status_disabled = False
-            access_revoked = False
-            result = None
-            previous = None
-            with data_lock:
-                _raw_users = data.get('users')
-                users_map = _raw_users if isinstance(_raw_users, dict) else {}
-                u = users_map.get(user_id)
-                if not isinstance(u, dict):   # 条目改坏同样按不存在（2026-11-06 修）
-                    conflict = (404, 'User not found')
-                elif 'password' in changes and password_taken(users_map, changes['password'], user_id):
-                    conflict = (409, 'Password already in use by another user')
-                else:
-                    previous = copy.deepcopy(u)
-                    u.update(changes)
-                    password_changed = previous.get('password') != u.get('password')
-                    status_disabled = u.get('status') == 'disabled'
-                    now_ts = int(time.time())
-                    _uaa = globals().get('user_access_allowed')
-                    if callable(_uaa):
-                        access_revoked = not _uaa(u, now=now_ts)
-                    else:
-                        _st_val = u.get('status', 'active')
-                        _exp_val = u.get('expires_at')
-                        _lim_val = u.get('limit_bytes', 0)
-                        _used_val = u.get('used_bytes', 0)
-                        _exp_bad = False
-                        if _exp_val is not None:
-                            if isinstance(_exp_val, bool):
-                                _exp_bad = True
-                            else:
-                                try:
-                                    _exp_f = float(_exp_val)
-                                    _exp_bad = (not (float('-inf') < _exp_f < float('inf'))) or (_exp_f <= now_ts)
-                                except (TypeError, ValueError, OverflowError):
-                                    _exp_bad = True
-                        _quota_bad = False
-                        if isinstance(_lim_val, bool) or isinstance(_used_val, bool):
-                            _quota_bad = True
-                        else:
-                            try:
-                                if ((isinstance(_lim_val, float) and (not (float('-inf') < _lim_val < float('inf')) or not _lim_val.is_integer()))
-                                        or (isinstance(_used_val, float) and (not (float('-inf') < _used_val < float('inf')) or not _used_val.is_integer()))):
-                                    _quota_bad = True
-                                else:
-                                    _lim_i = int(_lim_val)
-                                    _used_i = int(_used_val)
-                                    _quota_bad = (_lim_i < 0 or _used_i < 0 or (_lim_i > 0 and _used_i >= _lim_i))
-                            except (TypeError, ValueError, OverflowError):
-                                _quota_bad = True
-                        access_revoked = (_st_val != 'active') or _exp_bad or _quota_bad
-                    rotate_user_view_key_on_change(previous, u)
-                    result = {k: copy.deepcopy(v) for k, v in u.items() if k not in ('password', 'view_nonce')}
-                    # 与 users/list 对齐：同时给 traffic_* 与原始名，任一套都能读到。
-                    result.setdefault('traffic_limit_bytes', result.get('limit_bytes', 0))
-                    result.setdefault('traffic_used_bytes', result.get('used_bytes', 0))
-            if conflict is not None:
-                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
-            # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
-            try:
-                save_data()
-            except AtomicWriteDurabilityError:
-                durability_uncertain = True
-            except OSError:
-                with data_lock:
-                    if isinstance(data.get('users'), dict):
-                        data['users'][user_id] = previous
-                return self.reply_json(503, {'ok': False, 'error': 'User update save failed; disk state may require verification'})
-            if not durability_uncertain:
-                regenerate_page()
-            # 新密码/停用态/到期超额停权已落盘：先踢断 Hy2 在线会话，不被备用协议同步失败阻断，
-            # 避免 503 重试时差分归零而永久漏踢既有会话；踢断失败入队待撤权队列重试，改密失败同步登记 _pending_password_kicks。
-            if (password_changed or status_disabled or access_revoked) and hasattr(self, '_kick_old_password_sessions'):
-                if self._kick_old_password_sessions(user_id) is False:
-                    try:
-                        _need_pending_kick = False
-                        _pk_fn = globals().get('pending_password_kicks')
-                        with data_lock:
-                            _cur_pending = pending_revocations(data)
-                            if user_id not in _cur_pending:
-                                data['_pending_revocations'] = sorted(_cur_pending | {user_id})
-                                _need_pending_kick = True
-                            if password_changed:
-                                _cur_pk = _pk_fn(data) if callable(_pk_fn) else set()
-                                if user_id not in _cur_pk:
-                                    data['_pending_password_kicks'] = sorted(_cur_pk | {user_id})
-                                    _need_pending_kick = True
-                        if _need_pending_kick:
-                            save_data()
-                    except Exception as _kerr:
-                        _log_ignored('update_kick_queue', _kerr)
-            elif not password_changed:
-                # 未改密且恢复准入时（且不在改密待踢集合中），先清理残留待撤权并锁外落盘，防止误踢合法用户或误返 503。
-                _clear_fn = globals().get('_clear_restored_pending_revocation_in_lock')
-                _need_clear_save = False
-                with data_lock:
-                    if callable(_clear_fn):
-                        _need_clear_save = _clear_fn(data, user_id)
-                if _need_clear_save:
-                    try:
-                        save_data()
-                    except AtomicWriteDurabilityError:
-                        durability_uncertain = True
-                    except OSError:
-                        with data_lock:
-                            data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
-                        return self.reply_json(503, {'ok': False, 'error': 'Pending revocation clear save failed; retry required'})
-            # 即使同值也重试权威同步；不得因上次写入已落盘而吞掉重载失败。
-            if not self._sync_reality_clients():
-                return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
-            if durability_uncertain:
-                return self.reply_json(503, {'ok': False,
-                    'error': 'User update saved but durability uncertain; verify and retry'})
-            return self.reply_json(200, {'ok': True, 'user_id': user_id, 'user': result})
-
-        def _route_users_renew(self, params, now_ts):
-            user_id = str(params.get('user_id', '')).strip()
-            if not VALID_USER_ID_RE.match(user_id):
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid user_id format'})
-            if user_id in RESERVED_USER_IDS:
-                return self.reply_json(400, {'ok': False, 'error':
-                    'Reserved user accounts cannot be renewed'})
-            try:
-                raw_days = params.get('extend_days', 30)
-                if isinstance(raw_days, bool) or not str(raw_days).isascii() or not str(raw_days).isdigit():
-                    raise ValueError()
-                days = int(raw_days)
-                raw_traffic = params.get('add_traffic_gb', 0)
-                if isinstance(raw_traffic, bool) or (isinstance(raw_traffic, str) and not raw_traffic.isascii()):
-                    raise ValueError()
-                add_traffic_gb = float(raw_traffic)
-                if not 1 <= days <= 36500 or not math.isfinite(add_traffic_gb) or not 0 <= add_traffic_gb <= 1000000:
-                    raise ValueError()
-                added_bytes = int(add_traffic_gb * (1024**3))
-            except (ValueError, TypeError, OverflowError):
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid renewal: extend_days must be 1..36500; add_traffic_gb must be finite and 0..1000000'})
-            conflict = None
-            durability_uncertain = False
-            previous = None
-            with data_lock:
-                _raw_users = data.get('users')
-                u = _raw_users.get(user_id) if isinstance(_raw_users, dict) else None
-                # 条目被改成数字 / 字符串时按不存在处理（2026-11-06 修）：`not u` 放行后
-                # u.get 抛 AttributeError，续费在锁内 500。
-                if not isinstance(u, dict):
-                    conflict = (404, 'User not found')
-                else:
-                    # expires_at 可能是 None（「永久」的表示方式之一）：
-                    # max(None, int) 会抛 TypeError，而这里在锁内、无兜底，
-                    # 连接会被直接掐断（2026-10-29 修）。
-                    try:
-                        # 永久账号（未设到期）续费只加流量（2026-11-12 修，与下面不限量同理）：
-                        # 旧实现 int(None or 0) 当成早已过期，写成「今天 + N 天」，extend_days
-                        # 缺省 30 —— 商城只想加流量时，永久用户被悄悄改成 30 天后停。
-                        raw_expiry = u.get('expires_at')
-                        if isinstance(raw_expiry, bool):
-                            raise ValueError()
-                        if isinstance(raw_expiry, float) and (not math.isfinite(raw_expiry) or not raw_expiry.is_integer()):
-                            raise ValueError()
-                        if isinstance(raw_expiry, str) and (not raw_expiry.strip().isascii() or len(raw_expiry.strip()) > 24):
-                            raise ValueError()
-                        if raw_expiry is None:
-                            new_expiry = None
-                        else:
-                            base_time = max(int(raw_expiry), now_ts)
-                            new_expiry = int(base_time) + days * 86400
-                        # limit_bytes=0 表示不限量：加流量不能把它变成「只有本次加的量」，
-                        # 已用超过这个量的用户续费后反而立刻被停（2026-11-04 修）。
-                        raw_limit = u.get('limit_bytes')
-                        if isinstance(raw_limit, bool):
-                            raise ValueError()
-                        if isinstance(raw_limit, float) and (not math.isfinite(raw_limit) or not raw_limit.is_integer()):
-                            raise ValueError()
-                        if isinstance(raw_limit, str) and (not raw_limit.strip().isascii() or len(raw_limit.strip()) > 24):
-                            raise ValueError()
-                        old_limit = int(raw_limit or 0)
-                        new_limit = old_limit + added_bytes if old_limit > 0 else old_limit
-                        if ((new_expiry is not None and not 0 <= new_expiry <= 253402300799)
-                                or not 0 <= new_limit <= 2**63 - 1):
-                            raise ValueError()
-                    except (ValueError, TypeError, OverflowError):
-                        conflict = (400, 'Renewal exceeds supported limits')
-                    else:
-                        # 不能无条件写 status='active'：管理员因滥用手动停用的
-                        # 用户，控制台一续费就会被静默恢复可用（2026-10-29 修）。
-                        # 到期与否由 expires_at 判定，不依赖 status。
-                        previous = copy.deepcopy(u)
-                        u.update(expires_at=new_expiry, limit_bytes=new_limit)
-                        exp_at = u['expires_at']
-                        lim_b = u.get('limit_bytes', 0)
-                        status_now = u.get('status', 'active')
-            if conflict is not None:
-                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
-            # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
-            try:
-                save_data()
-            except AtomicWriteDurabilityError:
-                durability_uncertain = True
-            except OSError:
-                with data_lock:
-                    if isinstance(data.get('users'), dict):
-                        data['users'][user_id] = previous
-                return self.reply_json(503, {'ok': False, 'error': 'Renewal save failed; disk state may require verification'})
-            if not durability_uncertain:
-                regenerate_page()
-            # 续费落盘后若锁内重判用户已恢复准入且无未完成改密踢断，则清理残留待撤销记录并持久化。
-            _clear_fn = globals().get('_clear_restored_pending_revocation_in_lock')
-            _need_clear_save = False
-            with data_lock:
-                if callable(_clear_fn):
-                    _need_clear_save = _clear_fn(data, user_id)
-            if _need_clear_save:
-                try:
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    durability_uncertain = True
-                except OSError:
-                    with data_lock:
-                        data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
-                    return self.reply_json(503, {'ok': False, 'error': 'Pending revocation clear save failed; retry required'})
-            # 续费后立即同步协议客户端：过期用户续费后不必等 5 秒的
-            # 后台 worker 才恢复连接。
-            if not self._sync_reality_clients():
-                return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
-            if durability_uncertain:
-                return self.reply_json(503, {'ok': False,
-                    'error': 'Renewal saved but durability uncertain; verify and retry'})
-            return self.reply_json(200, {'ok': True, 'user_id': user_id,
-                                         'expires_at': exp_at, 'limit_bytes': lim_b,
-                                         'traffic_gb': round(lim_b / (1024**3), 3),
-                                         'status': status_now})
-
-        def _route_users_ip_deny(self, params):
-            # 跨节点统一设备上限（2026-10-30）：整份替换该用户的拦截 IP（空列表 = 解除）。
-            try:
-                user_id, entries = parse_ip_deny(params, time.time())
-            except ValueError as exc:
-                return self.reply_json(400, {'ok': False, 'error': str(exc)})
-            with data_lock:
-                now_ts = time.time()
-                before = active_ip_deny(global_ip_deny, user_id, now_ts)
-                if entries:
-                    global_ip_deny[user_id] = dict(entries)
-                else:
-                    global_ip_deny.pop(user_id, None)
-                if len(global_ip_deny) > 4096:
-                    for _stale_uid in list(global_ip_deny):
-                        active_ip_deny(global_ip_deny, _stale_uid, now_ts)
-                    while len(global_ip_deny) > 4096:
-                        oldest_uid = min(
-                            global_ip_deny,
-                            key=lambda u: max(global_ip_deny[u].values(), default=0.0)
-                            if isinstance(global_ip_deny.get(u), dict) else 0.0,
-                        )
-                        global_ip_deny.pop(oldest_uid, None)
-                recent = set(recent_ip_entries(ip_tracker.get(user_id), now_ts, IP_TIMEOUT_SECONDS))
-            # 只对「新加入拦截、且此刻在线」的 IP 踢一次：控制台每轮续期不会反复踢人。
-            fresh = set(entries) - before
-            online = recent | live_online_ips(user_id)
-            kicked = False
-            if fresh & online:
-                try:
-                    kicked = kick_hy2_users(portal_path.parent, [user_id])
-                except Exception as exc:
-                    _log_ignored('ip_deny_kick', exc)
-            return self.reply_json(200, {'ok': True, 'user_id': user_id,
-                                         'denied': sorted(entries), 'kicked': kicked})
-
-        def _route_users_delete(self, params):
-            user_id = str(params.get('user_id', '')).strip()
-            if not VALID_USER_ID_RE.match(user_id):
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid user_id format'})
-            # 与 Web 表单同一条保护：机主账号注销 = 主密码在 /auth 里失效。
-            if user_id == MASTER_USER_ID:
-                return self.reply_json(400, {'ok': False, 'error': 'Cannot delete the master account'})
-            with data_lock:
-                _raw_users = data.get('users')
-                users_map = _raw_users if isinstance(_raw_users, dict) else {}
-                previous_global_deny = copy.deepcopy(global_ip_deny.get(user_id))
-                previous_had_pending_key = '_pending_revocations' in data
-                previous_user_was_pending = user_id in pending_revocations(data)
-                meter_obj = data.get('usage_meter')
-                previous_had_meter_total = False
-                previous_meter_total = None
-                previous_had_meter_adj = False
-                previous_meter_adj = None
-                previous_had_retired_key = False
-                previous_retired_val = None
-                previous_user_was_retired = False
-                if isinstance(meter_obj, dict):
-                    totals_obj = meter_obj.get('totals')
-                    if isinstance(totals_obj, dict) and user_id in totals_obj:
-                        previous_had_meter_total = True
-                        previous_meter_total = copy.deepcopy(totals_obj[user_id])
-                    adj_obj = meter_obj.get('adjustments')
-                    if isinstance(adj_obj, dict) and user_id in adj_obj:
-                        previous_had_meter_adj = True
-                        previous_meter_adj = copy.deepcopy(adj_obj[user_id])
-                    previous_had_retired_key = 'retired_users' in meter_obj
-                    previous_retired_val = copy.deepcopy(meter_obj.get('retired_users'))
-                    if isinstance(previous_retired_val, list):
-                        previous_user_was_retired = user_id in previous_retired_val
-                previous = {
-                    'user': copy.deepcopy(users_map.get(user_id)),
-                    'ip': copy.deepcopy(ip_tracker.get(user_id)),
-                    'speed': copy.deepcopy(speed_tracker.get(user_id)),
-                }
-                previous_had_user = user_id in users_map
-                data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
-                # Even an already-absent account may have a live IP-deny row;
-                # successful idempotent deletion must clear that stale scope.
-                global_ip_deny.pop(user_id, None)
-                if previous_had_user:
-                    data['users'].pop(user_id, None)
-                    # 已删用户的累计用量不再有人读，留着只会让 portal.json 越写越大。
-                    # 计数器游标不能删：服务没重启时同名用户再出现会被重复计数；
-                    # 服务重启换 epoch 时 usage-meter-core 会自然丢弃它们。
-                    drop_meter_totals(data, user_id)
-                    ip_tracker.pop(user_id, None)
-                    speed_tracker.pop(user_id, None)
-                    reality_registry(data)
-            durability_uncertain = False
-            try:
-                save_data()
-            except AtomicWriteDurabilityError:
-                # 文件已替换但目录 fsync 失败：仍须立即执行 apply_access 踢人撤权，并返回可重试 503。
-                durability_uncertain = True
-            except OSError:
-                with data_lock:
-                    if previous_had_user:
-                        if not isinstance(data.get('users'), dict):
-                            data['users'] = {}
-                        data['users'][user_id] = previous['user']
-                    if not previous_user_was_pending:
-                        remaining_pending = sorted(pending_revocations(data) - {user_id})
-                        if remaining_pending or previous_had_pending_key:
-                            data['_pending_revocations'] = remaining_pending
-                        else:
-                            data.pop('_pending_revocations', None)
-                    meter_obj = data.get('usage_meter')
-                    if isinstance(meter_obj, dict):
-                        if previous_had_meter_total and isinstance(meter_obj.get('totals'), dict):
-                            meter_obj['totals'][user_id] = previous_meter_total
-                        if previous_had_meter_adj and isinstance(meter_obj.get('adjustments'), dict):
-                            meter_obj['adjustments'][user_id] = previous_meter_adj
-                        if not previous_user_was_retired and isinstance(meter_obj.get('retired_users'), list):
-                            rem_retired = [uid for uid in meter_obj['retired_users'] if uid != user_id]
-                            if rem_retired:
-                                meter_obj['retired_users'] = rem_retired
-                            elif not previous_had_retired_key:
-                                meter_obj.pop('retired_users', None)
-                            elif isinstance(previous_retired_val, list):
-                                meter_obj['retired_users'] = []
-                            else:
-                                meter_obj['retired_users'] = previous_retired_val
-                    if previous['ip'] is None:
-                        ip_tracker.pop(user_id, None)
-                    else:
-                        ip_tracker[user_id] = previous['ip']
-                    if previous['speed'] is None:
-                        speed_tracker.pop(user_id, None)
-                    else:
-                        speed_tracker[user_id] = previous['speed']
-                    if previous_global_deny is not None:
-                        global_ip_deny[user_id] = previous_global_deny
-                    if previous_had_user:
-                        reality_registry(data)
-                return self.reply_json(503, {'ok': False,
-                    'error': 'User deletion was not saved; no access changes were applied'})
-            deleted = previous_had_user
-            # 销户已落盘（含目录同步不确定分支）：先立即踢断主协议在线会话，再刷新页面与同步备用协议。
-            if hasattr(self, '_kick_old_password_sessions'):
-                self._kick_old_password_sessions(user_id)
-            if not durability_uncertain:
-                regenerate_page()
-            if not apply_access([user_id]):
-                return self.reply_json(503, {'ok': False, 'error': 'Access revocation pending; retry required'})
-            if durability_uncertain:
-                return self.reply_json(503, {'ok': False,
-                    'error': 'User deletion saved but durability uncertain; verify and retry'})
-            return self.reply_json(200, {'ok': True, 'access_revoked': True, 'message': 'User deleted' if deleted else 'User already absent; revocation confirmed'})
-
-        def _route_users_set_status(self, params):
-            # 可恢复的停用/启用：只改 status，不动密码/到期/已用流量。
-            # 鉴权回调会检查 status（见 handle_auth），所以置为 disabled
-            # 后**已连接与再连接的客户端都会立刻被拒**。
-            # 重新置回 active 即原样恢复，买家不用重配 —— 这是与
-            # users/delete（不可恢复、且会清零 used_bytes）的关键区别。
-            user_id = str(params.get('user_id', '')).strip()
-            if not VALID_USER_ID_RE.match(user_id):
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid user_id format'})
-            if 'active' not in params:
-                return self.reply_json(400, {'ok': False, 'error': 'Missing required field: active'})
-            if not isinstance(params['active'], bool):
-                return self.reply_json(400, {'ok': False, 'error': 'active must be a JSON boolean'})
-            want = 'active' if params['active'] else 'disabled'
-            # 与 users/delete 同一条保护：机主账号不允许停用，
-            # 否则会出现"把面板自己锁在门外"的后果。
-            if user_id == MASTER_USER_ID and want != 'active':
-                return self.reply_json(400, {'ok': False, 'error': 'Cannot disable the master account'})
-            durability_uncertain = False
-            previous = None
-            with data_lock:
-                _raw_users = data.get('users')
-                u = _raw_users.get(user_id) if isinstance(_raw_users, dict) else None
-                # 同上：`not u` 对 7 / "x" 为假，随后 u.get / u['status'] 抛异常，
-                # 滥用用户根本停不掉（2026-11-06 修）。
-                missing = not isinstance(u, dict)
-                if not missing:
-                    previous = copy.deepcopy(u)
-                    before = u.get('status', 'active')
-                    u['status'] = want
-                    rotate_user_view_key_on_change(previous, u)
-            if missing:
-                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                return self.reply_json(404, {'ok': False, 'error': 'User not found'})
-            # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
-            try:
-                save_data()
-            except AtomicWriteDurabilityError:
-                durability_uncertain = True
-            except OSError:
-                with data_lock:
-                    if isinstance(data.get('users'), dict):
-                        data['users'][user_id] = previous
-                return self.reply_json(503, {'ok': False, 'error': 'User status save failed; disk state may require verification'})
-            if not durability_uncertain:
-                regenerate_page()
-            # 停用态已落盘：在备用协议同步之前即刻踢断 Hy2 在线会话，防止备用协议故障拖延封禁生效。
-            if want != 'active' and hasattr(self, '_kick_old_password_sessions'):
-                if self._kick_old_password_sessions(user_id) is False:
-                    try:
-                        _need_pending_kick = False
-                        with data_lock:
-                            _cur_pending = pending_revocations(data)
-                            if user_id not in _cur_pending:
-                                data['_pending_revocations'] = sorted(_cur_pending | {user_id})
-                                _need_pending_kick = True
-                        if _need_pending_kick:
-                            save_data()
-                    except Exception as _kerr:
-                        _log_ignored('set_status_kick_queue', _kerr)
-            elif want == 'active':
-                # 恢复启用后若锁内重判用户已恢复准入且无未完成改密踢断，则安全移出待撤销队列并落盘。
-                _clear_fn = globals().get('_clear_restored_pending_revocation_in_lock')
-                _need_clear_save = False
-                with data_lock:
-                    if callable(_clear_fn):
-                        _need_clear_save = _clear_fn(data, user_id)
-                if _need_clear_save:
-                    try:
-                        save_data()
-                    except AtomicWriteDurabilityError:
-                        durability_uncertain = True
-                    except OSError:
-                        with data_lock:
-                            data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
-                        return self.reply_json(503, {'ok': False, 'error': 'Pending revocation clear save failed; retry required'})
-            # ⚠️ 2026-10-04 补：停用/启用必须同步到 xray。
-            #
-            # 原因：status 只在 hy2 的 handle_auth 里被检查，
-            # 而 Reality 走的是 xray 自己的 UUID 白名单 ——
-            # **不经过 handle_auth**。旧实现下停用后 Reality 仍可连
-            # （us2 实测停用后仍返回 204）。
-            #
-            # reality_clients() 现在会过滤掉 disabled 用户，
-            # 所以这里重写一次 xray.json 就能真正切断。
-            #
-            # 只在**状态真的变了**时才同步：重复调用同一状态
-            # （changed=False）不该触发 xray 重载 —— 面板可能轮询式调用，
-            # 每次都重启会撞 systemd 的 start-limit（10-03 踩过）。
-            if not self._sync_reality_clients():
-                return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
-            if durability_uncertain:
-                return self.reply_json(503, {'ok': False,
-                    'error': 'User status saved but durability uncertain; verify and retry'})
-            return self.reply_json(200, {
-                'ok': True,
-                'user_id': user_id,
-                'status': want,
-                # changed=false 表示本来就是该状态（幂等）。
-                # 调用方据此区分"真的改了"与"重复调用"。
-                'access_revoked': want != 'active',
-                'changed': before != want,
-            })
-
-        def _route_users_list(self):
-            # BUGFIX #10: 商城节点对账用, 列出所有动态用户 (脱敏不返回 password)
-            users_out = []
-            node_gaps = []
-            node_sources = {}
-            with data_lock:
-                # 和 /auth 在锁内用同一精度取时，整张用户表共用一次快照。
-                now_ts = time.time()
-                for uid, info in users_list_rows(data.get('users')):
-                    summary, node_gaps, node_sources = usage_list_summary(uid)
-                    entry = users_list_entry(uid, info, ip_tracker, now_ts,
-                                             summary, IP_TIMEOUT_SECONDS)
-                    if entry is not None:
-                        users_out.append(entry)
-            return self.reply_json(200, {'ok': True, 'count': len(users_out), 'users': users_out,
-                                         'measurement_gaps': node_gaps,
-                                         'measurement_sources': node_sources})
-
-        def _route_proxy_list(self):
-            with data_lock:
-                items = [dict(s) for s in proxy_services(data) if isinstance(s, dict)]
-            m = read_meta_file(meta_path)
-            host = meta_display_host(m)
-            # 不脱敏 password, 调用方是受信 API key
-            return self.reply_json(200, {
-                'ok': True,
-                'count': len(items),
-                'gost_installed': Path('/usr/local/bin/gost').exists(),
-                'gost_active': gost_status(),
-                'host': host,
-                'services': items,
-            })
-
-        def _route_node_suspend(self, params):
-            # 主控制台的节点流量限额：超额时停代理服务，新周期恢复。
-            if not isinstance(params.get('suspended'), bool):
-                return self.reply_json(400, {'ok': False, 'error': 'suspended must be a boolean'})
-            # 停用或恢复涉及多个 systemd 单元启停，续期死线避免撞上默认 30 秒超时。
-            self._extend_deadline(120)
-            try:
-                state, results = set_traffic_suspension(params['suspended'], reason='controller')
-            except AtomicWriteDurabilityError:
-                return self.reply_json(503, {'ok': False,
-                    'error': 'Traffic suspension state written but durability uncertain; verify and retry'})
-            except OSError as exc:
-                return self.reply_json(503, {'ok': False,
-                    'error': 'Traffic suspension save failed; changes rolled back: ' + api_error_text(exc)})
-            except Exception as exc:
-                return self.reply_json(500, {'ok': False,
-                    'error': 'Traffic suspension failed: ' + api_error_text(exc)})
-            failed = [u for u, ok in results.items() if not ok]
-            return self.reply_json(200 if not failed else 500, {
-                'ok': not failed, 'suspended': state.get('suspended', False),
-                'reasons': suspend_reasons(state),
-                'units': results, 'failed': failed})
-
-        # ==========================================================================
-        # do_POST 各端点的处理逻辑
-        # --------------------------------------------------------------------------
-        # 原先 13 个端点全都内联在 do_POST 里（1245 行），靠 if 的先后顺序阅读，
-        # 分支之间还会互相干扰 —— 改一处要通读全篇才能确认没踩到别人。
-        # 现在每个端点一个方法，do_POST 只负责分发。
-        # ⚠️ 这里是纯代码搬移，逻辑一行未改。data / data_lock / save_data 等
-        # 是 serve() 的闭包变量，方法在 serve() 内的类里定义，照常可访问。
-        # ==========================================================================
-
-        def _h_post_do_upgrade(self, prefix):
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            if not portal_upgrade_lock.acquire(blocking=False):
-                return self.reply_json(409, {'ok': False, 'error': '已有门户更新在执行，请等待核验'})
-            try:
-                return self._h_post_do_upgrade_impl(prefix)
-            finally:
-                portal_upgrade_lock.release()
-
-        def _h_post_do_upgrade_impl(self, prefix):
-            """POST /do-upgrade 的处理逻辑（从 do_POST 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            update_lock_fd = None
-            _heavy_slots = None
-            _core_slot_claimed = False
-            _slot_handed_off = False
-            try:
-                body, code, message = _read_admin_body(self)
-                if code is not None:
-                    return self.reply_json(code, {'ok': False, 'error': message})
-                form = parse_qs(body)
-                target = form.get('target', [''])[0]
-                if target not in ('core', 'portal', 'awg', 'reality-online'):
-                    return self.reply_json(400, {'ok': False, 'error': '不支持的更新目标，请刷新页面后重试'})
-
-                if target == 'reality-online':
-                    # 开启在线统计要重启 xray；流量超额停用期间重启等于替 Reality 解除停用。
-                    if unit_suspended('xray'):
-                        return self.reply_json(409, {'ok': False, 'error': '节点因流量超额停用中，请在控制台恢复节点后再开启'})
-                    self._extend_deadline(60)
-                    cfg_path = portal_path.parent / 'usage-meter-config.json'
-                    try:
-                        if cfg_path.is_symlink():
-                            raise OSError('配置文件不允许为符号链接')
-                        if cfg_path.lstat().st_size > 1024 * 1024:
-                            raise ValueError('配置文件超过 1 MiB 上限')
-                        raw_meter_cfg = json.loads(cfg_path.read_bytes().decode('utf-8', errors='replace'))
-                    except (OSError, ValueError) as exc:
-                        return self.reply_json(500, {'ok': False,
-                            'error': '读取 usage-meter-config.json 失败：%s' % exc})
-                    cfg = raw_meter_cfg.get('reality') if isinstance(raw_meter_cfg, dict) else None
-                    if (not isinstance(cfg, dict)
-                            or not isinstance(cfg.get('binary'), str) or not cfg['binary'].strip()
-                            or not isinstance(cfg.get('address'), str) or not cfg['address'].strip()):
-                        return self.reply_json(500, {'ok': False,
-                            'error': 'usage-meter-config.json 缺少有效的 reality 配置（binary/address）'})
-                    spec = importlib.util.spec_from_file_location('reality_online_config', Path(__file__).parent / 'usage-meter-xray-config-20261007-v1.py')
-                    if spec is None or spec.loader is None:
-                        return self.reply_json(500, {'ok': False,
-                            'error': '缺少计量配置模块 usage-meter-xray-config-20261007-v1.py'})
-                    module = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(module)
-                    with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
-                        _xfn = globals().get('xray_unit_foreign')
-                        if callable(_xfn) and _xfn():
-                            _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                            raise _fcls(globals().get(
-                                'XRAY_FOREIGN_ERROR',
-                                '本机已有不归本工具管理的 xray.service，为免覆盖或控制其服务，已拒绝操作',
-                            ))
-                        if unit_suspended('xray'):
-                            raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再开启')
-                        outcome = module.enable_reality_online(str(portal_path.parent / 'xray.json'), cfg['binary'], cfg['address'])
-                    return self.reply_json(200, {'ok': True, 'reality_online': outcome})
-
-                if target in ('portal', 'awg'):
-                    # 核心后台升级运行中禁止并发执行面板热更新或混淆隧道升级，避免打断核心替换事务
-                    _core_running = False
-                    try:
-                        with data_lock:
-                            _core_job_cur = data.get('core_upgrade')
-                            _core_running = isinstance(_core_job_cur, dict) and _core_job_cur.get('state') == 'running'
-                    except NameError:
-                        _core_running = False
-                    if _core_running:
-                        return self.reply_json(409, {'ok': False,
-                            'error': '核心更新正在运行中，禁止并发执行面板或引擎热更新，请等待完成后再试'})
-
-                if target == 'portal':
-                    ref = form.get('ref', ['main'])[0]
-                    if ref != 'main' and not re.fullmatch(r'[0-9a-f]{40}', ref):
-                        return self.reply_json(400, {'ok': False, 'error': '更新版本标识不合法（仅支持 main 或 40 位提交哈希）'})
-                    try:
-                        update_lock_fd = portal_update_process_lock(PORTAL_SELF.parent)
-                    except BlockingIOError:
-                        return self.reply_json(409, {'ok': False, 'error': '已有门户更新在执行，请等待核验'})
-                    restart_prefix = portal_update_restart_prefix()
-                    # 六个文件 × 三个源 × 30 秒超时 + blob 校验，最坏远超
-                    # 30 秒默认死线：不抬死线，更新结果永远送不回浏览器
-                    # （副作用照常发生，面板却显示失败/无响应，2026-10-28 修）。
-                    if not self._extend_deadline(600, heavy=True):
-                        return self.reply_json(409, {'ok': False, 'error':
-                            '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
-                    # 门户前后端与四个计量模块必须一起更新，避免新旧回调接口不兼容。
-                    # Teyir 会下发两轮。每轮都核对六份内容，只编译、备份和替换变化的文件。
-                    # 即便主程序相同也要继续验证其余文件，全部通过后才允许写盘。
-                    #
-                    # 自更新不走 do_upgrade.sh：那个脚本从 raw.githubusercontent.com
-                    # 拉文件，会踩 raw 的 CDN 缓存（实测 push 后数分钟仍返回旧内容），
-                    # 表现为"更新完还是旧版"。这里用多源回退直接取。
-                    transaction = PortalBundleTransaction(PORTAL_SELF.parent)
-                    try:
-                        with verified_portal_update(PORTAL_SELF, ref) as (ref, fetched):
-                            changed = transaction.publish(fetched)
-                        if changed:
-                            backups, created = transaction.backups, transaction.created
-                            _prune_portal_backups(transaction.directory,
-                                                  protected=[str(b) for _, b in backups])
-                            # 全部文件就绪后才交给持锁子进程，交接失败时本进程负责还原。
-                            with data_lock:
-                                restart_script = portal_update_restart_script(data['port'], backups, created)
-                            portal_start_update(restart_prefix, restart_script, update_lock_fd)
-                    except Exception as exc:
-                        failures = transaction.rollback()
-                        if failures:
-                            message = '回滚不完整（%s），请检查本轮备份 .bak-%s' % (
-                                '、'.join(failures), transaction.stamp)
-                        elif transaction.backups or transaction.created:
-                            message = '已回滚到原版本'
-                        else:
-                            message = '原文件未改动'
-                        return self.reply_json(500, {'ok': False, 'error':
-                            '更新过程中出错，%s：%s' % (message, exc)})
-
-                    if not changed:
-                        return self.reply_json(200, {'ok': True, 'target': target,
-                                                     'message': '面板已是最新，无需更新'})
-                    # 已就绪的独立 scope 子脚本持锁至重启、核验与回滚结束。
-                    # 父 handler 的 finally 只关闭自己的 fd，绝不 LOCK_UN。
-                    return self.reply_json(200, {'ok': True, 'target': target,
-                                                 'message': '面板已更新（后端 + 前端资源），服务重启中'})
-
-                if target == 'awg':
-                    if not awg_installed():
-                        return self.reply_json(400, {'ok': False,
-                                                     'error': 'AmneziaWG 尚未安装'})
-                    # awgctl update 结尾会重启服务：停用期间同样不能做（见 manage-amneziawg）。
-                    if unit_suspended(AWG_SVC_NAME):
-                        return self.reply_json(409, {'ok': False, 'error':
-                            '节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复'})
-                    # awgctl update 要联网刷新脚本并下载核验二进制（超时 420 秒），先申请重型死线槽。
-                    if not self._extend_deadline(480, heavy=True):
-                        return self.reply_json(409, {'ok': False, 'error':
-                            '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
-                    # 先刷新控制脚本自身，再更新二进制。不需要重启面板。
-                    if not ensure_awgctl(force=True):
-                        return self.reply_json(500, {'ok': False,
-                            'error': 'AmneziaWG 管理脚本刷新失败，已中止更新，请检查网络或查看门户日志'})
-                    try:
-                        rc, out, err = awg_run(['update'], timeout=420, refuse_if_suspended=True)
-                    except TypeError:
-                        if unit_suspended(AWG_SVC_NAME):
-                            raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
-                        rc, out, err = awg_run(['update'], timeout=420)
-                    if rc != 0:
-                        return self.reply_json(500, {'ok': False,
-                            'error': 'AWG 更新失败：' + awg_err_tail(rc, out, err)})
-                    return self.reply_json(200, {'ok': True, 'target': target,
-                                                 'message': 'AmneziaWG 引擎已更新，客户端无需重新导入'})
-
-                # core 仍交给 do_upgrade.sh：下载的是 Hysteria 官方发布，
-                # 与 raw 的 CDN 缓存无关。启动后台升级线程前先非阻塞申领重型槽位，避免与重启或热更并发打断。
-                allow_custom = form.get('allow_custom', ['0'])[0] == '1'
-                _heavy_slots = getattr(getattr(self, 'server', None), 'heavy_slots', None)
-                if _heavy_slots is not None:
-                    if not _heavy_slots.acquire(blocking=False):
-                        return self.reply_json(409, {'ok': False, 'error':
-                            '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
-                    _core_slot_claimed = True
-                with data_lock:
-                    _job_now = data.get('core_upgrade')
-                    _busy = isinstance(_job_now, dict) and _job_now.get('state') == 'running'
-                    _previous_core_job_exists = 'core_upgrade' in data
-                    _previous_core_job = copy.deepcopy(_job_now)
-                    if not _busy:
-                        data['core_upgrade'] = {'state': 'running', 'started_at': int(time.time())}
-                if _busy:
-                    # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                    return self.reply_json(409, {'ok': False, 'error': '核心更新仍在运行，请等待完成'})
-                try:
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    # The running marker was replaced; continue the worker so the
-                    # persisted state cannot remain stuck at running forever.
-                    pass
-                except OSError:
-                    with data_lock:
-                        if _previous_core_job_exists:
-                            data['core_upgrade'] = _previous_core_job
-                        else:
-                            data.pop('core_upgrade', None)
-                    return self.reply_json(503, {'ok': False,
-                        'error': '无法保存核心更新任务状态；未启动更新，请重试'})
-                def upgrade_worker():
-                    try:
-                        try:
-                            result = upgrade_core_binary(allow_custom=allow_custom)
-                            job = dict(result, state='completed')
-                        except Exception as exc:
-                            job = {'state': 'failed', 'error': str(exc)[:300]}
-                        with data_lock:
-                            data['core_upgrade'] = dict(job, finished_at=int(time.time()))
-                        try:
-                            with _ver_cache_lock:
-                                _core_ver_cache['t'] = 0.0
-                        except NameError:
-                            _core_ver_cache['t'] = 0.0
-                        # 结果已在内存，界面能读到；落盘失败只记日志（2026-11-04 修）：旧实现让
-                        # 线程带着 traceback 死掉，磁盘上的任务一直是 running，重启后被当成中断任务。
-                        try:
-                            save_data()
-                        except (OSError, AtomicWriteDurabilityError) as exc:
-                            print('[portal] core upgrade result not saved: %s' % type(exc).__name__,
-                                  file=sys.stderr, flush=True)
-                    finally:
-                        try:
-                            if _core_slot_claimed and _heavy_slots is not None:
-                                _heavy_slots.release()
-                        except (NameError, ValueError):
-                            pass
-                try:
-                    threading.Thread(target=upgrade_worker, daemon=True).start()
-                    _slot_handed_off = True
-                except Exception as thr_exc:
-                    err_msg = '启动核心更新工作线程失败: %s' % str(thr_exc)[:160]
-                    with data_lock:
-                        data['core_upgrade'] = {
-                            'state': 'failed',
-                            'error': err_msg,
-                            'finished_at': int(time.time()),
-                        }
-                    try:
-                        save_data()
-                    except Exception as save_exc:
-                        print('[portal] core upgrade thread start failure not saved: %s'
-                              % type(save_exc).__name__, file=sys.stderr, flush=True)
-                    return self.reply_json(503, {'ok': False, 'error': err_msg})
-                try:
-                    self.reply_json(200, {'ok': True, 'target': 'core', 'applying': True,
-                        'message': '核心更新任务已接受，下载、应用和回滚结果将单独核验'})
-                except OSError:
-                    pass
-            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as e:
-                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
-            except Exception as e:
-                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
-            finally:
-                if _core_slot_claimed and not _slot_handed_off and _heavy_slots is not None:
-                    try:
-                        _heavy_slots.release()
-                    except ValueError:
-                        pass
-                if update_lock_fd is not None:
-                    try:
-                        os.close(update_lock_fd)
-                    except OSError:
-                        pass
-
-        def _manage_proxy_operation(self, action, params):
-            # 报错在页面上原样弹给管理员（控制台也原样转给操作者），一律中文并说明怎么办（2026-11-13 修）。
-            if action not in ('create', 'delete'):
-                return 400, {'ok': False, 'error': '请求无效，请刷新页面后重试'}
-            with gost_operation_lock:
-                if not Path('/usr/local/bin/gost').exists():
-                    return 409, {'ok': False, 'error': '请先安装 GOST，再创建代理服务'}
-                if not gost_owned():
-                    return 409, {'ok': False, 'error':
-                        '本机的 GOST 不是本工具安装的（无法确认归属），为避免覆盖宿主服务，不在这里管理代理'}
-                with data_lock:
-                    # 保留原始值用于回滚；工作副本只取合法条目，
-                    # 否则容器被改坏后追加/筛选都会抛异常。
-                    previous = copy.deepcopy(data.get('proxy_services', []))
-                    working = proxy_services(data)
-                if action == 'create':
-                    if len(working) >= 128:
-                        return 400, {'ok': False, 'error': '代理服务数量已达上限（最多 128 个），请先删除不用的代理'}
-                    ptype = str(params.get('protocol') or params.get('type') or 'socks5').lower()
-                    if ptype not in ('socks5', 'http', 'https'):
-                        return 400, {'ok': False, 'error': '代理类型只能是 SOCKS5、HTTP 或 HTTPS'}
-                    raw_port_in = params.get('port')
-                    if raw_port_in is not None and (isinstance(raw_port_in, bool) or not isinstance(raw_port_in, (int, str))):
-                        return 400, {'ok': False, 'error': '端口必须是 1-65535 之间的整数；留空则自动选择'}
-                    raw_port = str(raw_port_in if raw_port_in is not None else '').strip()
-                    if raw_port:
-                        if not re.fullmatch(r'[1-9][0-9]{0,4}', raw_port):
-                            return 400, {'ok': False, 'error': '端口必须是 1-65535 之间的整数；留空则自动选择'}
-                        port = int(raw_port)
-                        if not 1 <= port <= 65535:
-                            return 400, {'ok': False, 'error': '端口必须是 1-65535 之间的整数；留空则自动选择'}
-                    else:
-                        port = 0
-                    if ptype == 'https':
-                        # 没有可用证书时给 400 + 可读原因，而不是 500 的
-                        # 「proxy add failed: ...」（2026-10-30 修）。
-                        try:
-                            gost_tls_paths(portal_path.parent)
-                        except RuntimeError as exc:
-                            return 400, {'ok': False, 'error': str(exc)}
-                    existing = set()
-                    # 用已清洗的工作副本（2026-11-03 修）：previous 是原始值，容器是
-                    # null / 数字时 `for item in previous` 抛 TypeError，新增代理一律 500。
-                    for item in working:
-                        raw_item_port = item.get('port')
-                        if isinstance(raw_item_port, bool):
-                            continue
-                        try:
-                            existing.add(int(raw_item_port))
-                        except (KeyError, TypeError, ValueError):
-                            continue
-                    # 自动选端口时必须避开本机已知的端口：
-                    # Hy2 主端口、订阅端口、各协议端口、已在监听的端口。
-                    # 旧实现只在 12000-58000 里随机，撞上订阅端口就会
-                    # 「保存成功但 gost 起不来」，然后回滚（2026-10-30 修）。
-                    _meta_now = read_meta_file(meta_path)
-                    _rx = globals().get('_read_xray_json')
-                    if _rx is not None:
-                        _cfg_now = _rx('/etc/hysteria/xray.json')
-                    else:
-                        _xp = Path('/etc/hysteria/xray.json')
-                        try:
-                            _cfg_now = (json.loads(_xp.read_bytes().decode('utf-8', errors='replace'))
-                                        if _xp.exists() and not _xp.is_symlink() and _xp.lstat().st_size <= 4 * 1024 * 1024
-                                        else None)
-                        except (OSError, ValueError):
-                            _cfg_now = None
-                        if not isinstance(_cfg_now, dict):
-                            _cfg_now = None
-                    _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
-                                       'anytls_config', 'tuic_config', 'warp_config', 'port')
-                    with data_lock:
-                        _data_now = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
-                    _avoid = managed_reserved_ports(_meta_now, _data_now, _cfg_now, keep_disabled=True)
-                    _avoid |= _listening_ports()
-                    _in_hop = globals().get('_port_in_hop_range')
-                    _hop_blocked = (lambda _p: _in_hop(_p, _meta_now)) if callable(_in_hop) else (lambda _p: False)
-                    if port and port in _avoid:
-                        # 显式端口也要检查：否则 gost 起不来 → 回滚 →
-                        # 用户只看到「应用失败」（2026-10-30 修）。
-                        return 400, {'ok': False, 'error':
-                            '端口 %d 已被本机占用（Hy2 / 订阅 / 其它服务），请换一个' % port}
-                    if port and _hop_blocked(port):
-                        return 400, {'ok': False, 'error':
-                            '端口 %d 落在 Hysteria2 端口跳跃区间内，请换一个端口' % port}
-                    candidates = [port] if port else [random.randint(12000, 58000) for _ in range(100)]
-                    selected = 0
-                    for candidate in candidates:
-                        # 不再用 socket.bind 探测：本文件别处（gost 段）明确记着
-                        # 「bind 探测在某些环境会卡住」。_avoid 已经包含 `ss`
-                        # 读到的监听端口，判断它即可（2026-10-30 修）。
-                        if (candidate in existing or candidate in _avoid
-                                or (not port and (20000 <= candidate <= 40000 or _hop_blocked(candidate)))):
-                            continue
-                        selected = candidate
-                        break
-                    if not selected:
-                        return 400, {'ok': False, 'error': '指定端口已占用，或无法找到空闲端口'}
-                    port = selected
-                    raw_user_in = params.get('username')
-                    raw_pass_in = params.get('password')
-                    raw_note_in = params.get('note')
-                    if (raw_user_in is not None and not isinstance(raw_user_in, str)) or (
-                            raw_pass_in is not None and not isinstance(raw_pass_in, str)) or (
-                            raw_note_in is not None and not isinstance(raw_note_in, str)):
-                        return 400, {'ok': False, 'error': '代理账号、密码与备注必须是字符串'}
-                    raw_user = raw_user_in or ''
-                    raw_pass = raw_pass_in or ''
-                    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw_user + raw_pass):
-                        return 400, {'ok': False, 'error': '代理账号或密码不能包含换行或控制字符'}
-                    username = raw_user.strip()[:64] or ('user_' + secrets.token_hex(4))
-                    password = raw_pass.strip() or secrets.token_hex(12)
-                    if ptype in ('http', 'https') and ':' in username:
-                        return 400, {'ok': False, 'error': 'HTTP Basic 认证用户名不能包含冒号'}
-                    if len(password) > 256:
-                        return 400, {'ok': False, 'error': '代理密码长度不能超过 256 个字符'}
-                    if ptype == 'socks5' and (len(username.encode('utf-8')) > 255 or len(password.encode('utf-8')) > 255):
-                        return 400, {'ok': False, 'error': 'SOCKS5 账号或密码不能超过 255 字节'}
-                    _clean_note = ''.join(ch for ch in (raw_note_in or '') if ord(ch) >= 0x20 and ord(ch) != 0x7f).strip()[:200]
-                    entry = {'id': 'proxy_' + secrets.token_hex(6), 'type': ptype, 'port': port,
-                             'username': username, 'password': password, 'created_at': int(time.time()),
-                             'note': _clean_note}
-                    with data_lock:
-                        data['proxy_services'] = working + [entry]
-                else:
-                    proxy_id = str(params.get('id') or '').strip()
-                    if not proxy_id:
-                        return 400, {'ok': False, 'error': '请求缺少代理编号，请刷新页面后重试'}
-                    remaining = [item for item in working if isinstance(item, dict) and item.get('id') != proxy_id]
-                    if len(remaining) == len(working):
-                        return 404, {'ok': False, 'error': '这个代理服务已经不存在（可能已被删除），请刷新页面'}
-                    with data_lock:
-                        data['proxy_services'] = remaining
-                try:
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    if action == 'delete':
-                        try:
-                            reload_gost()
-                        except Exception as rel_exc:
-                            _log_ignored('proxy_durability_reload', rel_exc)
-                    return 503, {'ok': False, 'error': '代理配置已替换但目录刷盘状态不确定，请刷新确认后重试'}
-                except OSError:
-                    with data_lock:
-                        data['proxy_services'] = previous
-                    raise
-                try:
-                    reloaded = reload_gost()
-                except Exception as exc:
-                    _log_ignored('proxy_reload', exc)
-                    reloaded = False
-                if not reloaded:
-                    with data_lock:
-                        data['proxy_services'] = previous
-                    try:
-                        save_data()
-                    except Exception as rb_exc:
-                        _log_ignored('proxy_rollback_save', rb_exc)
-                    try:
-                        reload_gost()
-                    except Exception as rb_exc:
-                        _log_ignored('proxy_rollback_reload', rb_exc)
-                    return 500, {'ok': False, 'applied': False,
-                        'error': 'GOST 配置未成功应用或端口未监听，代理记录已恢复；请检查服务日志'}
-                if action == 'delete':
-                    _close_proto_port = None
-                    try:
-                        _close_proto_port = close_protocol_port
-                    except NameError:
-                        _close_proto_port = None
-                    if callable(_close_proto_port):
-                        for item in working:
-                            if item.get('id') == proxy_id:
-                                # 不排除 proxy_services，让关闭端口逻辑同时核查其余同端口代理与核心/射线端口。
-                                if not _close_proto_port(item.get('port'), 'tcp', None):
-                                    return 500, {'ok': False, 'applied': True,
-                                        'error': '代理已删除，但端口防火墙规则未能回收'}
-                    else:
-                        _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
-                                           'anytls_config', 'tuic_config', 'warp_config', 'port')
-                        with data_lock:
-                            data_snapshot = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
-                        _protected_ports = set(_PROTECTED_FIREWALL_CLOSE_PORTS)
-                        _portal_p = _strict_port(data_snapshot.get('port'))
-                        if _portal_p:
-                            _protected_ports.add(_portal_p)
-                        try:
-                            _meta_del = read_meta_file(meta_path)
-                        except NameError:
-                            _meta_del = {}
-                        if isinstance(_meta_del, dict):
-                            for _mk in ('listen_port', 'subscription_port'):
-                                _mp = _strict_port(_meta_del.get(_mk))
-                                if _mp:
-                                    _protected_ports.add(_mp)
-                        try:
-                            _awg_meta_del = AWG_META_PATH
-                        except NameError:
-                            _awg_meta_del = Path('/etc/amnezia/amneziawg/awg_meta.json')
-                        try:
-                            if (_awg_meta_del.exists() and not _awg_meta_del.is_symlink()
-                                    and _awg_meta_del.is_file() and _awg_meta_del.lstat().st_size <= 1024 * 1024):
-                                _awg_del_obj = json.loads(_awg_meta_del.read_bytes().decode('utf-8', errors='replace'))
-                                if isinstance(_awg_del_obj, dict):
-                                    _awg_del_p = _strict_port(_awg_del_obj.get('port') or _awg_del_obj.get('listen_port'))
-                                    if _awg_del_p:
-                                        _protected_ports.add(_awg_del_p)
-                        except (OSError, ValueError):
-                            pass
-                        try:
-                            _xray_del_path = portal_path.parent / 'xray.json'
-                        except NameError:
-                            _xray_del_path = Path('/etc/hysteria/xray.json')
-                        _rx_del = globals().get('_read_xray_json')
-                        _xray_del_cfg = _rx_del(_xray_del_path) if callable(_rx_del) else None
-                        for item in working:
-                            if item.get('id') != proxy_id:
-                                continue
-                            _del_port = _strict_port(item.get('port'))
-                            if not _del_port or _del_port in _protected_ports:
-                                continue
-                            # data_snapshot 已剔除被删除的代理；不传 exclude_key 以免跳过其余仍在运行的同端口代理，
-                            # 同时透传射线配置以防误关活跃射线端口。
-                            if not protocol_port_in_use(_del_port, 'tcp', data_snapshot, xray_config=_xray_del_cfg):
-                                if not firewall_port(item.get('port'), 'tcp', open_=False):
-                                    return 500, {'ok': False, 'applied': True,
-                                        'error': '代理已删除，但端口防火墙规则未能回收'}
-                    return 200, {'ok': True, 'applied': True, 'message': '代理服务已删除'}
-                # 开着防火墙的机器，端口放行失败时不能报成服务完全可用。
-                if not firewall_port(port, 'tcp', open_=True):
-                    with data_lock:
-                        data['proxy_services'] = previous
-                    try:
-                        save_data()
-                    except Exception as rb_exc:
-                        _log_ignored('proxy_fw_rollback_save', rb_exc)
-                    try:
-                        reload_gost()
-                    except Exception as rb_exc:
-                        _log_ignored('proxy_fw_rollback_reload', rb_exc)
-                    return 500, {'ok': False, 'applied': False,
-                        'error': '防火墙放行失败，代理记录已恢复；请检查本机防火墙状态'}
-                m = read_meta_file(meta_path)
-                host = meta_display_host(m)
-                host_part = '[' + host + ']' if ':' in host and not host.startswith('[') else host
-                uri = '%s://%s:%s@%s:%s' % (ptype, quote(username, safe=''), quote(password, safe=''), host_part, port)
-                qr_svg = ''
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    qr_svg, _ = _qr_helper(uri, timeout=3, acquire_timeout=0.2, log_tag='qr_svg', run_fn=subprocess.run)
-                else:
-                    try:
-                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(),
-                                            capture_output=True, timeout=3)
-                        if qr.returncode == 0:
-                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
-                            _svg_ok = globals().get('_is_safe_svg_payload')
-                            if _svg_ok is None or not _svg_ok(qr_svg):
-                                qr_svg = ''
-                            if qr_svg:
-                                _norm_svg = globals().get('_normalize_qr_svg')
-                                if _norm_svg is not None:
-                                    qr_svg = _norm_svg(qr_svg)
-                    except Exception as exc:
-                        _log_ignored('qr_svg', exc)
-                return 200, dict(entry, ok=True, applied=True, host=host, url=uri, qr=qr_svg,
-                                 format='%s:%s:%s:%s' % (host, port, username, password), gost_active=True)
-
-        def _h_post_manage_proxy(self, prefix):
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            try:
-                body, code, message = _read_admin_body(self)
-                if code is not None:
-                    return self.reply_json(code, {'ok': False, 'error': message})
-                form = parse_qs(body)
-                params = {key: values[0] for key, values in form.items()}
-                status, payload = self._manage_proxy_operation(params.pop('action', ''), params)
-                return self.reply_json(status, payload)
-            except Exception as exc:
-                return self.reply_json(500, {'ok': False, 'error': str(exc)})
-
-        def _h_post_install_gost(self, prefix):
-            """POST /install-gost 的处理逻辑（从 do_POST 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            gost_lock_held = False
-            try:
-                # 下载走多源回退、单源 180 秒超时：默认 30 秒连接死线
-                # 会先一步关掉连接（2026-10-28 修，见 _extend_deadline）。
-                if not self._extend_deadline(600, heavy=True):
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
-                if unit_suspended('gost'):
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '节点因流量超额停用中，暂不允许安装或修复 GOST，请在控制台恢复节点后再操作'})
-                gost_binary = Path('/usr/local/bin/gost')
-                gost_unit = Path('/etc/systemd/system/gost.service')
-                gost_owner = Path('/etc/hysteria/.hy2-gost-owned')
-                if gost_binary.is_symlink() or gost_unit.is_symlink() or gost_owner.is_symlink():
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '检测到 GOST 相关路径为符号链接，已拒绝安装以防覆写宿主文件'})
-                if gost_binary.exists() or gost_unit.exists():
-                    managed_unit = False
-                    try:
-                        managed_unit = (gost_unit.is_file() and not gost_unit.is_symlink()
-                            and gost_unit.lstat().st_size <= 1024 * 1024
-                            and 'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s'
-                            in gost_unit.read_bytes().decode('utf-8', errors='replace'))
-                    except (OSError, UnicodeDecodeError):
-                        pass
-                    if not (gost_owner.is_file() and managed_unit):
-                        return self.reply_json(409, {'ok': False, 'error':
-                            '检测到已有 GOST 文件或服务但无法确认归属；为避免覆盖宿主服务，已停止安装'})
-                    try:
-                        version = subprocess.run(['/usr/local/bin/gost', '-V'], capture_output=True, timeout=5)
-                        old_bin_ok = version.returncode == 0
-                    except Exception:
-                        old_bin_ok = False
-                    if old_bin_ok:
-                        with gost_operation_lock:
-                            if unit_suspended('gost'):
-                                return self.reply_json(409, {'ok': False, 'error':
-                                    '节点因流量超额停用中，暂不允许安装或修复 GOST，请在控制台恢复节点后再操作'})
-                            if not reload_gost():
-                                return self.reply_json(500, {'ok': False, 'error': 'GOST 修复失败或端口未就绪，请检查日志'})
-                            return self.reply_json(200, {'ok': True, 'applied': True, 'message': 'GOST 已恢复运行，监听端口已核对'})
-                machine = platform.machine().lower()
-                if 'x86_64' in machine or 'amd64' in machine:
-                    arch = 'linux_amd64'
-                elif 'aarch64' in machine or 'arm64' in machine:
-                    arch = 'linux_arm64'
-                elif 'armv7' in machine or 'armhf' in machine:
-                    arch = 'linux_armv7'
-                else:
-                    return self.reply_json(400, {'ok': False, 'error': '不支持的 CPU 架构，无法安装 GOST: %s' % machine})
-
-                # 动态探测最新版本（严格校验版本号格式，防止异常响应注入路径段）
-                tag = 'v3.3.0'
-                try:
-                    req = urllib.request.Request('https://api.github.com/repos/go-gost/gost/releases/latest', headers={'User-Agent': 'Mozilla/5.0'})
-                    with urllib.request.urlopen(req, timeout=8) as r:
-                        rel_data = json.loads(_read_bounded_bytes(r).decode('utf-8', errors='replace'))
-                        raw_tag = rel_data.get('tag_name').strip() if (isinstance(rel_data, dict) and isinstance(rel_data.get('tag_name'), str)) else ''
-                        if raw_tag and '..' not in raw_tag and re.fullmatch(r'v?[0-9A-Za-z][0-9A-Za-z._-]{0,63}', raw_tag) and raw_tag.lstrip('v'):
-                            tag = raw_tag
-                except Exception:
-                    tag = 'v3.3.0'
-
-                ver = tag.lstrip('v')
-                pkg_name = f"gost_{ver}_{arch}.tar.gz"
-
-                # 先从该版本的**官方** checksums.txt 取预期摘要；取不到就不装。
-                # 第三方镜像（ghfast / moeyy）只能作传输候选，不能提供可信摘要：
-                # 它们必须与官方摘要逐字节一致才会被接受。
-                expected = fetch_expected_sha256(
-                    f"https://github.com/go-gost/gost/releases/download/{tag}/checksums.txt",
-                    pkg_name)
-                if not expected:
-                    return self.reply_json(500, {'ok': False, 'error':
-                        '取不到 gost %s 的官方校验清单（checksums.txt）或其中没有 %s —— '
-                        '无法验证下载内容，已放弃安装' % (tag, pkg_name)})
-
-                download_urls = [
-                    f"https://github.com/go-gost/gost/releases/download/{tag}/{pkg_name}",
-                    f"https://ghfast.top/https://github.com/go-gost/gost/releases/download/{tag}/{pkg_name}",
-                    f"https://github.moeyy.xyz/https://github.com/go-gost/gost/releases/download/{tag}/{pkg_name}"
-                ]
-
-                installed = False
-                assets_modified = False
-                proxy_services_mutated = False
-                suspend_rejected = False
-                snapshot_conflict = None
-                errors = []
-                gost_unit_path = Path('/etc/systemd/system/gost.service')
-                gost_check_path = Path('/usr/local/lib/hy2-gost-selfcheck')
-                owner_marker_path = Path('/etc/hysteria/.hy2-gost-owned')
-                gost_config_path = Path('/etc/hysteria/gost.yml')
-                cert_dir = Path('/etc/hysteria/gost-cert')
-                cert_files = (cert_dir / 'cert.pem', cert_dir / 'key.pem')
-                had_cert_dir = cert_dir.exists()
-                old_gost_active = False
-                old_gost_enabled = False
-                had_proxy_services = False
-                previous_proxy_services = None
-                _stat = globals().get('stat')
-                old_assets = {}
-
-                def _snapshot_gost_assets():
-                    nonlocal had_cert_dir, old_gost_active, old_gost_enabled, old_assets
-                    had_cert_dir = cert_dir.exists()
-                    old_gost_active = _systemd_state('gost') == 'active'
-                    try:
-                        old_gost_enabled = subprocess.run(
-                            ['systemctl', 'is-enabled', 'gost'], capture_output=True,
-                            text=True, encoding='utf-8', errors='replace', timeout=5).stdout.strip() == 'enabled'
-                    except Exception:
-                        old_gost_enabled = False
-                    snap = {}
-                    old_assets = snap
-                    for asset_path in (gost_binary, gost_unit_path, gost_check_path,
-                                       owner_marker_path, gost_config_path, *cert_files):
-                        if asset_path.is_symlink():
-                            return (409, '检测到 GOST 资产路径为符号链接，已拒绝安装：%s' % asset_path)
-                        try:
-                            _ast = asset_path.lstat()
-                        except FileNotFoundError:
-                            old_assets[asset_path] = None
-                            continue
-                        _max_asset_bytes = 128 * 1024 * 1024 if asset_path == gost_binary else 4 * 1024 * 1024
-                        _ast_is_reg = _stat.S_ISREG(_ast.st_mode) if _stat is not None else ((_ast.st_mode & 0o170000) == 0o100000)
-                        if not _ast_is_reg or _ast.st_size > _max_asset_bytes:
-                            return (409, '检测到 GOST 资产路径不是常规文件或体积异常，已拒绝安装：%s' % asset_path)
-                        old_assets[asset_path] = (asset_path.read_bytes(), _ast.st_mode & 0o777)
-                    return None
-
-                # 下载前先快速检查现有资产无符号链接与体积异常；真正落盘替换前会在 gost_operation_lock 内重新快照。
-                precheck_err = _snapshot_gost_assets()
-                if precheck_err is not None:
-                    return self.reply_json(precheck_err[0], {'ok': False, 'error': precheck_err[1]})
-
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    archive_path = Path(tmpdir) / 'gost.tar.gz'
-                    for u in download_urls:
-                        host = u.split('/')[2] if '//' in u else u
-                        try:
-                            req = urllib.request.Request(u, headers={'User-Agent': 'Mozilla/5.0'})
-                            # 超时给足：包有 ~17MB，30 秒在慢线路上不够（网络下载保持在 gost_operation_lock 之外）
-                            with urllib.request.urlopen(req, timeout=180) as resp, open(archive_path, 'wb') as out_f:
-                                _copy_stream_bounded(resp, out_f, _MAX_BINARY_ARCHIVE_BYTES)
-                            if not verify_sha256(archive_path, expected):
-                                errors.append('%s: SHA256 与官方 checksums.txt 不一致' % host)
-                                continue
-                            if not tarfile.is_tarfile(str(archive_path)):
-                                errors.append('%s: 内容不是有效 tar.gz' % host)
-                                continue
-                            src_bin = Path(tmpdir) / 'gost'
-                            with tarfile.open(str(archive_path), 'r:gz') as tar:
-                                # 全量校验成员路径并拦截符号/硬链接与特殊设备节点，再只接受唯一精确同名的常规成员
-                                all_members = tar.getmembers()
-                                regular_names = []
-                                for m in all_members:
-                                    mname = m.name or ''
-                                    clean = mname
-                                    while clean.startswith('./'):
-                                        clean = clean[2:]
-                                    if (not clean or mname.startswith('/') or clean.startswith('/')
-                                            or '\\' in mname or ':' in clean
-                                            or any(ord(ch) < 32 or ord(ch) == 127 for ch in mname)
-                                            or '..' in clean.split('/')):
-                                        raise ValueError('tar 包内含不安全路径成员: %s' % mname)
-                                    if m.issym() or m.islnk() or m.isfifo() or m.ischr() or m.isblk() or m.isdev():
-                                        raise ValueError('tar 包内含不允许的链接或特殊设备成员: %s' % mname)
-                                    if m.isfile():
-                                        regular_names.append(mname)
-                                member_name = safe_tar_members(regular_names, 'gost')
-                                member = next(m for m in all_members
-                                              if m.name == member_name and m.isfile())
-                                extracted = tar.extractfile(member)
-                                if extracted is None:
-                                    raise ValueError('tar 包内无法读取 gost 成员')
-                                with extracted as source, open(src_bin, 'wb') as dest:
-                                    _copy_stream_bounded(source, dest, _MAX_BINARY_EXTRACT_BYTES)
-                            if src_bin.exists():
-                                staged = Path('/usr/local/bin/gost.new.%s' % os.urandom(6).hex())
-                                replaced = False
-                                _acquired_lock_here = False
-                                _sfd = None
-                                try:
-                                    _sflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
-                                    _sfd = os.open(str(staged), _sflags, 0o755)
-                                    with open(src_bin, 'rb') as src_f, os.fdopen(_sfd, 'wb') as dst_f:
-                                        _sfd = None
-                                        shutil.copyfileobj(src_f, dst_f)
-                                        dst_f.flush()
-                                        os.fsync(dst_f.fileno())
-                                    os.chmod(str(staged), 0o755)
-                                    # 先确认新文件能跑再加锁替换（2026-11-04 修，与 Xray 安装一致）：
-                                    # 网络下载与可执行探测留在 gost_operation_lock 之外，确认可执行后持锁快照并原子替换。
-                                    try:
-                                        probe = subprocess.run([str(staged), '-V'], capture_output=True,
-                                                               text=True, encoding='utf-8', errors='replace', timeout=10)
-                                        runs = probe.returncode == 0 and 'gost' in (probe.stdout + probe.stderr).lower()
-                                    except (OSError, subprocess.SubprocessError):
-                                        runs = False
-                                    if not runs:
-                                        errors.append('%s: 下载的 gost 无法在本机运行，未替换现有版本' % host)
-                                        continue
-                                    try:
-                                        gost_operation_lock.acquire()
-                                        _acquired_lock_here = True
-                                        gost_lock_held = True
-                                    except NameError:
-                                        pass
-                                    try:
-                                        if unit_suspended('gost'):
-                                            suspend_rejected = True
-                                            break
-                                    except NameError:
-                                        pass
-                                    try:
-                                        snapshot_conflict = _snapshot_gost_assets()
-                                        if snapshot_conflict is not None:
-                                            break
-                                    except NameError:
-                                        pass
-                                    os.replace(str(staged), '/usr/local/bin/gost')
-                                    replaced = True
-                                    assets_modified = True
-                                    installed = True
-                                    break
-                                finally:
-                                    if not replaced and _acquired_lock_here:
-                                        gost_lock_held = False
-                                        gost_operation_lock.release()
-                                    if _sfd is not None:
-                                        try:
-                                            os.close(_sfd)
-                                        except OSError:
-                                            pass
-                                    if not replaced:
-                                        staged.unlink(missing_ok=True)
-                            errors.append('%s: 包内没有 gost 可执行文件' % host)
-                        except Exception as e:
-                            errors.append('%s: %s: %s' % (host, type(e).__name__, e))
-
-                def restore_gost_assets():
-                    nonlocal assets_modified
-                    assets_modified = True
-                    first_restore_error = None
-                    for asset_path, old_asset in old_assets.items():
-                        if old_asset is None:
-                            try:
-                                asset_path.unlink(missing_ok=True)
-                            except OSError as exc:
-                                if first_restore_error is None:
-                                    first_restore_error = exc
-                        else:
-                            contents, mode = old_asset
-                            tmp_asset = asset_path.with_name(
-                                asset_path.name + '.rollback.' + os.urandom(4).hex())
-                            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                            if hasattr(os, 'O_NOFOLLOW'):
-                                flags |= os.O_NOFOLLOW
-                            try:
-                                asset_path.parent.mkdir(parents=True, exist_ok=True)
-                                # 同目录私有临时文件 + 刷盘 + 原子替换：避免覆写运行中二进制报 ETXTBSY，
-                                # 同时消除敏感配置文件与私钥的默认 umask 暴露窗口。
-                                fd = os.open(str(tmp_asset), flags, 0o600)
-                                with os.fdopen(fd, 'wb') as fh:
-                                    fh.write(contents)
-                                    fh.flush()
-                                    os.fsync(fh.fileno())
-                                os.chmod(str(tmp_asset), mode)
-                                os.replace(str(tmp_asset), str(asset_path))
-                            except Exception as exc:
-                                try:
-                                    tmp_asset.unlink(missing_ok=True)
-                                except OSError:
-                                    pass
-                                if first_restore_error is None:
-                                    first_restore_error = exc
-                    if not had_cert_dir and cert_dir.exists():
-                        try:
-                            cert_dir.rmdir()
-                        except OSError:
-                            pass
-                    # 本安装流程未修改 proxy_services，绝不用下载前陈旧快照覆写并发增删的代理记录；
-                    # 仅当孤立历史单测未声明 proxy_services_mutated 或显式标为 True 时保留兼容。
-                    try:
-                        _should_restore_proxies = proxy_services_mutated
-                    except NameError:
-                        _should_restore_proxies = True
-                    if _should_restore_proxies:
-                        with data_lock:
-                            if had_proxy_services:
-                                data['proxy_services'] = previous_proxy_services
-                            else:
-                                data.pop('proxy_services', None)
-                    try:
-                        subprocess.run(['systemctl', 'daemon-reload'], capture_output=True, timeout=30)
-                    except Exception:
-                        pass
-                    if old_assets[gost_binary] is None:
-                        try:
-                            subprocess.run(['systemctl', 'disable', '--now', 'gost'],
-                                           capture_output=True, timeout=30)
-                        except Exception:
-                            pass
-                        try:
-                            subprocess.run(['systemctl', 'stop', 'gost'],
-                                           capture_output=True, timeout=30)
-                        except Exception:
-                            pass
-                    else:
-                        # 独立还原原有开机自启与运行状态，重启前先清理失败计数防撞上限。
-                        try:
-                            if old_gost_enabled:
-                                subprocess.run(['systemctl', 'enable', 'gost'], capture_output=True, timeout=30)
-                            else:
-                                subprocess.run(['systemctl', 'disable', 'gost'], capture_output=True, timeout=30)
-                        except Exception:
-                            pass
-                        if old_gost_active:
-                            try:
-                                subprocess.run(['systemctl', 'reset-failed', 'gost'], capture_output=True, timeout=15)
-                            except Exception:
-                                pass
-                            try:
-                                subprocess.run(['systemctl', 'restart', 'gost'], capture_output=True, timeout=30)
-                            except Exception:
-                                pass
-                        else:
-                            try:
-                                subprocess.run(['systemctl', 'stop', 'gost'], capture_output=True, timeout=30)
-                            except Exception:
-                                pass
-                    if first_restore_error is not None:
-                        raise first_restore_error
-
-                if not installed:
-                    if suspend_rejected:
-                        return self.reply_json(409, {'ok': False, 'error':
-                            '节点因流量超额停用中，暂不允许安装或修复 GOST，请在控制台恢复节点后再操作'})
-                    if snapshot_conflict is not None:
-                        return self.reply_json(snapshot_conflict[0], {'ok': False, 'error': snapshot_conflict[1]})
-                    # 把【每个源】的错误都报出来。
-                    # 只显示最后一个源的错误会掩盖真正原因 —— 例如首个源超时、
-                    # 末个源 DNS 失败时，用户只会看到 DNS 错误，完全被带偏。
-                    return self.reply_json(500, {'ok': False,
-                                                 'error': '下载或解压 GOST 失败 —— ' + ' ｜ '.join(errors)})
-
-                # 以下写单元、重载、校验与异常回滚全程处于已持有的 gost_operation_lock 内，
-                # 直至外层 finally 统一释放锁，彻底杜绝并发代理增删竞态与陈旧快照覆写。
-                try:
-                    # 确保 systemd 服务存在
-                    # 先落地启动自检脚本 (unit 的 ExecStartPost 会调用它), 再写 unit.
-                    assets_modified = True
-                    if not write_gost_selfcheck():
-                        raise RuntimeError('无法写入启动自检脚本 %s（单元的 ExecStartPost 依赖它，写不进去 gost 必然启动失败）'
-                                           % GOST_SELFCHECK_PATH)
-                    service_content = GOST_UNIT_CONTENT
-                    _atomic_write_text(Path('/etc/systemd/system/gost.service'), service_content, mode=0o644)
-                    owner_marker = Path('/etc/hysteria/.hy2-gost-owned')
-                    owner_marker.touch(mode=0o600, exist_ok=True)
-                    owner_marker.chmod(0o600)
-                    subprocess.run(['systemctl', 'daemon-reload'], capture_output=True, timeout=30)
-                    subprocess.run(['systemctl', 'enable', 'gost'], capture_output=True, timeout=30)
-
-                    # 重新生成 gost.yml 并启动服务
-                    try:
-                        reloaded = reload_gost()
-                    except Exception as exc:
-                        _log_ignored('proxy_reload', exc)
-                        reloaded = False
-                    if not reloaded:
-                        restore_gost_assets()
-                        if old_gost_active:
-                            reload_gost()
-                        return self.reply_json(500, {'ok': False, 'error': 'GOST 已安装，但服务或监听端口未就绪；已恢复原资产'})
-
-                    # 核实真的起来了 —— 不谎报成功 (见技能 §12).
-                    # `is-active` 为 active 但端口未绑定, 是本项目踩过的静默故障.
-                    if not gost_status():
-                        restore_gost_assets()
-                        if old_gost_active:
-                            reload_gost()
-                        return self.reply_json(500, {'ok': False,
-                            'error': 'GOST 服务未启动成功；已恢复原资产，请查看 journalctl -u gost -n 20'})
-                    return self.reply_json(200, {'ok': True, 'message': f'GOST {tag} 官方核心安装成功，服务已自动配置并启动！'})
-                except Exception as e:
-                    if assets_modified:
-                        try:
-                            restore_gost_assets()
-                            if old_gost_active:
-                                reload_gost()
-                        except Exception as rollback_error:
-                            return self.reply_json(500, {'ok': False, 'error':
-                                'GOST 安装失败且恢复旧资产也失败：%s；%s' % (e, rollback_error)})
-                    return self.reply_json(500, {'ok': False, 'error': f'执行异常: {str(e)}；已恢复安装前资产'})
-            except Exception as e:
-                return self.reply_json(500, {'ok': False, 'error': f'执行异常: {str(e)}'})
-            finally:
-                if gost_lock_held:
-                    gost_operation_lock.release()
-
-        def _h_post_install_amneziawg(self, prefix):
-            """POST /install-amneziawg 的处理逻辑（从 do_POST 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            try:
-                body, code, message = _read_admin_body(self)
-                if code is not None:
-                    return self.reply_json(code, {'ok': False, 'error': message})
-                form = parse_qs(body)
-                # 先去空白再取默认值：写成 (value or '3').strip() 的话，
-                # 纯空格能通过 or 判定、再被 strip 成空串，导致误判为非法协议线。
-                line = (form.get('line', [''])[0] or '').strip() or '3'
-                endpoint = (form.get('endpoint', [''])[0] or '').strip()
-                port = (form.get('port', [''])[0] or '').strip()
-
-                if line not in ('2', '3'):
-                    return self.reply_json(400, {'ok': False, 'error': '协议线只能是 2 或 3'})
-                if not endpoint:
-                    return self.reply_json(400, {'ok': False, 'error': '必须提供客户端连接地址（域名或公网 IP）'})
-                # 连接地址必须是「域名或 IP:端口」形态：含换行/空白会让
-                # render_client_config 把任意行注入客户端配置文件（2026-10-28 修）。
-                endpoint_error = awg_endpoint_error(endpoint)
-                if endpoint_error:
-                    return self.reply_json(400, {'ok': False, 'error': endpoint_error})
-                # 端口若由用户指定，提前拦掉非 ASCII 数字及会与 Hysteria2/TUIC 冲突的取值
-                port_num = None
-                if port:
-                    if len(port) > 10 or not (port.isascii() and port.isdigit()) or not (1 <= int(port) <= 65535):
-                        return self.reply_json(400, {'ok': False, 'error': '端口必须是 1-65535 的数字'})
-                    port_num = int(port)
-                    if 20000 <= port_num <= 40000:
-                        return self.reply_json(400, {'ok': False, 'error': '该端口落在 Hysteria2 的端口跳跃区间 20000-40000 内，会导致 AWG 收不到握手包，请改用 50000-59000'})
-                    try:
-                        m_now = read_meta_file(meta_path)
-                    except Exception:
-                        m_now = {}
-                    if isinstance(m_now, dict):
-                        hy2_listen = _valid_port(m_now.get('listen_port'))
-                        if hy2_listen and port_num == hy2_listen:
-                            return self.reply_json(400, {'ok': False, 'error': f'端口 {port_num} 已被 Hysteria2 主监听端口占用，请更换其它 UDP 端口'})
-                        try:
-                            _hop_pair = clean_hop_range(m_now.get('hop_port_range'))
-                        except NameError:
-                            hop_range = str(m_now.get('hop_port_range') or '').strip()
-                            hop_match = re.fullmatch(r'([1-9][0-9]{0,4})-([1-9][0-9]{0,4})', hop_range)
-                            _hop_pair = (int(hop_match.group(1)), int(hop_match.group(2))) if hop_match else None
-                        if _hop_pair:
-                            hs, he = _hop_pair
-                            if 1 <= hs <= he <= 65535 and hs <= port_num <= he:
-                                return self.reply_json(400, {'ok': False, 'error': f'端口 {port_num} 落在当前 Hysteria2 端口跳跃区间 {hs}-{he} 内，请更换其它 UDP 端口'})
-                    try:
-                        with data_lock:
-                            tuic_cfg = config_section(data, 'tuic_config')
-                            tuic_port = _valid_port(tuic_cfg.get('port')) if tuic_cfg.get('enabled') else 0
-                    except NameError:
-                        tuic_port = 0
-                    if tuic_port and port_num == tuic_port:
-                        return self.reply_json(400, {'ok': False, 'error': f'端口 {port_num} 已被 TUIC 协议占用，请更换其它 UDP 端口'})
-                if unit_suspended(AWG_SVC_NAME):
-                    return self.reply_json(409, {'ok': False, 'error': '节点因流量超额停用中，请在控制台恢复节点后再安装 AmneziaWG'})
-                # 安装要下载控制脚本与校验两个二进制（总超时 420 秒），先申请重型死线槽再联网。
-                if not self._extend_deadline(480, heavy=True):
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
-                if not ensure_awgctl():
-                    return self.reply_json(500, {'ok': False, 'error': '无法获取 hy2-awgctl（服务器可能无法访问 github.com），请手动执行 install.sh 的 AmneziaWG 菜单'})
-
-                args = ['install', '--line', line, '--endpoint', endpoint]
-                if port_num is not None:
-                    args += ['--port', str(port_num)]
-                try:
-                    rc, out, err = awg_run(args, timeout=420, refuse_if_suspended=True)
-                except TypeError:
-                    if unit_suspended(AWG_SVC_NAME):
-                        raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
-                    rc, out, err = awg_run(args, timeout=420)
-                if rc != 0:
-                    return self.reply_json(500, {'ok': False, 'error': '安装失败：' + awg_err_tail(rc, out, err)})
-                return self.reply_json(200, {'ok': True, 'message': f'AmneziaWG（协议线 AWG {line}.x）安装成功，服务已启动。'})
-            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as e:
-                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
-            except subprocess.TimeoutExpired:
-                return self.reply_json(500, {'ok': False, 'error': '安装超时（超过 420 秒），请查看服务器上的 journalctl -u amneziawg-server'})
-            except Exception as e:
-                return self.reply_json(500, {'ok': False, 'error': f'执行异常: {str(e)}'})
-
-        def _h_post_manage_amneziawg(self, prefix):
-            """POST /manage-amneziawg 的处理逻辑（从 do_POST 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            try:
-                body, code, message = _read_admin_body(self)
-                if code is not None:
-                    return self.reply_json(code, {'ok': False, 'error': message})
-                form = parse_qs(body)
-                action = (form.get('action', [''])[0] or '').strip()
-
-                if action == 'state':
-                    if hasattr(self, '_extend_deadline'):
-                        self._extend_deadline(30)
-                    return self.reply_json(200, awg_state())
-
-                # 先校验动作名再检查安装状态 —— 否则未知动作会拿到
-                # "尚未安装" 这种误导性的报错，排障时容易被带偏。
-                known_actions = ('peer_add', 'peer_del', 'set_line', 'update',
-                                 'start', 'stop', 'restart')
-                if action not in known_actions:
-                    return self.reply_json(400, {'ok': False, 'error': '未知操作: ' + (action or '(空)')})
-
-                # peer_add / peer_del / set_line 的参数同理先于安装状态与重型槽校验：
-                # 输入本身非法时应直接 400 指出哪里错，而不是笼统报「尚未安装」或空占重型槽。
-                if action == 'peer_add':
-                    name = (form.get('name', [''])[0] or '').strip()
-                    endpoint = (form.get('endpoint', [''])[0] or '').strip()
-                    if name.startswith('-') or name in ('.', '..') or not VALID_AWG_NAME_RE.match(name):
-                        return self.reply_json(400, {'ok': False, 'error': '客户端名称须以字母或数字开头，只允许字母、数字、点、下划线、连字符，长度 1-32'})
-                    if not endpoint:
-                        return self.reply_json(400, {'ok': False, 'error': '必须提供连接地址'})
-                    endpoint_error = awg_endpoint_error(endpoint)
-                    if endpoint_error:
-                        return self.reply_json(400, {'ok': False, 'error': endpoint_error})
-                elif action == 'peer_del':
-                    name = (form.get('name', [''])[0] or '').strip()
-                    if name.startswith('-') or name in ('.', '..') or not VALID_AWG_NAME_RE.match(name):
-                        return self.reply_json(400, {'ok': False, 'error': '客户端名称非法：须以字母或数字开头，只允许字母、数字、点、下划线、连字符，长度 1-32'})
-                elif action == 'set_line':
-                    target = (form.get('line', [''])[0] or '').strip()
-                    if target not in ('2', '3'):
-                        return self.reply_json(400, {'ok': False, 'error': '协议线只能是 2 或 3'})
-
-                if not awg_installed():
-                    return self.reply_json(400, {'ok': False, 'error': 'AmneziaWG 尚未安装'})
-                # 整机流量超额停用期间不能拉起 AWG（2026-11-03 修，与其它协议一致）：
-                # update / set_line 结尾会 systemctl restart，start / restart 更是直接启动，
-                # 停用就形同虚设。peer 增删只改文件、服务没跑时不碰接口，可以照常做。
-                if action in ('set_line', 'update', 'start', 'restart') and unit_suspended(AWG_SVC_NAME):
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复'})
-
-                # start / stop / restart 直接调 systemctl，不依赖 hy2-awgctl，断网环境也可启停。
-                if action in ('start', 'stop', 'restart'):
-                    label = {'start': '启动', 'stop': '停止', 'restart': '重启'}.get(action, action)
-                    # 等 awg_operation_lock 与 30 秒 systemctl 合计可能超过默认 30 秒连接死线，先续期。
-                    self._extend_deadline(120)
-                    # 与 peer 增删 / 更新串行（2026-11-04 修）：在它们中途停掉接口，热添加会
-                    # 落在正在关闭的接口上，更新自己的重启也会和这里打架。
-                    with awg_operation_lock:
-                        if action != 'stop' and unit_suspended(AWG_SVC_NAME):
-                            raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
-                        if action != 'stop':
-                            # 先清失败计数（2026-11-13 修，同终端菜单与 awgctl）：单元是 StartLimitBurst=5 /
-                            # 300 秒，连续加客户端（热加入失败会兜底重启）再点几次重启就撞上限，之后 5 分钟内
-                            # 点「启动」只会拿到 start of the service was attempted too often。
-                            try:
-                                subprocess.run(['systemctl', 'reset-failed', AWG_SVC_NAME],
-                                               capture_output=True, timeout=5)
-                            except (OSError, subprocess.SubprocessError):
-                                pass
-                        proc = subprocess.run(['systemctl', action, AWG_SVC_NAME],
-                                              capture_output=True, text=True, errors='replace', timeout=30)
-                    if proc.returncode != 0:
-                        return self.reply_json(500, {'ok': False, 'error': '服务' + label + '失败：' + (proc.stderr or '').strip()[-400:]})
-                    return self.reply_json(200, {'ok': True, 'message': '服务已' + label})
-
-                # 其余动作依赖 hy2-awgctl：先申请重型死线槽，再调用 ensure_awgctl（避免联网拉脚本超 30 秒被掐断）。
-                if action in ('set_line', 'update'):
-                    if not self._extend_deadline(480, heavy=True):
-                        return self.reply_json(409, {'ok': False, 'error':
-                            '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
-                else:
-                    if not self._extend_deadline(120, heavy=True):
-                        return self.reply_json(409, {'ok': False, 'error':
-                            '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
-
-                if not ensure_awgctl():
-                    return self.reply_json(500, {'ok': False, 'error': 'hy2-awgctl 不可用'})
-
-                if action == 'peer_add':
-                    rc, out, err = awg_run(['peer-add', name, '--endpoint', endpoint], timeout=90)
-                    if rc != 0:
-                        return self.reply_json(500, {'ok': False, 'error': '创建失败：' + awg_err_tail(rc, out, err, 400)})
-                    return self.reply_json(200, {'ok': True, 'message': f'客户端 {name} 已创建'})
-
-                if action == 'peer_del':
-                    rc, out, err = awg_run(['peer-del', name], timeout=90)
-                    if rc != 0:
-                        return self.reply_json(500, {'ok': False, 'error': '删除失败：' + awg_err_tail(rc, out, err, 400)})
-                    return self.reply_json(200, {'ok': True, 'message': f'客户端 {name} 已删除'})
-
-                if action == 'set_line':
-                    if target == awg_state()['line']:
-                        return self.reply_json(200, {'ok': True, 'message': f'已经是 AWG {target}.x，无需切换。'})
-                    try:
-                        rc, out, err = awg_run(['update', '--line', target], timeout=420, refuse_if_suspended=True)
-                    except TypeError:
-                        if unit_suspended(AWG_SVC_NAME):
-                            raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
-                        rc, out, err = awg_run(['update', '--line', target], timeout=420)
-                    if rc != 0:
-                        return self.reply_json(500, {'ok': False, 'error': '切换失败：' + awg_err_tail(rc, out, err)})
-                    return self.reply_json(200, {'ok': True, 'message': f'已切换到 AWG {target}.x。⚠️ 所有客户端必须重新导入配置。'})
-
-                if action == 'update':
-                    # 先把控制工具自身刷新到最新，刷新失败则明确中止而非静默继续跑旧版本。
-                    if not ensure_awgctl(force=True):
-                        return self.reply_json(500, {'ok': False, 'error': '刷新最新 hy2-awgctl 失败，已中止更新，请检查网络后重试'})
-                    try:
-                        rc, out, err = awg_run(['update'], timeout=420, refuse_if_suspended=True)
-                    except TypeError:
-                        if unit_suspended(AWG_SVC_NAME):
-                            raise _UnitSuspendedError('节点因流量超额停用中，AmneziaWG 将在控制台恢复节点时一并恢复')
-                        rc, out, err = awg_run(['update'], timeout=420)
-                    if rc != 0:
-                        return self.reply_json(500, {'ok': False, 'error': '更新失败：' + awg_err_tail(rc, out, err)})
-                    return self.reply_json(200, {'ok': True, 'message': '二进制已更新，协议线与参数保持不变，客户端无需重新导入。'})
-            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as e:
-                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
-            except subprocess.TimeoutExpired:
-                return self.reply_json(500, {'ok': False, 'error': '操作超时，请查看服务器日志'})
-            except Exception as e:
-                return self.reply_json(500, {'ok': False, 'error': f'执行异常: {str(e)}'})
-
-        def _reply_with_egress_apply(self, payload, kind='outbound'):
-            with data_lock:
-                data['egress_applying'] = True
-                data['_egress_pending'] = _egress_pending_count(data.get('_egress_pending')) + 1
-            try:
-                save_data()
-            except AtomicWriteDurabilityError as exc:
-                # 配置变更已由调用方持久化，队列标记耐久性不确定时保持内存引用计数并继续异步应用
-                print('[portal] egress queue durability uncertain: %s' % exc,
-                      file=sys.stderr, flush=True)
-            except OSError as exc:
-                # 队列标记写盘失败时绝不回滚内存中的 _egress_pending 与 egress_applying，
-                # 避免并发请求回滚破坏引用计数，交由工作线程退出时精确递减 1
-                print('[portal] egress queue marker not saved; applying anyway: %s' % exc,
-                      file=sys.stderr, flush=True)
-            def worker():
-                with warp_apply_lock:
-                    try:
-                        applied, error = apply_egress_config(data, data_lock)
-                    except Exception as exc:
-                        applied, error = False, '应用出站失败: %s' % type(exc).__name__
-                    with data_lock:
-                        # 不再整份快照、保存失败时整份回滚（2026-11-04 修）：旧实现
-                        # data.clear(); data.update(旧快照)，把这期间别的线程的改动
-                        # （删用户、待撤销名单）一起抹掉，应用结果也被撤回、界面卡在「应用中」。
-                        pending = max(0, _egress_pending_count(data.get('_egress_pending')) - 1)
-                        if pending:
-                            data['_egress_pending'] = pending
-                        else:
-                            data.pop('_egress_pending', None)
-                            data.pop('egress_applying', None)
-                            data.pop('warp_applying', None)
-                        key = 'warp_apply_error' if kind == 'warp' else 'outbound_apply_error'
-                        if error:
-                            data[key] = error
-                            data['egress_apply_error'] = error
-                        else:
-                            data.pop(key, None)
-                            data.pop('egress_apply_error', None)
-                    try:
-                        save_data()
-                    except AtomicWriteDurabilityError as exc:
-                        print('[portal] egress result durability uncertain: %s' % exc,
-                              file=sys.stderr, flush=True)
-                    except OSError as exc:
-                        # 内存里保留应用结果：配置已经生效，界面不该一直停在「应用中」。
-                        # 只记日志、不 re-raise，worker 线程不必带着 traceback 死掉。
-                        print('[portal] egress result not saved: %s' % exc, file=sys.stderr, flush=True)
-                    if not applied:
-                        print('[portal] egress apply failed: %s' % error, file=sys.stderr, flush=True)
-            try:
-                threading.Thread(target=worker, daemon=True).start()
-            except (RuntimeError, OSError) as thr_exc:
-                err_msg = ('启动出站应用线程失败: %s: %s' % (type(thr_exc).__name__, str(thr_exc)))[:160]
-                with data_lock:
-                    pending = max(0, _egress_pending_count(data.get('_egress_pending')) - 1)
-                    if pending:
-                        data['_egress_pending'] = pending
-                    else:
-                        data.pop('_egress_pending', None)
-                        data.pop('egress_applying', None)
-                        data.pop('warp_applying', None)
-                    key = 'warp_apply_error' if kind == 'warp' else 'outbound_apply_error'
-                    data[key] = err_msg
-                    data['egress_apply_error'] = err_msg
-                try:
-                    save_data()
-                except (OSError, AtomicWriteDurabilityError) as save_exc:
-                    print('[portal] egress thread start failure not saved: %s' % type(save_exc).__name__,
-                          file=sys.stderr, flush=True)
-                return self.reply_json(503, {'ok': False, 'error': err_msg})
-            return self.reply_json(200, dict(payload, ok=True, applying=True, applied=False))
-
-        def _reply_with_warp_apply(self, payload):
-            return self._reply_with_egress_apply(payload, kind='warp')
-
-        def _h_post_manage_warp(self, prefix):
-            """POST /manage-warp 的处理逻辑（从 do_POST 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            try:
-                body, code, message = _read_admin_body(self, over_limit_msg='请求体过大')
-                if code is not None:
-                    self.close_connection = True
-                    return self.reply_json(code, {'ok': False, 'error': message})
-                form = parse_qs(body)
-                action = form.get('action', ['toggle'])[0]
-                if action not in ('toggle', 'enable', 'disable', 'apply',
-                                  'add_rule', 'del_rule', 'reset_rules'):
-                    return self.reply_json(400, {'ok': False, 'error': '未知 WARP 操作'})
-
-                bad_domain = False
-                too_many_rules = False
-                warp_not_installed = False
-                # 文件系统探测放在互斥锁与 data_lock 外执行，避免磁盘抖动阻塞其他请求或 /auth 鉴权。
-                warp_installed = warp_backend_installed() if action in ('toggle', 'enable') else True
-                try:
-                    _mutate_lock = egress_mutate_lock
-                except NameError:
-                    _mutate_lock = globals().get('egress_mutate_lock')
-                _lock_acquired = False
-                if _mutate_lock is not None:
-                    if not _mutate_lock.acquire(blocking=False):
-                        return self.reply_json(409, {'ok': False, 'error': '另一项出站或 WARP 配置修改正在保存中，请稍后重试'})
-                    _lock_acquired = True
-                _durability_err = False
-                try:
-                    with data_lock:
-                        previous_warp_state_exists = 'warp_enabled' in data
-                        previous_warp_rules_exists = 'warp_rules' in data
-                        previous_warp_state = copy.deepcopy(data.get('warp_enabled', False))
-                        previous_warp_rules = copy.deepcopy(data.get('warp_rules', DEFAULT_WARP_DOMAINS))
-                        if action == 'toggle':
-                            data['warp_enabled'] = not bool(data.get('warp_enabled'))
-                        elif action in ('enable', 'disable'):
-                            data['warp_enabled'] = action == 'enable'
-                        # 没装 WARP 就不能开（2026-11-04 修）：旧实现照样置 True，渲染出指向
-                        # 127.0.0.1:19898 的 warp_socks 出站，AI 等默认分流域名全部发往一个没人
-                        # 监听的端口，用户只看到这些网站打不开。关闭始终允许。
-                        warp_not_installed = (data.get('warp_enabled') and not previous_warp_state
-                                              and not warp_installed)
-                        if warp_not_installed:
-                            if previous_warp_state_exists:
-                                data['warp_enabled'] = previous_warp_state
-                            else:
-                                data.pop('warp_enabled', None)
-                        # 没保存过名单时与页面显示同一口径（routing_state）：WARP 开着、或这次被打开 /
-                        # 关掉，才落成默认名单。旧实现无条件从默认名单起步 —— WARP 关着时页面显示
-                        # 「0 个已配置」，点「+ Netflix」后却冒出整套默认域名（2026-11-12 修）。
-                        defaults_apply = bool(previous_warp_state) or bool(data.get('warp_enabled'))
-                        rules = normalize_route_rules(
-                            routing_state(dict(data, warp_enabled=defaults_apply))['warp_rules'])
-                        if action == 'add_rule':
-                            domain = _clean_route_domain(form.get('domain', [''])[0])
-                            if not _valid_route_domain(domain):
-                                bad_domain = True
-                            elif not any(r['domain'] == domain for r in rules) and len(rules) >= 500:
-                                too_many_rules = True
-                            else:
-                                rules = [r for r in rules if r['domain'] != domain]
-                                rules.append({'domain': domain, 'outbound': 'warp_socks'})
-                        elif action == 'del_rule':
-                            raw = form.get('domain', [''])[0].strip().lower()
-                            domain = _clean_route_domain(raw) or raw
-                            rules = [r for r in rules if not (r['domain'] in (domain, raw) and r['outbound'] in ('warp', 'warp_socks'))]
-                        elif action == 'reset_rules':
-                            rules = [r for r in rules if r['outbound'] not in ('warp', 'warp_socks')]
-                            keep = {r['domain'] for r in rules}
-                            rules.extend({'domain': d, 'outbound': 'warp_socks'} for d in DEFAULT_WARP_DOMAINS if d not in keep)
-                        # 域名不合法、规则超上限或未安装 WARP 时直接拒绝、不落盘，锁内也不能先写脏规则。
-                        if not bad_domain and not too_many_rules and not warp_not_installed and (rules or previous_warp_rules_exists):
-                            data['warp_rules'] = rules
-                        new_state = bool(data.get('warp_enabled'))
-                        current_rules = [r['domain'] for r in rules if r['outbound'] in ('warp', 'warp_socks')]
-
-                    if not bad_domain and not too_many_rules and not warp_not_installed:
-                        try:
-                            save_data()
-                        except AtomicWriteDurabilityError:
-                            _durability_err = True
-                        except OSError:
-                            with data_lock:
-                                if previous_warp_state_exists:
-                                    data['warp_enabled'] = previous_warp_state
-                                else:
-                                    data.pop('warp_enabled', None)
-                                if previous_warp_rules_exists:
-                                    data['warp_rules'] = previous_warp_rules
-                                else:
-                                    data.pop('warp_rules', None)
-                            raise
-                finally:
-                    if _lock_acquired:
-                        _mutate_lock.release()
-
-                if bad_domain:
-                    # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                    return self.reply_json(400, {'ok': False, 'error': '域名格式不正确'})
-                if too_many_rules:
-                    return self.reply_json(400, {'ok': False, 'error': '分流规则数量已达上限（最多 500 条），请先删除不需要的规则'})
-                if warp_not_installed:
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '本机尚未安装 WARP（wireproxy），请先在「出站分流」里安装 WARP 再开启'})
-                if _durability_err:
-                    return self.reply_json(503, {'ok': False,
-                        'error': 'WARP 设置已落盘，但目录持久化同步不确定，请刷新页面核对后重试'})
-
-                return self._reply_with_warp_apply({
-                    'enabled': new_state,
-                    'rules': current_rules,
-                })
-            except Exception as e:
-                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
-
-        def _h_post_install_xray(self, prefix):
-            """POST /install-xray 的处理逻辑（从 do_POST 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            binary_replaced = False
-            try:
-                if unit_suspended('xray'):
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '节点因流量超额停用中，请在控制台恢复节点后再安装并启用 Reality'})
-                # 三个下载源 × 45 秒 + 校验/解压，全程远超 30 秒默认死线。
-                if not self._extend_deadline(300, heavy=True):
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
-                with core_operation_lock:
-                    try:
-                        core_lock_fd = acquire_core_operation_lock()
-                    except RuntimeError as exc:
-                        if str(exc) == 'another core operation is running':
-                            return self.reply_json(409, {'ok': False, 'error': '另一个核心操作正在进行，请稍后再试'})
-                        raise
-                    try:
-                        if unit_suspended('xray'):
-                            raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再安装并启用 Reality')
-                        if xray_unit_foreign():
-                            return self.reply_json(409, {'ok': False, 'error': XRAY_FOREIGN_ERROR})
-                        ok, msg = install_xray_binary()
-                        if not ok:
-                            return self.reply_json(500, {'ok': False, 'error': msg})
-                        binary_replaced = True
-
-                        # 下载二进制耗时较长，写入服务单元与配置前必须在锁内再次复核停用态。
-                        if unit_suspended('xray'):
-                            raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再安装并启用 Reality')
-                        write_xray_unit()
-                        enable_result = subprocess.run(
-                            ['systemctl', 'enable', 'xray'], capture_output=True,
-                            text=True, errors='replace', timeout=30)
-                        if enable_result.returncode != 0:
-                            return self.reply_json(500, {'ok': False, 'error':
-                                'Xray 已安装，但开机自启设置失败：%s' %
-                                ((enable_result.stderr or '').strip()[-300:] or
-                                 'systemctl enable xray exited with %d' % enable_result.returncode)})
-                        self._generate_and_apply_reality(True, refuse_if_suspended=True)
-                        if not self._sync_reality_clients(core_lock_fd=core_lock_fd):
-                            return self.reply_json(503, {'ok': False,
-                                'error': 'Reality client synchronization failed; retry required'})
-                    finally:
-                        os.close(core_lock_fd)
-
-                # 不要谎报成功：xray 默认监听 TCP 443，若该端口已被别的服务
-                # （Caddy / Nginx 等）占用就根本起不来。必须核实服务状态 ——
-                # 否则用户只会看到"安装成功"却怎么都用不了，且不知道该查什么。
-                time.sleep(2)
-                xr_state = subprocess.run(['systemctl', 'is-active', 'xray'],
-                                          capture_output=True, text=True, errors='replace', timeout=5).stdout.strip()
-                if xr_state != 'active':
-                    xr_log = subprocess.run(['journalctl', '-u', 'xray', '-n', '8', '--no-pager'],
-                                            capture_output=True, text=True, errors='replace', timeout=5).stdout
-                    return self.reply_json(500, {'ok': False, 'error':
-                        'Xray 已安装但服务未能启动（当前状态 %s）。'
-                            '最常见原因是 TCP 443 已被其他服务（如 Caddy / Nginx）占用。'
-                            '日志尾部：%s' % (xr_state, xr_log.strip()[-400:])})
-
-                with data_lock:
-                    reality_port = config_section(data, 'reality_config').get('port', '')
-                return self.reply_json(200, {'ok': True, 'message': 'Xray-core 安装成功，VLESS-Reality 已在 TCP %s 端口就绪！' % reality_port})
-            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as e:
-                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
-            except Exception as e:
-                # 二进制已经换成新版后，后续配置一步失败（例如找不到空闲端口）时要说清楚：
-                # 旧回复只有「安装执行异常」，管理员不知道正在跑的协议下次重启就会用新核心。
-                if binary_replaced:
-                    return self.reply_json(500, {'ok': False, 'error':
-                        'Xray 核心已替换为新版本，但 Reality 配置未完成：%s' % str(e)})
-                return self.reply_json(500, {'ok': False, 'error': f'安装执行异常: {str(e)}'})
-
-        def _h_post_manage_reality(self, prefix):
-            """POST /manage-reality 的处理逻辑（从 do_POST 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            try:
-                body, code, message = _read_admin_body(self)
-                if code is not None:
-                    return self.reply_json(code, {'ok': False, 'error': message})
-                form = parse_qs(body)
-                action = form.get('action', ['toggle'])[0]
-
-                if action in ('toggle', 'enable', 'disable'):
-                    # 与另外四个协议保持同样的操作期限，覆盖配置落盘、重启和健康检查。
-                    if hasattr(self, '_extend_deadline'):
-                        self._extend_deadline(120)
-                    # 🔴 只动 Reality 自己的入站（2026-10-24 修）。
-                    # 旧实现用 `systemctl stop xray` 关闭 Reality —— 那会把
-                    # 同一进程里的 VMess / VLESS Encryption 一起停掉；
-                    # 而开启时又直接 restart，会把用户先前**主动关掉**的
-                    # 其它协议一并复活。现在与另两个协议同一套语义：
-                    # 移除/写回自己的入站，再重启一次（restart，不是 stop）。
-                    xray_path = Path('/etc/hysteria/xray.json')
-                    try:
-                        cfg_now = _read_xray_json(xray_path, strict=True)
-                    except (OSError, ValueError) as _xerr:
-                        return self.reply_json(500, {'ok': False, 'error':
-                            str(_xerr) if '未做任何修改' in str(_xerr) else 'xray.json 不是合法 JSON，未做任何修改'})
-                    if cfg_now is not None and not isinstance(cfg_now, dict):
-                        return self.reply_json(500, {'ok': False, 'error':
-                            'xray.json 不是合法 JSON 对象，未做任何修改'})
-                    reality_on = bool(cfg_now) and has_managed_inbound(cfg_now, REALITY_INBOUND_TAG)
-                    # 也接受明确的 enable / disable（2026-11-13 加，与 VMess 等协议一致）：调用方按自己看到的
-                    # 状态下指令，状态已经符合时什么都不动。页面停留久了或在别处改过时，toggle 会把「想开」变成关掉。
-                    if action == 'toggle':
-                        action = 'disable' if reality_on else 'enable'
-                    if action == 'disable' and not reality_on:
-                        return self.reply_json(200, {'ok': True, 'active': False, 'message': 'Reality 本来就没有启用'})
-                    if action == 'enable' and reality_on:
-                        return self.reply_json(200, {'ok': True, 'active': True, 'message': 'Reality 已经开启'})
-                    if action == 'disable':
-                        old_reality_port = 0
-                        # 将配置移除、更新 data['reality_config']、save_data() 及异常回滚整体纳入三把锁作用域，
-                        # 严守 data_lock 绝不包住 save_data()，且回滚仅按最新准入名单恢复本协议入站。
-                        with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
-                            _xfn = globals().get('xray_unit_foreign')
-                            if callable(_xfn) and _xfn():
-                                _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                                raise _fcls(globals().get('XRAY_FOREIGN_ERROR', '本机已有不归本工具管理的 xray.service，已拒绝操作'))
-                            current = _read_xray_json(xray_path) or cfg_now
-                            if not isinstance(current, dict):
-                                current = cfg_now
-                            original_config = copy.deepcopy(current)
-                            _, _prev_in = managed_inbound_index(current, REALITY_INBOUND_TAG)
-                            prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
-                            with data_lock:
-                                old_state = copy.deepcopy(data.get('reality_config'))
-                                _cfg_port = _valid_port(config_section(data, 'reality_config').get('port')) or 0
-                            _inbound_port = _valid_port(prev_inbound.get('port')) if isinstance(prev_inbound, dict) else 0
-                            old_reality_port = _inbound_port or _cfg_port or 0
-                            remove_managed_inbound(current, REALITY_INBOUND_TAG)
-                            apply_xray_config_transaction(
-                                current, config_path=str(xray_path),
-                                binary='/usr/local/bin/xray',
-                                restart=not unit_suspended('xray'))
-                            with data_lock:
-                                _kept = dict(config_section(data, 'reality_config'))
-                                _kept['enabled'] = False
-                                data['reality_config'] = _kept
-                            try:
-                                save_data()
-                            except AtomicWriteDurabilityError:
-                                raise
-                            except OSError:
-                                try:
-                                    with data_lock:
-                                        _latest_clients = reality_clients(data)
-                                    rollback_cfg = _build_xray_inbound_rollback_config(
-                                        xray_path, REALITY_INBOUND_TAG, prev_inbound,
-                                        original_config, latest_clients=_latest_clients)
-                                    if rollback_cfg is not None:
-                                        apply_xray_config_transaction(
-                                            rollback_cfg, config_path=str(xray_path),
-                                            binary='/usr/local/bin/xray',
-                                            restart=not unit_suspended('xray'))
-                                finally:
-                                    with data_lock:
-                                        if old_state is not None:
-                                            data['reality_config'] = old_state
-                                        else:
-                                            data.pop('reality_config', None)
-                                raise
-                        # 停用后重建连接页与订阅缓存，避免订阅中残留已关闭的 Reality 节点。
-                        regenerate_page()
-                        new_active = False
-                        if old_reality_port and not close_protocol_port(
-                                old_reality_port, 'tcp', 'reality_config'):
-                            return self.reply_json(500, {'ok': False, 'error':
-                                'Reality 已关闭，但旧端口防火墙规则未能回收'})
-                    else:
-                        if unit_suspended('xray'):
-                            return self.reply_json(409, {'ok': False, 'error': '节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动'})
-                        with core_operation_lock, core_operation_file_lock():
-                            _xfn = globals().get('xray_unit_foreign')
-                            if callable(_xfn) and _xfn():
-                                _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                                raise _fcls(globals().get('XRAY_FOREIGN_ERROR', '本机已有不归本工具管理的 xray.service，已拒绝操作'))
-                            if unit_suspended('xray'):
-                                raise _UnitSuspendedError('节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动')
-                            self._generate_and_apply_reality(True, refuse_if_suspended=True)
-                        if not Path('/usr/local/bin/xray').exists():
-                            return self.reply_json(500, {'ok': False, 'error': 'Xray 未安装'})
-                        try:
-                            actual = subprocess.run(['systemctl', 'is-active', 'xray'],
-                                                    capture_output=True, text=True,
-                                                    encoding='utf-8', errors='replace', timeout=3).stdout.strip()
-                        except (OSError, subprocess.SubprocessError):
-                            actual = ''
-                        if actual != 'active':
-                            return self.reply_json(500, {'ok': False, 'error': 'Reality 尚未运行，不能报告已开启'})
-                        # 启用成功后重建管理页摘要与订阅缓存，立即体现新开启的 Reality 节点。
-                        regenerate_page()
-                        new_active = True
-                    return self.reply_json(200, {'ok': True, 'active': new_active})
-
-                elif action == 'reset':
-                    # Reality 已关闭时不能借「重置密钥」把它重新打开（2026-11-04 修）：重建会
-                    # 写回入站、重启 Xray、重新放行端口，而回复只说「已重置密钥」。
-                    xray_path = Path('/etc/hysteria/xray.json')
-                    cfg_now = _read_xray_json(xray_path)
-                    if not (isinstance(cfg_now, dict) and has_managed_inbound(cfg_now, REALITY_INBOUND_TAG)):
-                        return self.reply_json(409, {'ok': False, 'error':
-                            'Reality 当前未开启；请先开启 Reality，再重置密钥'})
-                    # force=True：只有「重置密钥」按钮才真的换密钥对。
-                    # 用户的 UUID 是 uuid5 派生的，不受密钥轮换影响。
-                    # 入锁后严格复核 xray.json 防止与并发 disable 交错复活已停用入站（严禁在锁内发响应）。
-                    _reset_still_active = False
-                    _reset_read_err = ''
-                    with core_operation_lock, core_operation_file_lock():
-                        _xfn = globals().get('xray_unit_foreign')
-                        if callable(_xfn) and _xfn():
-                            _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                            raise _fcls(globals().get('XRAY_FOREIGN_ERROR', '本机已有不归本工具管理的 xray.service，已拒绝操作'))
-                        try:
-                            cfg_locked = _read_xray_json(xray_path, strict=True)
-                        except (OSError, ValueError) as _xerr:
-                            _reset_read_err = (
-                                str(_xerr) if '未做任何修改' in str(_xerr) else 'xray.json 不是合法 JSON，未做任何修改'
-                            )
-                            cfg_locked = None
-                        if not _reset_read_err:
-                            if cfg_locked is not None and not isinstance(cfg_locked, dict):
-                                _reset_read_err = 'xray.json 不是合法 JSON 对象，未做任何修改'
-                            elif isinstance(cfg_locked, dict) and has_managed_inbound(cfg_locked, REALITY_INBOUND_TAG):
-                                _reset_still_active = True
-                                self._generate_and_apply_reality(True, force=True)
-                    if _reset_read_err:
-                        return self.reply_json(500, {'ok': False, 'error': _reset_read_err})
-                    if not _reset_still_active:
-                        return self.reply_json(409, {'ok': False, 'error':
-                            'Reality 当前未开启；请先开启 Reality，再重置密钥'})
-                    # 密钥重置成功后重建管理页摘要与订阅缓存，避免页面内嵌公钥滞后。
-                    regenerate_page()
-                    # 整机超额停用时 _generate_and_apply_reality 只写配置不重启（2026-11-03 修）：
-                    # 旧回复一律写「已重启生效」，而节点仍在用旧密钥、订阅里已经是新 pbk。
-                    if unit_suspended('xray'):
-                        return self.reply_json(200, {'ok': True, 'message':
-                            '已重置密钥；节点因流量超额停用中，新密钥将在控制台恢复节点时生效'})
-                    return self.reply_json(200, {'ok': True, 'message': '已重置密钥并重启生效'})
-
-                return self.reply_json(400, {'ok': False, 'error': '未知的 Reality 操作类型，请刷新页面后重试'})
-            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as e:
-                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
-            except AtomicWriteDurabilityError as e:
-                return self.reply_json(503, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
-            except Exception as e:
-                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
-
-        def _vmess_certificate(self, domain, protocol='VMess'):
-            """挑一张**能对外出示**的证书给 TLS 协议用，返回 (cert, key, sni)。
-
-            与 Reality 不同，VMess-WS 与 VLESS Encryption 都是真正的 TLS 服务端，
-            必须出示一张客户端能验证通过的证书。这里只认「有 SAN 且覆盖域名」的证书：
-              * 自签证书在多数客户端会直接报错，不静默降级成 insecure；
-              * 证书与私钥必须配对，否则 Xray 预检会失败。
-            做不到就抛异常，让调用方明确拒绝启用，而不是生成一份必然连不上的配置。
-
-            protocol 只影响错误文案：两个协议共用同一套校验，但报错必须说清
-            是哪个协议启用失败，否则用户会去查错地方。
-            """
-            cfg_dir = Path('/etc/hysteria')
-            cert_file, cn, sans, self_signed = _resolve_live_cert(cfg_dir)
-            if not cert_file or not Path(cert_file).is_file():
-                raise RuntimeError('找不到可用 TLS 证书，%s 需要先配置证书' % protocol)
-            if self_signed:
-                raise RuntimeError('当前为自签证书，%s 客户端无法校验；请先配置域名证书' % protocol)
-            cert_path_str = str(cert_file)
-            if cert_path_str.startswith('-') or any(ord(c) < 32 or ord(c) == 127 for c in cert_path_str):
-                raise RuntimeError('证书路径不合法，%s 不能启用' % protocol)
-            validity = subprocess.run(['openssl', 'x509', '-in', cert_path_str, '-noout',
-                                       '-checkend', '0'], capture_output=True,
-                                      text=True, encoding='utf-8', errors='replace', timeout=5)
-            if validity.returncode != 0:
-                raise RuntimeError('证书已过期或无效，%s 不能启用' % protocol)
-            starts = subprocess.run(['openssl', 'x509', '-in', cert_path_str, '-noout',
-                                     '-startdate'], capture_output=True,
-                                    text=True, encoding='utf-8', errors='replace', timeout=5)
-            if starts.returncode != 0 or not starts.stdout.startswith('notBefore='):
-                raise RuntimeError('无法读取证书生效时间，%s 不能启用' % protocol)
-            try:
-                not_before = datetime.datetime.strptime(
-                    starts.stdout.strip().split('=', 1)[1], '%b %d %H:%M:%S %Y %Z'
-                ).replace(tzinfo=datetime.timezone.utc).timestamp()
-            except (ValueError, OverflowError):
-                raise RuntimeError('无法解析证书生效时间，%s 不能启用' % protocol)
-            if not_before > time.time():
-                raise RuntimeError('证书尚未生效，%s 不能启用' % protocol)
-            _clean_sans_set = {n.strip() for n in (sans or []) if isinstance(n, str) and n.strip()}
-            names = _clean_sans_set if _clean_sans_set else ({cn.strip()} if isinstance(cn, str) and cn.strip() else set())
-            if not certificate_covers_domain(domain, sans, cn):
-                raise RuntimeError('证书不包含域名 %s（现有: %s）' % (
-                    domain, ', '.join(sorted(names)) or '无'))
-            key_file = _find_cert_key(Path(cert_file), cfg_dir)
-            if key_file is None:
-                raise RuntimeError(
-                    '找不到与证书 %s 配对的私钥；%s 需要证书与私钥成对可用'
-                    % (cert_file, protocol))
-            # 证书链必须完整（至少叶证书 + 中间证书）。Go 系客户端
-            # （Xray / v2rayN / hysteria）不会通过 AIA 补齐中间证书，
-            # 只给叶证书时握手会报 x509: certificate signed by unknown authority。
-            # 以非阻塞方式打开并经 fstat 严格核验常规文件（允许证书续签软链，杜绝 FIFO 阻塞与句柄泄漏），
-            # 体积上限收敛至 256 KiB（不超过 4 MiB 全局上界）。
-            _cert_max_bytes = min(256 * 1024, 4 * 1024 * 1024)
-            _cf_fd = None
-            try:
-                _cf_fd = os.open(cert_path_str, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0))
-                _cf_st = os.fstat(_cf_fd)
-                _stat_mod = globals().get('stat')
-                _cf_is_reg = (
-                    _stat_mod.S_ISREG(_cf_st.st_mode)
-                    if _stat_mod is not None else ((_cf_st.st_mode & 0o170000) == 0o100000)
-                )
-                if not _cf_is_reg:
-                    raise RuntimeError('证书 %s 不是常规文件，%s 不能启用' % (cert_file, protocol))
-                if _cf_st.st_size > _cert_max_bytes:
-                    raise RuntimeError('证书 %s 体积超过 256 KiB 上限，%s 不能启用' % (cert_file, protocol))
-                _chunks = []
-                _total = 0
-                while True:
-                    _chunk = os.read(_cf_fd, min(65536, _cert_max_bytes - _total + 1))
-                    if not _chunk:
-                        break
-                    _total += len(_chunk)
-                    if _total > _cert_max_bytes:
-                        raise RuntimeError('证书 %s 体积超过 256 KiB 上限，%s 不能启用' % (cert_file, protocol))
-                    _chunks.append(_chunk)
-                pem_text = b''.join(_chunks).decode('utf-8', errors='ignore')
-            except OSError:
-                pem_text = ''
-            finally:
-                if _cf_fd is not None:
-                    try:
-                        os.close(_cf_fd)
-                    except OSError:
-                        pass
-            _cert_blocks = sum(1 for _ln in pem_text.splitlines() if _ln.strip() == '-----BEGIN CERTIFICATE-----')
-            if _cert_blocks < 2:
-                raise RuntimeError(
-                    '证书 %s 只有叶证书、缺少中间证书链；客户端会报 unknown authority。'
-                    '请使用 fullchain 或包含完整链的证书文件' % cert_file)
-            return str(cert_file), str(key_file), domain
-
-        def _vmess_ws_path(self):
-            """随机且**持久**的 WS 路径。路径本身不是机密，但随机值能挡掉
-            按固定路径扫描的主动探测；它写在订阅里，所以必须稳定。"""
-            with data_lock:
-                existing = config_section(data, 'vmess_config').get('ws_path')
-            if isinstance(existing, str) and re.fullmatch(r'/[A-Za-z0-9_\-]{8,48}', existing):
-                return existing
-            return '/' + secrets.token_urlsafe(18).replace('=', '')
-
-        def _apply_vmess_enable(self):
-            """启用 VMess：写托管入站 → 事务替换 → 重启 xray → 落配置。
-
-            顺序刻意如此：**配置先落地、数据后写入**。反过来一旦事务失败，
-            data 里就留下一个「显示已启用、实际没有」的状态。
-            """
-            m = read_meta_file(meta_path)
-            _resolve_host = globals().get('_resolve_node_public_host')
-            if callable(_resolve_host):
-                public_ip = _resolve_host(m)
-            else:
-                _cni = globals().get('clean_node_identity')
-                _chs = globals().get('_clean_host_scalar')
-                _has_ident = bool(
-                    (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
-                    or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
-                ) if isinstance(m, dict) else False
-                if _has_ident and callable(_cni):
-                    public_ip = _cni(m)[2]
-                elif isinstance(m, dict):
-                    _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
-                    _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
-                    public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
-                else:
-                    public_ip = '127.0.0.1'
-            raw_sn = m.get('server_name')
-            domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
-            if not domain or not _is_dns_name(domain):
-                raise RuntimeError('VMess 需要先绑定域名（当前无可用 server_name）')
-            cert_file, key_file, sni = self._vmess_certificate(domain)
-            xray_path = Path('/etc/hysteria/xray.json')
-            if not Path('/usr/local/bin/xray').exists():
-                raise RuntimeError('Xray 核心未安装')
-            # 核心锁必须先于协议锁，避免与撤销路径形成反向锁序；
-            # 将读 old / 读 xray.json / 选口 / 生成或复用 ws_path / 写配置 / save_data() 与异常回滚
-            # 整体纳入三锁作用域（严守 data_lock 仅短暂包裹内存读写，绝不包磁盘或子进程）。
-            with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
-                _xfn = globals().get('xray_unit_foreign')
-                if callable(_xfn) and _xfn():
-                    _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                    raise _fcls(globals().get('XRAY_FOREIGN_ERROR', '本机已有不归本工具管理的 xray.service，已拒绝操作'))
-                try:
-                    _vmess_susp = unit_suspended('xray')
-                except NameError:
-                    _vmess_susp = False
-                if _vmess_susp:
-                    raise _UnitSuspendedError('节点因流量超额停用中，VMess 将在控制台恢复节点时一并恢复')
-                if xray_path.is_symlink():
-                    raise RuntimeError('xray.json 不允许为符号链接')
-                if xray_path.exists():
-                    if xray_path.lstat().st_size > 4 * 1024 * 1024:
-                        raise RuntimeError('xray.json 超过 4 MiB 上限')
-                    original_config = json.loads(xray_path.read_bytes().decode('utf-8', errors='replace'))
-                    if not isinstance(original_config, dict):
-                        raise ValueError('xray.json 顶层必须为 JSON 对象')
-                else:
-                    original_config = None
-                _cfg_now = original_config
-                with data_lock:
-                    old = dict(config_section(data, 'vmess_config'))
-                    reality_port = config_section(data, 'reality_config').get('port')
-                    _data_now = dict(data)
-                # 必须显式避开 Reality 的端口：它可能刚写进配置、尚未重启，
-                # 监听表里还看不到，只靠 ss 探测会让两者撞同一个端口。
-                blocked = managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='vmess_config', keep_disabled=True)
-                _rp_valid = _valid_port(reality_port)
-                if _rp_valid:
-                    blocked.add(_rp_valid)
-                listen_port, reason = _pick_reality_port(
-                    preferred=old.get('port'), default=2087,
-                    extra_blocked=blocked,
-                    own_active=has_managed_inbound(_cfg_now or {}, VMESS_INBOUND_TAG))
-                if not listen_port:
-                    raise RuntimeError(reason)
-                ws_path = self._vmess_ws_path()
-                was_active = _systemd_state('xray') == 'active'
-                previous_service_state = _systemd_service_snapshot('xray')
-                inbound = {
-                    'tag': VMESS_INBOUND_TAG,
-                    'port': listen_port,
-                    'protocol': 'vmess',
-                    'settings': {'clients': []},
-                    'streamSettings': {
-                        'network': 'ws',
-                        'security': 'tls',
-                        'tlsSettings': {
-                            'serverName': sni,
-                            'certificates': [{'certificateFile': cert_file,
-                                              'keyFile': key_file}],
-                        },
-                        'wsSettings': {'path': ws_path},
-                    },
-                    'sniffing': {'enabled': True,
-                                 'destOverride': ['http', 'tls', 'quic']},
-                }
-                with data_lock:
-                    inbound['settings']['clients'] = vmess_clients(data)
-                _, _prev_in = managed_inbound_index(original_config, VMESS_INBOUND_TAG) if original_config is not None else (-1, None)
-                prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
-                config = (copy.deepcopy(original_config) if original_config is not None else
-                          {'log': {'loglevel': 'warning'},
-                           'outbounds': [{'protocol': 'freedom', 'tag': 'direct'}]})
-                config = upsert_managed_inbound(config, VMESS_INBOUND_TAG, inbound)
-                apply_xray_config_with_meter(
-                    config, xray_path, portal_path.parent / 'usage-meter-config.json',
-                    Path(__file__).parent)
-                new_cfg = {'enabled': True, 'port': listen_port, 'domain': domain, 'sni': sni,
-                           'ws_path': ws_path, 'uuid': vmess_uuid_for_user(MASTER_USER_ID)}
-                new_cfg['uri'] = vmess_uri_for_user(new_cfg, MASTER_USER_ID, public_ip,
-                                                    label='VMess-WS-' + domain)
-                with data_lock:
-                    old_state = data.get('vmess_config')
-                    data['vmess_config'] = new_cfg
-                try:
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    raise
-                except OSError:
-                    try:
-                        if original_config is None:
-                            xray_path.unlink(missing_ok=True)
-                            if (isinstance(previous_service_state, dict)
-                                    and previous_service_state.get('active') in ('active', 'inactive', 'failed')
-                                    and previous_service_state.get('enabled') in (
-                                        'enabled', 'disabled', 'enabled-runtime', 'static', 'indirect', 'not-found')):
-                                if not _restore_systemd_service_state('xray', previous_service_state):
-                                    raise RuntimeError('VMess 保存失败，且 Xray 原服务状态未能完整恢复')
-                            else:
-                                try:
-                                    subprocess.run(['systemctl', 'stop', 'xray'], capture_output=True, timeout=30)
-                                except (OSError, subprocess.SubprocessError):
-                                    pass
-                        else:
-                            with data_lock:
-                                _latest_clients = vmess_clients(data)
-                            rollback_cfg = _build_xray_inbound_rollback_config(
-                                xray_path, VMESS_INBOUND_TAG, prev_inbound,
-                                original_config, latest_clients=_latest_clients)
-                            if rollback_cfg is not None:
-                                apply_xray_config_transaction(
-                                    rollback_cfg, config_path=str(xray_path),
-                                    binary='/usr/local/bin/xray', restart=was_active and not unit_suspended('xray'),
-                                    enable=False)
-                    finally:
-                        with data_lock:
-                            if old_state is None:
-                                data.pop('vmess_config', None)
-                            else:
-                                data['vmess_config'] = old_state
-                    raise
-            # 启用后重建页面：连接页的 Clash/sing-box 文本与二维码要立刻
-            # 包含新协议，否则要手动刷新页面才看得到（2026-10-29 修）。
-            regenerate_page()
-            if not firewall_port(listen_port, 'tcp', open_=True):
-                raise RuntimeError('VMess 配置已保存，但防火墙放行端口失败')
-            # 换了端口要收回旧端口的放行规则，与 Reality 一致（2026-11-03 修）：旧实现只放行
-            # 新端口，旧端口的入站规则一直留着，之后别的服务监听在那里就直接暴露在公网。
-            _old_port = _valid_port(old.get('port'))
-            if _old_port and _old_port != listen_port:
-                close_protocol_port(_old_port, 'tcp', 'vmess_config')
-            return new_cfg
-
-        def _apply_vlessenc_enable(self):
-            """启用 VLESS Encryption：生成/复用密钥对 → 写托管入站 → 事务重启。
-
-            与 VMess 一样需要域名 + 可信证书（它是真正的 TLS 服务端）。
-            密钥对只在**首次**生成：换掉 decryption 会让所有已下发的
-            encryption 立刻失效，等于把在用的用户全部踢下线。
-            """
-            m = read_meta_file(meta_path)
-            _resolve_host = globals().get('_resolve_node_public_host')
-            if callable(_resolve_host):
-                public_ip = _resolve_host(m)
-            else:
-                _cni = globals().get('clean_node_identity')
-                _chs = globals().get('_clean_host_scalar')
-                _has_ident = bool(
-                    (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
-                    or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
-                ) if isinstance(m, dict) else False
-                if _has_ident and callable(_cni):
-                    public_ip = _cni(m)[2]
-                elif isinstance(m, dict):
-                    _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
-                    _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
-                    public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
-                else:
-                    public_ip = '127.0.0.1'
-            raw_sn = m.get('server_name')
-            domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
-            if not domain or not _is_dns_name(domain):
-                raise RuntimeError('VLESS Encryption 需要先绑定域名（当前无可用 server_name）')
-            cert_file, key_file, sni = self._vmess_certificate(domain, 'VLESS Encryption')
-            xray_path = Path('/etc/hysteria/xray.json')
-            if not Path('/usr/local/bin/xray').exists():
-                raise RuntimeError('Xray 核心未安装')
-            # 读 old / 读 xray.json / 选口 / 生成或复用后量子密钥对 / 读-改-写与 save_data() / 回滚
-            # 统一纳入三锁作用域，防止并发启用撞口或互相覆写已下发密钥。
-            with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
-                _xfn = globals().get('xray_unit_foreign')
-                if callable(_xfn) and _xfn():
-                    _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                    raise _fcls(globals().get('XRAY_FOREIGN_ERROR', '本机已有不归本工具管理的 xray.service，已拒绝操作'))
-                try:
-                    _vle_susp = unit_suspended('xray')
-                except NameError:
-                    _vle_susp = False
-                if _vle_susp:
-                    raise _UnitSuspendedError('节点因流量超额停用中，VLESS Encryption 将在控制台恢复节点时一并恢复')
-                if xray_path.is_symlink():
-                    raise RuntimeError('xray.json 不允许为符号链接')
-                if xray_path.exists():
-                    if xray_path.lstat().st_size > 4 * 1024 * 1024:
-                        raise RuntimeError('xray.json 超过 4 MiB 上限')
-                    original_config = json.loads(xray_path.read_bytes().decode('utf-8', errors='replace'))
-                    if not isinstance(original_config, dict):
-                        raise ValueError('xray.json 顶层必须为 JSON 对象')
-                else:
-                    original_config = None
-                _cfg_now = original_config
-                with data_lock:
-                    old = dict(config_section(data, 'vlessenc_config'))
-                    blocked_ports = {
-                        _valid_port(_cand_p) or None
-                        for _cand_p in (
-                            m.get('listen_port'),
-                            m.get('subscription_port'),
-                            config_section(data, 'reality_config').get('port'),
-                            config_section(data, 'vmess_config').get('port'),
-                        )
-                    }
-                    _data_now = dict(data)
-                blocked_ports |= managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='vlessenc_config', keep_disabled=True)
-                listen_port, reason = _pick_reality_port(
-                    preferred=old.get('port'), default=2088, extra_blocked=blocked_ports,
-                    own_active=has_managed_inbound(_cfg_now or {}, VLESSENC_INBOUND_TAG))
-                if not listen_port:
-                    raise RuntimeError(reason)
-                decryption = old.get('decryption', '')
-                encryption = old.get('encryption', '')
-                if not (isinstance(decryption, str) and decryption and not any(ord(c) < 32 or ord(c) == 127 for c in decryption)
-                        and isinstance(encryption, str) and encryption and not any(ord(c) < 32 or ord(c) == 127 for c in encryption)):
-                    decryption, encryption = generate_vless_encryption_pair()
-                was_active = _systemd_state('xray') == 'active'
-                previous_service_state = _systemd_service_snapshot('xray')
-                inbound = {
-                    'tag': VLESSENC_INBOUND_TAG,
-                    'port': listen_port,
-                    'protocol': 'vless',
-                    'settings': {'clients': [], 'decryption': decryption},
-                    'streamSettings': {
-                        'network': 'tcp',
-                        'security': 'tls',
-                        'tlsSettings': {
-                            'serverName': sni,
-                            'certificates': [{'certificateFile': cert_file,
-                                              'keyFile': key_file}],
-                        },
-                    },
-                    'sniffing': {'enabled': True,
-                                 'destOverride': ['http', 'tls', 'quic']},
-                }
-                with data_lock:
-                    inbound['settings']['clients'] = vlessenc_clients(data)
-                _, _prev_in = managed_inbound_index(original_config, VLESSENC_INBOUND_TAG) if original_config is not None else (-1, None)
-                prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
-                config = (copy.deepcopy(original_config) if original_config is not None else
-                          {'log': {'loglevel': 'warning'},
-                           'outbounds': [{'protocol': 'freedom', 'tag': 'direct'}]})
-                config = upsert_managed_inbound(config, VLESSENC_INBOUND_TAG, inbound)
-                apply_xray_config_with_meter(
-                    config, xray_path, portal_path.parent / 'usage-meter-config.json',
-                    Path(__file__).parent)
-                new_cfg = {'enabled': True, 'port': listen_port, 'domain': domain, 'sni': sni,
-                           'decryption': decryption, 'encryption': encryption}
-                new_cfg['uri'] = vlessenc_uri_for_user(new_cfg, MASTER_USER_ID, public_ip,
-                                                       label='VLESS-Enc-' + domain)
-                with data_lock:
-                    old_state = data.get('vlessenc_config')
-                    data['vlessenc_config'] = new_cfg
-                try:
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    raise
-                except OSError:
-                    try:
-                        if original_config is None:
-                            xray_path.unlink(missing_ok=True)
-                            if (isinstance(previous_service_state, dict)
-                                    and previous_service_state.get('active') in ('active', 'inactive', 'failed')
-                                    and previous_service_state.get('enabled') in (
-                                        'enabled', 'disabled', 'enabled-runtime', 'static', 'indirect', 'not-found')):
-                                if not _restore_systemd_service_state('xray', previous_service_state):
-                                    raise RuntimeError('VLESS Encryption 保存失败，且 Xray 原服务状态未能完整恢复')
-                            else:
-                                try:
-                                    subprocess.run(['systemctl', 'stop', 'xray'], capture_output=True, timeout=30)
-                                except (OSError, subprocess.SubprocessError):
-                                    pass
-                        else:
-                            with data_lock:
-                                _latest_clients = vlessenc_clients(data)
-                            rollback_cfg = _build_xray_inbound_rollback_config(
-                                xray_path, VLESSENC_INBOUND_TAG, prev_inbound,
-                                original_config, latest_clients=_latest_clients)
-                            if rollback_cfg is not None:
-                                apply_xray_config_transaction(
-                                    rollback_cfg, config_path=str(xray_path),
-                                    binary='/usr/local/bin/xray', restart=was_active and not unit_suspended('xray'),
-                                    enable=False)
-                    finally:
-                        with data_lock:
-                            if old_state is None:
-                                data.pop('vlessenc_config', None)
-                            else:
-                                data['vlessenc_config'] = old_state
-                    raise
-            # 启用后重建页面：连接页的 Clash/sing-box 文本与二维码要立刻
-            # 包含新协议，否则要手动刷新页面才看得到（2026-10-29 修）。
-            regenerate_page()
-            if not firewall_port(listen_port, 'tcp', open_=True):
-                raise RuntimeError('VLESS Encryption 配置已保存，但防火墙放行端口失败')
-            # 换了端口要收回旧端口的放行规则，与 Reality 一致（2026-11-03 修）：旧实现只放行
-            # 新端口，旧端口的入站规则一直留着，之后别的服务监听在那里就直接暴露在公网。
-            _old_port = _valid_port(old.get('port'))
-            if _old_port and _old_port != listen_port:
-                close_protocol_port(_old_port, 'tcp', 'vlessenc_config')
-            return new_cfg
-
-        def _h_post_manage_vmess(self, prefix):
-            return self._route_manage_xray_tls('vmess')
-
-        def _h_get_vmess_status(self, subpath):
-            """GET /vmess-status —— 状态以**实际入站**为准，不看 data 里的残留配置。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            self._extend_deadline(30)
-            installed = Path('/usr/local/bin/xray').exists()
-            xray_path = Path('/etc/hysteria/xray.json')
-            cfg = _read_xray_json(xray_path)
-            active = cfg is not None and managed_inbound_active(cfg, VMESS_INBOUND_TAG)
-            with data_lock:
-                # 配置可能被改成数字/字符串：dict(7) 抛 TypeError，
-                # 整个 /vmess-status 500，协议卡片整块空白。
-                _v = data.get('vmess_config')
-                vcfg = dict(_v) if isinstance(_v, dict) else {}
-            _clean_text = lambda v: (
-                v.strip()
-                if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
-                else ''
-            )
-            qr_svg = ''
-            _uri = _clean_text(vcfg.get('uri'))
-            if active and _uri:
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    qr_svg, _ = _qr_helper(_uri, timeout=3, acquire_timeout=0.2, log_tag='vmess_qr', run_fn=subprocess.run)
-                else:
-                    try:
-                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
-                                            input=_uri.encode('utf-8'),
-                                            capture_output=True, timeout=3)
-                        if qr.returncode == 0:
-                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
-                            _svg_ok = globals().get('_is_safe_svg_payload')
-                            if _svg_ok is None or not _svg_ok(qr_svg):
-                                qr_svg = ''
-                            if qr_svg:
-                                _norm_svg = globals().get('_normalize_qr_svg')
-                                if _norm_svg is not None:
-                                    qr_svg = _norm_svg(qr_svg)
-                    except Exception as exc:
-                        _log_ignored('vmess_qr', exc)
-            return self.reply_json(200, {
-                'ok': True, 'installed': installed, 'active': active,
-                'config': {
-                    'uri': _uri if active else '',
-                    'uuid': _clean_text(vcfg.get('uuid')) if active else '',
-                    'domain': _clean_text(vcfg.get('domain')),
-                    'sni': _clean_text(vcfg.get('sni')),
-                    'ws_path': _clean_text(vcfg.get('ws_path')),
-                    'port': (_valid_port(vcfg.get('port')) or 0) if active else 0,
-                    'qr_svg': qr_svg,
-                },
-            })
-
-        def _h_get_cores_status(self, subpath):
-            """GET /cores-status —— 核心管理页：各核心装没装、版本、服务状态、被谁依赖。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            self._extend_deadline(45)
-
-            def version_of(binary, args, pattern):
-                if not Path(binary).exists():
-                    return ''
-                try:
-                    out = subprocess.run([binary] + args, capture_output=True, text=True, errors='replace', timeout=5)
-                    m = re.search(pattern, (out.stdout or '') + (out.stderr or ''))
-                    if not m:
-                        return '已安装'
-                    clean_v = ''.join(ch for ch in m.group(1) if ord(ch) >= 32 and ord(ch) != 127).strip()[:64]
-                    return clean_v or '已安装'
-                except Exception:
-                    return '已安装'
-
-            def state_of(unit):
-                if not Path('/etc/systemd/system/%s.service' % unit).exists() and \
-                        not Path('/lib/systemd/system/%s.service' % unit).exists():
-                    return 'none'
-                return _systemd_state(unit) or 'unknown'
-
-            def combined_state(units):
-                # sing-box 一个核心承载 AnyTLS / TUIC 两个单元（2026-11-12 修）：旧实现只看
-                # hy2-anytls，只开 TUIC 时卡片显示「无服务」。有一个失败就报失败，最需要人处理。
-                states = [state_of(u) for u in units]
-                for wanted in ('failed', 'activating', 'active', 'inactive', 'unknown'):
-                    if wanted in states:
-                        return wanted
-                return next((s for s in states if s != 'none'), 'none')
-
-            singbox = _singbox_version()
-            cores = [
-                {'id': 'hysteria', 'name': 'Hysteria 2', 'used_by': ['Hysteria 2 主协议'],
-                 'version': version_of('/usr/local/bin/hysteria', ['version'], r'Version:\s*v?([\w.\-]+)'),
-                 'service': 'hysteria-server', 'installable': False,
-                 'manage': 'configs', 'note': '主协议核心，升级请在「系统与版本」'},
-                {'id': 'xray', 'name': 'Xray-core', 'used_by': ['VLESS-Reality', 'VMess', 'VLESS Encryption'],
-                 'version': version_of('/usr/local/bin/xray', ['version'], r'Xray\s+v?([\w.\-]+)'),
-                 'service': 'xray', 'installable': True, 'manage': 'reality/reality-node'},
-                {'id': 'sing-box', 'name': 'sing-box', 'used_by': ['AnyTLS', 'TUIC'],
-                 'version': '.'.join(map(str, singbox)) if singbox else '',
-                 'service': '%s / %s' % (ANYTLS_SERVICE, TUIC_SERVICE),
-                 'units': [ANYTLS_SERVICE, TUIC_SERVICE], 'installable': True, 'manage': 'reality/anytls'},
-                {'id': 'gost', 'name': 'GOST', 'used_by': ['SOCKS5 / HTTP 入站代理'],
-                 'version': version_of('/usr/local/bin/gost', ['-V'], r'gost\s+v?([\w.\-]+)'),
-                 'service': 'gost', 'installable': False, 'manage': 'proxies/ingress',
-                 'note': '安装时会同时生成代理配置，请在「扩展服务 → 入站代理」中安装'},
-                {'id': 'warp', 'name': 'WARP (wgcf + wireproxy)', 'used_by': ['WARP 分流'],
-                 'version': '已安装' if Path('/usr/local/bin/wireproxy').exists() else '',
-                 'service': 'wireproxy', 'installable': False, 'manage': 'proxies/warp',
-                 'note': '安装需要注册 WARP 账户，请在「扩展服务 → WARP 分流」中安装'},
-                {'id': 'amneziawg', 'name': 'AmneziaWG', 'used_by': ['AmneziaWG VPN'],
-                 'version': '已安装' if awg_installed() else '',
-                 'service': AWG_SVC_NAME, 'installable': False, 'manage': 'proxies/awg',
-                 'note': '安装需要选择协议版本与端点，请在「扩展服务 → AmneziaWG」中安装'},
-            ]
-            for core in cores:
-                core['installed'] = bool(core['version'])
-                core['state'] = combined_state(core.pop('units', None) or [core['service']])
-            return self.reply_json(200, {'ok': True, 'cores': cores})
-
-        def _h_post_install_core(self, prefix):
-            """POST /install-core —— 只安装核心二进制，不启用任何协议。
-
-            Xray / sing-box 是纯核心：装好后由各协议页的开关去生成配置并启动。
-            GOST / WARP / AmneziaWG 的安装本身带配置，仍在各自页面完成。
-            """
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            try:
-                body, code, message = _read_admin_body(self)
-                if code is not None:
-                    return self.reply_json(code, {'ok': False, 'error': message})
-                name = parse_qs(body).get('name', [''])[0]
-                if name not in ('xray', 'sing-box'):
-                    return self.reply_json(400, {'ok': False, 'error': '不支持在这里安装该核心'})
-                if not self._extend_deadline(420, heavy=True):
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
-                with core_operation_lock:
-                    try:
-                        core_lock_fd = acquire_core_operation_lock()
-                    except RuntimeError as exc:
-                        if str(exc) == 'another core operation is running':
-                            return self.reply_json(409, {'ok': False, 'error': '另一个核心操作正在进行，请稍后再试'})
-                        raise
-                    try:
-                        if name == 'xray' and xray_unit_foreign():
-                            return self.reply_json(409, {'ok': False, 'error': XRAY_FOREIGN_ERROR})
-                        _sb_foreign_fn = globals().get('singbox_unit_foreign')
-                        if name == 'sing-box' and callable(_sb_foreign_fn) and _sb_foreign_fn():
-                            return self.reply_json(409, {'ok': False, 'error': globals().get(
-                                'SINGBOX_FOREIGN_ERROR',
-                                '本机已有不归本工具管理的 sing-box 服务单元，为免覆盖其配置与二进制，已拒绝安装',
-                            )})
-                        if name == 'xray':
-                            ok, msg = install_xray_binary()
-                            if ok:
-                                write_xray_unit()
-                        else:
-                            ok, msg = install_singbox()
-                    finally:
-                        os.close(core_lock_fd)
-                if ok:
-                    # 正在跑的进程还是旧二进制（2026-11-13 修）：卡片上的版本读的是磁盘上的新文件，
-                    # 旧提示只说「安装完成」，像是新核心已经在用。不替管理员重启，免得断开所有用户。
-                    units = ['xray'] if name == 'xray' else [ANYTLS_SERVICE, TUIC_SERVICE]
-                    running = [u for u in units if _systemd_state(u) == 'active']
-                    if running:
-                        msg += '；正在运行的 %s 仍是旧核心，下次重启该服务（或在协议页关闭再开启）后才换成新版本' % '、'.join(running)
-                return self.reply_json(200 if ok else 500, {'ok': ok, ('message' if ok else 'error'): msg})
-            except Exception as exc:
-                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(exc).__name__, str(exc)))[:160]})
-
-        def _core_users(self, name):
-            """返回仍在使用该核心的协议名列表；非空时拒绝卸载。"""
-            if name == 'sing-box':
-                in_use = []
-                with data_lock:
-                    _raw_anytls = data.get('anytls_config')
-                    _raw_tuic = data.get('tuic_config')
-                    anytls_enabled = isinstance(_raw_anytls, dict) and _raw_anytls.get('enabled') is True
-                    tuic_enabled = isinstance(_raw_tuic, dict) and _raw_tuic.get('enabled') is True
-                _cfg_root = portal_path.parent
-                _st_mod = globals().get('stat')
-                for label, active_fn, enabled_flag, svc_name, cfg_name in (
-                    ('AnyTLS', _active_anytls_config, anytls_enabled, ANYTLS_SERVICE, ANYTLS_CONFIG_NAME),
-                    ('TUIC', _active_tuic_config, tuic_enabled, TUIC_SERVICE, TUIC_CONFIG_NAME),
-                ):
-                    if active_fn() or enabled_flag or _systemd_state(svc_name) == 'active':
-                        in_use.append(label)
-                        continue
-                    # 故障关闭：对应配置文件若存在于磁盘但为软链、非常规文件、超限或损坏，拒绝卸载核心。
-                    cfg_path = _cfg_root / cfg_name
-                    try:
-                        cst = cfg_path.lstat()
-                        raw_mode = getattr(cst, 'st_mode', 0)
-                        if (cfg_path.is_symlink()
-                                or (raw_mode and _st_mod is not None and _st_mod.S_IFMT(raw_mode) and not _st_mod.S_ISREG(raw_mode))
-                                or not cfg_path.is_file()
-                                or cst.st_size > 4 * 1024 * 1024):
-                            raise ValueError('%s 非法或过大' % cfg_name)
-                        parsed = json.loads(cfg_path.read_bytes().decode('utf-8', errors='replace'))
-                        if not isinstance(parsed, dict):
-                            raise ValueError('%s 顶层非对象' % cfg_name)
-                    except FileNotFoundError:
-                        pass
-                    except (OSError, ValueError):
-                        in_use.append('%s（%s 无法解析，请先修复）' % (label, cfg_name))
-                return in_use
-            try:
-                xp = Path('/etc/hysteria/xray.json')
-                xst = xp.lstat()
-                if xp.is_symlink() or not xp.is_file() or xst.st_size > 4 * 1024 * 1024:
-                    raise ValueError('xray.json 非法或过大')
-                cfg = json.loads(xp.read_bytes().decode('utf-8', errors='replace'))
-                if not isinstance(cfg, dict):
-                    raise ValueError('xray.json 顶层非对象')
-            except FileNotFoundError:
-                # 没有配置文件 = 确实没有任何 Xray 协议在用，可以卸载。
-                return []
-            except (OSError, ValueError):
-                # 配置存在但读不出来时**不能**当成「没人用」：旧实现返回 []，
-                # 于是卸载会直接停服务删二进制，所有 Reality/VMess/VLESS-Enc
-                # 用户当场断线且无法自愈（2026-10-29 修，fail-closed）。
-                return ['（xray.json 无法解析，请先修复）']
-            labels = {REALITY_INBOUND_TAG: 'VLESS-Reality', VMESS_INBOUND_TAG: 'VMess',
-                      VLESSENC_INBOUND_TAG: 'VLESS Encryption'}
-            return [labels[tag] for tag in MANAGED_INBOUND_TAGS if has_managed_inbound(cfg, tag)]
-
-        def _h_post_uninstall_core(self, prefix):
-            """POST /uninstall-core —— 卸载 Xray / sing-box 核心。
-
-            有协议还在用就拒绝：直接删核心会让这些协议的用户全部断线，
-            而协议页仍显示「已启用」。先去协议页关掉，再回来卸载。
-            协议的配置（密钥、端口、secret）保留，重装核心后再开启即可沿用。
-            """
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            try:
-                body, code, message = _read_admin_body(self)
-                if code is not None:
-                    return self.reply_json(code, {'ok': False, 'error': message})
-                name = parse_qs(body).get('name', [''])[0]
-                units = {'xray': (('xray',), '/usr/local/bin/xray'),
-                         'sing-box': ((ANYTLS_SERVICE, TUIC_SERVICE), ANYTLS_BINARY)}
-                if name not in units:
-                    return self.reply_json(400, {'ok': False, 'error': '不支持在这里卸载该核心'})
-                if not self._extend_deadline(120, heavy=True):
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
-                unit_names, binary = units[name]
-                with core_operation_lock:
-                    try:
-                        core_lock_fd = acquire_core_operation_lock()
-                    except RuntimeError as exc:
-                        if str(exc) == 'another core operation is running':
-                            return self.reply_json(409, {'ok': False, 'error': '另一个核心操作正在进行，请稍后再试'})
-                        raise
-                    try:
-                        if name == 'xray' and xray_unit_foreign():
-                            return self.reply_json(409, {'ok': False, 'error': XRAY_FOREIGN_ERROR})
-                        _sb_foreign_fn = globals().get('singbox_unit_foreign')
-                        if name == 'sing-box' and callable(_sb_foreign_fn) and _sb_foreign_fn():
-                            return self.reply_json(409, {'ok': False, 'error': globals().get(
-                                'SINGBOX_FOREIGN_ERROR',
-                                '本机已有不归本工具管理的 sing-box 服务单元，为免误删其配置与二进制，已拒绝卸载',
-                            )})
-                        # 在跨进程核心锁内检查在用协议，防止并发启用与删除二进制竞态
-                        in_use = self._core_users(name)
-                        if in_use:
-                            return self.reply_json(409, {'ok': False, 'error':
-                                '以下协议仍在使用 %s：%s。请先到对应协议页关闭后再卸载' % (name, '、'.join(in_use))})
-                        unit_states = {}
-                        for unit in unit_names:
-                            active = _systemd_state(unit) == 'active'
-                            try:
-                                is_en = subprocess.run(
-                                    ['systemctl', 'is-enabled', unit], capture_output=True,
-                                    text=True, encoding='utf-8', errors='replace', timeout=5)
-                                enabled_state = is_en.stdout.strip()
-                                is_en_rc = is_en.returncode
-                            except (OSError, subprocess.SubprocessError):
-                                enabled_state = ''
-                                is_en_rc = 1
-                            unit_absent = (
-                                not active
-                                and not Path('/etc/systemd/system/%s.service' % unit).exists()
-                                and (enabled_state == 'not-found' or (is_en_rc != 0 and not enabled_state))
-                            )
-                            unit_states[unit] = (active, enabled_state == 'enabled', unit_absent)
-                        for unit in unit_names:
-                            _, _, unit_absent = unit_states[unit]
-                            if unit_absent:
-                                continue
-                            try:
-                                stop_result = subprocess.run(
-                                    ['systemctl', 'disable', '--now', unit],
-                                    capture_output=True, timeout=30)
-                            except (OSError, subprocess.SubprocessError):
-                                stop_result = None
-                            state = _systemd_state(unit)
-                            if not (stop_result is not None and _service_stop_confirmed(stop_result, state)):
-                                # 恢复每个原本存在单元的激活与开机自启状态（逐单元隔离超时/异常）
-                                restore_failed = []
-                                for restore_unit, (was_active, was_enabled, restore_absent) in unit_states.items():
-                                    if restore_absent:
-                                        continue
-                                    try:
-                                        enable_result = subprocess.run(
-                                            ['systemctl', 'enable' if was_enabled else 'disable', restore_unit],
-                                            capture_output=True, timeout=30)
-                                        if was_active:
-                                            try:
-                                                subprocess.run(['systemctl', 'reset-failed', restore_unit],
-                                                               capture_output=True, timeout=5)
-                                            except (OSError, subprocess.SubprocessError):
-                                                pass
-                                        action_result = subprocess.run(
-                                            ['systemctl', 'start' if was_active else 'stop', restore_unit],
-                                            capture_output=True, timeout=30)
-                                        restored_state = _systemd_state(restore_unit)
-                                        active_ok = restored_state == ('active' if was_active else 'inactive')
-                                        if enable_result.returncode != 0 or action_result.returncode != 0 or not active_ok:
-                                            restore_failed.append(restore_unit)
-                                    except Exception:
-                                        restore_failed.append(restore_unit)
-                                if restore_failed:
-                                    return self.reply_json(500, {'ok': False, 'error':
-                                        '核心服务 %s 未能停止；保留了所有文件，但服务状态恢复未确认：%s'
-                                        % (unit, ', '.join(restore_failed))})
-                                return self.reply_json(500, {'ok': False, 'error':
-                                    '核心服务 %s 未能确认停止；已恢复原服务状态并保留所有文件' % unit})
-                        for unit in unit_names:
-                            Path('/etc/systemd/system/%s.service' % unit).unlink(missing_ok=True)
-                        try:
-                            subprocess.run(['systemctl', 'daemon-reload'], capture_output=True, timeout=30)
-                        except (OSError, subprocess.SubprocessError):
-                            pass
-                        for unit in unit_names:
-                            try:
-                                subprocess.run(['systemctl', 'reset-failed', unit], capture_output=True, timeout=5)
-                            except (OSError, subprocess.SubprocessError):
-                                pass
-                        Path(binary).unlink(missing_ok=True)
-                    finally:
-                        os.close(core_lock_fd)
-                return self.reply_json(200, {'ok': True, 'message': '%s 已卸载' % name})
-            except Exception as exc:
-                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(exc).__name__, str(exc)))[:160]})
-
-        def _apply_anytls_enable(self):
-            """启用 AnyTLS：锁内读取旧配置与选口 → 提前发布启用态 → 写配置并重启 → 落盘。
-
-            读取旧配置、避让端口集合、选口及密钥复用全部在 anytls_apply_lock 内执行，
-            并在启动前于 data_lock 内先发布启用态再取用户表，确保并发删号/停权立即看到启用态
-            并在协议锁上排队补同步；若后续任一步失败则完整回滚内存、配置、单元与服务状态。
-            """
-            m = read_meta_file(meta_path)
-            raw_sn = m.get('server_name')
-            domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
-            if not domain or not _is_dns_name(domain):
-                raise RuntimeError('AnyTLS 需要先绑定域名（当前无可用 server_name）')
-            cert_file, key_file, sni = self._vmess_certificate(domain, 'AnyTLS')
-            version = _singbox_version()
-            if not version or version < ANYTLS_MIN_SINGBOX:
-                raise RuntimeError('sing-box 核心未安装或版本低于 1.12，请先在「核心管理」中安装')
-            _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
-                               'anytls_config', 'tuic_config', 'warp_config', 'port')
-            unit_path = Path('/etc/systemd/system/%s.service' % ANYTLS_SERVICE)
-            with anytls_apply_lock:
-                # 临界区内先核验 sing-box 单元归属，发现第三方单元拒绝覆写或操作。
-                _sbf = globals().get('singbox_unit_foreign')
-                if callable(_sbf) and _sbf():
-                    _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                    raise _fcls(globals().get('SINGBOX_FOREIGN_ERROR', '本机已有不归本工具管理的 sing-box 服务单元，已拒绝操作'))
-                # 临界区内复查整机停用态，阻断获取锁期间与并发停服交错导致的越权拉起。
-                try:
-                    _anytls_susp = unit_suspended(ANYTLS_SERVICE)
-                except NameError:
-                    _anytls_susp = False
-                if _anytls_susp:
-                    raise RuntimeError('节点因流量超额停用中，请在控制台恢复节点后再启用 AnyTLS')
-                # 在协议锁内读取旧配置与端口避让快照，杜绝锁外旧值污染选口与回滚。
-                with data_lock:
-                    previous_cfg = copy.deepcopy(config_section(data, 'anytls_config'))
-                    old = previous_cfg
-                    _data_now = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
-                try:
-                    _xp_cfg = Path('/etc/hysteria/xray.json')
-                    if _xp_cfg.exists() and not _xp_cfg.is_symlink() and _xp_cfg.is_file() and _xp_cfg.lstat().st_size <= 4 * 1024 * 1024:
-                        _parsed_xcfg = json.loads(_xp_cfg.read_bytes().decode('utf-8', errors='replace'))
-                        _cfg_now = _parsed_xcfg if isinstance(_parsed_xcfg, dict) else None
-                    else:
-                        _cfg_now = None
-                except (OSError, ValueError):
-                    _cfg_now = None
-                blocked = managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='anytls_config', keep_disabled=True)
-                listen_port, reason = _pick_reality_port(
-                    preferred=old.get('port'), default=2096, extra_blocked=blocked,
-                    own_active=_systemd_state(ANYTLS_SERVICE) == 'active')
-                if not listen_port:
-                    raise RuntimeError(reason)
-                _old_secret = old.get('secret') if (
-                    isinstance(old.get('secret'), str) and old.get('secret').strip()
-                    and not any(ord(c) < 32 or ord(c) == 127 for c in old.get('secret'))
-                ) else ''
-                new_cfg = {'enabled': True, 'port': listen_port, 'domain': domain, 'sni': sni,
-                           'secret': _old_secret or secrets.token_hex(32)}
-                # 先在 data_lock 内发布启用态再计算用户名单，确保并发撤权线程拍到的快照可见 enabled=True
-                # 并排队等待 anytls_apply_lock 补同步，彻底消除撤权逃逸窗口。
-                with data_lock:
-                    data['anytls_config'] = new_cfg
-                    users = anytls_users(data)
-                try:
-                    _stat = globals().get('stat')
-                    if unit_path.is_symlink():
-                        raise RuntimeError('AnyTLS 服务单元不允许为符号链接')
-                    previous_unit = None
-                    unit_mode = 0o644
-                    if unit_path.exists():
-                        _au_st = unit_path.lstat()
-                        _au_is_reg = _stat.S_ISREG(_au_st.st_mode) if _stat is not None else ((_au_st.st_mode & 0o170000) == 0o100000)
-                        if not _au_is_reg or _au_st.st_size > 1024 * 1024:
-                            raise RuntimeError('AnyTLS 服务单元不是常规文件或超过 1 MiB 上限')
-                        previous_unit = unit_path.read_bytes()
-                        unit_mode = _au_st.st_mode & 0o777
-                    unit_changed = previous_unit != ANYTLS_UNIT_CONTENT.encode('utf-8')
-                    cfg_path = portal_path.parent / ANYTLS_CONFIG_NAME
-                    if cfg_path.is_symlink():
-                        raise RuntimeError('anytls.json 不允许为符号链接')
-                    previous_file = None
-                    if cfg_path.exists():
-                        _ac_st = cfg_path.lstat()
-                        _ac_is_reg = _stat.S_ISREG(_ac_st.st_mode) if _stat is not None else ((_ac_st.st_mode & 0o170000) == 0o100000)
-                        if not _ac_is_reg or _ac_st.st_size > 4 * 1024 * 1024:
-                            raise RuntimeError('anytls.json 不是常规文件或超过 4 MiB 上限')
-                        previous_file = cfg_path.read_bytes()
-                    service_state = _systemd_service_snapshot(ANYTLS_SERVICE)
-                    if previous_unit != ANYTLS_UNIT_CONTENT.encode('utf-8'):
-                        _restore_systemd_unit_file(unit_path, ANYTLS_UNIT_CONTENT.encode('utf-8'), 0o644)
-                        unit_changed = True
-                        subprocess.run(['systemctl', 'daemon-reload'], capture_output=True, timeout=30, check=True)
-                    apply_anytls_config(build_anytls_config(new_cfg, users, cert_file, key_file),
-                                        cfg_path, restart=True)
-                    subprocess.run(['systemctl', 'enable', ANYTLS_SERVICE],
-                                   capture_output=True, timeout=30, check=True)
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    # 磁盘文件已替换但目录刷盘状态不确定，保持内存与在跑服务配置一致。
-                    raise
-                except Exception:
-                    with data_lock:
-                        if previous_cfg:
-                            data['anytls_config'] = previous_cfg
-                        else:
-                            data.pop('anytls_config', None)
-                    if 'service_state' in locals():
-                        rollback_failed = False
-                        try:
-                            if previous_file is None:
-                                cfg_path.unlink(missing_ok=True)
-                            else:
-                                _restore_config_atomically(cfg_path, previous_file)
-                        except OSError as rb_exc:
-                            rollback_failed = True
-                            _log_ignored('anytls_enable_rollback_cfg', rb_exc)
-                        if unit_changed:
-                            try:
-                                _restore_systemd_unit_file(unit_path, previous_unit, unit_mode)
-                            except OSError as rb_exc:
-                                rollback_failed = True
-                                _log_ignored('anytls_enable_rollback_unit', rb_exc)
-                            try:
-                                subprocess.run(['systemctl', 'daemon-reload'], capture_output=True,
-                                               timeout=30, check=True)
-                            except Exception as rb_exc:
-                                rollback_failed = True
-                                _log_ignored('anytls_enable_rollback_reload', rb_exc)
-                        if not _restore_systemd_service_state(ANYTLS_SERVICE, service_state) or rollback_failed:
-                            raise RuntimeError('AnyTLS 启用失败，且原服务状态未能完整恢复')
-                    raise
-            # 启用后重建页面：连接页的 Clash/sing-box 文本与二维码要立刻
-            # 包含新协议，否则要手动刷新页面才看得到（2026-10-29 修）。
-            regenerate_page()
-            if not firewall_port(listen_port, 'tcp', open_=True):
-                raise RuntimeError('AnyTLS 配置已保存，但防火墙放行端口失败')
-            # 换了端口要收回旧端口的放行规则，严格按锁内快照 previous_cfg 判定旧端口。
-            _old_port = _valid_port(previous_cfg.get('port'))
-            if _old_port and _old_port != listen_port:
-                close_protocol_port(_old_port, 'tcp', 'anytls_config')
-            return new_cfg
-
-        def _h_post_manage_anytls(self, prefix):
-            return self._route_manage_singbox('anytls')
-
-        def _h_get_anytls_status(self, subpath):
-            return self._route_singbox_status('anytls')
-
-        def _apply_tuic_enable(self):
-            """启用 TUIC：锁内深拷贝旧配置、汇总保留端口与自定义跳跃区间选口 → 提前发布启用态 → 写配置并重启 → 落盘。"""
-            m = read_meta_file(meta_path)
-            raw_sn = m.get('server_name')
-            domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
-            if not domain or not _is_dns_name(domain):
-                raise RuntimeError('TUIC 需要先绑定域名（当前无可用 server_name）')
-            cert_file, key_file, sni = self._vmess_certificate(domain, 'TUIC')
-            version = _singbox_version()
-            if not version or version < ANYTLS_MIN_SINGBOX:
-                raise RuntimeError('sing-box 核心未安装或版本低于 1.12，请先在「核心管理」中安装')
-            _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
-                               'anytls_config', 'tuic_config', 'warp_config', 'port')
-            with tuic_apply_lock:
-                # 临界区内先核验 sing-box 单元归属，发现第三方单元拒绝覆写或操作。
-                _sbf = globals().get('singbox_unit_foreign')
-                if callable(_sbf) and _sbf():
-                    _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                    raise _fcls(globals().get('SINGBOX_FOREIGN_ERROR', '本机已有不归本工具管理的 sing-box 服务单元，已拒绝操作'))
-                # 临界区内复查整机停用态，阻断获取锁期间与并发停服交错导致的越权拉起。
-                try:
-                    _tuic_susp = unit_suspended(TUIC_SERVICE)
-                except NameError:
-                    _tuic_susp = False
-                if _tuic_susp:
-                    raise RuntimeError('节点因流量超额停用中，请在控制台恢复节点后再启用 TUIC')
-                # 在协议锁内深拷贝旧配置与保留端口快照，防止锁外读旧值污染选口与回滚。
-                with data_lock:
-                    previous_cfg = copy.deepcopy(config_section(data, 'tuic_config'))
-                    old = previous_cfg
-                    _data_now = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
-                _mrp = globals().get('managed_reserved_ports')
-                if callable(_mrp):
-                    blocked = _mrp(m, _data_now, exclude_key='tuic_config', keep_disabled=True)
-                else:
-                    blocked = set()
-                    _vp = _valid_port(m.get('listen_port'))
-                    if _vp:
-                        blocked.add(_vp)
-                _chr = globals().get('clean_hop_range')
-                _hop_range = _chr(m.get('hop_port_range')) if callable(_chr) else None
-                # 在服务锁内选口、发布启用状态并读取最新用户表：并发撤销线程要么已反映于此快照，
-                # 要么看到 enabled=True 并在 tuic_apply_lock 上排队补同步。
-                if _hop_range is not None:
-                    listen_port = pick_tuic_port(
-                        old.get('port'), blocked,
-                        own_port_active=_systemd_state(TUIC_SERVICE) == 'active',
-                        hop_range=_hop_range)
-                else:
-                    listen_port = pick_tuic_port(
-                        old.get('port'), blocked,
-                        own_port_active=_systemd_state(TUIC_SERVICE) == 'active')
-                if not listen_port:
-                    raise RuntimeError('在 %d-%d 内找不到空闲的 UDP 端口' % TUIC_PORT_RANGE)
-                _old_tuic_secret = old.get('secret') if (
-                    isinstance(old.get('secret'), str) and old.get('secret').strip()
-                    and not any(ord(c) < 32 or ord(c) == 127 for c in old.get('secret'))
-                ) else ''
-                new_cfg = {'enabled': True, 'port': listen_port, 'domain': domain, 'sni': sni,
-                           'secret': _old_tuic_secret or secrets.token_hex(32)}
-                with data_lock:
-                    data['tuic_config'] = new_cfg
-                    users = tuic_users(data)
-                try:
-                    _stat = globals().get('stat')
-                    unit_path = Path('/etc/systemd/system/%s.service' % TUIC_SERVICE)
-                    _u_sym = getattr(unit_path, 'is_symlink', None)
-                    if callable(_u_sym) and _u_sym():
-                        raise RuntimeError('TUIC 服务单元不允许为符号链接')
-                    _u_lstat = getattr(unit_path, 'lstat', None)
-                    if unit_path.exists() and callable(_u_lstat):
-                        _tu_st = _u_lstat()
-                        _tu_is_reg = (
-                            (_stat.S_ISREG(_tu_st.st_mode) if _stat is not None else ((_tu_st.st_mode & 0o170000) == 0o100000))
-                            if hasattr(_tu_st, 'st_mode') else True
-                        )
-                        if not _tu_is_reg or _tu_st.st_size > 1024 * 1024:
-                            raise RuntimeError('TUIC 服务单元不是常规文件或超过 1 MiB 上限')
-                    previous_unit = unit_path.read_bytes() if unit_path.exists() else None
-                    unit_mode = unit_path.stat().st_mode & 0o777 if previous_unit is not None else 0o644
-                    unit_changed = previous_unit != TUIC_UNIT_CONTENT.encode('utf-8')
-                    cfg_path = portal_path.parent / TUIC_CONFIG_NAME
-                    _c_sym = getattr(cfg_path, 'is_symlink', None)
-                    if callable(_c_sym) and _c_sym():
-                        raise RuntimeError('tuic.json 不允许为符号链接')
-                    _c_lstat = getattr(cfg_path, 'lstat', None)
-                    if cfg_path.exists() and callable(_c_lstat):
-                        _tc_st = _c_lstat()
-                        _tc_is_reg = (
-                            (_stat.S_ISREG(_tc_st.st_mode) if _stat is not None else ((_tc_st.st_mode & 0o170000) == 0o100000))
-                            if hasattr(_tc_st, 'st_mode') else True
-                        )
-                        if not _tc_is_reg or _tc_st.st_size > 4 * 1024 * 1024:
-                            raise RuntimeError('tuic.json 不是常规文件或超过 4 MiB 上限')
-                    previous_file = cfg_path.read_bytes() if cfg_path.exists() else None
-                    service_state = _systemd_service_snapshot(TUIC_SERVICE)
-                    if unit_changed:
-                        _restore_systemd_unit_file(unit_path, TUIC_UNIT_CONTENT.encode('utf-8'), 0o644)
-                        subprocess.run(['systemctl', 'daemon-reload'], capture_output=True, timeout=30, check=True)
-                    apply_anytls_config(build_tuic_config(new_cfg, users, cert_file, key_file),
-                                        cfg_path, restart=True, service=TUIC_SERVICE)
-                    subprocess.run(['systemctl', 'enable', TUIC_SERVICE],
-                                   capture_output=True, timeout=30, check=True)
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    # 磁盘文件已替换但目录刷盘状态不确定，保持内存与在跑 TUIC 配置一致。
-                    raise
-                except Exception:
-                    with data_lock:
-                        if previous_cfg:
-                            data['tuic_config'] = previous_cfg
-                        else:
-                            data.pop('tuic_config', None)
-                    if 'cfg_path' in locals():
-                        if 'previous_file' not in locals():
-                            raise
-                        rollback_failed = False
-                        try:
-                            if previous_file is None:
-                                cfg_path.unlink(missing_ok=True)
-                            else:
-                                _restore_config_atomically(cfg_path, previous_file)
-                        except OSError as rb_exc:
-                            rollback_failed = True
-                            _log_ignored('tuic_enable_rollback_cfg', rb_exc)
-                        if unit_changed:
-                            try:
-                                _restore_systemd_unit_file(unit_path, previous_unit, unit_mode)
-                            except OSError as rb_exc:
-                                rollback_failed = True
-                                _log_ignored('tuic_enable_rollback_unit', rb_exc)
-                            try:
-                                subprocess.run(['systemctl', 'daemon-reload'], capture_output=True,
-                                               timeout=30, check=True)
-                            except Exception as rb_exc:
-                                rollback_failed = True
-                                _log_ignored('tuic_enable_rollback_reload', rb_exc)
-                        if not _restore_systemd_service_state(TUIC_SERVICE, service_state) or rollback_failed:
-                            raise RuntimeError('TUIC 启用失败，且原服务状态未能完整恢复')
-                    raise
-            regenerate_page()
-            if not firewall_port(listen_port, 'udp', open_=True):
-                raise RuntimeError('TUIC 配置已保存，但防火墙放行端口失败')
-            # 换了端口要收回旧端口的放行规则，严格按锁内快照 previous_cfg 判定旧端口。
-            _old_port = _valid_port(previous_cfg.get('port'))
-            if _old_port and _old_port != listen_port:
-                close_protocol_port(_old_port, 'udp', 'tuic_config')
-            return new_cfg
-
-        def _h_post_manage_tuic(self, prefix):
-            return self._route_manage_singbox('tuic')
-
-        def _h_get_tuic_status(self, subpath):
-            return self._route_singbox_status('tuic')
-
-        def _route_manage_singbox(self, protocol):
-            """保留独立的协议启用事务，共用请求校验、停用回滚和响应。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            try:
-                body, code, message = _read_admin_body(self)
-                if code is not None:
-                    return self.reply_json(code, {'ok': False, 'error': message})
-                action = parse_qs(body).get('action', ['toggle'])[0]
-                is_tuic = protocol == 'tuic'
-                label = 'TUIC' if is_tuic else 'AnyTLS'
-                config_key = protocol + '_config'
-                active_config = _active_tuic_config if is_tuic else _active_anytls_config
-                enabled = active_config() is not None
-                if action == 'toggle':
-                    action = 'disable' if enabled else 'enable'
-                if action not in ('enable', 'disable'):
-                    return self.reply_json(400, {'ok': False, 'error': f'未知的 {label} 操作类型，请刷新页面后重试'})
-                if hasattr(self, '_extend_deadline'):
-                    self._extend_deadline(120)
-                service = TUIC_SERVICE if is_tuic else ANYTLS_SERVICE
-                if action == 'disable' and not enabled:
-                    # 配置文件丢了但 data 里仍是 enabled、或服务还在跑（2026-11-03 修）：
-                    # 旧实现回「本来就没有启用」，服务停不掉、enabled 也清不掉，
-                    # 而撤销同步正卡在「配置缺失、服务在跑」上。
-                    with data_lock:
-                        flagged = config_section(data, config_key).get('enabled') is True
-                    enabled = flagged or _systemd_state(service) == 'active'
-                if action == 'enable':
-                    with data_lock:
-                        suspended = suspend_state(data).get('suspended') is True
-                    if suspended:
-                        return self.reply_json(409, {'ok': False, 'error':
-                            f'节点因流量超额停用中，请在控制台恢复节点后再启用 {label}'})
-                    with core_operation_lock, core_operation_file_lock():
-                        _sbf = globals().get('singbox_unit_foreign')
-                        if callable(_sbf) and _sbf():
-                            _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                            raise _fcls(globals().get('SINGBOX_FOREIGN_ERROR', '本机已有不归本工具管理的 sing-box 服务单元，已拒绝操作'))
-                        cfg = self._apply_tuic_enable() if is_tuic else self._apply_anytls_enable()
-                    make_uri = tuic_uri_for_user if is_tuic else anytls_uri_for_user
-                    return self.reply_json(200, {'ok': True, 'active': True, 'port': cfg['port'],
-                                                 'uri': make_uri(cfg, MASTER_USER_ID,
-                                                                            label=label + '-' + cfg['domain'])})
-                if not enabled:
-                    return self.reply_json(200, {'ok': True, 'active': False,
-                                                 'message': f'{label} 本来就没有启用'})
-                protocol_lock = tuic_apply_lock if is_tuic else anytls_apply_lock
-                config_name = TUIC_CONFIG_NAME if is_tuic else ANYTLS_CONFIG_NAME
-                transport = 'udp' if is_tuic else 'tcp'
-                with core_operation_lock, core_operation_file_lock(), protocol_lock:
-                    _sbf = globals().get('singbox_unit_foreign')
-                    if callable(_sbf) and _sbf():
-                        _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                        raise _fcls(globals().get('SINGBOX_FOREIGN_ERROR', '本机已有不归本工具管理的 sing-box 服务单元，已拒绝操作'))
-                    cfg_path = portal_path.parent / config_name
-                    if cfg_path.is_symlink():
-                        return self.reply_json(500, {'ok': False, 'error': f'{config_name} 不允许为符号链接，未做任何修改'})
-                    if cfg_path.exists() and cfg_path.lstat().st_size > 4 * 1024 * 1024:
-                        return self.reply_json(500, {'ok': False, 'error': f'{config_name} 超过 4 MiB 上限，未做任何修改'})
-                    previous_file = cfg_path.read_bytes() if cfg_path.exists() else None
-                    service_state = _systemd_service_snapshot(service)
-                    try:
-                        stop_result = subprocess.run(['systemctl', 'disable', '--now', service],
-                                                      capture_output=True, timeout=30)
-                    except (OSError, subprocess.SubprocessError):
-                        stop_result = None
-                    # 命令失败、超时或状态查询无结果时无法证明旧进程退出；保留配置并恢复原服务状态，
-                    # 不能误报已关闭，否则撤销用户仍可能用内存中的旧名单连接。
-                    state = _systemd_state(service)
-                    if stop_result is None or not _service_stop_confirmed(stop_result, state):
-                        if not _restore_systemd_service_state(service, service_state):
-                            return self.reply_json(500, {'ok': False, 'error':
-                                f'{label} 停止失败且原服务状态未能恢复；配置已保留，请检查 systemctl status %s'
-                                % service})
-                        return self.reply_json(500, {'ok': False, 'error':
-                            f'{label} 服务未能停止，配置已保留，请重试或查看 systemctl status %s'
-                            % service})
-                    cfg_path.unlink(missing_ok=True)
-                    with data_lock:
-                        section = dict(config_section(data, config_key))
-                        previous_section = copy.deepcopy(section)
-                        closed_port = _valid_port(section.get('port')) or 0
-                        # secret 与端口保留：再次启用时沿用，已下发的订阅不失效。
-                        section['enabled'] = False
-                        data[config_key] = section
-                    try:
-                        save_data()
-                    except AtomicWriteDurabilityError:
-                        raise
-                    except OSError:
-                        with data_lock:
-                            data[config_key] = previous_section
-                        rollback_failed = False
-                        try:
-                            if previous_file is None:
-                                cfg_path.unlink(missing_ok=True)
-                            else:
-                                _restore_config_atomically(cfg_path, previous_file)
-                        except OSError as rb_exc:
-                            rollback_failed = True
-                            _log_ignored(protocol + '_disable_rollback_cfg', rb_exc)
-                        if not _restore_systemd_service_state(service, service_state) or rollback_failed:
-                            raise RuntimeError(f'{label} 停用保存失败，且原服务状态未能完整恢复')
-                        raise
-                # 停用后同样重建连接页：否则订阅里仍带着已关闭的节点。
-                regenerate_page()
-                if closed_port and not close_protocol_port(closed_port, transport, config_key):
-                    return self.reply_json(500, {'ok': False, 'active': False,
-                        'error': f'{label} 已停用，但端口防火墙规则未能回收'})
-                return self.reply_json(200, {'ok': True, 'active': False})
-            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as exc:
-                return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
-            except AtomicWriteDurabilityError as exc:
-                return self.reply_json(503, {'ok': False, 'error': str(exc)})
-            except Exception as exc:
-                return self.reply_json(500, {'ok': False, 'error': str(exc)})
-
-        def _route_singbox_status(self, protocol):
-            """已启用与正在运行分别上报，停用时隐藏连接材料。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            self._extend_deadline(30)
-            _clean_text = lambda v: (
-                v.strip()
-                if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
-                else ''
-            )
-            is_tuic = protocol == 'tuic'
-            label = 'TUIC' if is_tuic else 'AnyTLS'
-            active_config = _active_tuic_config if is_tuic else _active_anytls_config
-            service = TUIC_SERVICE if is_tuic else ANYTLS_SERVICE
-            cfg = active_config() or {}
-            if not isinstance(cfg, dict):
-                cfg = {}
-            running = bool(cfg) and _systemd_state(service) == 'active'
-            version = _singbox_version()
-            domain = _clean_text(cfg.get('domain'))
-            try:
-                uri = _clean_text((tuic_uri_for_user if is_tuic else anytls_uri_for_user)(
-                    cfg, MASTER_USER_ID, label=label + '-' + domain
-                )) if cfg else ''
-            except Exception as exc:
-                _log_ignored(protocol + '_status_uri', exc)
-                uri = ''
-            qr_svg = ''
-            if running and uri:
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    qr_svg, _ = _qr_helper(uri, timeout=3, acquire_timeout=0.2, log_tag=protocol + '_qr', run_fn=subprocess.run)
-                else:
-                    try:
-                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode('utf-8'),
-                                            capture_output=True, timeout=3)
-                        if qr.returncode == 0:
-                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
-                            _svg_ok = globals().get('_is_safe_svg_payload')
-                            if _svg_ok is None or not _svg_ok(qr_svg):
-                                qr_svg = ''
-                            if qr_svg:
-                                _norm_svg = globals().get('_normalize_qr_svg')
-                                if _norm_svg is not None:
-                                    qr_svg = _norm_svg(qr_svg)
-                    except Exception as exc:
-                        _log_ignored(protocol + '_qr', exc)
-            return self.reply_json(200, {
-                'ok': True,
-                'installed': bool(version),
-                'version': '.'.join(map(str, version)) if version else '',
-                'enabled': bool(cfg),
-                'active': running,
-                'config': {
-                    'uri': uri if running else '',
-                    'domain': domain,
-                    'sni': _clean_text(cfg.get('sni')),
-                    'port': (_valid_port(cfg.get('port')) or 0) if running else 0,
-                    'qr_svg': qr_svg,
-                },
-            })
-
-        def _h_post_manage_vlessenc(self, prefix):
-            return self._route_manage_xray_tls('vlessenc')
-
-        def _route_manage_xray_tls(self, protocol):
-            """VMess 和 VLESS Encryption 共用请求校验与停用流程，各自处理启用。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            try:
-                body, code, message = _read_admin_body(self)
-                if code is not None:
-                    return self.reply_json(code, {'ok': False, 'error': message})
-                action = parse_qs(body).get('action', ['toggle'])[0]
-                is_vmess = protocol == 'vmess'
-                label = 'VMess' if is_vmess else 'VLESS Encryption'
-                if action not in ('toggle', 'enable', 'disable'):
-                    return self.reply_json(400, {'ok': False, 'error': f'未知的 {label} 操作类型，请刷新页面后重试'})
-                if hasattr(self, '_extend_deadline'):
-                    self._extend_deadline(120)
-                xray_path = Path('/etc/hysteria/xray.json')
-                try:
-                    config = _read_xray_json(xray_path, strict=True)
-                except (OSError, ValueError) as exc:
-                    return self.reply_json(500, {'ok': False, 'error':
-                        str(exc) if '未做任何修改' in str(exc) else 'xray.json 不是合法 JSON，未做任何修改'})
-                if config is not None and not isinstance(config, dict):
-                    return self.reply_json(500, {'ok': False, 'error':
-                        'xray.json 不是合法 JSON 对象，未做任何修改'})
-                tag = VMESS_INBOUND_TAG if is_vmess else VLESSENC_INBOUND_TAG
-                enabled = bool(config) and has_managed_inbound(config, tag)
-                if action == 'toggle':
-                    action = 'disable' if enabled else 'enable'
-                if action == 'enable':
-                    if unit_suspended('xray'):
-                        return self.reply_json(409, {'ok': False, 'error':
-                            f'节点因流量超额停用中，{label} 将在控制台恢复节点时一并恢复'})
-                    # 两个启用方法都自行按「核心锁 → 文件锁 → 协议锁」取锁，外层再拿会自锁。
-                    cfg = self._apply_vmess_enable() if is_vmess else self._apply_vlessenc_enable()
-                    return self.reply_json(200, {'ok': True, 'active': True,
-                                                 'port': cfg['port'], 'uri': cfg['uri']})
-                if not enabled:
-                    return self.reply_json(200, {'ok': True, 'active': False,
-                                                 'message': f'{label} 本来就没有启用'})
-                config_key = protocol + '_config'
-                make_clients = vmess_clients if is_vmess else vlessenc_clients
-                closed_port = self._route_disable_xray_tls(xray_path, config, tag, config_key, make_clients)
-                regenerate_page()
-                if closed_port and not close_protocol_port(closed_port, 'tcp', config_key):
-                    return self.reply_json(500, {'ok': False, 'active': False,
-                        'error': f'{label} 已停用，但端口防火墙规则未能回收'})
-                return self.reply_json(200, {'ok': True, 'active': False})
-            except (_UnitSuspendedError, _ForeignUnitError) as exc:
-                return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
-            except AtomicWriteDurabilityError as exc:
-                return self.reply_json(503, {'ok': False, 'error': str(exc)})
-            except Exception as exc:
-                return self.reply_json(500, {'ok': False, 'error': str(exc)})
-
-        def _route_disable_xray_tls(self, xray_path, config, tag, config_key, make_clients):
-            """只移除本协议入站并重载共享 Xray。停机期间只写配置，避免重新拉起服务。"""
-            with data_lock:
-                closed_port = _valid_port(config_section(data, config_key).get('port')) or 0
-            with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
-                if xray_unit_foreign():
-                    raise _ForeignUnitError(XRAY_FOREIGN_ERROR)
-                current = _read_xray_json(xray_path) or config
-                if not isinstance(current, dict):
-                    current = config
-                original_config = copy.deepcopy(current)
-                _, inbound = managed_inbound_index(current, tag)
-                prev_inbound = copy.deepcopy(inbound) if isinstance(inbound, dict) else None
-                with data_lock:
-                    old_state = copy.deepcopy(data.get(config_key))
-                remove_managed_inbound(current, tag)
-                apply_xray_config_transaction(
-                    current, config_path=str(xray_path),
-                    binary='/usr/local/bin/xray', restart=not unit_suspended('xray'))
-                with data_lock:
-                    # 只标停用，保留端口、VMess 路径或 VLESS 密钥对，避免再次启用时旧订阅失效。
-                    section = dict(config_section(data, config_key))
-                    section['enabled'] = False
-                    data[config_key] = section
-                try:
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    raise
-                except OSError:
-                    try:
-                        with data_lock:
-                            latest_clients = make_clients(data)
-                        rollback_cfg = _build_xray_inbound_rollback_config(
-                            xray_path, tag, prev_inbound, original_config, latest_clients=latest_clients)
-                        if rollback_cfg is not None:
-                            apply_xray_config_transaction(
-                                rollback_cfg, config_path=str(xray_path),
-                                binary='/usr/local/bin/xray', restart=not unit_suspended('xray'))
-                    finally:
-                        with data_lock:
-                            if old_state is not None:
-                                data[config_key] = old_state
-                            else:
-                                data.pop(config_key, None)
-                    raise
-            return closed_port
-
-        def _h_get_vlessenc_status(self, subpath):
-            """GET /vlessenc-status —— 与 VMess 一致，以实际入站为准。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            self._extend_deadline(30)
-            installed = Path('/usr/local/bin/xray').exists()
-            xray_path = Path('/etc/hysteria/xray.json')
-            _vle_cfg = _read_xray_json(xray_path)
-            active = _vle_cfg is not None and managed_inbound_active(_vle_cfg, VLESSENC_INBOUND_TAG)
-            with data_lock:
-                # 同 /vmess-status：非 dict 配置会让 dict() 抛异常。
-                _e = data.get('vlessenc_config')
-                ecfg = dict(_e) if isinstance(_e, dict) else {}
-            _clean_text = lambda v: (
-                v.strip()
-                if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
-                else ''
-            )
-            qr_svg = ''
-            _euri = _clean_text(ecfg.get('uri'))
-            if active and _euri:
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    qr_svg, _ = _qr_helper(_euri, timeout=3, acquire_timeout=0.2, log_tag='vlessenc_qr', run_fn=subprocess.run)
-                else:
-                    try:
-                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
-                                            input=_euri.encode('utf-8'),
-                                            capture_output=True, timeout=3)
-                        if qr.returncode == 0:
-                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
-                            _svg_ok = globals().get('_is_safe_svg_payload')
-                            if _svg_ok is None or not _svg_ok(qr_svg):
-                                qr_svg = ''
-                            if qr_svg:
-                                _norm_svg = globals().get('_normalize_qr_svg')
-                                if _norm_svg is not None:
-                                    qr_svg = _norm_svg(qr_svg)
-                    except Exception as exc:
-                        _log_ignored('vlessenc_qr', exc)
-            return self.reply_json(200, {
-                'ok': True, 'installed': installed, 'active': active,
-                'config': {
-                    'uri': _euri if active else '',
-                    'uuid': reality_uuid_for_user(MASTER_USER_ID) if active else '',
-                    'domain': _clean_text(ecfg.get('domain')),
-                    'sni': _clean_text(ecfg.get('sni')),
-                    'port': (_valid_port(ecfg.get('port')) or 0) if active else 0,
-                    'qr_svg': qr_svg,
-                },
-            })
-
-        def _h_post_set_bbr(self, prefix):
-            """Apply only an available kernel algorithm, verify it, and restore on failure."""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            # 串行化（2026-11-06 修）：两个请求同时改时，后一个把前一个写的文件当成「原状」快照，
-            # 失败回滚就停在前一个的状态，文件与 bbr_target_version 对不上。
-            if not bbr_apply_lock.acquire(blocking=False):
-                return self.reply_json(409, {'ok': False, 'error': '另一个 BBR 设置正在应用，请稍后再试'})
-            try:
-                return self._set_bbr_locked()
-            finally:
-                bbr_apply_lock.release()
-
-        def _set_bbr_locked(self):
-            try:
-                body, code, message = _read_admin_body(self)
-                if code is not None:
-                    return self.reply_json(code, {'ok': False, 'error': message})
-                form = parse_qs(body)
-                ver = form.get('version', ['v1'])[0].lower()
-                if ver not in ('v1', 'v2', 'v3'):
-                    return self.reply_json(400, {'ok': False, 'error': '不支持的 BBR 版本（仅支持 v1、v2 或 v3）'})
-                target = {'v1': 'bbr', 'v2': 'bbr2', 'v3': 'bbr3'}[ver]
-                try:
-                    subprocess.run(['modprobe', 'tcp_' + target], capture_output=True, timeout=5)
-                except (OSError, subprocess.SubprocessError):
-                    pass
-                available = subprocess.run(['sysctl', '-n', 'net.ipv4.tcp_available_congestion_control'],
-                                           capture_output=True, text=True, errors='replace', timeout=3)
-                if available.returncode != 0:
-                    return self.reply_json(500, {'ok': False, 'error': '无法读取内核可用拥塞算法'})
-                if target not in available.stdout.split():
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '当前内核未提供 %s，不能通过 sysctl 切换到 BBR %s；原配置保持不变' % (target, ver.upper())})
-                settings = {'net.core.default_qdisc': 'fq',
-                            'net.ipv4.tcp_congestion_control': target,
-                            'net.ipv4.tcp_notsent_lowat': '16384',
-                            'net.ipv4.tcp_slow_start_after_idle': '0'}
-                runtime = {}
-                # 两个调优项是锦上添花（2026-11-04 修）：容器或老内核没有 tcp_notsent_lowat 时，
-                # 旧实现整个拒绝开 BBR，而真正要的 qdisc / 拥塞算法两项完全可用。读不到的调优项
-                # 直接不写；必需的两项读不到才拒绝。
-                required = ('net.core.default_qdisc', 'net.ipv4.tcp_congestion_control')
-                for key in list(settings):
-                    result = subprocess.run(['sysctl', '-n', key], capture_output=True, text=True, errors='replace', timeout=3)
-                    if result.returncode != 0 or not result.stdout.strip():
-                        if key in required:
-                            return self.reply_json(500, {'ok': False, 'error': '读取 sysctl 失败，未修改配置'})
-                        settings.pop(key)
-                        continue
-                    runtime[key] = result.stdout.strip()
-                paths = [Path('/etc/modules-load.d/bbr.conf'), Path('/etc/sysctl.d/99-bbr.conf')]
-                originals = {}
-                for path in paths:
-                    if path.is_symlink():
-                        return self.reply_json(500, {'ok': False, 'error': '%s 不允许为符号链接，未修改 BBR 配置' % path.name})
-                    if path.exists():
-                        if path.lstat().st_size > 1024 * 1024:
-                            return self.reply_json(500, {'ok': False, 'error': '%s 超过 1 MiB 上限，未修改 BBR 配置' % path.name})
-                        originals[path] = path.read_bytes()
-                    else:
-                        originals[path] = None
-
-                def _write_bbr_file(target_path, raw_bytes):
-                    if target_path.is_symlink():
-                        raise OSError('%s 不允许为符号链接' % target_path.name)
-                    target_path.parent.mkdir(parents=True, exist_ok=True)
-                    tmp_path = target_path.with_name(target_path.name + '.tmp.' + secrets.token_hex(4))
-                    try:
-                        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
-                        fd = os.open(str(tmp_path), flags, 0o644)
-                        with os.fdopen(fd, 'wb') as fh:
-                            fh.write(raw_bytes)
-                            fh.flush()
-                            os.fsync(fh.fileno())
-                        os.chmod(str(tmp_path), 0o644)
-                        os.replace(str(tmp_path), str(target_path))
-                        try:
-                            dir_fd = os.open(str(target_path.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
-                            try:
-                                os.fsync(dir_fd)
-                            finally:
-                                try:
-                                    os.close(dir_fd)
-                                except OSError:
-                                    pass
-                        except OSError:
-                            pass
-                    except BaseException:
-                        try:
-                            tmp_path.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        raise
-
-                def _rollback_bbr_files_and_runtime():
-                    for path, content in originals.items():
-                        try:
-                            if content is None:
-                                path.unlink(missing_ok=True)
-                            else:
-                                _write_bbr_file(path, content)
-                        except OSError as rb_exc:
-                            _log_ignored('bbr_rollback_file', rb_exc)
-                    for key, value in runtime.items():
-                        try:
-                            subprocess.run(['sysctl', '-w', key + '=' + value],
-                                           capture_output=True, timeout=3)
-                        except Exception as rb_exc:
-                            _log_ignored('bbr_rollback_sysctl', rb_exc)
-
-                try:
-                    # 带上归属标记，卸载时据此认出并删除（2026-11-03 修）：旧文件没有标记，
-                    # 卸载后重启仍加载 BBR 模块、套用这些 sysctl。
-                    _write_bbr_file(paths[0], (BBR_FILE_MARKER + '\ntcp_' + target + '\n').encode('utf-8'))
-                    _write_bbr_file(
-                        paths[1],
-                        (BBR_FILE_MARKER + '\n'
-                         + '\n'.join('%s = %s' % item for item in settings.items()) + '\n').encode('utf-8'),
-                    )
-                    applied = subprocess.run(['sysctl', '-p', str(paths[1])], capture_output=True, text=True, errors='replace', timeout=5)
-                    if applied.returncode != 0:
-                        raise RuntimeError('sysctl 应用失败')
-                    for key in ('net.ipv4.tcp_congestion_control', 'net.core.default_qdisc'):
-                        actual = subprocess.run(['sysctl', '-n', key], capture_output=True, text=True, errors='replace', timeout=3)
-                        if actual.returncode != 0 or actual.stdout.strip() != settings[key]:
-                            raise RuntimeError('sysctl 读回与目标不一致')
-                except Exception:
-                    _rollback_bbr_files_and_runtime()
-                    return self.reply_json(500, {'ok': False, 'error': 'BBR 应用失败，已恢复原文件并尝试恢复原运行参数'})
-                with data_lock:
-                    old_target = data.get('bbr_target_version')
-                    had_target = 'bbr_target_version' in data
-                    data['bbr_target_version'] = ver
-                try:
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    return self.reply_json(503, {'ok': False,
-                        'error': 'BBR 已应用，但状态持久化确认不确定，请稍后刷新核对'})
-                except OSError:
-                    # 先还原内存目标版本，再逐项隔离恢复文件与运行参数，避免某次 sysctl 超时导致内存残留脏版本。
-                    with data_lock:
-                        if had_target:
-                            data['bbr_target_version'] = old_target
-                        else:
-                            data.pop('bbr_target_version', None)
-                    _rollback_bbr_files_and_runtime()
-                    return self.reply_json(500, {'ok': False,
-                        'error': 'BBR 状态保存失败，已恢复原配置并尝试恢复原运行参数'})
-                return self.reply_json(200, {'ok': True, 'applied': True, 'current': target,
-                    'message': 'BBR %s 已应用并核对实际算法为 %s，无需重启整机' % (ver.upper(), target)})
-            except Exception as exc:
-                return self.reply_json(500, {'ok': False, 'error': 'BBR 操作失败: ' + type(exc).__name__})
-
-        def _h_post_reboot_server(self, prefix):
-            """POST /reboot-server 的处理逻辑（从 do_POST 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            try:
-                # 🔴 2026-10-31：两处修正。
-                #  1) `Popen(...)` 没有 start_new_session —— 它挂在门户的
-                #     进程组里。`systemctl restart hysteria-portal` 或门户自身
-                #     退出时，systemd 会连这个还在 sleep 的子进程一起收掉，
-                #     于是「点了重启但机器没重启」，而接口已经回了 ok。
-                #     其它延迟任务（更新重启、清理）都用了 start_new_session，
-                #     这里漏了。
-                #  2) 重启会掐断门户，属于重型操作，先申领重型槽：
-                #     避免与 install/update 并发（它们正在改配置，重启会打断）。
-                _core_running = False
-                try:
-                    with data_lock:
-                        _core_job_cur = data.get('core_upgrade')
-                        _core_running = isinstance(_core_job_cur, dict) and _core_job_cur.get('state') == 'running'
-                except NameError:
-                    _core_running = False
-                if _core_running:
-                    return self.reply_json(409, {'ok': False,
-                        'error': '核心更新正在运行中，禁止并发重启服务器，请等待完成后再试'})
-                if not self._extend_deadline(30, heavy=True):
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
-                systemctl_bin = shutil.which('systemctl')
-                reboot_bin = shutil.which('reboot') or (
-                    '/sbin/reboot' if Path('/sbin/reboot').exists() else '')
-                if systemctl_bin:
-                    reboot_cmd = [systemctl_bin, 'reboot']
-                elif reboot_bin:
-                    reboot_cmd = [reboot_bin]
-                else:
-                    return self.reply_json(500, {'ok': False, 'error': '未找到可用的重启命令（systemctl / reboot）'})
-                subprocess.Popen(['bash', '-c', 'sleep 1 && exec "$@"', '_', *reboot_cmd],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 start_new_session=True)
-                return self.reply_json(200, {'ok': True, 'message': '服务器正在重启中'})
-            except Exception as e:
-                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
-
-        def _h_post_manage_user(self, prefix):
-            """POST /manage-user 的处理逻辑（从 do_POST 机械搬移而来）。
-
-            报错一律写成中文并说明怎么改（2026-11-13 修）：页内提交后这些文字原样弹给管理员，
-            旧实现一半是「Invalid user_id format」「User not found」这类英文。
-            """
-            if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply(429, '尝试次数过多，请 10 分钟后再试'.encode('utf-8'))
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply(401, '登录已失效，请刷新页面重新登录'.encode('utf-8'))
-            try:
-                body, code, message = _read_admin_body(self)
-                if code is not None:
-                    return self.reply(code, message.encode('utf-8'))
-                form = parse_qs(body)
-                action = form.get('action', [''])[0]
-                user_id = form.get('user_id', [''])[0].strip()
-                now_ts = int(time.time())
-                if action not in ('create', 'delete'):
-                    return self.reply(400, '请求无效，请刷新页面后重试'.encode('utf-8'))
-
-                if not VALID_USER_ID_RE.match(user_id):
-                    return self.reply(400, '用户标识只能用字母、数字、点、下划线和连字符，长度 1-64'.encode('utf-8'))
-                # 与 REST API 同一条规则：保留名不能作为真实用户（placeholder 会和
-                # Xray 的占位 client 撞 email，admin_master 是机主账号）。
-                if action == 'create' and user_id in RESERVED_USER_IDS:
-                    return self.reply(400, 'admin_master 与 placeholder 是保留名，请换一个用户标识'.encode('utf-8'))
-                if action == 'create' and not user_id_shareable(user_id):
-                    return self.reply(400, '用户标识不能只由点组成'.encode('utf-8'))
-
-                previous_had_user = False
-                previous_user = None
-                previous_had_pending_key = False
-                previous_user_was_pending = False
-                previous_meter_total = None
-                previous_had_meter_total = False
-                previous_meter_adj = None
-                previous_had_meter_adj = False
-                previous_had_retired_key = False
-                previous_retired_val = None
-                previous_user_was_retired = False
-                previous_ip = None
-                previous_speed = None
-                previous_deny = None
-
-                if action == 'create' and user_id:
-                    # 不再静默去掉首尾空白（2026-11-04 修）：「abc 」被存成「abc」，客户端按输入的
-                    # 原样填就鉴权失败。与 API 同一规则：首尾带空白直接拒，全空则随机生成。
-                    pwd = form.get('password', [''])[0]
-                    if pwd != pwd.strip() and pwd.strip():
-                        return self.reply(400, '密码首尾不能有空白字符'.encode('utf-8'))
-                    pwd = pwd.strip() or secrets.token_hex(16)
-                    if len(pwd) > 256:
-                        return self.reply(400, '密码长度不能超过 256 个字符'.encode('utf-8'))
-                    if any(ord(ch) < 32 or ord(ch) == 127 for ch in pwd):
-                        return self.reply(400, '密码不能包含换行或控制字符'.encode('utf-8'))
-                    # 同 REST 通道：非数字或全角数字输入必须回 400，而不是让异常掐断连接。
-                    try:
-                        _raw_days = (form.get('duration_days', ['30'])[0] or '30').strip()
-                        _raw_ipl = (form.get('ip_limit', ['0'])[0] or '0').strip()
-                        _raw_tgb = (form.get('traffic_gb', ['0'])[0] or '0').strip()
-                        if (not _raw_days.isascii() or not _raw_days.isdigit() or len(_raw_days) > 24
-                                or not _raw_ipl.isascii() or not _raw_ipl.isdigit() or len(_raw_ipl) > 24
-                                or not _raw_tgb.isascii() or len(_raw_tgb) > 24):
-                            raise ValueError()
-                        days = int(_raw_days)
-                        ip_limit = int(_raw_ipl)
-                        traffic_gb = float(_raw_tgb)
-                    except (ValueError, TypeError, OverflowError):
-                        return self.reply(400, QUOTA_RANGE_ERROR)
-                    # 上限 1e6 GB：没有上限时超大值会在 int() 处抛 OverflowError。
-                    # 天数上限与 REST API 的 users/create 一致（1..36500）。
-                    if (not 1 <= days <= 36500 or not 0 <= ip_limit <= 1000 or not math.isfinite(traffic_gb)
-                            or not 0 <= traffic_gb <= 1000000):
-                        return self.reply(400, QUOTA_RANGE_ERROR)
-                    limit_bytes = int(traffic_gb * (1024**3)) if traffic_gb > 0 else 0
-                    note = re.sub(r'[\x00-\x1f\x7f]', ' ', form.get('note', [''])[0]).strip()[:200]
-                    # 🔴 2026-10-09 修：原来是无条件赋值，同名 id 会被**静默覆盖** ——
-                    # 密码被改、used_bytes 归零（已购/已用流量凭空消失）、有效期重算，
-                    # 而用户拿到的是 200 成功响应。API 那条路径有 create_only 守卫，
-                    # 网页表单这条没有。表单又不预填 id、不提示重名，重复提交很容易撞上。
-                    # 重名只报告冲突。短密码和不可用的旧记录均省略尾号。
-                    conflict = None
-                    with data_lock:
-                        if not isinstance(data.get('users'), dict):
-                            data['users'] = {}
-                        previous_had_user = user_id in data['users']
-                        previous_user = copy.deepcopy(data['users'].get(user_id))
-                        existing = data['users'].get(user_id)
-                        if not isinstance(existing, dict):   # 条目改坏＝不存在（2026-11-06 修）
-                            existing = None
-                        if existing is not None:
-                            tail = password_hint(existing.get('password'), tail_only=True)
-                            # 数据被改坏时 int('x') / int(inf) 会抛异常，这里只影响
-                            # 一条提示文案，不值得让整个 409 变成 500（2026-10-30 修）。
-                            _raw_used = existing.get('used_bytes')
-                            if isinstance(_raw_used, bool):
-                                _used = 0
-                            else:
-                                try:
-                                    _used = max(0, int(_raw_used or 0))
-                                except (TypeError, ValueError, OverflowError):
-                                    _used = 0
-                            used_gb = round(_used / (1024 ** 3), 2)
-                            conflict = ('exists', tail, used_gb)
-                        elif password_taken(data['users'], pwd, user_id):
-                            conflict = ('password',)
-                        elif user_id in pending_revocations(data):
-                            conflict = ('pending',)
-                        else:
-                            data['users'][user_id] = {
-                                'password': pwd,
-                                'expires_at': now_ts + days * 86400,
-                                'ip_limit': ip_limit,
-                                'limit_bytes': limit_bytes,
-                                'used_bytes': 0,
-                                'status': 'active',
-                                'created_at': now_ts,
-                                'note': note,
-                                'view_nonce': secrets.token_hex(8),
-                            }
-                    if conflict is not None:
-                        if conflict[0] == 'exists':
-                            hint = f'当前密码尾号 {conflict[1]}，' if conflict[1] else ''
-                            return self.reply(409, (
-                                f'用户 {user_id} 已存在（{hint}已用 {conflict[2]} GB）。'
-                                # Web 端没有「修改」入口（只有 REST API 的 users/update），
-                                # 旧文案会把管理员指向不存在的功能（2026-10-25 修）。
-                                '如需改参数请调用 REST API 的 users/update，或先删除该用户再重建。'
-                            ).encode('utf-8'))
-                        if conflict[0] == 'pending':
-                            return self.reply(409, ('同名旧账号 %s 的收回尚未完成，请稍后再建（或先排查节点服务）。'
-                                                    % user_id).encode('utf-8'))
-                        return self.reply(409, '该密码已被其他用户使用，请换一个（留空则自动生成）。'.encode('utf-8'))
-                elif action == 'delete' and user_id:
-                    # 🔴 admin_master 不能被注销：它的 password 就是 Hysteria 的
-                    # auth_password（机主本人的主密码）。/auth 是遍历 data['users']
-                    # 按密码匹配的，一旦这条记录被删，主密码在 /auth 里立刻变成
-                    # "User not found" —— 机主自己都被踢下线、再也连不上节点，
-                    # 只能重装。所以这里必须拒绝，UI 那边也不渲染删除按钮。
-                    if user_id == MASTER_USER_ID:
-                        return self.reply(400, '机主账号不能删除'.encode('utf-8'))
-                    delete_missing = False
-                    with data_lock:
-                        users_map = user_table(data)
-                        if user_id not in users_map:
-                            delete_missing = True
-                        else:
-                            previous_had_user = True
-                            previous_user = copy.deepcopy(users_map.get(user_id))
-                            previous_had_pending_key = '_pending_revocations' in data
-                            previous_user_was_pending = user_id in pending_revocations(data)
-                            meter_obj = data.get('usage_meter')
-                            if isinstance(meter_obj, dict):
-                                totals_obj = meter_obj.get('totals')
-                                if isinstance(totals_obj, dict) and user_id in totals_obj:
-                                    previous_had_meter_total = True
-                                    previous_meter_total = copy.deepcopy(totals_obj[user_id])
-                                adj_obj = meter_obj.get('adjustments')
-                                if isinstance(adj_obj, dict) and user_id in adj_obj:
-                                    previous_had_meter_adj = True
-                                    previous_meter_adj = copy.deepcopy(adj_obj[user_id])
-                                previous_had_retired_key = 'retired_users' in meter_obj
-                                previous_retired_val = copy.deepcopy(meter_obj.get('retired_users'))
-                                if isinstance(previous_retired_val, list):
-                                    previous_user_was_retired = user_id in previous_retired_val
-                            previous_ip = copy.deepcopy(ip_tracker.get(user_id)) if user_id in ip_tracker else None
-                            previous_speed = copy.deepcopy(speed_tracker.get(user_id)) if user_id in speed_tracker else None
-                            previous_deny = copy.deepcopy(global_ip_deny.get(user_id)) if user_id in global_ip_deny else None
-                            data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
-                            if isinstance(data.get('users'), dict):
-                                data['users'].pop(user_id, None)
-                            # 已删用户的累计用量不再有人读，留着只会让 portal.json 越写越大。
-                            # 计数器游标不能删：服务没重启时同名用户再出现会被重复计数；
-                            # 服务重启换 epoch 时 usage-meter-core 会自然丢弃它们。
-                            drop_meter_totals(data, user_id)
-                            if user_id in ip_tracker:
-                                del ip_tracker[user_id]
-                            # 速率样本同理：不删的话，同名用户重建后第一轮
-                            # 速率会沿用旧样本算出尖峰（2026-10-25 修）。
-                            speed_tracker.pop(user_id, None)
-                            # IP deny 的作用域绑定 user_id；同名重建必须从干净状态开始。
-                            global_ip_deny.pop(user_id, None)
-                    if delete_missing:
-                        # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                        return self.reply(404, '该用户已不存在（可能已在别处删除），请刷新页面'.encode('utf-8'))
-
-                durability_uncertain = False
-                try:
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    # 文件已替换但目录 fsync 失败：仍须执行协议同步/撤权，并返回明确 503。
-                    durability_uncertain = True
-                except OSError:
-                    with data_lock:
-                        if previous_had_user:
-                            if not isinstance(data.get('users'), dict):
-                                data['users'] = {}
-                            data['users'][user_id] = previous_user
-                        else:
-                            if isinstance(data.get('users'), dict):
-                                data['users'].pop(user_id, None)
-                        if action == 'delete':
-                            if not previous_user_was_pending:
-                                remaining_pending = sorted(pending_revocations(data) - {user_id})
-                                if remaining_pending or previous_had_pending_key:
-                                    data['_pending_revocations'] = remaining_pending
-                                else:
-                                    data.pop('_pending_revocations', None)
-                            meter_obj = data.get('usage_meter')
-                            if isinstance(meter_obj, dict):
-                                if previous_had_meter_total and isinstance(meter_obj.get('totals'), dict):
-                                    meter_obj['totals'][user_id] = previous_meter_total
-                                if previous_had_meter_adj and isinstance(meter_obj.get('adjustments'), dict):
-                                    meter_obj['adjustments'][user_id] = previous_meter_adj
-                                if not previous_user_was_retired and isinstance(meter_obj.get('retired_users'), list):
-                                    rem_retired = [uid for uid in meter_obj['retired_users'] if uid != user_id]
-                                    if rem_retired:
-                                        meter_obj['retired_users'] = rem_retired
-                                    elif not previous_had_retired_key:
-                                        meter_obj.pop('retired_users', None)
-                                    elif isinstance(previous_retired_val, list):
-                                        meter_obj['retired_users'] = []
-                                    else:
-                                        meter_obj['retired_users'] = previous_retired_val
-                            if previous_ip is None:
-                                ip_tracker.pop(user_id, None)
-                            else:
-                                ip_tracker[user_id] = previous_ip
-                            if previous_speed is None:
-                                speed_tracker.pop(user_id, None)
-                            else:
-                                speed_tracker[user_id] = previous_speed
-                            if previous_deny is None:
-                                global_ip_deny.pop(user_id, None)
-                            else:
-                                global_ip_deny[user_id] = previous_deny
-                    raise
-                if action == 'delete' and hasattr(self, '_kick_old_password_sessions'):
-                    # 网页端销户已落盘（含目录同步不确定分支）：先立即踢断主协议在线会话，再同步备用协议与刷新页面。
-                    self._kick_old_password_sessions(user_id)
-                if not self._sync_reality_clients():
-                    with data_lock:
-                        if action == 'delete' or durability_uncertain:
-                            revoked_pending = True
-                        else:
-                            revoked_pending = False
-                            if not previous_had_user:
-                                if isinstance(data.get('users'), dict):
-                                    data['users'].pop(user_id, None)
-                            else:
-                                data.setdefault('users', {})[user_id] = previous_user
-                    if revoked_pending:
-                        # 锁外重建页面并持久化：用户已删仅待断开连接，页面状态须与最新 users 对齐。
-                        if not durability_uncertain:
-                            regenerate_page()
-                        return self.reply(503, '用户操作已落盘，但节点状态同步尚未确认，后台会自动重试；请稍后刷新页面确认'
-                                          .encode('utf-8'))
-                    try:
-                        save_data()
-                    except Exception as rb_exc:
-                        _log_ignored('manage_user_rollback_save', rb_exc)
-                    return self.reply(503, 'Reality 同步失败，用户操作已撤销，请检查服务后重试'.encode('utf-8'))
-
-                if durability_uncertain:
-                    return self.reply(503, '用户操作已提交，但持久化目录同步不确定，请刷新页面核对状态'.encode('utf-8'))
-                regenerate_page()
-                self.send_response(302)
-                self._responded = True
-                safe_loc = ''.join(ch for ch in str(prefix) if ord(ch) >= 32 and ord(ch) != 127)
-                self.send_header('Location', (safe_loc or '/') + '#users')
-                self.send_header('Cache-Control', 'no-store')
-                self.send_header('X-Content-Type-Options', 'nosniff')
-                self.send_header('X-Frame-Options', 'DENY')
-                self.send_header('Referrer-Policy', 'same-origin')
-                self._send_transport_security_headers()
-                self.send_header('Connection', 'close')
-                self.end_headers()
-                return
-            except (ValueError, TypeError, UnicodeDecodeError):
-                return self.reply(400, '请求无效，请刷新页面后重试'.encode('utf-8'))
-            except Exception as exc:
-                # 保存 / 同步阶段的失败不是请求的错（2026-11-04 修）：旧实现一律回 400，
-                # 磁盘满时管理员看到「Bad request」，重试又撞「用户已存在」。
-                print('[portal] manage-user failed: %s: %s' % (type(exc).__name__, str(exc)[:160]),
-                      file=sys.stderr)
-                return self.reply(500, ('用户操作未能完成（%s），请检查服务器磁盘与日志后刷新页面确认'
-                                        % type(exc).__name__).encode('utf-8'))
-
-        def _parse_login_form_body(self):
-            """解析登录表单请求体并校验内容长度上限与多重头冲突。"""
-            length, code, _ = _parse_request_body_length(self.headers, max_bytes=4096, over_limit_code=400)
-            if code is not None:
-                return code, b'Payload too large' if code == 413 else b'Bad request', None
-            body = self.rfile.read(length).decode('utf-8', errors='ignore') if length > 0 else ''
-            params = parse_qs(body)
-            return None, None, (
-                params.get('username', [''])[0],
-                params.get('password', [''])[0],
-                params.get('remember', ['0'])[0] == '1',
-            )
-
-        def _h_post_login(self, prefix):
-            """登录表单处理：密码错误返回状态码 401 并输出登录结果响应标头对接网关冷却与安全告警。"""
-            try:
-                err_code, err_body, parsed_login = self._parse_login_form_body()
-                if err_code is not None:
-                    return self.reply(err_code, err_body, extra_headers=(('X-Login-Result', 'invalid_payload'),))
-                user, pwd, remember = parsed_login
-            except Exception:
-                return self.reply(400, b'Bad request', extra_headers=(('X-Login-Result', 'invalid_payload'),))
-
-            with data_lock:
-                raw_tok = data.get('token')
-                portal_token = raw_tok if isinstance(raw_tok, str) else ''
-                expected_hash = data.get('auth_hash')
-            if not portal_token or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in portal_token):
-                return self.reply(503, b'Portal token unavailable')
-
-            if self.login_rate_limited():
-                page = login_html(portal_token, error_msg='尝试次数过多，请 10 分钟后再试', username=user)
-                return self.reply(429, page.encode('utf-8'), 'text/html; charset=utf-8', extra_headers=(('X-Login-Result', 'rate_limited'),))
-
-            attempts = [(user, pwd)]
-            if (user.strip(), pwd.strip()) != (user, pwd):
-                attempts.append((user.strip(), pwd.strip()))
-            matched = False
-            if isinstance(expected_hash, str) and expected_hash and expected_hash.isascii():
-                for _user, _pwd in attempts:
-                    submitted_digest = hashlib.sha256(base64.b64encode(f'{_user}:{_pwd}'.encode())).hexdigest()
-                    matched = hmac.compare_digest(submitted_digest, expected_hash) or matched
-
-            if not matched:
-                self.record_login_failure()
-                page = login_html(portal_token, error_msg='用户名或密码不正确，请重新输入', username=user)
-                return self.reply(401, page.encode('utf-8'), 'text/html; charset=utf-8', extra_headers=(('X-Login-Result', 'invalid_credentials'),))
-
-            self.clear_login_failures()
-            sess_val = sign_session(portal_token)
-            max_age = f'; Max-Age={SESSION_MAX_AGE}' if remember else ''
-            secure = '; Secure' if self._is_https_request() else ''
-            cookie = f'hy2_session={sess_val}; Path={_safe_cookie_path_token(portal_token)}; HttpOnly; SameSite=Strict{secure}{max_age}'
-            self.send_response(302)
-            self._responded = True
-            safe_loc = ''.join(ch for ch in str(prefix) if ord(ch) >= 32 and ord(ch) != 127)
-            self.send_header('Location', safe_loc or '/')
-            self.send_header('Set-Cookie', cookie)
-            self.send_header('X-Login-Success', 'admin')
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('X-Frame-Options', 'DENY')
-            self.send_header('Referrer-Policy', 'same-origin')
-            self._send_transport_security_headers()
-            self.send_header('Connection', 'close')
-            self.end_headers()
-            return
-
-        def _h_post_install_warp(self, prefix):
-            """POST /install-warp 的处理逻辑（从 do_POST 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            if not _warp_install_lock.acquire(blocking=False):
-                return self.reply_json(409, {'ok': False, 'error': 'WARP 正在安装中，请等待当前任务完成'})
-            try:
-                def _warp_install_suspended():
-                    try:
-                        if unit_suspended('wireproxy'):
-                            return True
-                    except NameError:
-                        _g_us = globals().get('_unit_suspended')
-                        if callable(_g_us) and _g_us('wireproxy'):
-                            return True
-                    _g_tsa = globals().get('traffic_suspension_active')
-                    if callable(_g_tsa) and _g_tsa():
-                        return True
-                    _g_ss = globals().get('suspend_state')
-                    with data_lock:
-                        if callable(_g_ss):
-                            return _g_ss(data).get('suspended') is True
-                        _ts = data.get('traffic_suspend')
-                        return isinstance(_ts, dict) and _ts.get('suspended') is True
-
-                if _warp_install_suspended():
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '节点因流量超额停用中，请在控制台恢复节点后再安装 WARP'})
-                # 安装脚本 subprocess 超时 180 秒，必须同步抬连接死线。
-                if not self._extend_deadline(240, heavy=True):
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
-                install_warp_sh = r'''
-set -eo pipefail
-export DEBIAN_FRONTEND=noninteractive
-WARP_SOCKS_ADDR="127.0.0.1:19898"
-WGCF_BIN="/usr/local/bin/wgcf"
-WP_BIN="/usr/local/bin/wireproxy"
-WG_DIR="/etc/wireguard"
-WGCF_ACCT="${WG_DIR}/wgcf-account.toml"
-WGCF_CONF="${WG_DIR}/wgcf.conf"
-WP_CFG="${WG_DIR}/wp.conf"
-HY2_CONF="/etc/hysteria/config.yaml"
-log() { echo "[warp] $*"; }
-
-for t in curl jq; do
-    command -v "$t" >/dev/null 2>&1 && continue
-    if command -v apt-get >/dev/null 2>&1; then
-        # 等 dpkg 锁（与 install.sh 同理，2026-11-12）；整个脚本 180 秒超时，这里只等 60 秒。
-        apt-get -o DPkg::Lock::Timeout=60 update -qq >/dev/null 2>&1 || true
-        apt-get -o DPkg::Lock::Timeout=60 install -y -qq "$t" >/dev/null 2>&1 || true
-    elif command -v yum >/dev/null 2>&1; then
-        yum install -y "$t" >/dev/null 2>&1 || true
-    fi
-done
-command -v curl >/dev/null 2>&1 || { echo "缺少 curl，无法继续" >&2; exit 1; }
-
-# 归属检查，与 install.sh 的 install_warp_local_proxy 同一规则（2026-11-03 修）。
-# 旧版网页安装不查也不写归属标记：机器上已有别人的 wireproxy 时直接覆盖它的
-# unit 与 wp.conf；而 install.sh 卸载只认 .hy2-warp-owned，网页装的 WARP 卸载后
-# 还在跑、开机自启、watchdog 每 3 分钟拉起一次，wp.conf 里的私钥也留在盘上。
-WARP_OWNED_MARKER="/etc/hysteria/.hy2-warp-owned"
-WGCF_OWNED_MARKER="/etc/hysteria/.hy2-wgcf-owned"
-if [ -L "$WARP_OWNED_MARKER" ] || [ -L "$WP_BIN" ] || [ -L /etc/systemd/system/wireproxy.service ] || [ -L "$WP_CFG" ] || [ -L "$WGCF_OWNED_MARKER" ] || [ -L "$WGCF_BIN" ]; then
-    echo "检测到 WARP 相关路径为符号链接，已拒绝安装以防覆盖宿主文件。" >&2
-    exit 1
-fi
-if [ ! -f "$WARP_OWNED_MARKER" ]; then
-    if [ -f /etc/systemd/system/wireproxy.service ] && [ -f "$WP_CFG" ] \
-            && grep -qF '# wireproxy config (managed by hysteria2-installer, do not edit)' "$WP_CFG" \
-            && grep -qF 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf' \
-                /etc/systemd/system/wireproxy.service; then
-        :  # 旧版本装的，按我们的认领
-    elif [ -e "$WP_BIN" ] || [ -e /etc/systemd/system/wireproxy.service ] || [ -e "$WP_CFG" ]; then
-        echo "wireproxy 资产已存在但归属无法确认；为避免覆盖宿主服务，已停止 WARP 安装。" >&2
-        exit 1
-    fi
-fi
-# 标记在真正写入第一个 wireproxy 资产前才落（2026-11-04 修，与 install.sh 一致）：
-# 旧实现在下载之前就写，下载失败退出后标记留着，之后机主自己装的 wireproxy
-# 会被下次网页安装直接覆盖、被卸载当成本项目的删掉。
-claim_warp_assets() {
-    if [ -L "$WARP_OWNED_MARKER" ]; then
-        echo "WARP 归属标记不允许为符号链接" >&2
-        exit 1
-    fi
-    if [ ! -f "$WARP_OWNED_MARKER" ]; then
-        (umask 077; : > "$WARP_OWNED_MARKER" && chmod 600 "$WARP_OWNED_MARKER")
-    fi
-}
-claim_wgcf_asset() {
-    if [ -L "$WGCF_OWNED_MARKER" ]; then
-        echo "wgcf 归属标记不允许为符号链接" >&2
-        exit 1
-    fi
-    if [ ! -f "$WGCF_OWNED_MARKER" ]; then
-        (umask 077; : > "$WGCF_OWNED_MARKER" && chmod 600 "$WGCF_OWNED_MARKER")
-    fi
-}
-atomic_write_mode() {
-    local dst="$1" mode="$2" tmp=""
-    if [ -L "$dst" ]; then
-        echo "${dst} 不允许为符号链接" >&2
-        return 1
-    fi
-    trap 'trap - RETURN; rm -f -- "${tmp:-}"' RETURN
-    tmp=$(umask 077; mktemp "${dst}.XXXXXX") || return 1
-    if ! cat > "$tmp" || ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$dst"; then
-        rm -f -- "$tmp"
-        return 1
-    fi
-}
-
-ARCH=$(uname -m)
-case "$ARCH" in
-    x86_64|amd64)   WG_A="amd64"; WP_A="amd64" ;;
-    aarch64|arm64)  WG_A="arm64"; WP_A="arm64" ;;
-    armv7l|armv7)   WG_A="armv7"; WP_A="arm"   ;;
-    *) echo "不支持的 CPU 架构: $ARCH" >&2; exit 1 ;;
-esac
-
-# ---- 完整性校验辅助（与 install.sh / portal.py 主流程同一套规则）----
-# 从 `<sha256>  <name>` 清单里取唯一匹配摘要；忽略注释行、要求严格双列 NF==2，无匹配/多条/畸形 => 失败。
-manifest_sha256() {
-    awk -v f="$2" '
-        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-        NF != 2 { next }
-        {
-            n = $2
-            sub(/^\*/, "", n)
-            while (index(n, "./") == 1) n = substr(n, 3)
-            b = n
-            sub(/.*\//, "", b)
-            if (n == f || b == f) print $1
-        }
-    ' "$1" | tr 'A-F' 'a-f' | sort -u |
-    awk 'NR==1{d=$0} END{if (NR==1 && d ~ /^[0-9a-f]{64}$/) print d; else exit 1}'
-}
-verify_sha() {
-    [[ "$2" =~ ^[0-9a-f]{64}$ ]] || return 1
-    [[ "$(sha256sum "$1" | awk '{print $1}')" == "$2" ]]
-}
-tar_member() {
-    local listing vlisting m clean vline n=0 hit=""
-    listing=$(tar -tzf - <"$2" 2>/dev/null) || return 1
-    while IFS= read -r m; do
-        m="${m%$'\r'}"
-        clean="$m"
-        while [[ "$clean" == ./* ]]; do clean="${clean#./}"; done
-        case "$m" in /*|*\\*|*:* ) return 2 ;; esac
-        [[ "$m" =~ [[:cntrl:]] ]] && return 2
-        case "$clean" in ""|/*|..|../*|*/../*|*/.. ) return 2 ;; esac
-        if [[ "$clean" == "$1" ]]; then n=$((n + 1)); hit="$m"; fi
-    done <<<"$listing"
-    vlisting=$(tar -tvzf - <"$2" 2>/dev/null) || return 1
-    while IFS= read -r vline; do
-        case "$vline" in -*|d*) ;; *) return 2 ;; esac
-    done <<<"$vlisting"
-    [[ $n -eq 1 ]] || return 3
-    echo "$hit"
-}
-
-if [ ! -x "$WGCF_BIN" ]; then
-    [ -L "$WGCF_BIN" ] && { echo "${WGCF_BIN} 不允许为符号链接" >&2; exit 1; }
-    log "下载 wgcf 二进制..."
-    RAW=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 20 --max-filesize 2097152 https://api.github.com/repos/ViRb3/wgcf/releases/latest 2>/dev/null || true)
-    if command -v jq >/dev/null 2>&1; then
-        TAG=$(printf '%s' "$RAW" | jq -r '.tag_name // empty' 2>/dev/null || true)
-    else
-        TAG=$(printf '%s' "$RAW" | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4)
-    fi
-    VER="${TAG#v}"
-    if [[ -z "$VER" || "$VER" == "null" || "$VER" == *..* || ! "$VER" =~ ^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]]; then
-        VER="2.3.0"
-    fi
-    WG_DL="wgcf_${VER}_linux_${WG_A}"
-    TD=$(umask 077; mktemp -d)
-    trap 'rm -rf "$TD"' EXIT
-    # 先取该版本官方 checksums.txt，取不到就放弃（不做无校验下载）。
-    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --max-filesize 2097152 --retry 2 -o "${TD}/checksums.txt" \
-            "https://github.com/ViRb3/wgcf/releases/download/v${VER}/checksums.txt" 2>/dev/null; then
-        rm -rf "$TD"; echo "取不到 wgcf v${VER} 的官方 checksums.txt，已放弃安装" >&2; exit 1
-    fi
-    WANT=$(manifest_sha256 "${TD}/checksums.txt" "$WG_DL") || WANT=""
-    if [ -z "$WANT" ]; then
-        rm -rf "$TD"; echo "checksums.txt 中 ${WG_DL} 的摘要缺失或不唯一，已放弃安装" >&2; exit 1
-    fi
-    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 90 --max-filesize 167772160 -o "${TD}/${WG_DL}" "https://github.com/ViRb3/wgcf/releases/download/v${VER}/${WG_DL}"; then
-        rm -rf "$TD"; echo "wgcf 下载失败 (v${VER}/${WG_A})" >&2; exit 1
-    fi
-    if ! verify_sha "${TD}/${WG_DL}" "$WANT"; then
-        rm -rf "$TD"; echo "wgcf 校验失败：SHA256 与官方 checksums.txt 不一致" >&2; exit 1
-    fi
-    WGCF_STAGE=$(umask 077; mktemp "${WGCF_BIN}.new.XXXXXX") || { rm -rf "$TD"; exit 1; }
-    install -m 755 "${TD}/${WG_DL}" "$WGCF_STAGE" || { rm -rf "$TD" "$WGCF_STAGE"; exit 1; }
-    rm -rf "$TD"; trap - EXIT
-    mv -f "$WGCF_STAGE" "$WGCF_BIN" || { rm -f "$WGCF_STAGE"; exit 1; }
-    claim_wgcf_asset
-fi
-
-if [ ! -x "$WP_BIN" ]; then
-    [ -L "$WP_BIN" ] && { echo "${WP_BIN} 不允许为符号链接" >&2; exit 1; }
-    log "下载 wireproxy 二进制..."
-    RAW=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 20 --max-filesize 2097152 https://api.github.com/repos/whyvl/wireproxy/releases/latest 2>/dev/null || true)
-    if command -v jq >/dev/null 2>&1; then
-        TAG=$(printf '%s' "$RAW" | jq -r '.tag_name // empty' 2>/dev/null || true)
-    else
-        TAG=$(printf '%s' "$RAW" | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4)
-    fi
-    case "$TAG" in ""|null) TAG="v1.1.3" ;; esac
-    if [[ "$TAG" == *..* || ! "$TAG" =~ ^v?[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]]; then
-        TAG="v1.1.3"
-    fi
-    WP_DL="wireproxy_linux_${WP_A}.tar.gz"
-    # 先清掉上一个临时目录：旧 trap 只认当前的 $TD，直接重新赋值会让
-    # wgcf 那次 mktemp 的目录永远留在 /tmp（2026-10-30 修）。
-    rm -rf "$TD"
-    TD=$(umask 077; mktemp -d)
-    trap 'rm -rf "$TD"' EXIT
-    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --max-filesize 2097152 --retry 2 -o "${TD}/checksums.txt" \
-            "https://github.com/whyvl/wireproxy/releases/download/${TAG}/checksums.txt" 2>/dev/null; then
-        rm -rf "$TD"; echo "取不到 wireproxy ${TAG} 的官方 checksums.txt，已放弃安装" >&2; exit 1
-    fi
-    WANT=$(manifest_sha256 "${TD}/checksums.txt" "$WP_DL") || WANT=""
-    if [ -z "$WANT" ]; then
-        rm -rf "$TD"; echo "checksums.txt 中 ${WP_DL} 的摘要缺失或不唯一，已放弃安装" >&2; exit 1
-    fi
-    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 90 --max-filesize 167772160 -o "${TD}/${WP_DL}" "https://github.com/whyvl/wireproxy/releases/download/${TAG}/${WP_DL}"; then
-        rm -rf "$TD"; echo "wireproxy 下载失败 (${TAG}/${WP_A})" >&2; exit 1
-    fi
-    if ! verify_sha "${TD}/${WP_DL}" "$WANT"; then
-        rm -rf "$TD"; echo "wireproxy 校验失败：SHA256 与官方 checksums.txt 不一致" >&2; exit 1
-    fi
-    MEMBER=$(tar_member wireproxy "${TD}/${WP_DL}") || {
-        rm -rf "$TD"; echo "wireproxy 包内含不安全路径或成员不唯一，已放弃安装" >&2; exit 1; }
-    mkdir -p "${TD}/x"
-    if ! tar -xzf "${TD}/${WP_DL}" -C "${TD}/x" "$MEMBER" 2>/dev/null; then
-        rm -rf "$TD"; echo "wireproxy 解压失败" >&2; exit 1
-    fi
-    if [ ! -f "${TD}/x/${MEMBER}" ] || [ -L "${TD}/x/${MEMBER}" ]; then
-        rm -rf "$TD"; echo "wireproxy 解压成员非法，已放弃安装" >&2; exit 1
-    fi
-    WP_STAGE=$(umask 077; mktemp "${WP_BIN}.new.XXXXXX") || { rm -rf "$TD"; exit 1; }
-    install -m 755 "${TD}/x/${MEMBER}" "$WP_STAGE" || { rm -rf "$TD" "$WP_STAGE"; exit 1; }
-    rm -rf "$TD"; trap - EXIT
-    claim_warp_assets
-    mv -f "$WP_STAGE" "$WP_BIN" || { rm -f "$WP_STAGE"; exit 1; }
-fi
-
-if [ -L "$WG_DIR" ] || [ -L "$WGCF_ACCT" ] || [ -L "$WGCF_CONF" ] || [ -L "$WP_CFG" ]; then
-    echo "WireGuard 配置目录或文件不允许为符号链接" >&2
-    exit 1
-fi
-mkdir -p "$WG_DIR"
-chmod 700 "$WG_DIR" 2>/dev/null || true
-if [ ! -f "$WGCF_ACCT" ]; then
-    log "匿名注册 Cloudflare WARP 设备..."
-    WGCF_LOG=$(umask 077; mktemp)
-    if ! (umask 077; "$WGCF_BIN" --config "$WGCF_ACCT" register --accept-tos >"$WGCF_LOG" 2>&1); then
-        tail -n 20 "$WGCF_LOG" >&2 || true
-        rm -f "$WGCF_LOG"
-        echo "WARP 匿名注册失败" >&2
-        exit 1
-    fi
-    rm -f "$WGCF_LOG"
-fi
-chmod 600 "$WGCF_ACCT" 2>/dev/null || true
-if [ ! -f "$WGCF_CONF" ]; then
-    WGCF_LOG=$(umask 077; mktemp)
-    if ! (umask 077; cd "$WG_DIR" && "$WGCF_BIN" --config "$WGCF_ACCT" generate >"$WGCF_LOG" 2>&1); then
-        tail -n 20 "$WGCF_LOG" >&2 || true
-        rm -f "$WGCF_LOG"
-        echo "WARP 配置生成失败" >&2
-        exit 1
-    fi
-    rm -f "$WGCF_LOG"
-fi
-if [ -L "$WGCF_OWNED_MARKER" ] || [ -L "${WG_DIR}/wgcf-profile.conf" ] || [ -L /root/wgcf-profile.conf ] || [ -L "$WGCF_CONF" ]; then
-    echo "检测到 wgcf 配置或归属标记路径为符号链接，已中止以防篡改宿主文件权限。" >&2
-    exit 1
-fi
-if [ ! -L "${WG_DIR}/wgcf-profile.conf" ] && [ -f "${WG_DIR}/wgcf-profile.conf" ] && [ ! -f "$WGCF_CONF" ]; then
-    mv -f -- "${WG_DIR}/wgcf-profile.conf" "$WGCF_CONF"
-fi
-if [ ! -L /root/wgcf-profile.conf ] && [ -f /root/wgcf-profile.conf ] && [ ! -f "$WGCF_CONF" ]; then
-    mv -f -- /root/wgcf-profile.conf "$WGCF_CONF"
-fi
-if [ -L "$WGCF_CONF" ] || [ ! -f "$WGCF_CONF" ]; then
-    echo "未找到 wgcf 生成的 WireGuard 配置或路径为符号链接" >&2
-    exit 1
-fi
-[ ! -L "$WGCF_CONF" ] || { echo "WireGuard 配置文件不允许为符号链接" >&2; exit 1; }
-chmod 600 "$WGCF_CONF" 2>/dev/null || true
-
-WG_PRIV=$(awk '/^PrivateKey/{print $3; exit}' "$WGCF_CONF" | tr -d '\r')
-WG_PUB=$(awk -F'= ' '/^PublicKey/{print $2; exit}' "$WGCF_CONF" | tr -d '\r')
-WG_EP=$(awk -F'= ' '/^Endpoint/{print $2; exit}' "$WGCF_CONF" | tr -d '\r')
-# 与 install.sh 一致：用 wgcf 下发的双栈地址，否则解析到 IPv6 的 WARP 域名连不上。
-WG_ADDR=$(awk -F'= ' '/^Address/{print $2; exit}' "$WGCF_CONF" | tr -d '\r')
-[ -n "$WG_ADDR" ] || WG_ADDR="172.16.0.2/32"
-case "$WG_ADDR" in *:*) WG_ALLOWED="0.0.0.0/0, ::/0" ;; *) WG_ALLOWED="0.0.0.0/0" ;; esac
-if [ -z "$WG_PRIV" ] || [ -z "$WG_PUB" ] || [ -z "$WG_EP" ] \
-        || [[ "$WG_PRIV$WG_PUB$WG_EP$WG_ADDR" =~ [[:cntrl:]] ]]; then
-    echo "WireGuard 配置解析失败 (PrivateKey/PublicKey/Endpoint 缺失或含控制字符)" >&2
-    exit 1
-fi
-
-claim_warp_assets
-(
-    umask 077
-    WP_TMP=$(mktemp "${WP_CFG}.XXXXXX")
-    trap 'rm -f "${WP_TMP:-}"' EXIT
-    cat > "$WP_TMP" <<WPEOF
-# wireproxy config (managed by hysteria2-installer, do not edit)
-[Interface]
-Address = ${WG_ADDR}
-PrivateKey = ${WG_PRIV}
-DNS = 1.1.1.1
-
-[Peer]
-PublicKey = ${WG_PUB}
-Endpoint = ${WG_EP}
-AllowedIPs = ${WG_ALLOWED}
-PersistentKeepalive = 25
-
-[Socks5]
-BindAddress = ${WARP_SOCKS_ADDR}
-WPEOF
-    chmod 600 "$WP_TMP"
-    mv -f "$WP_TMP" "$WP_CFG"
-    trap - EXIT
-)
-
-atomic_write_mode /etc/systemd/system/wireproxy.service 644 <<'WPSVCEOF'
-[Unit]
-Description=WireProxy (Cloudflare WARP SOCKS5)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf
-Restart=on-failure
-RestartSec=5
-LimitNOFILE=65535
-
-[Install]
-WantedBy=multi-user.target
-WPSVCEOF
-systemctl daemon-reload
-if ! systemctl enable wireproxy >/dev/null 2>&1; then
-    echo "wireproxy 开机自启配置失败" >&2
-    exit 1
-fi
-systemctl reset-failed wireproxy >/dev/null 2>&1 || true
-if ! systemctl restart wireproxy >/dev/null 2>&1 || [ "$(systemctl is-active wireproxy 2>/dev/null || true)" != "active" ]; then
-    echo "wireproxy 启动失败，请检查 journalctl -u wireproxy -n 30" >&2
-    exit 1
-fi
-sleep 3
-
-if ! curl --proto '=https' --proto-redir '=https' --proxy "socks5h://${WARP_SOCKS_ADDR}" --silent --fail --max-time 10 --max-filesize 65536 https://api4.ipify.org >/dev/null 2>&1; then
-    echo "wireproxy 已启动但 WARP socks5 探活失败（上游可能受限或被封禁）" >&2
-    exit 1
-fi
-log "WARP socks5 探活成功"
-
-# config.yaml 里旧 40000 端口的 WARP 出站不在这里 sed（2026-11-04 修）：脚本在出站
-# 应用锁之外，与正在进行的应用 / 回滚互相覆盖，且原地改写不落盘同步。脚本成功后
-# 由门户在 warp_apply_lock 内改写并原子落盘。
-
-if systemctl list-unit-files 2>/dev/null | grep -q '^warp-svc'; then
-    log "检测到旧的 cloudflare-warp 客户端，已停用（统一走 wireproxy 出口）"
-    systemctl disable --now warp-svc >/dev/null 2>&1 || true
-fi
-
-atomic_write_mode /usr/local/bin/hy2-warp-watchdog.sh 755 <<'WDE'
-#!/usr/bin/env bash
-set -u
-# 两个探测点都不通才重启：只看 ipify 的话，ipify 自己故障会让 wireproxy 每 3 分钟被白白重启一次。
-probe() { curl --proto '=https' --proto-redir '=https' --proxy socks5h://127.0.0.1:19898 --silent --fail --max-time 6 --max-filesize 65536 "$1" >/dev/null 2>&1; }
-if ! probe https://api4.ipify.org && ! probe https://www.cloudflare.com/cdn-cgi/trace; then
-    logger -t hy2-warp-watchdog "WARP local proxy failed. Restarting wireproxy..."
-    systemctl reset-failed wireproxy >/dev/null 2>&1 || true
-    systemctl restart wireproxy >/dev/null 2>&1 || true
-fi
-WDE
-
-atomic_write_mode /etc/systemd/system/hy2-warp-watchdog.service 644 <<'WDSE'
-[Unit]
-Description=Cloudflare WARP Watchdog for Hysteria 2
-After=network.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/hy2-warp-watchdog.sh
-WDSE
-
-atomic_write_mode /etc/systemd/system/hy2-warp-watchdog.timer 644 <<'WDTE'
-[Unit]
-Description=Run WARP Watchdog every 3 minutes
-
-[Timer]
-OnBootSec=1min
-OnUnitActiveSec=3min
-Unit=hy2-warp-watchdog.service
-
-[Install]
-WantedBy=timers.target
-WDTE
-systemctl daemon-reload
-if ! systemctl enable --now hy2-warp-watchdog.timer >/dev/null 2>&1; then
-    echo "WARP 守护定时器 hy2-warp-watchdog.timer 启用失败" >&2
-    exit 1
-fi
-log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
-'''
-                res = subprocess.run(['bash', '-c', install_warp_sh], capture_output=True, text=True, errors='replace', timeout=180)
-                if res.returncode != 0:
-                    err_detail = (res.stderr or res.stdout or '').strip()
-                    # 🔴 2026-10-28 修：裸 bash -c 脚本失败时 stderr 常为空
-                    # （set -e 中断、无 trap），旧代码会回一句「安装失败: 安装失败」
-                    # —— 与没说一样，且没有任何落盘日志可查。
-                    # 现在：a) 兜底文案写明最常见根因与排查命令；
-                    # b) 尾部输出写进 stderr 日志（journalctl -u hysteria-portal 可见）。
-                    if not err_detail:
-                        print('[portal] install-warp failed rc=%d stdout_tail=%r' % (
-                            res.returncode, (res.stdout or '')[-500:]), file=sys.stderr, flush=True)
-                        err_detail = ('脚本中断且无错误输出（rc=%d）。常见原因：apt 源不可达、'
-                                      'wgcf 注册接口被限流。排查：journalctl -u hysteria-portal -n 50'
-                                      % res.returncode)
-                    return self.reply_json(500, {'ok': False, 'error': f'安装失败: {err_detail[-400:]}'})
-
-                # 安装脚本运行期间若并发触发整机流量停用，严禁改写 config.yaml / data['warp_enabled'] 或保留活跃服务。
-                if _warp_install_suspended():
-                    for _stop_cmd in (
-                        ['systemctl', 'stop', 'hy2-warp-watchdog.timer'],
-                        ['systemctl', 'stop', 'wireproxy'],
-                    ):
-                        try:
-                            subprocess.run(_stop_cmd, capture_output=True, timeout=15)
-                        except Exception:
-                            pass
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '节点因流量超额停用中，已中止启用 WARP，请在控制台恢复节点后再试'})
-
-                # 旧版官方 cloudflare-warp 客户端监听 40000：wireproxy 装好后把 config.yaml
-                # 里指向它的出站改成 19898。在出站应用锁内改，并原子落盘（2026-11-04 修）：
-                # 旧实现由安装脚本在锁外 sed -i，与正在进行的应用 / 回滚互相覆盖。
-                with warp_apply_lock:
-                    hy2_conf = Path('/etc/hysteria/config.yaml')
-                    try:
-                        if hy2_conf.is_symlink() or not hy2_conf.is_file() or hy2_conf.lstat().st_size > 4 * 1024 * 1024:
-                            conf_text = None
-                        else:
-                            conf_text = hy2_conf.read_bytes().decode('utf-8', errors='replace')
-                    except OSError:
-                        conf_text = None
-                    if conf_text is not None:
-                        migrated = re.sub(r'(?m)^(\s+addr:\s*)127\.0\.0\.1:40000\s*$',
-                                          r'\g<1>127.0.0.1:19898', conf_text)
-                        if migrated != conf_text:
-                            atomic_write_private(hy2_conf, migrated.encode('utf-8'))
-                # Install success is not routing success: apply the domain ACL
-                # directly, never call the legacy script with mismatched arguments.
-                with data_lock:
-                    previous_warp_enabled_exists = 'warp_enabled' in data
-                    previous_warp_rules_exists = 'warp_rules' in data
-                    previous_warp_enabled = copy.deepcopy(data.get('warp_enabled'))
-                    previous_warp_rules = copy.deepcopy(data.get('warp_rules'))
-                    data['warp_enabled'] = True
-                    if not isinstance(data.get('warp_rules'), list):
-                        data['warp_rules'] = list(DEFAULT_WARP_DOMAINS)
-                try:
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    raise
-                except OSError:
-                    with data_lock:
-                        if previous_warp_enabled_exists:
-                            data['warp_enabled'] = previous_warp_enabled
-                        else:
-                            data.pop('warp_enabled', None)
-                        if previous_warp_rules_exists:
-                            data['warp_rules'] = previous_warp_rules
-                        else:
-                            data.pop('warp_rules', None)
-                    raise
-                return self._reply_with_warp_apply({
-                    'message': 'WARP 通道安装完成，正在应用分流配置。',
-                })
-            except AtomicWriteDurabilityError as e:
-                return self.reply_json(503, {'ok': False, 'error': f'状态落盘不确定: {str(e)}'})
-            except Exception as e:
-                return self.reply_json(500, {'ok': False, 'error': f'执行异常: {str(e)}'})
-            finally:
-                _warp_install_lock.release()
-
         def do_HEAD(self):
             """HEAD 与 GET 走同一套路由，只是不发正文（2026-11-04 修）。
 
@@ -19840,2146 +22108,6 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 # 生成不出二维码或内容异常时给一张说明图（2026-11-13 修）：旧实现回空内容，页面上是一个裂开的图片。
                 content = QR_UNAVAILABLE_SVG.encode('utf-8')
             self.reply(200, content, mime)
-
-        # 只读节点接口、用户订阅与下载。保留各路由原有的认证与响应顺序。
-        def _route_capabilities(self):
-            # 节点能力总览（2026-10-04 加）。
-            # 续期连接死线，避免多个 systemctl/sysctl/sing-box 子进程串行探测触顶超时。
-            if hasattr(self, '_extend_deadline'):
-                self._extend_deadline(45)
-            #
-            # 为什么需要：主面板要一眼知道「这台节点有什么、什么版本、
-            # 什么开着」。此前这些信息散在 /reality-status、/bbr-status、
-            # /warp-status、/awg-state 等多个端点上，而且**全部走网页会话
-            # 鉴权**（is_authenticated），Bearer api_key 够不到 ——
-            # 于是主面板只能显示"未知"。
-            #
-            # 设计边界（很重要）：
-            #   * 只暴露**能力、状态与客户端公开参数**。
-            #   * **服务端机密绝不出现**：private_key、api_key、任何用户的密码。
-            #   * 为什么公开参数（pbk/sid/sni）可以在这里给：
-            #     它们本来就会写进下发给客户端的订阅链接，属于「客户端
-            #     配置必须携带的公开值」，不是机密。主面板要生成合并
-            #     订阅就必须拿到它们。
-            #   * 收窄到**白名单**（见 _reality_public_params）：只挑
-            #     明确要用的几个键，不做整字典透传 —— 这样以后
-            #     reality_config 里新增任何字段都不会自动泄漏出去。
-            m = read_meta_file(meta_path)
-            with data_lock:
-                d_snap = {
-                    'reality': dict(config_section(data, 'reality_config')),
-                    'vmess': dict(config_section(data, 'vmess_config')),
-                    'vlessenc': dict(config_section(data, 'vlessenc_config')),
-                    'anytls': dict(config_section(data, 'anytls_config')),
-                    'tuic': dict(config_section(data, 'tuic_config')),
-                    'warp_enabled': bool(data.get('warp_enabled')),
-                    'users_count': len(user_table(data)),
-                    'proxy_services': proxy_services(data),
-                }
-            # 协议是否真的在服务，以 xray.json 里有没有托管入站为准 ——
-            # data 里的配置是「上次生成成功」的残留，停用后仍在。
-            try:
-                _xp = Path('/etc/hysteria/xray.json')
-                _xst = _xp.lstat()
-                if _xp.is_symlink() or not _xp.is_file() or _xst.st_size > 4 * 1024 * 1024:
-                    raise ValueError('xray.json 非法或过大')
-                _xcfg = json.loads(_xp.read_bytes().decode('utf-8', errors='replace'))
-                if not isinstance(_xcfg, dict):
-                    raise ValueError('xray.json 顶层非对象')
-                d_snap['vmess_inbound'] = managed_inbound_active(_xcfg, VMESS_INBOUND_TAG)
-                d_snap['reality_inbound'] = managed_inbound_active(_xcfg, REALITY_INBOUND_TAG)
-                d_snap['vlessenc_inbound'] = managed_inbound_active(_xcfg, VLESSENC_INBOUND_TAG)
-            except Exception:
-                d_snap['vmess_inbound'] = False
-                d_snap['reality_inbound'] = False
-                d_snap['vlessenc_inbound'] = False
-
-            def _svc_active(unit):
-                try:
-                    out = subprocess.run(['systemctl', 'is-active', unit],
-                                         capture_output=True, text=True,
-                                         encoding='utf-8', errors='replace',
-                                         timeout=3).stdout.strip()
-                    return out == 'active'
-                except Exception:
-                    return False
-
-            def _bin(name):
-                return Path('/usr/local/bin/' + name).exists()
-
-            def _bbr_now():
-                """读当前内核拥塞控制算法。返回 (是否 BBR 系, 算法名)。
-
-                        ⚠️ 每个请求跑一次 sysctl 是本意：BBR 是**内核运行态**，
-                        缓存它会让面板显示与真实状态脱节（刚开完 BBR 却仍显示 cubic）。
-                        sysctl -n 是纯内存读取，开销可忽略。
-                        """
-                try:
-                    cc = subprocess.run(
-                        ['sysctl', '-n', 'net.ipv4.tcp_congestion_control'],
-                        capture_output=True, text=True,
-                        encoding='utf-8', errors='replace', timeout=3
-                    ).stdout.strip()
-                    cc = ''.join(ch for ch in cc if ord(ch) >= 32 and ord(ch) != 127)
-                except Exception:
-                    cc = ''
-                return (cc.startswith('bbr'), cc)
-
-            singbox_installed = bool(_singbox_version())
-            bbr_enabled, bbr_algo = _bbr_now()
-            vmess_port = _valid_port(d_snap['vmess'].get('port'))
-            vlessenc_port = _valid_port(d_snap['vlessenc'].get('port'))
-            anytls_port = _valid_port(d_snap['anytls'].get('port'))
-            tuic_port = _valid_port(d_snap['tuic'].get('port'))
-            vmess_domain = _clean_host_scalar(d_snap['vmess'].get('domain'))
-            try:
-                vmess_ws_path = _clean_ws_path(d_snap['vmess'].get('ws_path'))
-            except NameError:
-                _raw_ws_path = d_snap['vmess'].get('ws_path')
-                vmess_ws_path = (
-                    _raw_ws_path
-                    if (isinstance(_raw_ws_path, str) and 1 <= len(_raw_ws_path) <= 128
-                        and _raw_ws_path.startswith('/')
-                        and not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f
-                                    or ch in '?#\\\'"' for ch in _raw_ws_path))
-                    else ''
-                )
-            vmess_sni = _clean_host_scalar(d_snap['vmess'].get('sni'))
-            vlessenc_domain = _clean_host_scalar(d_snap['vlessenc'].get('domain'))
-            vlessenc_sni = _clean_host_scalar(d_snap['vlessenc'].get('sni'))
-            anytls_domain = _clean_host_scalar(d_snap['anytls'].get('domain'))
-            anytls_sni = _clean_host_scalar(d_snap['anytls'].get('sni'))
-            tuic_domain = _clean_host_scalar(d_snap['tuic'].get('domain'))
-            tuic_sni = _clean_host_scalar(d_snap['tuic'].get('sni'))
-            _hop_tuple = clean_hop_range(m.get('hop_port_range'))
-            _hop_text = ('%d-%d' % _hop_tuple) if _hop_tuple else ''
-
-            # 节点门户自身版本：流式扫描 __file__ 命中 PORTAL_VERSION 即停，
-            # 避免旧版 [:80] 截断漏掉定义及整文件读入内存；不可读时回落模块常量。
-            portal_version = PORTAL_VERSION
-            try:
-                with Path(__file__).open(encoding='utf-8', errors='replace') as _ver_fp:
-                    for line in _ver_fp:
-                        if line.startswith('PORTAL_VERSION'):
-                            rhs = line.split('=', 1)[1].split('#', 1)[0].strip()
-                            parsed_ver = rhs.strip('"\'')
-                            if parsed_ver:
-                                portal_version = parsed_ver
-                            break
-            except Exception:
-                portal_version = PORTAL_VERSION
-
-            # 端口一律经 _valid_port（2026-11-03 修）：任何一个协议段的端口被改坏成
-            # 字符串，旧写法 int() 抛异常，整个 capabilities 回 500，控制台看不到这台节点。
-            return self.reply_json(200, {
-                'ok': True,
-                'portal_version': portal_version,
-                'generated_at': int(time.time()),
-                'protocols': {
-                    # 主协议恒有；其余按实际安装情况报。
-                    'hysteria2': {
-                        'installed': True,
-                        'active': _svc_active('hysteria-server'),
-                        'port': _valid_port(m.get('listen_port')),
-                    },
-                    'vless_reality': dict(
-                        {
-                            'installed': _bin('xray'),
-                            # 与 /reality-status 同一判据：看 Reality 入站是否存在。
-                            # 只看 Xray 进程会让「只开了 VMess」的节点报 Reality 运行中。
-                            'active': d_snap['reality_inbound'],
-                            'port': _valid_port(d_snap['reality'].get('port')),
-                            # 是否已配置。
-                            #
-                            # short_id 是配置过的可靠标志（每次生成配置都会写它）。
-                            'configured': bool(d_snap['reality'].get('short_id')),
-                        },
-                        # ---- 客户端公开参数（2026-10-04 加）----
-                        #
-                        # 为什么必须给：主面板要把 Reality 接进**合并订阅**，
-                        # 就必须知道每台节点自己的 pbk / sid / sni。
-                        # 此前只有节点 Web 会话能看到这些值，Bearer 通道
-                        # 拿不到 —— 于是面板只能下发 Hy2，订阅里永远没有
-                        # Reality（2026-10-04 实测确认的缺口）。
-                        #
-                        # 边界（很重要）：这里给的是**客户端配置必须携带的
-                        # 公开值** —— pbk/sid/sni 本来就会写进订阅链接，
-                        # 客户端人手一份，不是机密。
-                        # **private_key 永远不在此输出**，它才是真正的服务端机密。
-                        **_reality_public_params(d_snap['reality']),
-                    ),
-                    # VMess-WS-TLS（2026-10-24 加）。与 Reality 一样只给
-                    # 客户端公开参数；ws_path 本来就是订阅里的公开路径，
-                    # 证书私钥路径绝不在此输出。
-                    'vmess': dict(
-                        {
-                            'installed': _bin('xray'),
-                            'active': d_snap['vmess_inbound'],
-                            'configured': bool(vmess_domain),
-                        },
-                        **({'port': vmess_port} if vmess_port else {}),
-                        **({'domain': vmess_domain} if vmess_domain else {}),
-                        **({'ws_path': vmess_ws_path} if vmess_ws_path else {}),
-                        **({'sni': vmess_sni} if vmess_sni else {}),
-                    ),
-                    # VLESS Encryption：同样只暴露客户端需要的参数，
-                    # decryption（服务端私钥）绝不出现在这里。
-                    'vlessenc': dict(
-                        {
-                            'installed': _bin('xray'),
-                            'active': d_snap['vlessenc_inbound'],
-                            'configured': bool(vlessenc_domain),
-                        },
-                        **({'port': vlessenc_port} if vlessenc_port else {}),
-                        **({'domain': vlessenc_domain} if vlessenc_domain else {}),
-                        **({'sni': vlessenc_sni} if vlessenc_sni else {}),
-                    ),
-                    # AnyTLS（2026-10-29 补）：由独立的 sing-box 进程承载，
-                    # 所以 installed 看 sing-box、active 看 hy2-anytls 服务。
-                    # 同样只给客户端公开参数，secret（服务端派生密钥）不外泄。
-                    'anytls': dict(
-                        {
-                            'installed': singbox_installed,
-                            # 与 /anytls-status、_active_*_config 同一判据：
-                            # 「已启用且配置文件在」。只看服务状态会在
-                            # 配置被删/损坏但进程还在时误报能力可用。
-                            'active': _active_anytls_config() is not None
-                                      and _svc_active(ANYTLS_SERVICE),
-                            'configured': bool(anytls_domain),
-                        },
-                        **({'port': anytls_port} if anytls_port else {}),
-                        **({'domain': anytls_domain} if anytls_domain else {}),
-                        **({'sni': anytls_sni} if anytls_sni else {}),
-                    ),
-                    # TUIC（2026-10-31 加）：同样由 sing-box 承载，端口为 UDP。
-                    'tuic': dict(
-                        {
-                            'installed': singbox_installed,
-                            'active': _active_tuic_config() is not None
-                                      and _svc_active(TUIC_SERVICE),
-                            'configured': bool(tuic_domain),
-                        },
-                        **({'port': tuic_port} if tuic_port else {}),
-                        **({'domain': tuic_domain} if tuic_domain else {}),
-                        **({'sni': tuic_sni} if tuic_sni else {}),
-                    ),
-                },
-                'extras': {
-                    'gost': {'installed': _bin('gost'),
-                             'active': _svc_active('gost'),
-                             'services': len(d_snap['proxy_services'])},
-                    'amneziawg': {'installed': _bin('amneziawg-go'),
-                                  # 单元名是 amneziawg-server，amneziawg-go 只是二进制名（2026-11-03 修）：
-                                  # 旧写法查一个不存在的单元，控制台上每台节点的 AWG 都显示停止。
-                                  'active': _svc_active(AWG_SVC_NAME)},
-                    'warp': {'installed': Path('/etc/hysteria/warp').exists()
-                             or _bin('wireproxy'),
-                             'enabled': d_snap['warp_enabled']},
-                    'bbr': {'enabled': bbr_enabled, 'algo': bbr_algo},
-                    # 证书到期一并带出（2026-10-09）：主面板的节点列表
-                    # 需要在**到期前**就把临期节点标出来，而不是等用户
-                    # 报障「昨天还好好的今天连不上」才回来查。只给面板
-                    # 排障必需的最小字段，不泄露私钥之类的东西。
-                    'cert': _cert_summary(meta_path.parent, m),
-                },
-                'node': {
-                    'public_ip': _clean_host_scalar(m.get('public_ip')),
-                    'server_name': _clean_host_scalar(m.get('server_name')),
-                    'is_insecure': clean_node_identity(m)[0],
-                    'hop_port_range': _hop_text,
-                    'users_count': d_snap['users_count'],
-                },
-            })
-
-        def _route_user_get(self, sub):
-            user_id = sub[len('users/get/'):]
-            if not VALID_USER_ID_RE.match(user_id):
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid user_id format'})
-            with data_lock:
-                _raw_users = data.get('users')
-                u = _raw_users.get(user_id) if isinstance(_raw_users, dict) else None
-                # 条目不是对象时按不存在返回 404（2026-11-06 修），旧实现 u.items() 抛异常
-                missing_user = not isinstance(u, dict)
-                result = None
-                if not missing_user:
-                    result = {k: copy.deepcopy(v) for k, v in u.items() if k not in ('password', 'view_nonce')}
-                    # 与 users/list 对齐：同时给 traffic_* 与原始名，任一套都能读到。
-                    result.setdefault('traffic_limit_bytes', result.get('limit_bytes', 0))
-                    result.setdefault('traffic_used_bytes', result.get('used_bytes', 0))
-            if missing_user:
-                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                return self.reply_json(404, {'ok': False, 'error': 'User not found'})
-            return self.reply_json(200, {'ok': True, 'user_id': user_id, 'user': result})
-
-        def _route_node_meta(self):
-            m = read_meta_file(meta_path)
-            with data_lock:
-                users_count = len(user_table(data))
-            # 🔴 白名单，2026-10-09 修（真实泄漏）：
-            # 原来直接把整个 client_meta.json 原样返回，而 install.sh 往里写了
-            # auth_password 与 obfs_password。api_key 是**低权限**凭据
-            # （见 page_html 里那段说明：权限低于 Basic，够不着网页端），
-            # 把它按设计发到商城/自动化脚本手上，却顺带送了机主密码 ——
-            # 无限流量、不过期。用低权限凭据换高权限凭据就是提权。
-            # 实测已确认 auth_password / obfs_password 都被返回。
-            # capabilities 早就是白名单的，这里对齐同一套做法。
-            # 真按白名单取（2026-11-13 修）：旧实现只剔除三个已知密钥，client_meta.json
-            # 以后新增的任何字段（包括新的密钥）都会自动发给只持有低权限 api_key 的一方。
-            # 控制台读的就是这几项（hy2-ops-console 的 portalMeta）。
-            _public_keys = ('public_ip', 'server_name', 'listen_port', 'subscription_port',
-                            'hop_port_range', 'cert_type', 'is_insecure')
-            public_meta = {k: m[k] for k in _public_keys if k in m}
-            return self.reply_json(200, {'ok': True, 'meta': public_meta, 'users_count': users_count, 'time': int(time.time())})
-
-        def _route_share(self, subpath, _portal_tok):
-            user_rest = subpath[2:].split('?', 1)[0]
-            parts = user_rest.split('/', 1)
-            target_uid = parts[0]
-            action_file = parts[1] if len(parts) > 1 else ''
-
-            if not VALID_USER_ID_RE.match(target_uid):
-                return self.reply(400, b'Invalid user_id format')
-            if target_uid in RESERVED_USER_IDS:
-                return self.reply(403, b'Access denied')
-
-            authed = self.is_authenticated()
-            if not authed and getattr(self, '_auth_rate_limited', False):
-                return self.reply(429, '尝试次数过多，请 10 分钟后再试'.encode('utf-8'))
-            with data_lock:
-                u = user_table(data).get(target_uid)
-                # 条目被改成数字 / 字符串时按「不存在」处理（2026-11-06 修），旧实现 dict(7) 抛异常 → 500
-                u_copy = dict(u) if isinstance(u, dict) else None
-
-            try:
-                _share_secret = current_session_secret()
-            except NameError:
-                with data_lock:
-                    _raw_sec = data.get('session_secret')
-                    if (isinstance(_raw_sec, str) and _raw_sec.strip()
-                            and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in _raw_sec)):
-                        _share_secret = _raw_sec
-                    else:
-                        _fb_sec = data.get('auth_hash')
-                        _share_secret = (_fb_sec if isinstance(_fb_sec, str) and _fb_sec
-                                         else str(globals().get('session_secret') or ''))
-
-            query = parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
-            k_val = query.get('k', [''])[0]
-            expected_k = (user_view_key(_share_secret, target_uid, u_copy.get('view_nonce', ''))
-                          if u_copy else '')
-
-            if not authed:
-                # ⚠️ 顺序很重要（2026-10-29 修）：
-                #   1. 未鉴权时「用户不存在」必须与「key 错误」返回同一个响应，
-                #      否则知道门户 token 的人可以逐个试出哪些 user_id 存在；
-                #   2. hmac.compare_digest 遇到非 ASCII 的 str 会抛 TypeError
-                #      （do_GET 没有兜底，连接直接被重置），所以先挡非 ASCII。
-                ok_key = (bool(k_val) and k_val.isascii() and isinstance(expected_k, str)
-                          and expected_k.isascii() and u_copy is not None
-                          and hmac.compare_digest(k_val, expected_k))
-                if not ok_key:
-                    if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                        self.record_failure()
-                    return self.reply(403, b'Access denied: invalid key')
-            elif u_copy is None:
-                return self.reply(404, b'User not found')
-            # 管理员已通过登录鉴权时可以查看任意用户（包括已停用的）：
-            # 核对配置、重发凭据都是正当操作，页面本身也会标明账号状态。
-            # 只有走分享链接（未鉴权）的访问才需要拦。
-            if not authed and not user_share_available(u_copy):
-                # Keep the denial response stable even when a persisted user field is malformed.
-                reason = share_unavailable_reason(u_copy)
-                return self.reply(403, share_unavailable_html(reason).encode('utf-8'),
-                                  'text/html; charset=utf-8')
-            if action_file not in ('', 'clash.yaml', 'sing-box.json', 'qr.svg'):
-                return self.reply(404, b'Not found')
-
-            m = read_meta_file(meta_path)
-            # meta 损坏（含非字符串、纯空白或含控制字符的 server_name/public_ip）时 artifacts 会退回 localhost，
-            # 生成一条永远连不上的链接却返回 200，这里直接经 _clean_host_scalar 校验原始身份非空。
-            _raw_sn = _clean_host_scalar(m.get('server_name'))
-            _raw_ip = _clean_host_scalar(m.get('public_ip'))
-            if not (_raw_sn or _raw_ip):
-                return self.reply(503, share_unavailable_html(
-                    '节点元信息缺失或损坏，请联系管理员检查 client_meta.json').encode('utf-8'),
-                    'text/html; charset=utf-8')
-            # 🔴 2026-10-31：这个分享页要跑 qrencode：Hy2 一张（10 秒超时），2026-11-13 起每个
-            # 备用协议再各一张（5 秒超时，最多 5 张），最坏约 35 秒；
-            # 而默认连接死线 30 秒、且并发受 BoundedSemaphore(8) 限制。
-            # 低配机 + 多人同时打开分享页时会在 30 秒整被 watch_deadlines
-            # 掐断，用户看到 "Empty reply from server"，日志只有 BrokenPipe。
-            # 与其它带子进程的端点一致：先续期再干活。
-            if hasattr(self, '_extend_deadline'):
-                self._extend_deadline(60)
-            # 密码缺失/被改坏时不能生成链接：空密码会拼出
-            # `hysteria2://@host`，客户端导入即失败，页面却显示成功。
-            pwd = u_copy.get('password')
-            if not isinstance(pwd, str) or not pwd:
-                return self.reply(503, share_unavailable_html(
-                    '该账号的密码为空或已损坏，请联系管理员重置密码').encode('utf-8'),
-                    'text/html; charset=utf-8')
-            uri, clash_yaml, sing_json = artifacts(
-                m, auth_override=pwd, name_override=f"Hy2-{target_uid}",
-                reality=_active_reality_config(), user_id=target_uid,
-                vmess=_active_vmess_config(),
-                vlessenc=_active_vlessenc_config(),
-                anytls=_served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE),
-                tuic=_served_singbox_config(_active_tuic_config(), TUIC_SERVICE))
-
-            userinfo = (('subscription-userinfo', subscription_userinfo(u_copy)),)
-            if action_file == 'clash.yaml':
-                return self.reply(200, clash_yaml.encode('utf-8'), 'application/yaml',
-                                  extra_headers=userinfo + subscription_profile_headers(m, target_uid, 'yaml'))
-            elif action_file == 'sing-box.json':
-                return self.reply(200, sing_json.encode('utf-8'), 'application/json',
-                                  extra_headers=userinfo + subscription_profile_headers(m, target_uid, 'json'))
-            elif action_file == 'qr.svg':
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    _qr_text, _qr_status = _qr_helper(uri, timeout=10, acquire_timeout=0.2, log_tag='share_qr_svg', run_fn=subprocess.run)
-                    if _qr_status == 'busy':
-                        return self.reply(429, '二维码生成繁忙，请稍后重试'.encode('utf-8'),
-                                          'text/plain; charset=utf-8',
-                                          extra_headers=(('Retry-After', '2'),))
-                    qr_bytes = (_qr_text or QR_UNAVAILABLE_SVG).encode('utf-8')
-                else:
-                    try:
-                        qr_bytes = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout
-                    except Exception:
-                        qr_bytes = b''
-                    if not _is_safe_svg_payload(qr_bytes):
-                        qr_bytes = QR_UNAVAILABLE_SVG.encode('utf-8')
-                    else:
-                        _norm_svg = globals().get('_normalize_qr_svg')
-                        if _norm_svg is not None:
-                            _norm_qr = _norm_svg(qr_bytes)
-                            qr_bytes = (_norm_qr or QR_UNAVAILABLE_SVG).encode('utf-8')
-                return self.reply(200, qr_bytes, 'image/svg+xml')
-            elif action_file == '':
-                _qr_busy = False
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    qr_svg, _qr_status = _qr_helper(uri, timeout=10, acquire_timeout=0.2, log_tag='share_page_qr', run_fn=subprocess.run)
-                    if _qr_status == 'busy':
-                        _qr_busy = True
-                        qr_svg = ''
-                else:
-                    try:
-                        qr_svg = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout.decode('utf-8', errors='replace')
-                    except Exception:
-                        qr_svg = ''
-                    if not _is_safe_svg_payload(qr_svg):
-                        qr_svg = ''
-                    elif globals().get('_normalize_qr_svg') is not None:
-                        qr_svg = globals()['_normalize_qr_svg'](qr_svg)
-                # 与管理页 / 订阅同一套清洗（2026-11-06 修）：server_name 为数字、public_ip 为 null
-                # 时旧实现在 html.escape 处抛异常，每个客户的分享页都 500。
-                _insecure, server_name, _pub_clean, host = clean_node_identity(m)
-                listen_port = _valid_port(m.get('listen_port')) or 19984
-                obfs_badge = "Salamander" if m.get('obfs_password') else "QUIC"
-                page = user_page_html(server_name, host, listen_port, obfs_badge, target_uid, u_copy, uri, clash_yaml, sing_json, qr_svg, _portal_tok, expected_k, resolve_subscription_port(m)[0],
-                                      extra_links=self._user_extra_links(target_uid, _pub_clean, with_qr=True),
-                                      qr_busy=_qr_busy)
-                # 客户专属只读分享页不含写表单且地址含分享密钥参数，显式维持最严 no-referrer 防外链泄露
-                return self.reply(
-                    200,
-                    page.encode('utf-8'),
-                    'text/html; charset=utf-8',
-                    extra_headers=(('Referrer-Policy', 'no-referrer'),),
-                )
-            else:
-                return self.reply(404, b'Not found')
-
-        def _route_user_config(self, subpath):
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            query = parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
-            target_uid = query.get('user_id', [''])[0].strip()
-            if not VALID_USER_ID_RE.match(target_uid):
-                return self.reply_json(400, {'ok': False, 'error': '用户标识格式不合法'})
-            with data_lock:
-                u = user_table(data).get(target_uid)
-                # 条目被改成数字 / 字符串时按「不存在」处理（2026-11-06 修），旧实现 dict(7) 抛异常 → 500
-                u_copy = dict(u) if isinstance(u, dict) else None
-            if not u_copy:
-                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                return self.reply_json(404, {'ok': False, 'error': '该用户不存在（可能已被删除），请刷新页面'})
-
-            m = read_meta_file(meta_path)
-            _raw_sn = _clean_host_scalar(m.get('server_name'))
-            _raw_ip = _clean_host_scalar(m.get('public_ip'))
-            if not (_raw_sn or _raw_ip):
-                return self.reply_json(503, {'ok': False,
-                    'error': '节点元信息缺失或损坏，请联系管理员检查 client_meta.json'})
-            pwd = u_copy.get('password')
-            if not isinstance(pwd, str) or not pwd:
-                return self.reply_json(503, {'ok': False,
-                    'error': '该账号的密码为空或已损坏，请先重置密码再导出配置'})
-            if hasattr(self, '_extend_deadline'):
-                self._extend_deadline(30)
-            uri, clash_yaml, sing_json = artifacts(
-                m, auth_override=pwd, name_override=f"Hy2-{target_uid}",
-                reality=_active_reality_config(), user_id=target_uid,
-                vmess=_active_vmess_config(),
-                vlessenc=_active_vlessenc_config(),
-                anytls=_served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE),
-                tuic=_served_singbox_config(_active_tuic_config(), TUIC_SERVICE))
-            qr_svg = ""
-            _qr_helper = globals().get('_render_qr_svg_cached')
-            if _qr_helper is not None:
-                qr_svg, _ = _qr_helper(uri, timeout=10, acquire_timeout=0.2, log_tag='qr_svg', run_fn=subprocess.run)
-            else:
-                try:
-                    qr_svg = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout.decode('utf-8', errors='replace')
-                except Exception as exc:
-                    _log_ignored('qr_svg', exc)
-                _svg_ok = globals().get('_is_safe_svg_payload')
-                if '<svg' not in qr_svg:
-                    qr_svg = ""
-                elif _svg_ok is None or not _svg_ok(qr_svg):
-                    qr_svg = ""
-                if qr_svg:
-                    _norm_svg = globals().get('_normalize_qr_svg')
-                    if _norm_svg is not None:
-                        qr_svg = _norm_svg(qr_svg)
-
-            denial = user_access_denial(u_copy)
-            _raw_note = u_copy.get('note')
-            _clean_note = re.sub(r'[\x00-\x1f\x7f]', ' ', _raw_note).strip() if isinstance(_raw_note, str) else ''
-            _raw_exp = u_copy.get('expires_at')
-            if isinstance(_raw_exp, bool) or _raw_exp is None:
-                _clean_exp = None
-            elif isinstance(_raw_exp, (int, float)) and math.isfinite(_raw_exp):
-                _clean_exp = int(_raw_exp)
-            elif isinstance(_raw_exp, str) and _raw_exp.strip().isascii() and _raw_exp.strip().isdigit():
-                _clean_exp = int(_raw_exp.strip())
-            else:
-                _clean_exp = None
-            try:
-                _uc_share_secret = current_session_secret()
-            except NameError:
-                with data_lock:
-                    _raw_uc_sec = data.get('session_secret')
-                    if (isinstance(_raw_uc_sec, str) and _raw_uc_sec.strip()
-                            and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in _raw_uc_sec)):
-                        _uc_share_secret = _raw_uc_sec
-                    else:
-                        _fb_uc_sec = data.get('auth_hash')
-                        _uc_share_secret = (_fb_uc_sec if isinstance(_fb_uc_sec, str) and _fb_uc_sec
-                                            else str(globals().get('session_secret') or ''))
-            _uc_share_key = (user_view_key(_uc_share_secret, target_uid, u_copy.get('view_nonce', ''))
-                             if _uc_share_secret else '')
-            return self.reply_json(200, {
-                'ok': True,
-                'user_id': target_uid,
-                'share_key': _uc_share_key,
-                'note': _clean_note,
-                'uri': uri,
-                # 其它已启用协议的直链，与客户分享页一致（2026-11-13 加；缺公网地址时回落域名）
-                'extra_links': [{'label': label, 'uri': link} for label, link
-                                in self._user_extra_links(target_uid, _raw_ip or _raw_sn)],
-                'clash': clash_yaml,
-                'sing_box': sing_json,
-                'qr_svg': qr_svg,
-                # 缺失 = 永久，必须原样回 None（2026-11-03 修）：旧实现兜底成 0，
-                # 前端弹窗按 `=== null` 判永久，于是永久用户显示成 1970-01-01 到期；
-                # 而 0 在本项目里恰恰表示「已过期」。
-                'expires_at': _clean_exp,
-                'expires_text': _expiry_text(u_copy.get('expires_at')),
-                # 与用户表 / 分享页同一套显示规则（2026-11-04 修）：ip_limit=true 实际
-                # 不限却显示「true IP」；用量字段被改坏时弹窗显示 NaN B。
-                'traffic_used': _safe_int(u_copy.get('used_bytes', 0)),
-                'traffic_limit': _safe_int(u_copy.get('limit_bytes', 0)),
-                'ip_limit': _display_ip_limit(u_copy),
-                # 与用户表同一判据（2026-11-12 修）：旧响应没有账号状态，停用 / 到期 / 超额的
-                # 账号在弹窗里照样是「可直接发给客户」的链接，发出去客户也连不上。
-                'status_text': (None if denial is None
-                                else _STATUS_PILL_TEXT.get(denial, ('不可用', ''))[0]),
-            })
-
-        def _route_awg_file(self, awg_route):
-            if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply(429, '尝试次数过多，请 10 分钟后再试'.encode('utf-8'))
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply(401, b'Authentication required', www_auth=True)
-            # awg_run 先排 awg_operation_lock：AWG 更新 / 换协议线持锁可达数分钟，
-            # 默认 30 秒死线一到连接就被掐断（2026-11-06 修，与 peer_del 同理）。
-            self._extend_deadline(120)
-            query = parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
-            name = (query.get('name', [''])[0] or '').strip()
-            # 这两个地址由「下载配置」「二维码」在新标签页里直接打开，报错原样显示给管理员，
-            # 所以写中文并说明怎么办（2026-11-13 修）；状态码不变，控制台按状态码判断。
-            if name.startswith('-') or name in ('.', '..') or not VALID_AWG_NAME_RE.match(name):
-                return self.reply(400, '客户端名称不合法：须以字母或数字开头，只允许字母、数字、点、下划线、连字符，最长 32 个字符'
-                                  .encode('utf-8'))
-            if not awg_installed():
-                return self.reply(404, 'AmneziaWG 未安装'.encode('utf-8'))
-            if not ensure_awgctl():
-                return self.reply(500, 'AmneziaWG 管理脚本 hy2-awgctl 不可用，原因见门户日志：'
-                                       'journalctl -u hysteria-portal -e'.encode('utf-8'))
-
-            # 客户端不存在时给 404，而不是让底层命令失败后统一报 500 ——
-            # 前端需要能区分「查无此人」与「服务端出错」。
-            peers_now = awg_peers()
-            if not any(p.get('name') == name for p in peers_now):
-                return self.reply(404, ('客户端「%s」不存在，可能已被删除，请刷新页面' % name).encode('utf-8'))
-
-            # 连接地址优先用查询参数，其次用安装时记录的 endpoint（过滤非字符串脏值）
-            endpoint = ((query.get('endpoint', [''])[0] or '').strip()
-                        or next((p.get('endpoint').strip() for p in peers_now
-                                 if p.get('name') == name and isinstance(p.get('endpoint'), str)
-                                 and p.get('endpoint').strip()), '')
-                        or awg_state()['endpoint'])
-            if not endpoint:
-                return self.reply(400, '没有可用的连接地址：请在新增客户端时填写连接地址，'
-                                       '或重新安装 AmneziaWG 时设置默认地址'.encode('utf-8'))
-            endpoint_error = awg_endpoint_error(endpoint)
-            if endpoint_error:
-                return self.reply(400, endpoint_error.encode('utf-8'))
-
-            try:
-                rc, out, err = awg_run(['client-conf', name, '--endpoint', endpoint], timeout=60)
-            except Exception as exc:
-                return self.reply(500, ('生成客户端配置失败：' + str(exc)).encode('utf-8'))
-            if rc != 0 or not out.strip():
-                return self.reply(500, awg_err_tail(rc, out, err, 400).encode('utf-8'))
-
-            if awg_route == 'awg-conf':
-                body = out.encode('utf-8')
-                self.send_response(200)
-                self._responded = True
-                self.send_header('Content-Type', 'text/plain; charset=utf-8')
-                # 名称虽已过 VALID_AWG_NAME_RE，仍是全文件唯一一处把变量
-                # 直接拼进响应头的位置。统一再白名单过滤一遍，杜绝 CRLF。
-                safe_name = re.sub(r'[^A-Za-z0-9_.\-]', '_', str(name))[:64] or 'client'
-                self.send_header('Content-Disposition',
-                                 'attachment; filename="' + safe_name + '.conf"')
-                self.send_header('Content-Length', str(len(body)))
-                self.send_header('Cache-Control', 'no-store')
-                self.send_header('X-Content-Type-Options', 'nosniff')
-                self.send_header('X-Frame-Options', 'DENY')
-                self.send_header('Referrer-Policy', 'no-referrer')
-                self._send_transport_security_headers()
-                self.send_header('X-Robots-Tag', 'noindex, nofollow, noarchive')
-                self.send_header('Connection', 'close')
-                self.end_headers()
-                self.wfile.write(body)
-                try:
-                    self.wfile.flush()
-                except Exception:
-                    pass
-                try:
-                    self.connection.shutdown(socket.SHUT_WR)
-                except Exception:
-                    pass
-                return
-
-            # 二维码走与门户其它二维码相同的缓存与信号量实现（qrencode 直接输出 SVG）
-            _qr_helper = globals().get('_render_qr_svg_cached')
-            if _qr_helper is not None:
-                _qr_text, _qr_status = _qr_helper(out, timeout=20, acquire_timeout=0.2, log_tag='awg_qr', run_fn=subprocess.run)
-                if _qr_status == 'busy':
-                    return self.reply(429, '二维码生成繁忙，请稍后重试'.encode('utf-8'),
-                                      'text/plain; charset=utf-8',
-                                      extra_headers=(('Retry-After', '2'),))
-                if not _qr_text:
-                    return self.reply(500, '二维码生成失败（服务器可能未安装 qrencode），请改用「下载配置」导入'
-                                      .encode('utf-8'))
-                qr_bytes = _qr_text.encode('utf-8')
-            else:
-                try:
-                    qr_bytes = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
-                                              input=out.encode('utf-8'),
-                                              capture_output=True, check=True, timeout=20).stdout
-                except Exception:
-                    return self.reply(500, '二维码生成失败（服务器可能未安装 qrencode），请改用「下载配置」导入'
-                                      .encode('utf-8'))
-                if not _is_safe_svg_payload(qr_bytes):
-                    return self.reply(500, '二维码内容异常，请改用「下载配置」导入'.encode('utf-8'))
-                _norm_svg = globals().get('_normalize_qr_svg')
-                if _norm_svg is not None:
-                    _norm_qr = _norm_svg(qr_bytes)
-                    if not _norm_qr:
-                        return self.reply(500, '二维码内容异常，请改用「下载配置」导入'.encode('utf-8'))
-                    qr_bytes = _norm_qr.encode('utf-8')
-            return self.reply(200, qr_bytes, 'image/svg+xml')
-
-        def _user_extra_links(self, user_id, public_ip, with_qr=False):
-            """该用户在其它已启用协议上的直链 [(名称, 直链)]，与 users/create 的回包同一组生成器。
-
-            分享页（2026-11-04 加）与管理员的「专属连接」弹窗（2026-11-13 加）共用：UDP 被封的
-            网络要靠 Reality / VMess 等 TCP 协议兜底。生成失败的一项只跳过、不影响其它。
-            with_qr=True 时每项多带一张二维码 SVG（分享页用；在锁外调用，qrencode 是子进程）。
-            """
-            _r, _v, _e = _active_reality_config(), _active_vmess_config(), _active_vlessenc_config()
-            _a = _served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE)
-            _t = _served_singbox_config(_active_tuic_config(), TUIC_SERVICE)
-            links = []
-            for label, make in (
-                    ('Reality', lambda: reality_uri_for_user(_r, user_id, public_ip, label=f"Reality-{user_id}") if _r else ''),
-                    ('VMess', lambda: vmess_uri_for_user(_v, user_id, public_ip, label=f"VMess-{user_id}") if _v else ''),
-                    ('VLESS-Enc', lambda: vlessenc_uri_for_user(_e, user_id, public_ip, label=f"VLESS-Enc-{user_id}") if _e else ''),
-                    ('AnyTLS', lambda: anytls_uri_for_user(_a, user_id, label=f"AnyTLS-{user_id}") if _a else ''),
-                    ('TUIC', lambda: tuic_uri_for_user(_t, user_id, label=f"TUIC-{user_id}") if _t else '')):
-                try:
-                    link = make()
-                except Exception as exc:
-                    _log_ignored('share_extra_uri', exc)
-                    continue
-                if isinstance(link, str) and link:
-                    # 每张最多等 5 秒：五个协议都开着时，旧的 20 秒上限能让分享页卡上一分多钟。
-                    links.append((label, link, qr_svg_for(link, timeout=5) or '') if with_qr else (label, link))
-            return links
-
-        def _render_index_page(self):
-            """渲染首页 HTML（不落盘，portal.json 只存摘要）。
-
-            与 regenerate_page() 共用同一套输入，保证「摘要里的内容」
-            与「真正发出去的页面」是同一份。任何一步读不到就返回 None，
-            调用方改回登录页 —— 绝不能像 2026-10-31 那次一样回一个
-            0 字节的 200（浏览器白屏，日志里什么都没有）。
-            """
-            try:
-                m = read_meta_file(meta_path)
-                uri, clash, sing = artifacts(m)
-                root = portal_path.parent
-                access_file = root / 'portal-access.json'
-                access = read_access_file(access_file)
-                host = meta_display_host(m)
-                with data_lock:
-                    users = display_user_snapshot(data, ip_tracker, time.time(), IP_TIMEOUT_SECONDS)
-                    _api_key = data.get('api_key')
-                    raw_token = data.get('token')
-                    _token = raw_token if isinstance(raw_token, str) else ''
-                _sub_user = quote(str(access.get('username', '')), safe='')
-                _sub_pass = quote(str(access.get('password', '')), safe='')
-                subscription = (
-                    "https://%s:%s@%s:%d/%s/clash.yaml"
-                    % (_sub_user, _sub_pass,
-                       _host_for_url(host), resolve_subscription_port(m)[0], _token))
-                try:
-                    _index_secret = current_session_secret()
-                except NameError:
-                    with data_lock:
-                        _raw_sec = data.get('session_secret')
-                        if (isinstance(_raw_sec, str) and _raw_sec.strip()
-                                and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in _raw_sec)):
-                            _index_secret = _raw_sec
-                        else:
-                            _fb_sec = data.get('auth_hash')
-                            _index_secret = (_fb_sec if isinstance(_fb_sec, str) and _fb_sec
-                                             else str(globals().get('session_secret') or ''))
-                return page_html(m, uri, subscription, clash, sing, users=users,
-                                 api_key=_api_key, token=_token,
-                                 session_secret=_index_secret,
-                                 username=access.get('username', ''),
-                                 password=access.get('password', ''))
-            except Exception as exc:
-                _log_ignored('render_index', exc)
-                return None
-
-
-        # ==========================================================================
-        # do_GET 各端点的处理逻辑（同样是纯代码搬移，逻辑未改）
-        # 参数按每个分支实际用到的上下文变量自动生成 —— 用到才传，不用不传。
-        # ==========================================================================
-
-        def _h_get_traffic_speed(self, subpath):
-            """GET /traffic-speed 的处理逻辑（从 do_GET 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            cur_mono = time.monotonic()
-            total_rx_speed = 0.0
-            total_tx_speed = 0.0
-            user_speeds = {}
-
-            with data_lock:
-                # 内存里的速率样本可能是旧格式（列表）或半截元组；采样循环
-                # 内部也会写这个字典。任何一条坏样本都不能让 /traffic-speed
-                # 每 2 秒 500（控制台首页实时流量整块空白）。
-                # 整个字典被替换成非 dict 时只读本次的空视图，不回写。
-                tracker = speed_tracker if isinstance(speed_tracker, dict) else {}
-                for uid, sources in list(tracker.items()):
-                    if not isinstance(user_table(data).get(uid), dict):
-                        tracker.pop(uid, None)
-                        continue
-                    recent = {}
-                    if isinstance(sources, dict):
-                        for source, sample in sources.items():
-                            if (isinstance(sample, (tuple, list)) and len(sample) >= 3
-                                    and all(isinstance(v, (int, float))
-                                            and not isinstance(v, bool)
-                                            and v == v and (v - v == 0) for v in sample[:3])
-                                    and sample[1] >= 0 and sample[2] >= 0
-                                    and 0 <= cur_mono - sample[0] <= SPEED_WINDOW_SECONDS):
-                                recent[source] = sample
-                    if recent:
-                        speed_tracker[uid] = recent
-                    else:
-                        # 全部过期就整条删掉。旧实现只把值改成 {}，键永远留着：
-                        # 已删除的用户、改名后的旧 id 会一直占着条目，
-                        # 长期运行的节点上这个字典只增不减（2026-10-25 修）。
-                        speed_tracker.pop(uid, None)
-                    u_tx_speed = sum(sample[1] for sample in recent.values())
-                    u_rx_speed = sum(sample[2] for sample in recent.values())
-                    total_tx_speed += u_tx_speed
-                    total_rx_speed += u_rx_speed
-                    user_speeds[uid] = {'tx': u_tx_speed, 'rx': u_rx_speed}
-                rows = users_list_rows(user_table(data))
-                batch = getattr(usage_meter, 'hot_summaries', None)
-                summaries = batch(uid for uid, user in rows if isinstance(user, dict)) if batch else {}
-                for uid, user in rows:
-                    if not isinstance(user, dict):
-                        continue
-                    entry = user_speeds.setdefault(uid, {'tx': 0, 'rx': 0})
-                    # /traffic-speed 是每 2 秒一次的高频轮询，前端只用
-                    # used_bytes / measured_bytes / measurement_ok 三个字段。
-                    # usage_summary 里的 measurement_gaps（最多 100 条）与
-                    # measurement_sources 每个用户都要 deepcopy 一次，
-                    # 响应体会随用户数平方级膨胀（实测 500 用户 5.4 MiB/次）。
-                    # 2026-10-28 再收紧：改用 usage_hot_summary，把 deepcopy
-                    # 本身也省掉 —— 只读标量，锁持有时间从 O(N×gaps) 降到 O(N)。
-                    _summary = summaries[uid] if batch else usage_hot_summary(uid)
-                    entry['measured_bytes'] = _summary.get('measured_bytes')
-                    entry['measurement_ok'] = _summary.get('measurement_ok')
-                    entry['measurement_started_at'] = _summary.get('measurement_started_at')
-                    entry['measurement_scope'] = _summary.get('measurement_scope')
-                    # 🔴 2026-10-31：`used_bytes` 直接取自 portal.json，可能是
-                    # "12.5" / null / 列表（手工编辑、旧版本写入、截断恢复）。
-                    # 下面那句 sum() 只要碰到一个非数字就抛 TypeError，
-                    # 整个 /traffic-speed 变 500 —— 而它是每 2 秒一次的前端
-                    # 主轮询，后果是「面板流量整块空白、所有用户都看不到」。
-                    entry['used_bytes'] = _safe_int(user.get('used_bytes'))
-                _norm_quota = globals().get('normalize_node_traffic_quota')
-                _q_raw = data.get('node_traffic_quota') if isinstance(data, dict) else None
-                _q_norm = _norm_quota(_q_raw) if callable(_norm_quota) else None
-                _susp_raw = data.get('traffic_suspend') if isinstance(data, dict) else None
-                _susp_snap = dict(_susp_raw) if isinstance(_susp_raw, dict) else None
-                if isinstance(_susp_snap, dict):
-                    if isinstance(_susp_snap.get('units'), list):
-                        _susp_snap['units'] = list(_susp_snap['units'])
-                    if isinstance(_susp_snap.get('reasons'), list):
-                        _susp_snap['reasons'] = list(_susp_snap['reasons'])
-
-            _users_map = {uid: max(0, _safe_int(u.get('used_bytes'))) for uid, u in user_speeds.items()}
-            _resp_payload = {
-                'ok': True,
-                'node_tx': total_tx_speed,
-                'node_rx': total_rx_speed,
-                'users': user_speeds,
-                'total_used_bytes': sum(_safe_int(u.get('used_bytes'))
-                                        for u in user_speeds.values()),
-            }
-            _quota_sum_fn = globals().get('node_traffic_quota_summary')
-            if _q_norm is not None and callable(_quota_sum_fn):
-                _live_counters = None
-                if _q_norm['enabled'] and _q_norm['mode'] in ('iface_tx', 'iface_both'):
-                    try:
-                        _live_counters = node_traffic_counters()
-                    except Exception:
-                        _live_counters = None
-                _resp_payload['node_traffic_quota'] = _quota_sum_fn(
-                    _q_norm, _susp_snap, now_ts=int(time.time()),
-                    live_counters=_live_counters, users_map=_users_map)
-
-            return self.reply_json(200, _resp_payload)
-
-        def _h_get_node_traffic_quota(self, subpath):
-            """GET <prefix>node-traffic-quota：返回节点总流量限额实时配置、用量与熔断状态（仅网页会话可访问）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            # 先在 data_lock 内拷贝限额与用户快照，再到锁外采样网卡计数（与 _h_get_traffic_speed 一致），
-            # 防止先采旧计数、再读到并发清零后的新基线导致展示瞬间误判回绕。
-            with data_lock:
-                raw_q = copy.deepcopy(data.get('node_traffic_quota')) if isinstance(data.get('node_traffic_quota'), dict) else None
-                raw_susp = copy.deepcopy(data.get('traffic_suspend')) if isinstance(data.get('traffic_suspend'), dict) else None
-                users_map = _quota_users_byte_map(user_table(data))
-            try:
-                counters = node_traffic_counters()
-            except Exception:
-                counters = {'rx_bytes': 0, 'tx_bytes': 0, 'interfaces': [], 'boot_id': ''}
-            summary = node_traffic_quota_summary(
-                raw_q, raw_susp, now_ts=int(time.time()),
-                live_counters=counters, users_map=users_map)
-            return self.reply_json(200, {'ok': True, 'quota': summary})
-
-        def _h_post_node_traffic_quota(self, prefix):
-            """POST <prefix>node-traffic-quota：保存节点总流量限额配置或手动清零本周期已用（仅网页会话可访问）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            # 严格 Content-Length 守卫：拒绝重复头、非纯 ASCII 数字、负号/正号与超大位数防 DoS
-            try:
-                raw_body, code, message = _read_admin_body(self, over_limit_code=413, over_limit_msg='请求体过大')
-                if code is not None:
-                    return self.reply_json(code, {'ok': False, 'error': message})
-            except Exception:
-                return self.reply_json(400, {'ok': False, 'error': '读取请求内容失败'})
-
-            ctype = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
-            if ctype == 'application/json':
-                try:
-                    parsed = json.loads(raw_body) if raw_body.strip() else {}
-                except ValueError:
-                    return self.reply_json(400, {'ok': False, 'error': 'JSON 格式无效'})
-                if not isinstance(parsed, dict):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体必须是 JSON 对象'})
-                params = parsed
-            else:
-                form = parse_qs(raw_body, keep_blank_values=True)
-                params = {k: (v[0] if v else '') for k, v in form.items()}
-
-            raw_action = params.get('action', '')
-            if not isinstance(raw_action, str):
-                return self.reply_json(400, {'ok': False, 'error': '操作类型参数不合法'})
-            action = raw_action.strip().lower()
-            if action not in ('save', 'reset'):
-                return self.reply_json(400, {'ok': False, 'error': '未知的操作类型，仅支持 save 或 reset'})
-
-            if hasattr(self, '_extend_deadline'):
-                self._extend_deadline(120)
-
-            with node_quota_lock:
-                # 当前时间戳与网卡计数采样统一在 node_quota_lock 内、data_lock 之前执行，
-                # 消除锁外旧采样遇并发清零/守护推进时被误判 64 位回绕的风险，且不阻塞 /auth。
-                now_ts = int(time.time())
-                try:
-                    counters = node_traffic_counters()
-                except Exception:
-                    counters = {'rx_bytes': 0, 'tx_bytes': 0, 'interfaces': [], 'boot_id': ''}
-                rx_raw = _safe_int(counters.get('rx_bytes'))
-                tx_raw = _safe_int(counters.get('tx_bytes'))
-                boot_id = counters.get('boot_id').strip() if isinstance(counters.get('boot_id'), str) else ''
-                ifaces = [x for x in (counters.get('interfaces') if isinstance(counters.get('interfaces'), list) else [])
-                          if isinstance(x, str) and x and len(x) <= 64 and not any(ord(c) < 32 or ord(c) == 127 for c in x)][:16]
-                has_iface_sample = bool(ifaces) or tx_raw > 0 or rx_raw > 0
-
-                with data_lock:
-                    prev_exists = 'node_traffic_quota' in data
-                    prev_quota = copy.deepcopy(data.get('node_traffic_quota'))
-                    old_q = normalize_node_traffic_quota(prev_quota)
-                    old_susp = suspend_state(data)
-                    old_reasons = suspend_reasons(old_susp)
-                    users_map = _quota_users_byte_map(user_table(data))
-
-                if action == 'save':
-                    ok_en, enabled, err_en = _quota_parse_bool(params.get('enabled', False))
-                    if not ok_en:
-                        return self.reply_json(400, {'ok': False, 'error': err_en})
-                    raw_mode = params.get('mode', old_q['mode'])
-                    mode = raw_mode.strip().lower() if isinstance(raw_mode, str) else ''
-                    if mode not in NODE_TRAFFIC_QUOTA_MODES:
-                        return self.reply_json(400, {'ok': False, 'error': '统计口径仅支持 iface_tx / users_total / iface_both'})
-                    raw_reset_mode = params.get('reset_mode', old_q['reset_mode'])
-                    reset_mode = raw_reset_mode.strip().lower() if isinstance(raw_reset_mode, str) else ''
-                    if reset_mode not in NODE_TRAFFIC_QUOTA_RESETS:
-                        return self.reply_json(400, {'ok': False, 'error': '重置模式仅支持 monthly 或 cumulative'})
-                    raw_reset_day = params.get('reset_day', None)
-                    if reset_mode == 'cumulative' and (raw_reset_day is None or (isinstance(raw_reset_day, str) and not raw_reset_day.strip())):
-                        reset_day = old_q['reset_day']
-                    else:
-                        ok_day, reset_day, err_day = _quota_parse_reset_day(
-                            old_q['reset_day'] if raw_reset_day is None else raw_reset_day)
-                        if not ok_day:
-                            return self.reply_json(400, {'ok': False, 'error': err_day})
-
-                    raw_reset_hour = params.get('reset_hour', None)
-                    if reset_mode == 'cumulative' and (raw_reset_hour is None or (isinstance(raw_reset_hour, str) and not raw_reset_hour.strip())):
-                        reset_hour = old_q['reset_hour']
-                    else:
-                        ok_hour, reset_hour, err_hour = _quota_parse_reset_hour(
-                            old_q['reset_hour'] if raw_reset_hour is None else raw_reset_hour)
-                        if not ok_hour:
-                            return self.reply_json(400, {'ok': False, 'error': err_hour})
-
-                    raw_reset_minute = params.get('reset_minute', None)
-                    if reset_mode == 'cumulative' and (raw_reset_minute is None or (isinstance(raw_reset_minute, str) and not raw_reset_minute.strip())):
-                        reset_minute = old_q['reset_minute']
-                    else:
-                        ok_minute, reset_minute, err_minute = _quota_parse_reset_minute(
-                            old_q['reset_minute'] if raw_reset_minute is None else raw_reset_minute)
-                        if not ok_minute:
-                            return self.reply_json(400, {'ok': False, 'error': err_minute})
-
-                    raw_reset_tz = params.get('reset_tz', None)
-                    if reset_mode == 'cumulative' and (raw_reset_tz is None or (isinstance(raw_reset_tz, str) and not raw_reset_tz.strip())):
-                        reset_tz = old_q['reset_tz']
-                    else:
-                        ok_tz, reset_tz, err_tz = _quota_parse_reset_tz(
-                            old_q['reset_tz'] if raw_reset_tz is None else raw_reset_tz)
-                        if not ok_tz:
-                            return self.reply_json(400, {'ok': False, 'error': err_tz})
-
-                    raw_limit_gb = params.get('limit_gb', None)
-                    if enabled:
-                        ok_lim, limit_bytes, err_lim = _quota_parse_gb_value(
-                            raw_limit_gb, allow_empty=False, allow_zero=False, label='节点总流量限额')
-                    else:
-                        ok_lim, limit_bytes, err_lim = _quota_parse_gb_value(
-                            raw_limit_gb, allow_empty=True, allow_zero=True, label='节点总流量限额')
-                    if not ok_lim:
-                        return self.reply_json(400, {'ok': False, 'error': err_lim})
-                    if limit_bytes is None:
-                        limit_bytes = old_q['limit_bytes']
-
-                    ok_cal, cal_bytes, err_cal = _quota_parse_gb_value(
-                        params.get('calibrate_used_gb', ''), allow_empty=True, allow_zero=True, label='校准当前周期已用流量')
-                    if not ok_cal:
-                        return self.reply_json(400, {'ok': False, 'error': err_cal})
-
-                    new_q = copy.deepcopy(old_q)
-                    # 若原已启用且本次未手动校准，先将截至当前的真实增量吸收进累计值
-                    if old_q['enabled'] and cal_bytes is None:
-                        new_q, _ = advance_node_traffic_quota(new_q, counters, users_map, now_ts, allow_auto_reset=False)
-
-                    new_q['enabled'] = enabled
-                    new_q['mode'] = mode
-                    new_q['limit_bytes'] = limit_bytes
-                    new_q['reset_mode'] = reset_mode
-                    new_q['reset_day'] = reset_day
-                    new_q['reset_hour'] = reset_hour
-                    new_q['reset_minute'] = reset_minute
-                    new_q['reset_tz'] = reset_tz
-                    if ifaces:
-                        new_q['last_interfaces'] = list(ifaces)
-
-                    if reset_mode == 'monthly':
-                        ck, cstart, _ = node_quota_cycle_window(
-                            now_ts, reset_day, reset_hour, reset_minute, reset_tz)
-                        schedule_changed = (
-                            reset_day != old_q['reset_day']
-                            or reset_hour != old_q['reset_hour']
-                            or reset_minute != old_q['reset_minute']
-                            or reset_tz != old_q['reset_tz']
-                            or reset_mode != old_q['reset_mode']
-                        )
-                        # 初次设置、修改周期规则、填入手动校准值、或从关闭态重新启用时，
-                        # 立即将周期锚点对齐到当前时刻所属周期，防止保存 5 秒后被后台守护线程误判跨月归零
-                        if (not new_q['cycle_key']
-                                or new_q['cycle_start_ts'] <= 0
-                                or schedule_changed
-                                or (cal_bytes is not None)
-                                or (enabled and not old_q['enabled'])):
-                            new_q['cycle_key'] = ck
-                            new_q['cycle_start_ts'] = cstart
-                    else:
-                        new_q['cycle_key'] = 'cumulative'
-                        if new_q['cycle_start_ts'] <= 0:
-                            new_q['cycle_start_ts'] = now_ts
-
-                    # 从关闭转为开启时刷新网卡基线（增量=0），防止把停用期间或开机历史流量直接算进本周期自锁；
-                    # 若此刻短暂采不到有效网卡采样，必须重置 iface_baseline_ready=False，绝不残留停用前过期旧基线。
-                    if enabled and not old_q['enabled']:
-                        if has_iface_sample:
-                            new_q['last_boot_id'] = boot_id
-                            new_q['last_raw_tx'] = tx_raw
-                            new_q['last_raw_rx'] = rx_raw
-                            new_q['iface_baseline_ready'] = True
-                            if ifaces:
-                                new_q['last_interfaces'] = list(ifaces)
-                        else:
-                            new_q['iface_baseline_ready'] = False
-                        if not new_q['users_baseline_ready']:
-                            if new_q['users_accum'] == 0 and new_q['last_reset_at'] == 0:
-                                new_q['users_accum'] = sum(users_map.values())
-                            new_q['last_user_bytes'] = dict(users_map)
-                            new_q['users_baseline_ready'] = True
-                        else:
-                            new_q['last_user_bytes'] = dict(users_map)
-                    elif enabled:
-                        # 已启用状态下切换口径时，补齐尚未初始化的基线
-                        if not new_q['iface_baseline_ready'] and has_iface_sample:
-                            new_q['last_boot_id'] = boot_id
-                            new_q['last_raw_tx'] = tx_raw
-                            new_q['last_raw_rx'] = rx_raw
-                            new_q['iface_baseline_ready'] = True
-                            if ifaces:
-                                new_q['last_interfaces'] = list(ifaces)
-                        if not new_q['users_baseline_ready']:
-                            if new_q['users_accum'] == 0 and new_q['last_reset_at'] == 0:
-                                new_q['users_accum'] = sum(users_map.values())
-                            new_q['last_user_bytes'] = dict(users_map)
-                            new_q['users_baseline_ready'] = True
-
-                    # 可选手动校准当前周期已用流量（GB）
-                    if cal_bytes is not None:
-                        if mode == 'users_total':
-                            new_q['users_accum'] = cal_bytes
-                            new_q['last_user_bytes'] = dict(users_map)
-                            new_q['users_baseline_ready'] = True
-                        elif mode == 'iface_both':
-                            new_q['iface_tx_accum'] = cal_bytes
-                            new_q['iface_rx_accum'] = 0
-                            if has_iface_sample:
-                                new_q['last_boot_id'] = boot_id
-                                new_q['last_raw_tx'] = tx_raw
-                                new_q['last_raw_rx'] = rx_raw
-                                new_q['iface_baseline_ready'] = True
-                                if ifaces:
-                                    new_q['last_interfaces'] = list(ifaces)
-                            else:
-                                new_q['iface_baseline_ready'] = False
-                        else:
-                            # 仅出站口径手动校准时同步清零入站累计，避免后续切回双向总计时凭空叠加历史入站残留
-                            new_q['iface_tx_accum'] = cal_bytes
-                            new_q['iface_rx_accum'] = 0
-                            if has_iface_sample:
-                                new_q['last_boot_id'] = boot_id
-                                new_q['last_raw_tx'] = tx_raw
-                                new_q['last_raw_rx'] = rx_raw
-                                new_q['iface_baseline_ready'] = True
-                                if ifaces:
-                                    new_q['last_interfaces'] = list(ifaces)
-                            else:
-                                new_q['iface_baseline_ready'] = False
-
-                    new_q['used_bytes'] = quota_current_used_bytes(new_q)
-                    new_q['last_sample_at'] = now_ts
-                    new_q['updated_at'] = now_ts
-                    over_limit = bool(new_q['enabled'] and new_q['limit_bytes'] > 0 and new_q['used_bytes'] >= new_q['limit_bytes'])
-                    was_local = bool(old_q['tripped'] or ('local_quota' in old_reasons))
-                    if over_limit:
-                        new_q['tripped'] = True
-                        new_q['tripped_at'] = old_q['tripped_at'] or now_ts
-                    else:
-                        new_q['tripped'] = False
-                        new_q['tripped_at'] = 0
-                else:
-                    # action == 'reset'：手动清零本周期已用计数并重建基线，若因本机超量熔断则立刻恢复
-                    new_q = copy.deepcopy(old_q)
-                    new_q['iface_tx_accum'] = 0
-                    new_q['iface_rx_accum'] = 0
-                    new_q['users_accum'] = 0
-                    new_q['used_bytes'] = 0
-                    new_q['last_boot_id'] = boot_id
-                    new_q['last_raw_tx'] = tx_raw
-                    new_q['last_raw_rx'] = rx_raw
-                    new_q['iface_baseline_ready'] = has_iface_sample
-                    if ifaces:
-                        new_q['last_interfaces'] = list(ifaces)
-                    new_q['last_user_bytes'] = dict(users_map)
-                    new_q['users_baseline_ready'] = True
-                    if new_q['reset_mode'] == 'monthly':
-                        ck, cstart, _ = node_quota_cycle_window(
-                            now_ts, new_q['reset_day'], new_q['reset_hour'], new_q['reset_minute'], new_q['reset_tz'])
-                        new_q['cycle_key'] = ck
-                        new_q['cycle_start_ts'] = cstart
-                    new_q['tripped'] = False
-                    new_q['tripped_at'] = 0
-                    new_q['last_reset_at'] = now_ts
-                    new_q['last_sample_at'] = now_ts
-                    new_q['updated_at'] = now_ts
-                    over_limit = False
-                    was_local = bool(old_q['tripped'] or ('local_quota' in old_reasons))
-
-                with data_lock:
-                    data['node_traffic_quota'] = new_q
-
-                # 严格在 data_lock 锁外执行停服 / 恢复与原子落盘
-                suspend_results = {}
-                try:
-                    if over_limit:
-                        susp_state_out, suspend_results = set_traffic_suspension(True, reason='local_quota')
-                    elif was_local:
-                        susp_state_out, suspend_results = set_traffic_suspension(False, reason='local_quota')
-                    else:
-                        save_data()
-                        with data_lock:
-                            susp_state_out = suspend_state(data)
-                    _node_quota_last_save[0] = time.monotonic()
-                except AtomicWriteDurabilityError:
-                    return self.reply_json(503, {'ok': False, 'error': '配置已写入但落盘持久性未确认，请刷新核对'})
-                except OSError as exc:
-                    with data_lock:
-                        if prev_exists:
-                            data['node_traffic_quota'] = prev_quota
-                        else:
-                            data.pop('node_traffic_quota', None)
-                    return self.reply_json(503, {'ok': False, 'error': '保存失败已回滚：' + api_error_text(exc)})
-                except Exception as exc:
-                    with data_lock:
-                        if prev_exists:
-                            data['node_traffic_quota'] = prev_quota
-                        else:
-                            data.pop('node_traffic_quota', None)
-                    return self.reply_json(500, {'ok': False, 'error': '执行节点总流量限额操作失败：' + api_error_text(exc)})
-
-                summary = node_traffic_quota_summary(
-                    new_q, susp_state_out, now_ts=now_ts, live_counters=counters, users_map=users_map)
-                failed_units = [u for u, ok in suspend_results.items() if not ok]
-                if action == 'reset':
-                    if summary['controller_suspended']:
-                        msg = '已清零本周期已用流量并解除本机熔断；但外部主控制台仍处于停用状态，代理服务将在主控制台恢复后启动'
-                    elif was_local and failed_units:
-                        msg = '已清零本周期已用流量，但部分代理服务恢复失败（%s），请稍后检查' % '、'.join(failed_units)
-                    elif was_local:
-                        msg = '已清零本周期已用流量，本机熔断已解除并恢复代理服务'
-                    else:
-                        msg = '已清零本周期已用流量并重新建立统计基线'
-                else:
-                    if over_limit:
-                        if failed_units:
-                            msg = '配置已保存；已用流量已达上限并触发熔断，部分服务停服异常（%s），守护线程将持续重试' % '、'.join(failed_units)
-                        else:
-                            msg = '配置已保存；当前已用流量已达上限，已立即关停全部对外代理服务'
-                    elif was_local:
-                        if summary['controller_suspended']:
-                            msg = '配置已保存并解除本机熔断；但外部主控制台仍处于停用状态，代理服务暂未启动'
-                        elif failed_units:
-                            msg = '配置已保存并解除本机熔断，但部分服务恢复失败（%s）' % '、'.join(failed_units)
-                        else:
-                            msg = '配置已保存，本机熔断已解除并恢复代理服务'
-                    else:
-                        msg = '节点总流量限额配置已保存并生效'
-
-                return self.reply_json(200, {
-                    'ok': True,
-                    'message': msg,
-                    'quota': summary,
-                    'suspended': summary['suspended'],
-                    'units': suspend_results,
-                    'failed': failed_units,
-                })
-
-        def _h_get_proxy_services(self, subpath):
-            """GET /proxy-services 的处理逻辑（从 do_GET 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            with data_lock:
-                services = [dict(s) for s in proxy_services(data) if isinstance(s, dict)]
-            m = read_meta_file(meta_path)
-            host = meta_display_host(m)
-            return self.reply_json(200, {
-                'ok': True,
-                'gost_installed': Path('/usr/local/bin/gost').exists(),
-                'gost_active': gost_status(),
-                # 前端把它直接拼进 socks5:// / http:// 链接：IPv6 要带方括号（2026-11-04 修），
-                # 与新增代理时返回的 url 同一写法。
-                'host': _host_for_url(host),
-                'services': services
-            })
-
-        def _h_get_check_version(self, subpath):
-            """GET /check-version 的处理逻辑（从 do_GET 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            if hasattr(self, '_extend_deadline'):
-                self._extend_deadline(45)
-            query = parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
-            if query.get('force', ['0'])[0] == '1':
-                try:
-                    with _ver_cache_lock:
-                        _ver_cache['t'] = 0.0
-                        _core_ver_cache['t'] = 0.0
-                except NameError:
-                    _ver_cache['t'] = 0.0
-                    _core_ver_cache['t'] = 0.0
-            core_curr, core_latest, core_has_update = '未知', '', False
-            try:
-                out = subprocess.run(['/usr/local/bin/hysteria', 'version'], capture_output=True, text=True, errors='replace', timeout=3).stdout
-                for line in out.splitlines():
-                    if line.strip().startswith('Version:'):
-                        core_curr = line.split(':', 1)[1].strip().removeprefix('v')
-                        break
-            except Exception as exc:
-                _log_ignored('core_version', exc)
-            now = time.time()
-            try:
-                with _ver_cache_lock:
-                    core_cached_t = _core_ver_cache['t']
-                    core_cached_tag = _core_ver_cache['tag']
-            except NameError:
-                core_cached_t = _core_ver_cache['t']
-                core_cached_tag = _core_ver_cache['tag']
-            if now - core_cached_t >= (300 if core_cached_tag else 30):
-                try:
-                    req = urllib.request.Request('https://api.github.com/repos/HyNetworks/hysteria/releases/latest',
-                                                 headers={'User-Agent': 'hysteria2-installer'})
-                    with urllib.request.urlopen(req, timeout=5) as response:
-                        release = json.loads(_read_bounded_bytes(response).decode('utf-8', errors='replace'))
-                    raw_tag = release.get('tag_name') if isinstance(release, dict) else None
-                    new_tag = (
-                        raw_tag.strip().removeprefix('app/').removeprefix('v')
-                        if isinstance(raw_tag, str) else ''
-                    )
-                except Exception:
-                    new_tag = ''
-                if not new_tag:
-                    # 接口匿名限流或临时异常时，回退至官方发布页重定向仅头探测（不下载正文）。
-                    try:
-                        req_web = urllib.request.Request(
-                            'https://github.com/HyNetworks/hysteria/releases/latest',
-                            headers={'User-Agent': 'hysteria2-installer'},
-                            method='HEAD')
-                        with urllib.request.urlopen(req_web, timeout=5) as response:
-                            final_url = response.geturl() if hasattr(response, 'geturl') else ''
-                        if isinstance(final_url, str) and (
-                                final_url.startswith('https://') or final_url.startswith('http://')):
-                            marker = '/releases/tag/'
-                            idx = final_url.find(marker)
-                            if idx != -1:
-                                tail = final_url[idx + len(marker):].split('?', 1)[0].split('#', 1)[0]
-                                tail = tail.replace('%2F', '/').replace('%2f', '/').strip('/')
-                                tail = tail.removeprefix('app/').removeprefix('v')
-                                if tail and '/' not in tail and '..' not in tail and len(tail) <= 64:
-                                    new_tag = tail
-                    except Exception:
-                        new_tag = ''
-                try:
-                    with _ver_cache_lock:
-                        _core_ver_cache['tag'] = new_tag
-                        _core_ver_cache['t'] = now
-                except NameError:
-                    _core_ver_cache['tag'] = new_tag
-                    _core_ver_cache['t'] = now
-                core_latest = new_tag
-            else:
-                core_latest = core_cached_tag
-            if core_version_key(core_curr) and core_version_key(core_latest):
-                core_has_update = core_version_key(core_latest) > core_version_key(core_curr)
-
-            # 面板自身与 AWG 引擎：用 git blob sha 比对文件内容。
-            # 原实现依赖 data['portal_sha']，但那个字段从来没被写入过，
-            # 导致 portal_has_update 恒为 False、「更新面板」按钮永远不显示。
-            local_bundle = {name: _local_blob_sha(PORTAL_SELF.parent / name)
-                            for name in PORTAL_BUNDLE_FILES}
-            bundle_version = portal_bundle_version(local_bundle, _remote_root_shas())
-            portal_curr = bundle_version['current']
-            portal_latest = bundle_version['latest']
-            portal_has_update = bundle_version['has_update']
-            awg_curr, awg_latest, awg_has_update = _version_triple(
-                AWG_CTL, 'awgctl.sh')
-
-            return self.reply_json(200, {
-                'ok': True,
-                'core_current': core_curr,
-                'core_custom': '+' in core_curr,
-                'core_latest': core_latest,
-                'core_has_update': core_has_update,
-                'portal_current': portal_curr,
-                'portal_latest': portal_latest,
-                'portal_has_update': portal_has_update,
-                'portal_update_status': bundle_version['status'],
-                'portal_bundle': {
-                    'files': local_bundle,
-                    'status': bundle_version['status'],
-                    'changed_files': bundle_version['changed_files'],
-                    'unknown_files': bundle_version['unknown_files'],
-                    'runtime_revision': getattr(_usage_runtime, 'ACCOUNTING_REVISION', '')
-                                        if usage_meter is not None else '',
-                    'meter_initialized': usage_meter is not None,
-                    'measurement': usage_summary(MASTER_USER_ID),
-                },
-                'awg_installed': Path(AWG_CTL).exists(),
-                'awg_current': awg_curr,
-                'awg_latest': awg_latest,
-                'awg_has_update': awg_has_update,
-            })
-
-        def _h_get_reality_status(self, subpath):
-            """GET /reality-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            # 🔴 2026-10-31：本端点在**认证之后**跑 `qrencode` 子进程（超时 3 秒）。
-            # 默认连接死线只有 30 秒，本不该被误杀；但 qrencode 在多租户/低配机上
-            # 偶发卡满 3 秒，叠加同时进行的其它慢端点（BoundedSemaphore(8) 限制
-            # 并发），排队后仍可能越过死线 → 用户看到 "Empty reply from server"。
-            # 与其它带子进程的端点保持一致，先把自己的死线抬到覆盖它。
-            self._extend_deadline(30)
-            is_installed = Path('/usr/local/bin/xray').exists()
-            # 判据必须是「Reality 入站是否存在」，不能只看 Xray 进程：
-            # VMess 上线后，只开 VMess 的节点上 Xray 同样是 active，
-            # 按进程判断会让 Reality 卡片显示「运行中」，而用户拿到的
-            # Reality 链接根本连不上（2026-10-24 接入 VMess 时暴露）。
-            is_active = False
-            if is_installed:
-                _rcfg_disk = _read_xray_json(Path('/etc/hysteria/xray.json'))
-                is_active = _rcfg_disk is not None and managed_inbound_active(_rcfg_disk, REALITY_INBOUND_TAG)
-
-            with data_lock:
-                rcfg = dict(config_section(data, 'reality_config'))
-
-            _clean_text = lambda v, default='': (
-                v.strip()
-                if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
-                else default
-            )
-            qr_svg = ''
-            _ruri = _clean_text(rcfg.get('uri'))
-            if is_active and _ruri:
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    qr_svg, _ = _qr_helper(_ruri, timeout=3, acquire_timeout=0.2, log_tag='reality_qr', run_fn=subprocess.run)
-                else:
-                    try:
-                        qr_res = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
-                                                input=_ruri.encode('utf-8'), capture_output=True, timeout=3)
-                        if qr_res.returncode == 0:
-                            qr_svg = qr_res.stdout.decode('utf-8', errors='replace')
-                            _svg_ok = globals().get('_is_safe_svg_payload')
-                            if _svg_ok is None or not _svg_ok(qr_svg):
-                                qr_svg = ''
-                            if qr_svg:
-                                _norm_svg = globals().get('_normalize_qr_svg')
-                                if _norm_svg is not None:
-                                    qr_svg = _norm_svg(qr_svg)
-                    except Exception:
-                        qr_svg = ''
-
-            return self.reply_json(200, {
-                'ok': True,
-                'installed': is_installed,
-                'active': is_active,
-                'config': {
-                    # 停用后不再下发 URI（与 VMess / VLESS Encryption 对齐）：
-                    # 前端虽已隐藏内容区，但接口仍返回可用链接会误导脚本调用方。
-                    'uri': _ruri if is_active else '',
-                    'uuid': _clean_text(rcfg.get('uuid')),
-                    'pub_key': _clean_text(rcfg.get('public_key')),
-                    'short_id': _clean_text(rcfg.get('short_id')),
-                    'flow': 'xtls-rprx-vision',
-                    'sni': _clean_text(rcfg.get('dest_sni'), 'www.apple.com') or 'www.apple.com',
-                    'port': (_valid_port(rcfg.get('port')) or 443) if is_active else 0,
-                    'qr_svg': qr_svg if is_active else ''
-                }
-            })
-
-        def _h_api_unlock_check(self):
-            """GET /api/v1/unlock-check —— 在节点本机检测流媒体 / AI 服务解锁情况（2.8 加）。
-
-            与 /api/v1/speedtest 同一安全边界：检测目标**完全硬编码**在
-            UNLOCK_CHECKS 里，调用方传不进任何 URL —— 否则这就是一个
-            以节点 IP 出口的任意 HTTP 代理。
-            各项并发执行、单项 8 秒超时，整体约 10 秒内返回。
-            """
-            # 与测速同理只跑一轮（2026-11-04 修）：每轮十几个并发外连，重叠请求只会
-            # 互相拖慢、占满 quick 槽，结果也不会更新。
-            if not unlock_check_lock.acquire(blocking=False):
-                return self.reply_json(429, {'ok': False, 'error': 'UNLOCK_CHECK_BUSY'})
-            try:
-                self._extend_deadline(60)
-                results = run_unlock_checks()
-            finally:
-                unlock_check_lock.release()
-            return self.reply_json(200, {'ok': True, 'results': results, 'time': int(time.time())})
-
-        def _h_api_speedtest(self):
-            """GET /api/v1/speedtest —— 在**节点本机**测到大陆三网的 ICMP 延迟。
-
-            为什么需要这个端点
-            ------------------
-            运维面板原先只能 SSH 到节点跑探针脚本。没绑 SSH 凭据的节点压根测不了，
-            页面上是四行「未测得」—— 而那不是线路问题，是没通道。
-            节点本来就有 Bearer 鉴权的 /api/v1/ 通道，于是把测速放这里。
-
-            与 SSH 通道的关系
-            ----------------
-            这是**补充**，不是取代：
-              - SSH 通道：节点零改动即可用，靶点表在面板侧可配，
-                但需要主机凭据，凭据失效就整台没数据。
-              - 本通道：不需要任何主机凭据，但要求 portal ≥ 本版本。
-            面板侧按「有 SSH 走 SSH，没有才走 portal」的顺序自动选择。
-
-            安全边界（这是本端点最要紧的部分）
-            ------------------------------------
-            **靶点完全硬编码，调用方一个字节都传不进来。**
-            最初的设想是让面板传一串目标过来，理由是"靶点可配"。
-            那等于开了一个任意 ICMP 探测器 —— 而更糟的是：
-            本 portal 跑在 root 下、subprocess 直接拼命令，
-            一旦目标串逃逸出引号就是本机 RCE。
-            代价是"改靶点要改 portal"，这个代价**故意要付**：
-            靶点表在面板侧（speedtest_targets），走 SSH 通道调整即可，
-            而这条无凭据通道保持最小权限。
-
-            并发与耗时
-            ----------
-            串行 ping：并发会互相推高延迟、测出来的数不可复现。
-            18 个靶点 × 3 包 × 2 秒 ≈ 最坏 108 秒。本 portal 是
-            ThreadingMixIn，不阻塞其他请求，但自己这条连接会等那么久。
-            超时给 10 秒（单个 ping），整体由调用方的 HTTP 超时兜底。
-
-            返回字段与面板 node_speedtests 对齐：
-            icmp_avg_ms / icmp_loss_pct 为 null 表示"没测到"，
-            与 0 区分 —— 0ms 和测不到是完全不同的意思。
-            """
-            # 依赖自检：没装 ping 就明确报 NO_PING，让上层知道
-            # "这台机器测不了"而不是"靶点全不通"（两者含义完全不同）。
-            if not shutil.which('ping'):
-                return self.reply_json(200, {
-                    'ok': False, 'error': 'NO_PING',
-                    'error_label': '节点未安装 ping，无法测速',
-                    'results': [],
-                })
-            # 同一时刻只跑一轮（2026-11-04 修）：每轮最长约 60 秒、占 8 个 ping 子进程。
-            # 控制台重试或多个面板同时点「测速」时，并发请求各占一个 quick 槽一分钟，
-            # 32 个槽被占满后 /auth 也拿不到槽，新连接全部鉴权失败。后来者直接 429。
-            if not speedtest_lock.acquire(blocking=False):
-                return self.reply_json(429, {'ok': False, 'error': 'SPEEDTEST_BUSY',
-                                             'error_label': '已有一轮测速在进行，请稍后再试'})
-            try:
-                return self._run_speedtest()
-            finally:
-                speedtest_lock.release()
-
-        def _run_speedtest(self):
-            # 18 个靶点 × 10 包，单个 ping 约 11 秒、最坏 20 秒：8 路并行共 3 批，
-            # 约 35 秒、最坏 60 秒，30 秒死线不够。
-            self._extend_deadline(120)
-
-            # 并行探测（2026-10-25 修）。旧实现串行 ping 18 个靶点，
-            # 每个最坏 10 秒 → 单请求可达 180 秒；而门户只有 8 个并发槽、
-            # 连接期限 30 秒，期限只关 socket 不终止线程，槽位仍被占住。
-            # 8 个这样的请求就能让 /auth 也拿不到槽位，所有用户掉线重连失败。
-            # 并行后整体耗时约等于最慢的单个靶点。
-            results = []
-            with ThreadPoolExecutor(max_workers=min(8, len(SPEEDTEST_TARGETS))) as pool:
-                measured_pairs = list(pool.map(lambda t: self._ping_one(t[2]),
-                                               SPEEDTEST_TARGETS))
-            for (key, name, host, carrier), (avg, loss) in zip(SPEEDTEST_TARGETS, measured_pairs):
-                results.append({
-                    'target_key': key,
-                    'target_name': name,
-                    'target_host': host,
-                    'carrier': carrier,
-                    'icmp_avg_ms': avg,
-                    'icmp_loss_pct': loss,
-                })
-
-            measured = sum(1 for r in results if r['icmp_avg_ms'] is not None)
-            return self.reply_json(200, {
-                'ok': True,
-                'results': results,
-                'measured_targets': measured,
-                'total_targets': len(results),
-                'time': int(time.time()),
-            })
-
-        def _ping_one(self, host):
-            """ping 一个靶点，返回 (avg_ms, loss_pct)，测不到时都是 None。
-
-            解析要同时认两种 ping 实现：
-              iputils:  rtt min/avg/max/mdev = 1.2/3.4/5.6/0.7 ms
-              BusyBox:  round-trip min/avg/max = 1.2/3.4/5.6 ms
-            共同点是 `= a/b/c` 且 avg 是第二项 —— 只锚定这个形状，
-            不锚定前缀名。只认一种会让精简镜像的节点永远"未测得"，
-            而界面上看不出原因。
-            """
-            if (not isinstance(host, str) or not host.strip()
-                    or host.strip().startswith('-')
-                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in host)):
-                return None, None
-            try:
-                # ⚠️ LC_ALL=C 是必需的（2026-10-09 修）：下面两个正则只认英文输出
-                # （'% packet loss' / 小数点分隔的 `= a/b/c`）。在本地化 locale 下
-                # 解析会全面失效 —— 实测 zh_CN 下丢包率解析不到，
-                # de_DE 下连 avg 都解析不到（逗号当小数点），测速永远显示「未测得」。
-                # -n 与 -- 保证 host 不会被当成命令选项。
-                # 10 个包（2026-11-01 由 3 包改）：3 包时丢包率只有 0/33/67/100%
-                # 四档，丢一个包就跳 33%。10 包间隔 1 秒约 11 秒，超时给 20 秒。
-                proc = subprocess.run(
-                    ['ping', '-n', '-c', '10', '-W', '2', '--', host.strip()],
-                    capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20,
-                    env={**os.environ, 'LC_ALL': 'C', 'LANG': 'C'})
-            except Exception:
-                return None, None
-            out = proc.stdout or ''
-
-            loss = None
-            m = re.search(r'([0-9]+(?:\.[0-9]+)?)%\s*packet loss', out)
-            if m:
-                try:
-                    val = float(m.group(1))
-                    if math.isfinite(val):
-                        loss = min(100.0, max(0.0, val))
-                except ValueError:
-                    loss = None
-
-            avg = None
-            m = re.search(r'=\s*[0-9]+(?:\.[0-9]+)?/([0-9]+(?:\.[0-9]+)?)/[0-9]+(?:\.[0-9]+)?', out)
-            if m:
-                try:
-                    val = float(m.group(1))
-                    if math.isfinite(val):
-                        avg = min(60000.0, max(0.0, val))
-                except ValueError:
-                    avg = None
-            return avg, loss
-
-        def _h_get_bbr_status(self, subpath):
-            """GET /bbr-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            try:
-                kernel_ver = platform.release()
-                def _sysctl_read(param):
-                    try:
-                        raw = subprocess.run(['sysctl', '-n', param],
-                                             capture_output=True, text=True,
-                                             encoding='utf-8', errors='replace',
-                                             timeout=2).stdout.strip()
-                        return ''.join(ch for ch in raw if ord(ch) >= 32 and ord(ch) != 127)
-                    except (OSError, subprocess.SubprocessError):
-                        return ''
-                cc_out = _sysctl_read('net.ipv4.tcp_congestion_control')
-                qdisc_out = _sysctl_read('net.core.default_qdisc')
-
-                conf_path = Path('/etc/sysctl.d/99-bbr.conf')
-                configured_bbr = ''
-                if conf_path.exists():
-                    try:
-                        _stat = globals().get('stat')
-                        c_st = conf_path.lstat()
-                        _c_is_reg = _stat.S_ISREG(c_st.st_mode) if _stat is not None else ((c_st.st_mode & 0o170000) == 0o100000)
-                        if _c_is_reg and c_st.st_size <= 1024 * 1024:
-                            c_text = conf_path.read_bytes().decode('utf-8', errors='replace')
-                        else:
-                            c_text = ''
-                    except OSError:
-                        c_text = ''
-                    for line in c_text.splitlines():
-                        stripped = line.strip()
-                        if not stripped or stripped.startswith('#') or stripped.startswith(';'):
-                            continue
-                        if '=' not in stripped:
-                            continue
-                        k_part, v_part = stripped.split('=', 1)
-                        if k_part.strip() == 'net.ipv4.tcp_congestion_control':
-                            raw_cfg_bbr = v_part.split('#', 1)[0].split(';', 1)[0].strip()
-                            configured_bbr = ''.join(ch for ch in raw_cfg_bbr if ord(ch) >= 32 and ord(ch) != 127)
-
-                need_reboot = False
-                if configured_bbr and configured_bbr != cc_out:
-                    need_reboot = True
-                # /etc/sysctl.conf 经 99-sysctl.conf 在 99-bbr.conf 之后加载（2026-11-04 修）：
-                # 里面另写了拥塞算法 / qdisc 时，开机后它覆盖我们的设置，重启永远消不掉
-                # need_reboot。把冲突的那一行指出来，而不是让用户一遍遍重启。
-                overridden_by = sysctl_conf_overrides(
-                    {'net.ipv4.tcp_congestion_control': configured_bbr} if configured_bbr else {})
-                if overridden_by:
-                    need_reboot = False
-
-                with data_lock:
-                    raw_target_ver = data.get('bbr_target_version', '')
-                target_ver = (''.join(ch for ch in raw_target_ver if ord(ch) >= 32 and ord(ch) != 127)
-                              if isinstance(raw_target_ver, str) else '')
-
-                # tcp_available_congestion_control 只列出**已加载**的模块：新机器上
-                # tcp_bbr 还没 modprobe，只会看到 "reno cubic"，前端据此把按钮全禁用。
-                # 所以把「内核里装了、可被 modprobe 的模块」也算作可用；未装 modinfo 时平稳跳过。
-                available = _sysctl_read('net.ipv4.tcp_available_congestion_control').split()
-                for algo in ('bbr', 'bbr2', 'bbr3'):
-                    if algo in available:
-                        continue
-                    try:
-                        if subprocess.run(
-                                ['modinfo', '-n', 'tcp_' + algo], capture_output=True, timeout=2).returncode == 0:
-                            available.append(algo)
-                    except (OSError, subprocess.SubprocessError):
-                        continue
-
-                return self.reply_json(200, {
-                    'ok': True,
-                    'current': cc_out or '未知',
-                    'available': available,
-                    'qdisc': qdisc_out or 'fq_codel',
-                    'kernel': kernel_ver,
-                    'configured': configured_bbr or target_ver or cc_out,
-                    'need_reboot': need_reboot,
-                    'overridden_by': overridden_by,
-                })
-            except Exception as e:
-                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
-
-        def _ob_list(self):
-            """GET <prefix>outbounds/list —— 出站列表 + 模式 + 内建出站。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            with data_lock:
-                # 走 routing_state 的清洗（2026-11-04 修）：custom_outbounds / warp_rules 被写成
-                # null 或数字时 list() 抛 TypeError，连接被掐断，出口编辑器整块空白。
-                state = routing_state(data)
-                outs = state['custom_outbounds']
-                mode = state['outbound_mode']
-                rules = [r for r in state['warp_rules'] if isinstance(r, (str, dict))]
-                applying = bool(data.get('egress_applying'))
-                _raw_err = data.get('egress_apply_error') or data.get('outbound_apply_error', '')
-                error = (re.sub(r'[\x00-\x1f\x7f]', ' ', _raw_err).strip()[:300]
-                         if isinstance(_raw_err, str) else '')
-            try:
-                _cfg_p = Path('/etc/hysteria/config.yaml')
-                _cfg_st = _cfg_p.lstat()
-                if _cfg_p.is_symlink() or not _cfg_p.is_file() or _cfg_st.st_size > 4 * 1024 * 1024:
-                    raise ValueError('config.yaml 非法或过大')
-                text = _cfg_p.read_bytes().decode('utf-8', errors='replace')
-                applied = text == render_egress_config(text, state) and _hy2_config_loaded('/etc/hysteria/config.yaml')
-            except Exception:
-                applied = False
-
-            _san_ob_fn = globals().get('_sanitize_outbound_for_client')
-            if callable(_san_ob_fn):
-                safe_outs = [_san_ob_fn(o) for o in outs if isinstance(o, dict)]
-            else:
-                safe_outs = []
-                for _o in outs:
-                    if not isinstance(_o, dict):
-                        continue
-                    _copy_o = dict(_o)
-                    _ot = str(_copy_o.get('type') or '').strip().lower()
-                    if _ot == 'socks5':
-                        _copy_o['has_password'] = isinstance(_copy_o.get('password'), str) and bool(_copy_o.get('password'))
-                        _copy_o['password'] = ''
-                    elif _ot == 'http':
-                        _u = _copy_o.get('url') if isinstance(_copy_o.get('url'), str) else ''
-                        if '@' in _u and '://' in _u:
-                            _sch, _rest = _u.split('://', 1)
-                            _head, _, _tail = _rest.partition('/')
-                            if '@' in _head:
-                                _ui, _hp = _head.rsplit('@', 1)
-                                _user = (_ui.split(':', 1)[0] + ':******') if ':' in _ui else '******'
-                                _copy_o['url'] = '%s://%s@%s%s' % (_sch, _user, _hp, ('/' + _tail) if _tail else '')
-                                _copy_o['has_password'] = True
-                            else:
-                                _copy_o['has_password'] = False
-                        else:
-                            _copy_o['has_password'] = False
-                    safe_outs.append(_copy_o)
-            return self.reply_json(200, {
-                'ok': True,
-                'mode': mode,
-                'applying': applying, 'applied': applied and not applying, 'apply_error': error,
-                'outbounds': safe_outs,
-                # 规则里的旧格式是纯字符串（只有域名），前端需要渲染成对象
-                'rules': [({'domain': r, 'outbound': 'warp_socks'} if isinstance(r, str)
-                           else dict(r)) for r in rules],
-                'builtin': _existing_outbound_names(),
-                'types': [{'id': k, 'label': v[0]} for k, v in OUTBOUND_TYPES.items()],
-            })
-
-        def _read_ob_probe_params(self):
-            """解析出站探测请求参数并按需加载已保存自定义出站凭据。"""
-            try:
-                length, _len_err_code, _len_err_msg = _parse_request_body_length(
-                    self.headers, max_bytes=8192, over_limit_code=413,
-                    over_limit_msg='探测请求过大，请刷新页面后重试',
-                    invalid_msg='探测请求无效，请刷新页面后重试')
-                if _len_err_code is not None:
-                    self.close_connection = True
-                    return _len_err_code, _len_err_msg, None
-                form = parse_qs(self.rfile.read(length).decode('utf-8', errors='replace'))
-            except (ValueError, TypeError, OSError):
-                return 400, '探测请求无效，请刷新页面后重试', None
-            kind = (form.get('kind', ['direct'])[0] or 'direct').strip().lower()
-            addr = (form.get('addr', [''])[0] or '').strip()
-            form_user = (form.get('username', [''])[0] or '').strip()
-            form_pass = (form.get('password', [''])[0] or '').strip()
-            insecure = (form.get('insecure', [''])[0] or '').strip().lower() in ('1', 'true', 'yes')
-            outbound_name = (form.get('outbound_name', [''])[0] or '').strip()
-            if not outbound_name and kind == 'socks5' and addr and '@' not in addr and (form_user or form_pass):
-                addr = quote(form_user, safe='') + ':' + quote(form_pass, safe='') + '@' + addr
-            if outbound_name:
-                if len(outbound_name) > 64 or not OUTBOUND_NAME_RE.match(outbound_name):
-                    return 400, '出站名称格式不合法', None
-                saved_ob = None
-                try:
-                    with data_lock:
-                        for _ob in clean_outbounds(routing_state(data)['custom_outbounds']):
-                            if _ob.get('name') == outbound_name:
-                                saved_ob = dict(_ob)
-                                break
-                except NameError:
-                    saved_ob = None
-                if not saved_ob:
-                    return 404, '未找到指定的自定义出站，请刷新列表后重试', None
-                kind = (saved_ob.get('type') or 'direct').strip().lower()
-                if kind == 'socks5':
-                    _raw_host_port = (saved_ob.get('addr') or '').strip()
-                    _u = saved_ob.get('username') if isinstance(saved_ob.get('username'), str) else ''
-                    _p = saved_ob.get('password') if isinstance(saved_ob.get('password'), str) else ''
-                    addr = (quote(_u, safe='') + ':' + quote(_p, safe='') + '@' + _raw_host_port) if (_u or _p) else _raw_host_port
-                    insecure = False
-                elif kind == 'http':
-                    addr = (saved_ob.get('url') or '').strip()
-                    insecure = bool(saved_ob.get('insecure'))
-                else:
-                    kind, addr, insecure = 'direct', '', False
-            if kind not in ('direct', 'auto', 'warp', 'socks5', 'http'):
-                return 400, '未知的出站类型，请刷新页面后重试', None
-            if kind in ('socks5', 'http') and not addr:
-                return 400, '探测代理需要先填写代理地址', None
-            if len(addr) > 512 or any(ord(ch) < 32 or ord(ch) == 127 for ch in addr):
-                return 400, '代理地址格式不合法或长度超限', None
-            return None, '', (kind, addr, insecure, outbound_name)
-
-        def _ob_probe(self):
-            """探测真实出口地址：先经公网目标校验阻断内网与重绑定，再调用受限探测。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            err_code, err_msg, parsed_probe = self._read_ob_probe_params()
-            if err_code is not None:
-                return self.reply_json(err_code, {'ok': False, 'error': err_msg})
-            kind, addr, insecure, outbound_name = parsed_probe
-            ok_probe, clean_probe_addr, err_probe = validate_outbound_probe_target(kind, addr)
-            if not ok_probe:
-                return self.reply_json(400, {'ok': False, 'error': err_probe})
-            try:
-                _probe_sem = _ob_probe_sem
-            except NameError:
-                _probe_sem = None
-            if _probe_sem is not None and not _probe_sem.acquire(blocking=False):
-                return self.reply_json(429, {'ok': False, 'error': '出站探测并发过多，请稍后再试'})
-            try:
-                if hasattr(self, '_extend_deadline'):
-                    self._extend_deadline(45)
-                ip = detect_outbound_ip(kind, clean_probe_addr, proxy_insecure=insecure)
-                if kind == 'warp' and not ip:
-                    # 兼容尚未升级的旧官方守护进程回环端口
-                    ip = detect_outbound_ip('socks5', '127.0.0.1:40000', proxy_insecure=insecure, _allow_loopback_warp=True)
-            finally:
-                if _probe_sem is not None:
-                    _probe_sem.release()
-            return self.reply_json(200, {'ok': True, 'ip': ip, 'kind': kind})
-
-        def _ob_manage(self):
-            """POST <prefix>manage-outbounds —— 出站增删改 / 模式切换 / 规则增删。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            try:
-                body, code, message = _read_admin_body(self, over_limit_msg='请求体过大')
-                if code is not None:
-                    self.close_connection = True
-                    return self.reply_json(code, {'ok': False, 'error': message})
-                form = parse_qs(body)
-            except Exception:
-                return self.reply_json(400, {'ok': False, 'error': '请求格式无效，请刷新页面后重试'})
-            action = (form.get('action', [''])[0] or '').strip().lower()
-            if not action:
-                return self.reply_json(400, {'ok': False, 'error': '缺少 action 参数'})
-            if action not in ('save', 'delete', 'mode', 'rule-add', 'rule-del'):
-                safe_action = ''.join(ch for ch in action if ord(ch) >= 32 and ord(ch) != 127)[:64]
-                return self.reply_json(400, {'ok': False, 'error': '未知的操作类型：' + safe_action})
-
-            try:
-                _mutate_lock = egress_mutate_lock
-            except NameError:
-                _mutate_lock = globals().get('egress_mutate_lock')
-            _lock_acquired = False
-            if _mutate_lock is not None:
-                if not _mutate_lock.acquire(blocking=False):
-                    return self.reply_json(409, {'ok': False, 'error': '另一项出站或 WARP 配置修改正在保存中，请稍后重试'})
-                _lock_acquired = True
-
-            msg = ''
-            previous_egress = {}
-            _early_resp = None
-            try:
-                # ---------- 出站增删改 ----------
-                if action in ('save', 'delete'):
-                    if action == 'save':
-                        clear_password = (form.get('clear_password', [''])[0] or '').strip().lower() in ('1', 'true', 'yes', 'on')
-                        entry = {
-                            'name': (form.get('name', [''])[0] or '').strip(),
-                            'type': (form.get('type', [''])[0] or '').strip().lower(),
-                            'addr': (form.get('addr', [''])[0] or '').strip(),
-                            'url': (form.get('url', [''])[0] or '').strip(),
-                            'username': (form.get('username', [''])[0] or '').strip(),
-                            'password': (form.get('password', [''])[0] or '').strip(),
-                            'insecure': (form.get('insecure', [''])[0] or '').strip(),
-                            # 🔴 键名必须与 validate_outbound / render_outbound_yaml 一致。
-                            #   原来这里读 form 的 'ob_mode' 写进 'mode'，
-                            #   而 validate 里只认 entry['mode']（表单里没有这个字段名），
-                            #   导致 direct 的 mode **永远校验不到** —— 用户填任何值都被当作
-                            #   "未填"而放行，错值直接进 config.yaml ⇒ hysteria 起不来。
-                            #   表单侧按type 切换字段，两个键名现已统一为 mode。
-                            'mode': (form.get('mode', [''])[0] or '').strip(),
-                        }
-                        # 同名编辑已存在出站时，留空 SOCKS5 密码或保留 HTTP 脱敏掩码且主机未变则沿用已存凭据。
-                        _san_name_fn = globals().get('sanitize_outbound_name')
-                        _norm_name = _san_name_fn(entry['name']) if callable(_san_name_fn) else entry['name'].strip()
-                        if _norm_name:
-                            with data_lock:
-                                _cur_outs = [o for o in routing_state(data)['custom_outbounds'] if isinstance(o, dict)]
-                                _existing_ob = next(
-                                    (dict(o) for o in _cur_outs if o.get('name') == _norm_name),
-                                    None,
-                                )
-                            if _existing_ob is not None and _existing_ob.get('type') == entry['type']:
-                                if entry['type'] == 'socks5' and not entry['password'] and not clear_password:
-                                    _saved_pw = _existing_ob.get('password')
-                                    if isinstance(_saved_pw, str) and _saved_pw:
-                                        entry['password'] = _saved_pw
-                                elif entry['type'] == 'http' and entry['url']:
-                                    _saved_url = _existing_ob.get('url')
-                                    _keep_http_fn = globals().get('_preserve_masked_http_url')
-                                    if isinstance(_saved_url, str) and _saved_url and callable(_keep_http_fn):
-                                        entry['url'] = _keep_http_fn(entry['url'], _saved_url)
-                        ok, cleaned, err = validate_outbound(entry)
-                        if not ok:
-                            _early_resp = (400, {'ok': False, 'error': err})
-                        else:
-                            too_many_outbounds = False
-                            with data_lock:
-                                previous_egress = {'custom_outbounds': ('custom_outbounds' in data,
-                                                                        copy.deepcopy(data.get('custom_outbounds')))}
-                                # 容器被改坏成 null / 数字时按空表处理（2026-11-04 修，与删除一致）：
-                                # 旧写法 list(None) 在 data_lock 内抛 TypeError，新增出站一律失败。
-                                outs = [o for o in routing_state(data)['custom_outbounds'] if isinstance(o, dict)]
-                                existing_index = next(
-                                    (i for i, outbound in enumerate(outs)
-                                     if isinstance(outbound, dict) and outbound.get('name') == cleaned['name']),
-                                    None)
-                                if existing_index is None:
-                                    if len(outs) >= 64:
-                                        too_many_outbounds = True
-                                    else:
-                                        outs.append(cleaned)
-                                else:
-                                    outs[existing_index] = cleaned
-                                if not too_many_outbounds:
-                                    data['custom_outbounds'] = outs
-                            if too_many_outbounds:
-                                _early_resp = (400, {'ok': False, 'error': '自定义出站数量已达上限（最多 64 个），请先删除不需要的出站'})
-                            else:
-                                msg = '出站「%s」已保存' % cleaned['name']
-                    else:
-                        name = (form.get('name', [''])[0] or '').strip()
-                        if not name:
-                            _early_resp = (400, {'ok': False, 'error': '缺少 name 参数'})
-                        else:
-                            missing_outbound = False
-                            with data_lock:
-                                # 容器或条目被改坏时只丢坏条目（2026-11-03 修）：旧写法 o.get 遇到
-                                # 字符串条目、`for r in 7` 遇到数字容器都在 data_lock 内抛异常，
-                                # 连接被掐断，这个出站从面板上永远删不掉。
-                                state = routing_state(data)
-                                outs = [o for o in state['custom_outbounds'] if isinstance(o, dict)]
-                                if not any(o.get('name') == name for o in outs):
-                                    missing_outbound = True
-                                else:
-                                    previous_egress = {key: (key in data, copy.deepcopy(data.get(key))) for key in
-                                                       ('custom_outbounds', 'warp_rules', 'outbound_mode')}
-                                    data['custom_outbounds'] = [o for o in outs if o.get('name') != name]
-                                    # 删光最后一个可渲染自定义出站时同步切回按域名分流，避免持久化留下 global + 无可用出站。
-                                    _remain_valid = [o for o in clean_outbounds(data['custom_outbounds']) if validate_outbound(o)[0]]
-                                    if not _remain_valid and data.get('outbound_mode') == 'global':
-                                        data['outbound_mode'] = 'rules'
-                                    # 🔴 必须同步清理引用它的分流规则，否则 ACL 里会留下
-                                    #    不存在的出站名 ⇒ Hysteria 启动失败（且用户毫无察觉）。
-                                    data['warp_rules'] = [r for r in normalize_route_rules(state['warp_rules'])
-                                                          if r.get('outbound') != name]
-                            if missing_outbound:
-                                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                                _early_resp = (404, {'ok': False, 'error': '出站不存在'})
-                            else:
-                                msg = '出站「%s」已删除' % name
-
-                # ---------- 模式切换 ----------
-                elif action == 'mode':
-                    mode = (form.get('mode', [''])[0] or '').strip().lower()
-                    if mode not in ('rules', 'global'):
-                        _early_resp = (400, {
-                            'ok': False,
-                            'error': '模式只能是 rules（按域名分流）或 global（全局出口）'})
-                    else:
-                        no_valid_outbounds = False
-                        with data_lock:
-                            valid_outs = clean_outbounds(routing_state(data)['custom_outbounds'])
-                            valid_outs = [o for o in valid_outs if validate_outbound(o)[0]]
-                            if mode == 'global' and not valid_outs:
-                                no_valid_outbounds = True
-                            else:
-                                previous_egress = {'outbound_mode': ('outbound_mode' in data,
-                                                                     copy.deepcopy(data.get('outbound_mode')))}
-                                data['outbound_mode'] = mode
-                        if no_valid_outbounds:
-                            _early_resp = (400, {'ok': False, 'error': '请先新增一个出站，再切换全局出口'})
-                        else:
-                            msg = '已切换到' + ('全局出口' if mode == 'global' else '按域名分流')
-
-                # ---------- 分流规则增删 ----------
-                elif action in ('rule-add', 'rule-del'):
-                    dom = (form.get('domain', [''])[0] or '').strip().lower()
-                    if not dom:
-                        _early_resp = (400, {'ok': False, 'error': '缺少 domain 参数'})
-                    else:
-                        rule_error = None
-                        with data_lock:
-                            # 与 render_egress_config 同一套归一化：缺 domain 的对象、数字等坏条目
-                            # 在这里 r['domain'] 抛 KeyError，所有规则增删都 500（2026-11-03 修）。
-                            state = routing_state(data)
-                            rules = normalize_route_rules(state['warp_rules'])
-                            if action == 'rule-add':
-                                cleaned = _clean_route_domain(dom)
-                                target = (form.get('outbound', ['warp_socks'])[0] or 'warp_socks').strip()
-                                _usable_outs = [o for o in clean_outbounds(state['custom_outbounds']) if validate_outbound(o)[0]]
-                                if not _valid_route_domain(cleaned):
-                                    rule_error = '域名格式不正确'
-                                elif not outbound_target_exists(target, _usable_outs):
-                                    rule_error = '所选出站不存在，请刷新页面后重新选择已配置的出站'
-                                elif not any(r['domain'] == cleaned for r in rules) and len(rules) >= 500:
-                                    rule_error = '分流规则数量已达上限（最多 500 条），请先删除不需要的规则'
-                                else:
-                                    rules = [r for r in rules if r['domain'] != cleaned]
-                                    rules.append({'domain': cleaned, 'outbound': target})
-                                    msg = '规则「%s」→ %s 已添加' % (cleaned, target)
-                            else:
-                                cleaned = _clean_route_domain(dom) or dom
-                                rules = [r for r in rules if r['domain'] not in (cleaned, dom)]
-                                msg = '规则「%s」已删除' % cleaned
-                            if rule_error is None:
-                                previous_egress = {'warp_rules': ('warp_rules' in data,
-                                                                  copy.deepcopy(data.get('warp_rules')))}
-                                data['warp_rules'] = rules
-                        if rule_error is not None:
-                            # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                            _early_resp = (400, {'ok': False, 'error': rule_error})
-
-                if _early_resp is None:
-                    try:
-                        save_data()
-                    except AtomicWriteDurabilityError:
-                        _early_resp = (503, {'ok': False,
-                            'error': '出站设置已落盘，但目录持久化同步不确定，请刷新页面核对后重试'})
-                    except OSError as exc:
-                        with data_lock:
-                            for key, (existed, value) in previous_egress.items():
-                                if existed:
-                                    data[key] = value
-                                else:
-                                    data.pop(key, None)
-                        _early_resp = (500, {'ok': False, 'error':
-                            '保存出站设置失败：%s' % exc})
-            finally:
-                if _lock_acquired:
-                    _mutate_lock.release()
-
-            if _early_resp is not None:
-                return self.reply_json(_early_resp[0], _early_resp[1])
-            return self._reply_with_egress_apply({'message': msg}, kind='outbound')
-
-        def _h_get_warp_status(self, subpath):
-            """GET /warp-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            if hasattr(self, '_extend_deadline'):
-                self._extend_deadline(30)
-            with data_lock:
-                state = routing_state(data)
-                enabled = state['warp_enabled']
-                rules = [r['domain'] for r in normalize_route_rules(state['warp_rules']) if r['outbound'] in ('warp', 'warp_socks')]
-                overridden = state['outbound_mode'] == 'global' and bool(_renderable_outbounds(clean_outbounds(state['custom_outbounds'])))
-            # 统一到 wgcf + wireproxy(127.0.0.1:19898)；同时兼容尚未升级、
-            # 仍跑官方 cloudflare-warp(127.0.0.1:40000) 的旧节点，避免误报「未安装」
-            is_installed = warp_backend_installed()
-            connected = False
-            outbound_ip = ''
-            if is_installed and enabled:
-                # 出口 IP 探测要真的走一次外网（实测 150-300 ms），而前端每 10 秒
-                # 轮询一次状态。加 30 秒缓存：状态变化本来也不是秒级的，
-                # 且每次探测都占一个并发槽，会拖慢真正需要响应的请求。
-                with _warp_probe_lock:
-                    cached = _warp_probe_cache.get('value')
-                    cached_at = _warp_probe_cache.get('at', 0)
-                now_mono = time.monotonic()
-                if cached and 0 <= now_mono - cached_at < 30:
-                    outbound_ip, connected = cached
-                else:
-                    for warp_addr in ('127.0.0.1:19898', '127.0.0.1:40000'):
-                        outbound_ip = detect_outbound_ip('socks5', warp_addr, timeout=3)
-                        if outbound_ip:
-                            connected = True
-                            break
-                    with _warp_probe_lock:
-                        _warp_probe_cache['value'] = (outbound_ip, connected)
-                        _warp_probe_cache['at'] = time.monotonic()
-            try:
-                _stat = globals().get('stat')
-                _wcfg_p = Path('/etc/hysteria/config.yaml')
-                _wcfg_st = _wcfg_p.lstat()
-                _wcfg_is_reg = _stat.S_ISREG(_wcfg_st.st_mode) if _stat is not None else ((_wcfg_st.st_mode & 0o170000) == 0o100000)
-                if not _wcfg_is_reg or _wcfg_st.st_size > 4 * 1024 * 1024:
-                    raise ValueError('config.yaml 非法或过大')
-                cfg_text = _wcfg_p.read_bytes().decode('utf-8', errors='replace')
-                applied = cfg_text == render_egress_config(cfg_text, state)
-                applied = applied and _hy2_config_loaded('/etc/hysteria/config.yaml')
-            except Exception:
-                applied = False
-            with data_lock:
-                _raw_err = data.get('egress_apply_error') or data.get('warp_apply_error', '')
-                apply_error = (
-                    _raw_err.strip()
-                    if isinstance(_raw_err, str) and not any(ord(c) < 32 or ord(c) == 127 for c in _raw_err)
-                    else ''
-                )
-                applying = bool(data.get('egress_applying') or data.get('warp_applying'))
-            return self.reply_json(200, {
-                'ok': True,
-                'installed': is_installed,
-                'enabled': enabled,
-                'connected': connected,
-                'applied': applied and not applying,
-                'applying': applying,
-                'apply_error': apply_error,
-                'overridden': overridden,
-                'ip': outbound_ip,
-                'rules': rules
-            })
-
-        def _h_get_cert_status(self, subpath):
-            """GET /cert-status —— 证书当前状态 + 到期倒计时 + 上次自愈痕迹。
-
-            🔴 这个端点存在的理由：证书过期是「昨天还好好的、今天突然连不上」
-            这类故障里最高频的真凶，而自愈体系**只对齐信任模型、不会去续期证书**。
-            把剩余天数摆到界面上，是让这类故障在到期前而不是掉线后被看见的唯一办法。
-            """
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            if hasattr(self, '_extend_deadline'):
-                self._extend_deadline(30)
-            try:
-                meta = read_meta_file(meta_path)
-            except Exception:
-                meta = {}
-            root = meta_path.parent
-            try:
-                info = cert_status(root, meta,
-                                   selfheal_state_path=str(root / 'cert-selfheal.json'))
-            except Exception as exc:
-                return self.reply_json(500, {'ok': False, 'error': str(exc)})
-
-            # 与门户实际下发给客户端的 sni 对照：不一致说明又发生了漂移
-            # （自愈单元没装 / 装的是旧版 / 证书刚换还没跑到）。
-            live_sn = ''
-            _raw_meta_sn = info.get('server_name')
-            meta_sn = _raw_meta_sn.strip() if isinstance(_raw_meta_sn, str) else ''
-            _raw_sans = info.get('sans')
-            _clean_sans = [s for s in (_raw_sans if isinstance(_raw_sans, (list, tuple)) else [])
-                           if isinstance(s, str)]
-            _raw_cn = info.get('common_name')
-            _clean_cn = _raw_cn if isinstance(_raw_cn, str) else ''
-            if certificate_covers_domain(meta_sn, _clean_sans, _clean_cn):
-                live_sn = meta_sn
-            else:
-                for san in _clean_sans:
-                    if not san.startswith('*.') and _is_dns_name(san):
-                        live_sn = san
-                        break
-                if not live_sn and _is_dns_name(_clean_cn):
-                    live_sn = _clean_cn
-            info['live_server_name'] = live_sn
-            info['meta_matches_cert'] = bool(meta_sn) and certificate_covers_domain(
-                meta_sn, _clean_sans, _clean_cn)
-            info['warn_days'] = CERT_EXPIRY_WARN_DAYS
-            info['critical_days'] = CERT_EXPIRY_CRITICAL_DAYS
-            return self.reply_json(200, info)
-
-        def _h_get_awg_state(self, subpath):
-            """GET /awg-state 的处理逻辑（从 do_GET 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            if hasattr(self, '_extend_deadline'):
-                self._extend_deadline(30)
-            return self.reply_json(200, awg_state())
 
         # 默认带 charset（2026-11-04 修）：网页表单的错误回复是中文 UTF-8，旧默认值没写
         # charset，浏览器按本地编码解出乱码（例如「该密码已被其他用户使用」）。

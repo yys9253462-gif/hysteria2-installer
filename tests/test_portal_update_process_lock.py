@@ -158,6 +158,8 @@ class PortalUpdateFixture(unittest.TestCase):
             'data_lock': threading.RLock(),
             '_read_admin_body': portal._read_admin_body,
             '_reject_admin_request': portal._reject_admin_request,
+            '_UnitSuspendedError': portal._UnitSuspendedError,
+            '_ForeignUnitError': portal._ForeignUnitError,
             'PortalBundleTransaction': portal.PortalBundleTransaction,
             'PORTAL_BUNDLE_FILES': BUNDLE,
             'portal_upgrade_lock': self.lock, 'data': {'port': 18080},

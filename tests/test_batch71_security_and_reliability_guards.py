@@ -2,12 +2,9 @@
 
 import ast
 import base64
-import collections
-import contextlib
 import copy
 import datetime
 import hashlib
-import hmac
 import http.client
 import io
 import json
@@ -1062,7 +1059,7 @@ echo "ROLLBACK_FAILED_AS_EXPECTED"
                 '_read_xray_json': lambda *a, **kw: None,
                 '_pick_reality_port': lambda **kw: (2087, 'ok'),
                 'generate_vless_encryption_pair': lambda: ('dec71', 'enc71'),
-                'unit_suspended': lambda u: box_p['suspended'], 'xray_unit_foreign': lambda: False,
+                'unit_suspended': lambda u: box_p['suspended'], '_require_owned_xray_unit': lambda: None,
                 'core_operation_lock': _NoopLock(),
                 'core_operation_file_lock': lambda: _NoopLock(),
                 'reality_apply_lock': _FlippingLock(box_p),

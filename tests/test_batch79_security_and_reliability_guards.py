@@ -24,7 +24,7 @@ if str(ROOT) not in sys.path:
 if str(ROOT / 'tests') not in sys.path:
     sys.path.insert(0, str(ROOT / 'tests'))
 
-from portal_handler_fixture import with_routes  # noqa: E402
+from portal_handler_fixture import service_node, with_routes  # noqa: E402
 import portal  # noqa: E402
 import portal_assets  # noqa: E402
 
@@ -159,15 +159,7 @@ def _extract_js_fn(script: str, fn_name: str) -> str:
 
 def _load_serve_fn(name: str, extra_ns: dict, nonlocal_to_global: bool = False):
     """提取 portal.py serve() 内的嵌套函数或请求处理器方法并在沙盒中编译。"""
-    serve_node = next(
-        n for n in PORTAL_TREE.body
-        if isinstance(n, ast.FunctionDef) and n.name == 'serve'
-    )
-    target = next(
-        n for n in ast.walk(serve_node)
-        if isinstance(n, ast.FunctionDef) and n.name == name
-    )
-    fn_copy = copy.deepcopy(target)
+    fn_copy = service_node(name)
     if nonlocal_to_global:
         class _Rewriter(ast.NodeTransformer):
             def visit_Nonlocal(self, node):
@@ -471,7 +463,8 @@ class Batch79SecurityAndReliabilityGuardsTests(unittest.TestCase):
             self.assertEqual(xp.read_bytes(), orig_bytes, '检测到第三方 xray.service 时绝不得改写 xray.json')
 
         # 2) Xray 协议管理与 reality-online 在第三方 xray.service 下全部返回 409 且零写操作
-        with tempfile.TemporaryDirectory(prefix='hy2-b79-xproto-') as td:
+        with tempfile.TemporaryDirectory(prefix='hy2-b79-xproto-') as td, \
+             mock.patch.object(portal, 'xray_unit_foreign', return_value=True):
             root = Path(td)
             xp = root / 'xray.json'
             xp.write_text(json.dumps({
@@ -514,7 +507,6 @@ class Batch79SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 'core_operation_file_lock': lambda *a, **k: _DummyLockCtx(),
                 'reality_apply_lock': _DummyLockCtx(),
                 'unit_suspended': lambda u: False,
-                'xray_unit_foreign': lambda: True,
                 'read_meta_file': lambda p: {'server_name': 'node.example.com', 'public_ip': '192.0.2.1'},
                 'save_data': lambda: (_ for _ in ()).throw(AssertionError('第三方单元场景不得调用 save_data')),
                 'regenerate_page': lambda: (_ for _ in ()).throw(AssertionError('第三方单元场景不得调用 regenerate_page')),
@@ -582,7 +574,8 @@ class Batch79SecurityAndReliabilityGuardsTests(unittest.TestCase):
             self.assertEqual(sub_calls, [], '第三方 xray.service 场景下绝不得触发任何子进程调用')
 
         # 3) sing-box 协议管理（AnyTLS / TUIC 启停）遇 singbox_unit_foreign() 返回 True 均返 409 且零停服/覆写
-        with tempfile.TemporaryDirectory(prefix='hy2-b79-sbproto-') as td:
+        with tempfile.TemporaryDirectory(prefix='hy2-b79-sbproto-') as td, \
+             mock.patch.object(portal, 'singbox_unit_foreign', return_value=True):
             root = Path(td)
             (root / 'anytls.json').write_text('{"inbounds":[]}', encoding='utf-8')
             (root / 'tuic.json').write_text('{"inbounds":[]}', encoding='utf-8')
@@ -601,7 +594,6 @@ class Batch79SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 'anytls_apply_lock': _DummyLockCtx(),
                 'tuic_apply_lock': _DummyLockCtx(),
                 'unit_suspended': lambda u: False,
-                'singbox_unit_foreign': lambda: True,
                 '_singbox_version': lambda: (1, 14, 0),
                 '_active_anytls_config': lambda: {'enabled': True, 'port': 2096},
                 '_active_tuic_config': lambda: {'enabled': True, 'port': 44300},

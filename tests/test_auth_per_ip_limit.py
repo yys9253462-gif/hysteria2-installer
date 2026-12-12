@@ -1,6 +1,5 @@
 """H4（2026-11-02）：/auth 失败桶与速率桶按客户端地址分桶，不能让一个来源锁死全节点。"""
 import ast
-import copy
 import io
 import json
 import sys
@@ -8,6 +7,8 @@ import threading
 import time
 import unittest
 from pathlib import Path
+
+from portal_handler_fixture import handler_node
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -21,9 +22,7 @@ TREE = ast.parse(SOURCE)
 
 def _handler_methods():
     """从 serve() 里的 Handler 类取出 auth_rate_limited / record_auth_failure 原文。"""
-    cls = next(n for n in ast.walk(TREE) if isinstance(n, ast.ClassDef) and n.name == 'Handler')
-    return [copy.deepcopy(n) for n in cls.body if isinstance(n, ast.FunctionDef)
-            and n.name in ('auth_rate_limited', 'record_auth_failure')]
+    return [handler_node(name) for name in ('auth_rate_limited', 'record_auth_failure')]
 
 
 class AuthEndToEndHarness:

@@ -7,19 +7,56 @@ from pathlib import Path
 
 
 @functools.lru_cache(maxsize=1)
-def _serve():
+def _portal_tree():
     path = Path(__file__).resolve().parents[1] / 'portal.py'
     source = path.read_text(encoding='utf-8')
-    tree = ast.parse(source)
+    return source, ast.parse(source)
+
+
+@functools.lru_cache(maxsize=1)
+def _serve():
+    source, tree = _portal_tree()
     serve = next(f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name == 'serve')
     return source, serve
 
 
+def handler_methods(tree):
+    """只从真实 Handler 及其绑定的请求组取方法，防止未接入的实现误通过测试。"""
+    serve = next(f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name == 'serve')
+    cls = next(c for c in serve.body if isinstance(c, ast.ClassDef) and c.name == 'Handler')
+    factories = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    bindings = {n.targets[0].id: n.value.func.id for n in serve.body
+                if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+                and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Name)}
+    groups = [cls]
+    for base in cls.bases:
+        if base.id == 'BaseHTTPRequestHandler':
+            continue
+        factory = factories[bindings[base.id]]
+        groups.append(next(c for c in factory.body if isinstance(c, ast.ClassDef) and c.name == base.id))
+    methods = {}
+    for group in groups:
+        for method in group.body:
+            if isinstance(method, ast.FunctionDef):
+                if method.name in methods:
+                    raise AssertionError(f'重复的请求处理方法: {method.name}')
+                methods[method.name] = method
+    return methods
+
+
 @functools.lru_cache(maxsize=1)
 def _handler():
-    source, serve = _serve()
-    cls = next(c for c in serve.body if isinstance(c, ast.ClassDef) and c.name == 'Handler')
-    return source, {n.name: n for n in cls.body if isinstance(n, ast.FunctionDef)}
+    source, tree = _portal_tree()
+    return source, handler_methods(tree)
+
+
+def service_node(name):
+    """加载请求方法或服务闭包，不会因单个方法在模块中的位置变化而选错。"""
+    method = _handler()[1].get(name)
+    if method is not None:
+        return copy.deepcopy(method)
+    return copy.deepcopy(next(n for n in ast.walk(_serve()[1])
+                              if isinstance(n, ast.FunctionDef) and n.name == name))
 
 
 def handler_node(name):

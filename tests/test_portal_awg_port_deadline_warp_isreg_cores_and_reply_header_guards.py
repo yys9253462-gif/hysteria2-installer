@@ -25,21 +25,15 @@ class PortalAwgPortDeadlineWarpIsregCoresAndReplyHeaderGuardsTests(unittest.Test
         m_block = SOURCE[m_start:m_end]
         self.assertIn("self._extend_deadline(30)", m_block)
 
-        g_start = SOURCE.index('def _h_get_awg_state(self, subpath):')
-        g_end = SOURCE.index('def reply(self, code, body', g_start)
-        g_block = SOURCE[g_start:g_end]
+        g_block = handler_source('_h_get_awg_state')
         self.assertIn("self._extend_deadline(30)", g_block)
 
     def test_warp_status_uses_isreg_cores_sanitizes_version_and_reply_strips_all_ctrl(self):
         """_h_get_warp_status 须用 stat.S_ISREG，_h_get_cores_status 须洗控制字符，reply 须拦截全部控制字符头名/头值。"""
-        w_start = SOURCE.index('def _h_get_warp_status(self, subpath):')
-        w_end = SOURCE.index('def _h_get_cert_status(self, subpath):', w_start)
-        w_block = SOURCE[w_start:w_end]
+        w_block = handler_source('_h_get_warp_status')
         self.assertIn('S_ISREG(_wcfg_st.st_mode)', w_block)
 
-        c_start = SOURCE.index('def _h_get_cores_status(self, subpath):')
-        c_end = SOURCE.index('def _h_post_install_core(self, prefix):', c_start)
-        c_block = SOURCE[c_start:c_end]
+        c_block = handler_source('_h_get_cores_status')
         self.assertIn("ord(ch) >= 32 and ord(ch) != 127", c_block)
 
         r_block = handler_source('reply')

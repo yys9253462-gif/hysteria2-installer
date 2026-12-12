@@ -518,27 +518,20 @@ class Batch75SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     self.assertEqual(sys_calls, [], f'{fn_name} 拒绝第三方 sing-box 时不得调用 systemctl')
                     self.assertEqual(sb_bin.read_bytes(), b'third-party-sing-box', '不得删除或覆写宿主机二进制')
 
-            # 孤立单测沙箱未注入 singbox_unit_foreign 时必须兼容不报 NameError
-            bare_ns = dict(portal.__dict__)
-            bare_ns.pop('singbox_unit_foreign', None)
-            bare_ns.update({
-                'core_operation_lock': threading.RLock(),
-                'acquire_core_operation_lock': mock.Mock(return_value=88),
-                'os': SimpleNamespace(close=mock.Mock()),
-                'install_singbox': mock.Mock(return_value=(True, 'ok')),
-                '_systemd_state': lambda _: 'inactive',
-            })
+            # 放行与拒绝都必须实际经过归属检测，不能因沙箱缺少依赖绕过检查。
+            owned_ns = dict(common_ns, singbox_unit_foreign=mock.Mock(return_value=False))
             replies = []
-            h_bare = SimpleNamespace(
+            handler = SimpleNamespace(
                 is_authenticated=lambda: True,
                 _extend_deadline=mock.Mock(return_value=True),
                 headers={'Content-Length': str(len(body))},
                 rfile=io.BytesIO(body),
                 reply_json=lambda code, payload: replies.append((code, payload)),
             )
-            fn_bare = _extract_portal_func('_h_post_install_core', base_ns=bare_ns)
-            fn_bare(h_bare, '/tok/')
-            self.assertEqual(replies[-1][0], 200)
+            _extract_portal_func('_h_post_install_core', owned_ns)(handler, '/tok/')
+            self.assertEqual(replies[-1][0], 200, replies[-1])
+            owned_ns['singbox_unit_foreign'].assert_called_once_with()
+            install_mock.assert_called_once()
 
     # ------------------------------------------------------------------ #75-5
     def test_75_05_awg_name_regex_and_three_entry_guards_reject_dash_and_dots(self):

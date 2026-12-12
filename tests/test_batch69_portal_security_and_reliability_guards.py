@@ -805,7 +805,7 @@ class Batch69PortalSecurityAndReliabilityGuardsTests(unittest.TestCase):
                     'core_operation_lock': core_lock,
                     'core_operation_file_lock': lambda fl=file_lock: fl,
                     'reality_apply_lock': proto_lock,
-                    'apply_xray_config_transaction': spy_apply, 'xray_unit_foreign': lambda: False,
+                    'apply_xray_config_transaction': spy_apply, '_require_owned_xray_unit': lambda: None,
                     'unit_suspended': lambda _: False,
                     'save_data': spy_save,
                     'regenerate_page': mock.Mock(),

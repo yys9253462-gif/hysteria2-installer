@@ -13,6 +13,8 @@ import threading
 import time
 import unittest
 from pathlib import Path
+
+from portal_handler_fixture import handler_source
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlencode
 
@@ -163,9 +165,7 @@ class WebManageUserAndBbrDurabilityAndInputGuardsTests(unittest.TestCase):
         self.assertEqual(status_fw, 400)
 
         # 检查 _set_bbr_locked 源码在 AtomicWriteDurabilityError 返回 503 且 _write_bbr_file 含 O_NOFOLLOW
-        start = PORTAL_SRC.index('        def _set_bbr_locked(self):')
-        end = PORTAL_SRC.index('        def _h_post_reboot_server(self, prefix):', start)
-        block = PORTAL_SRC[start:end]
+        block = handler_source('_set_bbr_locked')
         self.assertIn('O_NOFOLLOW', block)
         self.assertIn('return self.reply_json(503,', block)
 

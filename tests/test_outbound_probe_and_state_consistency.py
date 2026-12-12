@@ -4,6 +4,8 @@ import math
 import sys
 import unittest
 from pathlib import Path
+
+from portal_handler_fixture import handler_source
 from types import SimpleNamespace
 from unittest import mock
 
@@ -63,20 +65,14 @@ class OutboundProbeAndStateConsistencyTests(unittest.TestCase):
         """_ob_list / _h_get_warp_status / _ob_manage 切换 global 均应使用清洗后的出站与模式状态。"""
         src = (ROOT / 'portal.py').read_text(encoding='utf-8')
 
-        ob_list_start = src.index('def _ob_list(self):')
-        ob_list_end = src.index('def _ob_probe(self):', ob_list_start)
-        ob_list_body = src[ob_list_start:ob_list_end]
+        ob_list_body = handler_source('_ob_list')
         self.assertIn("mode = state['outbound_mode']", ob_list_body)
 
-        warp_start = src.index('def _h_get_warp_status(self, subpath):')
-        warp_end = src.index('def _h_get_cert_status(self, subpath):', warp_start)
-        warp_body = src[warp_start:warp_end]
+        warp_body = handler_source('_h_get_warp_status')
         self.assertIn("enabled = state['warp_enabled']", warp_body)
         self.assertIn("clean_outbounds(state['custom_outbounds'])", warp_body)
 
-        manage_start = src.index('def _ob_manage(self):')
-        manage_end = src.index('def _h_get_warp_status(self, subpath):', manage_start)
-        manage_body = src[manage_start:manage_end]
+        manage_body = handler_source('_ob_manage')
         self.assertIn("valid_outs = clean_outbounds(routing_state(data)['custom_outbounds'])", manage_body)
 
 

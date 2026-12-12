@@ -5,6 +5,8 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+
+from portal_handler_fixture import handler_node
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +48,7 @@ class ServeStartupSuspendDeadlineAndSignalGuardsTests(unittest.TestCase):
 
     def test_cert_status_handler_ignores_non_string_sans_and_common_name(self):
         """_h_get_cert_status 遍历 sans 遇到非字符串元素时不得抛 AttributeError。"""
-        fn_node = _extract_nested_func('serve', '_h_get_cert_status')
+        fn_node = handler_node('_h_get_cert_status')
         src = ast.get_source_segment(PORTAL_SRC, fn_node)
         dedented = '\n'.join(line[8:] if line.startswith('        ') else line for line in src.splitlines())
 

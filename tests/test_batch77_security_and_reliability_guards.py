@@ -7,14 +7,14 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
+
+from portal_handler_fixture import service_node
 from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlencode
@@ -107,15 +107,7 @@ def _extract_shell_fn(src: str, name: str) -> str:
 
 def _load_serve_nested(name: str, extra_ns: dict, nonlocal_to_global: bool = False):
     """提取 portal.py serve() 内的嵌套函数并在受控命名空间中编译。"""
-    serve_node = next(
-        n for n in PORTAL_TREE.body
-        if isinstance(n, ast.FunctionDef) and n.name == 'serve'
-    )
-    target = next(
-        n for n in ast.walk(serve_node)
-        if isinstance(n, ast.FunctionDef) and n.name == name
-    )
-    fn_copy = copy.deepcopy(target)
+    fn_copy = service_node(name)
     if nonlocal_to_global:
         fn_copy.body = [
             ast.Global(names=stmt.names) if isinstance(stmt, ast.Nonlocal) else stmt

@@ -1,5 +1,6 @@
 """Local regression checks for the isolated portal bundle verifier."""
 import json
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -12,6 +13,24 @@ import portal
 
 
 class PortalUpgradeWorkerTests(unittest.TestCase):
+    def test_verifier_boots_without_importing_assets_that_need_repair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = root / 'portal.py'
+            program.write_bytes((ROOT / program.name).read_bytes())
+            (root / 'portal_assets.py').write_text(
+                'raise RuntimeError("unexpected asset import")\n', encoding='utf-8')
+            # 不提供合法提交或受限运行单元，只验证入口加载，不触发下载。
+            cmd = [sys.executable, '-E', '-s', '-B', str(program)]
+            worker = subprocess.run(cmd + ['verify-portal-update', 'invalid', directory],
+                                    capture_output=True, timeout=20)
+            self.assertNotEqual(worker.returncode, 0)
+            self.assertNotIn(b'unexpected asset import', worker.stderr)
+            self.assertIn('升级候选校验失败'.encode(), worker.stderr)
+            normal = subprocess.run(cmd + ['serve', 'unavailable.json'], capture_output=True, timeout=20)
+            self.assertNotEqual(normal.returncode, 0)
+            self.assertIn(b'unexpected asset import', normal.stderr)
+
     def test_stage_accepts_only_complete_matching_syntax_checked_bundle(self):
         revision = 'f' * 40
         files = {name: (ROOT / name).read_bytes() for name in portal.PORTAL_BUNDLE_FILES}

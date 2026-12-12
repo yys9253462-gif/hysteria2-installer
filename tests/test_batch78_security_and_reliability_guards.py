@@ -18,6 +18,8 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+
+from portal_handler_fixture import service_node
 from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlencode
@@ -116,15 +118,7 @@ def _extract_shell_fn(src: str, name: str) -> str:
 
 def _load_serve_nested(name: str, extra_ns: dict, base_ns: dict = None):
     """提取 portal.py serve() 中的嵌套函数或 Handler 方法并在受控命名空间中编译。"""
-    serve_node = next(
-        n for n in PORTAL_TREE.body
-        if isinstance(n, ast.FunctionDef) and n.name == 'serve'
-    )
-    target = next(
-        n for n in ast.walk(serve_node)
-        if isinstance(n, ast.FunctionDef) and n.name == name
-    )
-    fn_copy = copy.deepcopy(target)
+    fn_copy = service_node(name)
     ns = dict(portal.__dict__ if base_ns is None else base_ns)
     ns.update(extra_ns)
     mod = ast.Module(body=[fn_copy], type_ignores=[])

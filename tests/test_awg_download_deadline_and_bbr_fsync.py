@@ -3,6 +3,8 @@
 import unittest
 from pathlib import Path
 
+from portal_handler_fixture import handler_source
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = (ROOT / 'portal.py').read_text(encoding='utf-8')
 
@@ -22,9 +24,7 @@ class AwgStartStopDeadlineAndBbrFsyncTests(unittest.TestCase):
                       'reset-failed 超时或异常不应阻断后续 systemctl start/restart')
 
     def test_set_bbr_handles_missing_modprobe_and_write_bbr_file_creates_dir_and_fsyncs(self):
-        bbr_start = SRC.index('        def _set_bbr_locked(self):')
-        bbr_end = SRC.index('        def _h_post_reboot_server(', bbr_start)
-        bbr_body = SRC[bbr_start:bbr_end]
+        bbr_body = handler_source('_set_bbr_locked')
 
         modprobe_idx = bbr_body.index("subprocess.run(['modprobe'")
         avail_idx = bbr_body.index("net.ipv4.tcp_available_congestion_control")

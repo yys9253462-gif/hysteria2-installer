@@ -7,6 +7,8 @@ import tempfile
 from unittest import mock
 from pathlib import Path
 
+from portal_handler_fixture import handler_node
+
 ROOT = Path(__file__).resolve().parent.parent
 PORTAL_PATH = ROOT / 'portal.py'
 
@@ -21,17 +23,7 @@ def _load_portal_module():
 
 
 def _extract_handler_method(method_name):
-    tree = ast.parse(PORTAL_PATH.read_text(encoding='utf-8'))
-    serve_fn = next(
-        n for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == 'serve'
-    )
-    for node in ast.walk(serve_fn):
-        if isinstance(node, ast.ClassDef):
-            for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name == method_name:
-                    return ast.unparse(item)
-    raise AssertionError(f'未找到处理器方法: {method_name}')
+    return ast.unparse(handler_node(method_name))
 
 
 class UnlockPingFetchRepoAwgctlAndUpgradeGuardTests(unittest.TestCase):

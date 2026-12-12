@@ -21,6 +21,8 @@ import re
 import unittest
 from pathlib import Path
 
+from portal_handler_fixture import handler_source
+
 ROOT = Path(__file__).resolve().parents[1]
 PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8')
 AWGCTL_SRC = (ROOT / 'awgctl.sh').read_text(encoding='utf-8')
@@ -133,9 +135,7 @@ class AwgEndpointValidationTest(unittest.TestCase):
             r"VALID_AWG_ENDPOINT_RE\.fullmatch\(endpoint\)")
 
     def test_portal_conf_route_validates(self):
-        start = PORTAL_SRC.index("if awg_route in ('awg-conf', 'awg-qr.svg')")
-        end = PORTAL_SRC.index("self.send_header('Content-Type', 'text/plain; charset=utf-8')", start)
-        route = PORTAL_SRC[start:end]
+        route = handler_source('_route_awg_file')
         self.assertIn('endpoint_error = awg_endpoint_error(endpoint)', route)
         self.assertIn("return self.reply(400, endpoint_error.encode('utf-8'))", route)
 

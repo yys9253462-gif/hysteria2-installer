@@ -65,7 +65,8 @@ class WebWorkflowTests(unittest.TestCase):
         self.save = Mock()
         self.reload = Mock(return_value=True)
         self.ns = dict(portal.__dict__, Path=fake_path, data=self.data, data_lock=threading.RLock(),
-                       xray_unit_foreign=lambda *a: False, gost_owned=lambda: True,
+                       xray_unit_foreign=lambda: False, singbox_unit_foreign=lambda: False,
+                       _require_owned_xray_unit=Mock(), _require_owned_singbox_units=Mock(), gost_owned=lambda: True,
                        save_data=self.save, regenerate_page=self.save, meta_path=self.meta,
                        portal_path=self.hdir / 'portal.json', ip_tracker={}, speed_tracker={},
                        global_ip_deny={}, MASTER_USER_ID='admin_master',
@@ -1326,7 +1327,6 @@ class WebWorkflowTests(unittest.TestCase):
                     core_operation_lock=tracked_lock('core'),
                     core_operation_file_lock=lambda: tracked_lock('file'),
                     _singbox_version=lambda: portal.ANYTLS_MIN_SINGBOX,
-                    singbox_unit_foreign=lambda: False,
                     _systemd_state=lambda _: 'inactive',
                     _pick_reality_port=stop_at_port_selection, pick_tuic_port=stop_at_port_selection,
                 )
