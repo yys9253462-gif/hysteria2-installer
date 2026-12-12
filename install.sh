@@ -4785,6 +4785,7 @@ print('门户整包备份: ' + str(backup), flush=True)
 with tempfile.TemporaryDirectory(prefix='.portal-bundle-', dir=dest) as stage_dir:
     stage = pathlib.Path(stage_dir)
     written = []
+    new_start_attempted = False
     try:
         for f in files:
             shutil.copyfile(download / f, stage / f)
@@ -4795,9 +4796,25 @@ with tempfile.TemporaryDirectory(prefix='.portal-bundle-', dir=dest) as stage_di
         result = subprocess.run(['bash', str(download / 'repair-config.sh')], timeout=120)
         if result.returncode:
             raise RuntimeError('门户配置自愈失败')
+        new_start_attempted = True
         if not restart_and_verify():
             raise RuntimeError('新门户启动或健康检查失败')
     except Exception as exc:
+        # Restart=always 可能在逐件还原时重新拉起进程。只在启动过新版后同步停服；
+        # 无法确认已停时保留完整新版与旧备份，不冒险让服务加载半套文件。
+        if new_start_attempted:
+            stop_error = None
+            try:
+                stopped = subprocess.run(['systemctl', 'stop', 'hysteria-portal'], timeout=30)
+                if stopped.returncode:
+                    stop_error = '停止门户失败（退出码 %d）' % stopped.returncode
+            except subprocess.TimeoutExpired:
+                stop_error = '停止门户超时（30 秒）'
+            except OSError as err:
+                stop_error = '无法执行门户停服命令：%s' % err
+            if stop_error:
+                sys.exit('%s；%s，未执行回滚或再次重启，保留完整新版文件。请检查服务状态，旧版备份位于 %s'
+                         % (exc, stop_error, backup))
         print(str(exc) + '，恢复本次旧门户整包', file=sys.stderr)
         failures = []
         for f in reversed(written):
@@ -4812,9 +4829,11 @@ with tempfile.TemporaryDirectory(prefix='.portal-bundle-', dir=dest) as stage_di
                 print(f'恢复失败 {f}: {restore_error}', file=sys.stderr)
         if failures:
             sys.exit('回滚不完整（%s），未重启混装版本，备份保留在 %s' % ('、'.join(failures), backup))
-        if written and not restart_and_verify():
+        if not new_start_attempted:
+            sys.exit('更新失败；未重启门户服务，' + ('旧门户文件已恢复' if written else '文件未改动'))
+        if not restart_and_verify():
             sys.exit('旧门户已恢复但启动验证失败；备份保留在 ' + str(backup))
-        sys.exit('更新失败；旧门户已恢复' + ('并通过健康检查' if written else '，文件未改动'))
+        sys.exit('更新失败；旧门户已恢复并通过健康检查')
 print('面板、前端与计量模块已整包更新并通过健康检查')
 PYBUNDLE
         _write_rc=$?

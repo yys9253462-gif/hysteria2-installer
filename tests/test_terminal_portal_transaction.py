@@ -32,8 +32,13 @@ def log(event):
         out.write(json.dumps(event) + "\n")
 def version():
     return (base / "portal.py").read_text(encoding="utf-8").splitlines()[0]
-def service(args):
+def service(args, timeout=None):
     log({"service": args, "version": version()})
+    if args == ["stop", "hysteria-portal"]:
+        assert timeout == 30, "stop must use a bounded synchronous call"
+        if case == "stop_failure": return 1
+        if case == "stop_timeout": raise subprocess.TimeoutExpired(args, timeout)
+        if case == "stop_oserror": raise OSError("cannot execute stop")
     if args == ["restart", "hysteria-server"]:
         (base / "server-state").write_text("running")
     if args == ["restart", "hysteria-portal"]:
@@ -44,6 +49,7 @@ def service(args):
                 if time.monotonic() > deadline: raise RuntimeError("barrier timed out")
                 time.sleep(.02)
         if case == "restart_failure" and "new" in version(): return 1
+        if case == "restart_timeout" and "new" in version(): raise subprocess.TimeoutExpired(args, timeout)
     return 0
 if sys.argv[1] == "service":
     sys.exit(service(sys.argv[2:]))
@@ -62,8 +68,9 @@ if os.name == "nt":
     sys.modules["fcntl"] = types.SimpleNamespace(flock=flock, LOCK_EX=2, LOCK_NB=4)
 real_run = subprocess.run
 def run(args, **kwargs):
-    if args[0] == "systemctl": return subprocess.CompletedProcess(args, service(args[1:]))
+    if args[0] == "systemctl": return subprocess.CompletedProcess(args, service(args[1:], kwargs.get("timeout")))
     if args[0] == 'bash' and pathlib.Path(args[1]).name == 'repair-config.sh':
+        if case == 'repair_failure': return subprocess.CompletedProcess(args, 1)
         # Native Windows Python resolves bare bash to WSL and cannot carry
         # exported Bash functions. Install stubs in a temporary wrapper only.
         wrapper = base / 'repair-stub.sh'
@@ -82,7 +89,7 @@ def urlopen(url, **kwargs):
     assert str(url).startswith("http://127.0.0.1:18080/api/health"), url
     current = version()
     log({"health": current})
-    if case in ("health_failure", "old_unhealthy", "restore_failure") and "new" in current:
+    if (case in ("health_failure", "old_unhealthy", "restore_failure") or case.startswith("stop_")) and "new" in current:
         raise OSError("new portal unhealthy")
     if case == "old_unhealthy": raise OSError("old portal unhealthy")
     return Response()
@@ -94,6 +101,8 @@ def replace(src, dst):
     global count
     if pathlib.Path(dst).name in files:
         count += 1
+        if pathlib.Path(src).read_bytes().startswith(b'VERSION = "old"'):
+            log({"restore": pathlib.Path(dst).name})
         if case == "write_failure" and count == int(os.environ["FAIL_AT"]):
             raise OSError("injected publication failure")
         if case == "restore_failure" and count == len(files) + 1:
@@ -214,12 +223,22 @@ curl(){
             self.assertEqual((backups[0] / name).read_bytes(), data)
             self.assertEqual(stat.S_IMODE((backups[0] / name).stat().st_mode), mode)
 
+    def portal_operations(self):
+        operations = []
+        for event in self.events():
+            if "restore" in event:
+                operations.append(("restore", event["restore"]))
+            elif event.get("service") in (["restart", "hysteria-portal"], ["stop", "hysteria-portal"]):
+                operations.append((event["service"][0], event["version"]))
+        return operations
+
     def test_success_preserves_data_and_complete_backup(self):
         rc, text = self.finish(self.launch())
         self.assertEqual(rc, 0, text)
         for name in FILES:
             self.assertEqual((self.dest / name).read_bytes(), (self.fixture / name).read_bytes())
         self.assert_backup()
+        self.assertEqual(self.portal_operations(), [("restart", 'VERSION = "new"')])
         self.assertTrue(any("health" in e for e in self.events()))
         self.assertEqual(json.loads((self.dest / "portal.json").read_text()), self.data)
         self.assertEqual((self.dest / "usage-meter-config.json").read_text(), '{"original":true}')
@@ -232,13 +251,55 @@ curl(){
         self.assert_backup()
         self.assertTrue(any("old" in e.get("health", "") for e in self.events()), text)
         self.assertEqual(sum(e.get("service") == ["restart", "hysteria-portal"] for e in self.events()), 2)
+        self.assertEqual(self.portal_operations(),
+                         [("restart", 'VERSION = "new"'), ("stop", 'VERSION = "new"')] +
+                         [("restore", name) for name in reversed(FILES)] +
+                         [("restart", 'VERSION = "old"')])
         return text
 
     def test_restart_failure_restores_and_verifies_old_portal(self):
         self.check_failed_start("restart_failure")
 
+    def test_restart_timeout_stops_before_rollback(self):
+        self.check_failed_start("restart_timeout")
+
     def test_successful_restart_but_failed_health_rolls_back(self):
         self.check_failed_start("health_failure")
+
+    def check_stop_failure(self, case, message):
+        rc, text = self.finish(self.launch(case))
+        self.assertNotEqual(rc, 0, text)
+        self.assertIn(message, text)
+        self.assertIn("未执行回滚或再次重启", text)
+        self.assertNotIn("旧门户已恢复", text)
+        self.assert_backup()
+        self.assertIn(next((self.dest / "backups").glob("portal-bundle-*")).name, text)
+        self.assertEqual(self.portal_operations(),
+                         [("restart", 'VERSION = "new"'), ("stop", 'VERSION = "new"')])
+        events = self.events()
+        self.assertTrue(any("health" in e for e in events))
+        self.assertEqual(events[-1]["service"], ["stop", "hysteria-portal"])
+        for name in FILES:
+            self.assertEqual((self.dest / name).read_bytes(), (self.fixture / name).read_bytes(), name)
+        self.assertEqual(json.loads((self.dest / "portal.json").read_text()), self.data)
+        self.assertFalse(list(self.dest.glob(".portal-bundle-*")))
+
+    def test_failed_stop_keeps_complete_new_bundle_and_old_backup(self):
+        self.check_stop_failure("stop_failure", "停止门户失败")
+
+    def test_stop_timeout_keeps_complete_new_bundle_and_old_backup(self):
+        self.check_stop_failure("stop_timeout", "停止门户超时")
+
+    def test_stop_oserror_keeps_complete_new_bundle_and_old_backup(self):
+        self.check_stop_failure("stop_oserror", "无法执行门户停服命令")
+
+    def test_config_repair_failure_restores_without_interrupting_running_portal(self):
+        rc, text = self.finish(self.launch("repair_failure"))
+        self.assertNotEqual(rc, 0, text)
+        self.assertIn("未重启门户服务", text)
+        self.assert_original()
+        self.assert_backup()
+        self.assertEqual(self.portal_operations(), [("restore", name) for name in reversed(FILES)])
 
     def test_restore_failure_recovers_other_files_without_restarting_mixed_bundle(self):
         rc, text = self.finish(self.launch("restore_failure"))
@@ -256,6 +317,9 @@ curl(){
         self.assert_backup()
         self.assertEqual(json.loads((self.dest / "portal.json").read_text()), self.data)
         self.assertEqual(sum(e.get("service") == ["restart", "hysteria-portal"] for e in events), 1)
+        self.assertEqual(self.portal_operations(),
+                         [("restart", 'VERSION = "new"'), ("stop", 'VERSION = "new"')] +
+                         [("restore", name) for name in reversed(FILES)])
         after_failure = events[events.index({"failed_restore": failed}) + 1:]
         self.assertFalse(any("health" in e or "service" in e for e in after_failure), after_failure)
         self.assertRegex(text, "回滚不完整|恢复失败")
@@ -288,6 +352,7 @@ curl(){
                 self.assertNotEqual(rc, 0, text)
                 self.assert_original()
                 self.assert_backup()
+                self.assertFalse(any("service" in e or "health" in e for e in self.events()))
 
     def test_invalid_port_does_not_publish(self):
         for port in (True, 18080.5, 0, 65536, "18080"):

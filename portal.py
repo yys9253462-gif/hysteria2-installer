@@ -2567,8 +2567,7 @@ class PortalBundleTransaction:
         self.backups = []
         self.created = []
 
-    def publish(self, fetched):
-        pending = []
+    def _prepare(self, fetched, pending):
         for name, content in fetched:
             dest = self.directory / name
             if dest.is_symlink():
@@ -2579,19 +2578,36 @@ class PortalBundleTransaction:
                 if old == content:
                     continue
                 backup = dest.with_name('%s.bak-%s' % (name, self.stamp))
+                if backup.exists() or backup.is_symlink():
+                    raise FileExistsError('本轮备份路径已存在: %s' % backup.name)
                 _replace_portal_file(backup, old, dest.lstat().st_mode & 0o777)
             pending.append((dest, backup, content))
-        if not pending:
-            return False
-        _sync_portal_directory(self.directory)
-        for dest, backup, content in pending:
-            _replace_portal_file(dest, content, 0o644)
-            if backup is None:
-                self.created.append(dest)
-            else:
-                self.backups.append((dest, backup))
-        _sync_portal_directory(self.directory)
-        return True
+
+    def publish(self, fetched):
+        pending = []
+        try:
+            self._prepare(fetched, pending)
+            if not pending:
+                return False
+            _sync_portal_directory(self.directory)
+            for dest, backup, content in pending:
+                _replace_portal_file(dest, content, 0o644)
+                if backup is None:
+                    self.created.append(dest)
+                else:
+                    self.backups.append((dest, backup))
+            _sync_portal_directory(self.directory)
+            return True
+        finally:
+            # 备份或首次目录同步失败时，尚未替换的文件无需恢复。只删除本轮多余的
+            # 副本，已替换文件的备份始终留给调用方回滚和人工排查。
+            protected = {backup for _, backup in self.backups}
+            for _, backup, _ in pending:
+                if backup is not None and backup not in protected:
+                    try:
+                        backup.unlink(missing_ok=True)
+                    except OSError as exc:
+                        _log_ignored('portal_update.unused_backup', exc)
 
     def rollback(self):
         """即使一个文件恢复失败，也要继续恢复其它文件，最后汇总失败项。"""
@@ -2693,6 +2709,10 @@ def portal_update_restart_script(port, backups, created, wait_seconds=20,
     return ('sleep 1; systemctl reset-failed hysteria-portal >/dev/null 2>&1 || true; '
             'if systemctl restart hysteria-portal; then '
             'for i in $(seq 1 %d); do sleep 1; python3 -I -c %s && { rm -f %s; exit 0; }; done; fi; '
+            # 单元配置为 Restart=always。先同步停止，避免服务在恢复一半时被自动拉起。
+            'if ! systemctl stop hysteria-portal; then '
+            'logger -t hysteria-portal "无法确认面板已停止，未改写新版文件，请检查备份"; '
+            '%s; exit 1; fi; '
             'logger -t hysteria-portal "面板更新后未能启动，正在恢复旧文件"; '
             '_rb_failed=0; %s %s '
             'if [ "$_rb_failed" != 0 ]; then logger -t hysteria-portal "回滚不完整，请检查备份"; '
@@ -2702,7 +2722,7 @@ def portal_update_restart_script(port, backups, created, wait_seconds=20,
             '{ rm -f %s; logger -t hysteria-portal "回滚后已恢复"; exit 0; }; done; fi; '
             'logger -t hysteria-portal "回滚后仍未启动，需要人工介入"; fi; '
             '%s; exit 1'
-            % (wait_num, shlex.quote(probe), marker, restore, remove,
+            % (wait_num, shlex.quote(probe), marker, write_marker, restore, remove,
                shlex.quote(probe), marker, write_marker))
 
 

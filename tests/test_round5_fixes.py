@@ -80,7 +80,7 @@ class HealthEndpointTest(PortalServer):
 
 @unittest.skipIf(os.name != 'posix', '需要 POSIX shell 与可执行桩')
 class SelfUpdateRollbackTest(unittest.TestCase):
-    def run_script(self, healthy, *, recovered=False, fail_restore=False):
+    def run_script(self, healthy, *, recovered=False, fail_restore=False, fail_stop=False):
         temp = tempfile.TemporaryDirectory(prefix='hy2-self-update-')
         self.addCleanup(temp.cleanup)
         td = Path(temp.name)
@@ -89,7 +89,8 @@ class SelfUpdateRollbackTest(unittest.TestCase):
         log = td / 'calls.log'
         for name in ('systemctl', 'logger'):
             stub = bindir / name
-            stub.write_text('#!/bin/sh\necho "%s $*" >> "$TEST_LOG"\n' % name)
+            stub.write_text('#!/bin/sh\necho "%s $*" >> "$TEST_LOG"\n' % name +
+                            'if [ "$1" = stop ]; then exit "$STOP_RC"; fi\n')
             stub.chmod(0o755)
         py = bindir / 'python3'
         # A probe against a mixed bundle could still appear healthy. In that
@@ -136,7 +137,7 @@ exec /bin/mv "$@"
         script = script.replace('sleep 1', 'sleep 0')
         env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'],
                    TEST_DIR=str(td), TEST_LOG=str(log), NEW_PROBE_RC='0' if healthy else '1',
-                   OLD_PROBE_RC='0' if recovered else '1')
+                   OLD_PROBE_RC='0' if recovered else '1', STOP_RC='1' if fail_stop else '0')
         self.result = subprocess.run(['bash', '-c', script], env=env, cwd=td, timeout=30,
                                      capture_output=True, text=True, encoding='utf-8')
         return dest.read_text(), added.exists(), log.read_text(), dest.stat().st_mode & 0o777
@@ -152,6 +153,7 @@ exec /bin/mv "$@"
         self.assertEqual(lines, [
             'systemctl reset-failed hysteria-portal',
             'systemctl restart hysteria-portal',
+            'systemctl stop hysteria-portal',
             'systemctl reset-failed hysteria-portal',
             'systemctl restart hysteria-portal',
         ])
@@ -164,6 +166,7 @@ exec /bin/mv "$@"
         self.assertTrue(added_exists)
         self.assertEqual(calls.count('systemctl restart hysteria-portal'), 1)
         self.assertEqual(calls.count('systemctl reset-failed hysteria-portal'), 1)
+        self.assertNotIn('systemctl stop', calls)
 
 
 @unittest.skipIf(os.name != 'posix', '需要 POSIX shell 与可执行桩')
@@ -199,6 +202,7 @@ class RollbackMarkerTest(SelfUpdateRollbackTest):
         report = calls + self.result.stdout + self.result.stderr
         blocked = self.marker.parent / 'blocked'
         self.assertTrue(blocked.is_file(), report)
+        self.assertIn('systemctl stop hysteria-portal', calls)
         failed = Path(blocked.read_text().strip())
         self.assertIn(failed, [dest for dest, _ in self.backups])
         for dest, bak in self.backups:
@@ -214,6 +218,18 @@ class RollbackMarkerTest(SelfUpdateRollbackTest):
         self.assertIn('portal rollback failed', marker)
         self.assertRegex(report + marker, '回滚不完整|恢复失败')
         self.assertIn(failed.name, report + marker)
+
+    def test_failed_stop_prevents_any_restore_or_second_restart(self):
+        self.stale_marker = False
+        _, added_exists, calls, _ = self.run_script(healthy=False, fail_stop=True)
+        self.assertNotEqual(self.result.returncode, 0)
+        self.assertEqual(calls.count('systemctl stop hysteria-portal'), 1)
+        self.assertEqual(calls.count('systemctl restart hysteria-portal'), 1)
+        self.assertTrue(added_exists)
+        self.assertTrue(self.marker.exists())
+        for dest, backup in self.backups:
+            self.assertEqual(dest.read_text(), 'new')
+            self.assertEqual(backup.read_text(), 'old')
 
     test_unhealthy_update_rolls_back_and_restarts = None
     test_healthy_update_is_kept = None

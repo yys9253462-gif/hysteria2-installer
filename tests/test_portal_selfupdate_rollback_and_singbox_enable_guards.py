@@ -15,6 +15,48 @@ SOURCE = (REPO / 'portal.py').read_text(encoding='utf-8')
 
 
 class PortalSelfupdateRollbackAndSingboxEnableGuardsTests(unittest.TestCase):
+    def test_backup_sync_failure_does_not_leave_unused_copies_on_retries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = portal.PORTAL_BUNDLE_FILES
+            for name in names:
+                (root / name).write_bytes(b'old')
+            saved = root / 'portal.py.bak-previous'
+            saved.write_bytes(b'keep')
+            for _ in range(3):
+                tx = portal.PortalBundleTransaction(root)
+                with patch.object(portal, '_sync_portal_directory', side_effect=OSError('sync failed')):
+                    with self.assertRaisesRegex(OSError, 'sync failed'):
+                        tx.publish([(name, b'new') for name in names])
+                    self.assertEqual(tx.rollback(), [])
+                self.assertEqual(list(root.glob('*.bak-*')), [saved])
+                self.assertEqual(saved.read_bytes(), b'keep')
+                for name in names:
+                    self.assertEqual((root / name).read_bytes(), b'old')
+
+    def test_interrupted_publish_retains_only_backups_for_replaced_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = portal.PORTAL_BUNDLE_FILES
+            for name in names:
+                (root / name).write_bytes(b'old')
+            tx = portal.PortalBundleTransaction(root)
+            replace = portal._replace_portal_file
+
+            def fail_second(dest, payload, mode):
+                if dest == root / names[1]:
+                    raise OSError('write interrupted')
+                replace(dest, payload, mode)
+
+            with patch.object(portal, '_replace_portal_file', side_effect=fail_second):
+                with self.assertRaisesRegex(OSError, 'write interrupted'):
+                    tx.publish([(name, b'new') for name in names])
+            self.assertEqual((root / names[0]).read_bytes(), b'new')
+            self.assertEqual(tx.rollback(), [])
+            self.assertEqual(list(root.glob('*.bak-*')), [root / (names[0] + '.bak-' + tx.stamp)])
+            for name in names:
+                self.assertEqual((root / name).read_bytes(), b'old')
+
     def test_portal_self_update_checks_regular_files_and_fsyncs_dir_on_rollback(self):
         """面板自更新备份与回滚读盘须校验常规文件与大小上限，且回滚结束后须刷盘 base_dir。"""
         with tempfile.TemporaryDirectory() as tmp:
