@@ -132,7 +132,8 @@ def _extract_portal_funcs(names, extra_ns=None):
     mod = ast.Module(body=nodes, type_ignores=[])
     ast.fix_missing_locations(mod)
     exec(compile(mod, '<portal:multi>', 'exec'), ns)
-    return {name: ns[name] for name in names}
+    return {name: with_routes(ns[name], ns) if name.startswith('_h_') else ns[name]
+            for name in names}
 
 
 def _utc_ts(year, month, day, hour=0, minute=0, second=0):
@@ -1061,7 +1062,7 @@ echo "ROLLBACK_FAILED_AS_EXPECTED"
                 '_read_xray_json': lambda *a, **kw: None,
                 '_pick_reality_port': lambda **kw: (2087, 'ok'),
                 'generate_vless_encryption_pair': lambda: ('dec71', 'enc71'),
-                'unit_suspended': lambda u: box_p['suspended'],
+                'unit_suspended': lambda u: box_p['suspended'], 'xray_unit_foreign': lambda: False,
                 'core_operation_lock': _NoopLock(),
                 'core_operation_file_lock': lambda: _NoopLock(),
                 'reality_apply_lock': _FlippingLock(box_p),
@@ -1072,8 +1073,7 @@ echo "ROLLBACK_FAILED_AS_EXPECTED"
             h_p = _FakeReqHandler(b'action=enable')
             h_p._vmess_certificate = lambda dom, p='VMess': ('/c.pem', '/k.pem', dom)
             h_p._vmess_ws_path = lambda: '/ws71path'
-            h_p._apply_vmess_enable = lambda: fns_p[apply_name](h_p)
-            h_p._apply_vlessenc_enable = lambda: fns_p[apply_name](h_p)
+            setattr(h_p, apply_name, fns_p[apply_name].__get__(h_p))
             fns_p[handler_name](h_p, '/tok/')
             self.assertEqual(h_p.replies[-1][0], 409, f'{handler_name} 锁内命中停用必须返 409')
             self.assertEqual(wrote, [], f'{apply_name} 锁内命中停用不得写盘或开端口')

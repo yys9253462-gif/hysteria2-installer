@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -880,8 +881,17 @@ class WebWorkflowTests(unittest.TestCase):
         self.ns['apply_xray_config_transaction'] = Mock(side_effect=lambda cfg, **kw:
             Path(kw['config_path']).write_text(json.dumps(cfg), encoding='utf-8'))
         self.ns['save_data'] = Mock(side_effect=OSError('disk full'))
-        status, _ = self.invoke('_h_post_manage_vmess', {'action': 'enable'})
-        self.assertEqual(status, 500)
+        before = {'active': 'inactive', 'enabled': 'disabled'}
+        self.ns['_systemd_service_snapshot'] = Mock(return_value=before)
+        self.ns['_restore_systemd_service_state'] = Mock(return_value=True)
+        enable = extract_method('_apply_vmess_enable', self.ns)
+        self.handler._apply_vmess_enable = enable.__get__(self.handler)
+        status, body = self.invoke('_h_post_manage_vmess', {'action': 'enable'})
+        self.assertEqual((status, body), (500, {'ok': False, 'error': 'disk full'}))
+        self.ns['apply_xray_config_with_meter'].assert_called_once()
+        self.ns['_restore_systemd_service_state'].assert_called_once_with('xray', before)
+        self.assertNotIn('vmess_config', self.data)
+        self.assertFalse((self.hdir / 'xray.json').exists())
         self.assertFalse(any(call.args[0] == ['systemctl', 'restart', 'xray']
                              for call in self.run.call_args_list))
 
@@ -1292,36 +1302,76 @@ class WebWorkflowTests(unittest.TestCase):
                 self.assertNotIn(config_key, self.data)
 
     def test_protocol_install_paths_share_cross_process_core_lock(self):
-        """启用路径必须持有跨进程核心锁 —— 在 handler 里拿，或在它调用的 _apply_*_enable 里拿。
+        """从请求入口执行真实启用方法，检查三把锁的顺序和次数，选口时中止。"""
+        self.ns['Path']('/usr/local/bin/xray').touch()
+        self.handler._vmess_certificate = lambda *args: ('cert.pem', 'key.pem', 'node.example.com')
 
-        VMess / VLESS Encryption 的锁在 _apply_*_enable 内部；handler 再套一层会自锁
-        （见 test_vmess_and_vlessenc_enable_do_not_deadlock_on_real_locks），
-        所以这里接受两处之一，但不接受两处都拿。
-        """
-        source = Path(portal.__file__).read_text(encoding='utf-8')
+        @contextmanager
+        def tracked_lock(name):
+            events.append('+' + name)
+            try:
+                yield
+            finally:
+                events.append('-' + name)
 
-        def method_body(name):
-            start = source.index('        def ' + name + '(')
-            end = source.find('\n        def ', start + 12)
-            return source[start:end if end >= 0 else len(source)]
+        def stop_at_port_selection(*args, **kwargs):
+            events.append('pick')
+            raise RuntimeError('no free port')
 
-        for handler, inner in (('_h_post_manage_vmess', '_apply_vmess_enable'),
-                               ('_h_post_manage_vlessenc', '_apply_vlessenc_enable'),
-                               ('_h_post_manage_anytls', '_apply_anytls_enable'),
-                               ('_h_post_manage_tuic', '_apply_tuic_enable')):
-            with self.subTest(handler=handler):
-                body = method_body(handler)
-                if handler in ('_h_post_manage_anytls', '_h_post_manage_tuic'):
-                    protocol = handler.rsplit('_', 1)[1]
-                    self.assertIn(f"self._route_manage_singbox('{protocol}')", body)
-                    body = method_body('_route_manage_singbox')
-                action_start = body.index("if action == 'enable':")
-                action_end = body.find("if not enabled:", action_start)
-                enable_body = body[action_start:action_end if action_end >= 0 else len(body)]
-                in_handler = 'core_operation_file_lock()' in enable_body
-                in_inner = 'core_operation_file_lock()' in method_body(inner)
-                self.assertTrue(in_handler or in_inner, '%s 的启用路径没有拿跨进程核心锁' % handler)
-                self.assertFalse(in_handler and in_inner, '%s 在两层都拿核心锁，会自锁' % handler)
+        for protocol, lock in (('vmess', 'reality_apply_lock'), ('vlessenc', 'reality_apply_lock'),
+                               ('anytls', 'anytls_apply_lock'), ('tuic', 'tuic_apply_lock')):
+            with self.subTest(protocol=protocol):
+                events = []
+                self.ns.update(
+                    core_operation_lock=tracked_lock('core'),
+                    core_operation_file_lock=lambda: tracked_lock('file'),
+                    _singbox_version=lambda: portal.ANYTLS_MIN_SINGBOX,
+                    singbox_unit_foreign=lambda: False,
+                    _systemd_state=lambda _: 'inactive',
+                    _pick_reality_port=stop_at_port_selection, pick_tuic_port=stop_at_port_selection,
+                )
+                self.ns[lock] = tracked_lock('protocol')
+                method = f'_apply_{protocol}_enable'
+                enable = extract_method(method, self.ns)
+                setattr(self.handler, method, enable.__get__(self.handler))
+                status, body = self.invoke('_h_post_manage_' + protocol, {'action': 'enable'})
+                self.assertEqual((status, body), (500, {'ok': False, 'error': 'no free port'}))
+                self.assertEqual(events, ['+core', '+file', '+protocol', 'pick', '-protocol', '-file', '-core'])
+
+    def test_xray_tls_toggle_follows_live_inbound_and_keeps_other_protocols(self):
+        """实际入站决定开关方向。停用在锁内重读，整机停用时不拉起 Xray。"""
+        for protocol, tag, other in (('vmess', portal.VMESS_INBOUND_TAG, portal.VLESSENC_INBOUND_TAG),
+                                     ('vlessenc', portal.VLESSENC_INBOUND_TAG, portal.VMESS_INBOUND_TAG)):
+            with self.subTest(protocol=protocol):
+                handler = '_h_post_manage_' + protocol
+                key = protocol + '_config'
+                self.data[key] = {'port': 2087, 'enabled': True}
+                enable = Mock(return_value={'port': 2087, 'uri': protocol + '://fixture'})
+                setattr(self.handler, f'_apply_{protocol}_enable', enable)
+                self.ns.update(_read_xray_json=Mock(return_value={'inbounds': [{'tag': other}]}),
+                               unit_suspended=lambda _: False)
+                status, result = self.invoke(handler, {})
+                self.assertEqual((status, result), (200, {'ok': True, 'active': True,
+                                                         'port': 2087, 'uri': protocol + '://fixture'}))
+                enable.assert_called_once_with()
+                initial = {'inbounds': [{'tag': tag}]}
+                current = {'inbounds': [{'tag': tag}, {'tag': other}, {'tag': portal.REALITY_INBOUND_TAG}]}
+                self.data[key]['enabled'] = False
+                self.ns.update(
+                    _read_xray_json=Mock(side_effect=[initial, current]),
+                    core_operation_lock=threading.Lock(), core_operation_file_lock=nullcontext,
+                    unit_suspended=lambda _: True, apply_xray_config_transaction=Mock(),
+                    close_protocol_port=Mock(return_value=True), save_data=Mock(), regenerate_page=Mock(),
+                )
+                status, result = self.invoke(handler, {'action': 'toggle'})
+                self.assertEqual((status, result), (200, {'ok': True, 'active': False}))
+                txn = self.ns['apply_xray_config_transaction']
+                txn.assert_called_once()
+                self.assertIs(txn.call_args.kwargs['restart'], False)
+                self.assertEqual(txn.call_args.args[0]['inbounds'], [{'tag': other}, {'tag': portal.REALITY_INBOUND_TAG}])
+                self.ns['close_protocol_port'].assert_called_once_with(2087, 'tcp', key)
+                self.ns['regenerate_page'].assert_called_once_with()
+                enable.assert_called_once_with()
 
     def test_core_install_releases_cross_process_lock_after_operation(self):
         acquire = Mock(return_value=17)

@@ -15,7 +15,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
-from portal_handler_fixture import handler_source  # noqa: E402
 from test_portal_web_workflows import extract_method  # noqa: E402
 
 
@@ -28,12 +27,9 @@ class ProtocolManageDeadlinesAndStopRollbackTests(unittest.TestCase):
 
         for protocol in ('reality', 'vmess', 'anytls', 'tuic', 'vlessenc'):
             with self.subTest(protocol=protocol):
-                body = handler_source('_h_post_manage_' + protocol)
-                if protocol in ('anytls', 'tuic'):
-                    self.assertIn(f"self._route_manage_singbox('{protocol}')", body)
-                    body = handler_source('_route_manage_singbox')
-                self.assertIn('_extend_deadline(120)', body)
                 ns = dict(parse_qs=portal.parse_qs, AtomicWriteDurabilityError=portal.AtomicWriteDurabilityError,
+                          _UnitSuspendedError=portal._UnitSuspendedError,
+                          _ForeignUnitError=portal._ForeignUnitError,
                           _active_tuic_config=lambda: None,
                           _active_anytls_config=lambda: None)
                 invoke = extract_method('_h_post_manage_' + protocol, ns)

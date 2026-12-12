@@ -31,6 +31,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import portal  # noqa: E402
+sys.path.insert(0, str(ROOT / 'tests'))
+from portal_handler_fixture import with_routes  # noqa: E402
 
 PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8')
 PORTAL_TREE = ast.parse(PORTAL_SRC)
@@ -127,7 +129,7 @@ class Batch70SecurityAndReliabilityGuardsTests(unittest.TestCase):
     def test_70_1_basic_auth_bruteforce_lock_and_api_v1_failure_window(self):
         """#70-1：管理端点基础认证接入登录锁与失败计数，匿名不误锁且 /api/v1/ 具独立按来源失败滑窗。"""
         # 1) 静态全量核查全部 is_authenticated() 调用点均带 429 锁定返回与失败计数
-        # 两个 sing-box 协议共享处理器，按受保护的入口逐一校验，不能只统计字符串次数。
+        # 对委托给共享处理器的入口执行未认证请求，验证状态码与失败计数。
         handler = next(n for n in ast.walk(PORTAL_TREE) if isinstance(n, ast.ClassDef) and n.name == 'Handler')
         methods = {m.name: m for m in handler.body if isinstance(m, ast.FunctionDef)}
         protected = {
@@ -135,15 +137,21 @@ class Batch70SecurityAndReliabilityGuardsTests(unittest.TestCase):
             if any(isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
                    and call.func.attr == 'is_authenticated' for call in ast.walk(method))
         }
-        for protocol in ('anytls', 'tuic'):
-            for entry, target in (('_h_post_manage_' + protocol, '_route_manage_singbox'),
-                                  ('_h_get_' + protocol + '_status', '_route_singbox_status')):
-                self.assertIn(target, protected)
-                body = methods[entry].body
-                self.assertEqual(len(body), 1)
-                self.assertIsInstance(body[0], ast.Return)
-                self.assertEqual(ast.unparse(body[0].value), f"self.{target}('{protocol}')")
-                protected.add(entry)
+        for entry in ('_h_post_manage_vmess', '_h_post_manage_vlessenc',
+                      '_h_post_manage_anytls', '_h_post_manage_tuic', '_h_get_anytls_status', '_h_get_tuic_status'):
+            fn = _extract_portal_func(entry)
+            invoke = with_routes(fn, fn.__globals__)
+            for limited, counted, status, failures in ((False, False, 401, 1), (False, True, 401, 0),
+                                                       (True, False, 429, 0)):
+                with self.subTest(entry=entry, limited=limited, counted=counted):
+                    request = SimpleNamespace(
+                        is_authenticated=lambda: False, record_failure=mock.Mock(),
+                        _auth_rate_limited=limited, _auth_failed_counted=counted,
+                        reply_json=lambda code, payload: (code, payload), rfile=mock.Mock())
+                    self.assertEqual(invoke(request, '/tok/')[0], status)
+                    self.assertEqual(request.record_failure.call_count, failures)
+                    request.rfile.read.assert_not_called()
+            protected.add(entry)
         self.assertTrue(set("""
             _h_post_do_upgrade _h_post_do_upgrade_impl _h_post_manage_proxy _h_post_install_gost
             _h_post_install_amneziawg _h_post_manage_amneziawg _h_post_manage_warp _h_post_install_xray

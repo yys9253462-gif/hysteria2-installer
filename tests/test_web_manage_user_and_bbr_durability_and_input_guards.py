@@ -49,6 +49,7 @@ def _extract_method(name, extra_ns):
                 'BBR_FILE_MARKER': portal.BBR_FILE_MARKER,
                 'user_id_shareable': portal.user_id_shareable,
                 'password_taken': portal.password_taken,
+                'password_hint': portal.password_hint,
                 'pending_revocations': portal.pending_revocations,
                 'user_table': portal.user_table,
                 'drop_meter_totals': portal.drop_meter_totals,

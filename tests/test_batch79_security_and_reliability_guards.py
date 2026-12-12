@@ -178,7 +178,8 @@ def _load_serve_fn(name: str, extra_ns: dict, nonlocal_to_global: bool = False):
     mod = ast.Module(body=[fn_copy], type_ignores=[])
     ast.fix_missing_locations(mod)
     exec(compile(mod, f'<portal:{name}>', 'exec'), ns)
-    return ns[name], ns
+    fn = with_routes(ns[name], ns) if name.startswith('_h_post_manage_') else ns[name]
+    return fn, ns
 
 
 def _extract_api_post_fn(extra_ns: dict):
@@ -621,11 +622,9 @@ class Batch79SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 def _vmess_certificate(self, domain, protocol='AnyTLS'): return '/c.pem', '/k.pem', domain
 
             fn_ae, _ = _load_serve_fn('_apply_anytls_enable', sb_ns)
-            fn_ma, ma_ns = _load_serve_fn('_h_post_manage_anytls', sb_ns)
-            fn_ma = with_routes(fn_ma, ma_ns)
+            fn_ma, _ = _load_serve_fn('_h_post_manage_anytls', sb_ns)
             fn_te, _ = _load_serve_fn('_apply_tuic_enable', sb_ns)
-            fn_mt, mt_ns = _load_serve_fn('_h_post_manage_tuic', sb_ns)
-            fn_mt = with_routes(fn_mt, mt_ns)
+            fn_mt, _ = _load_serve_fn('_h_post_manage_tuic', sb_ns)
 
             with self.assertRaises(portal._ForeignUnitError):
                 fn_ae(_SbH(''))

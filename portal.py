@@ -3898,16 +3898,13 @@ def user_status_pill(info, now=None, customer=False):
     return '<span class="status-pill expired">%s</span>' % (customer_text if customer else admin_text)
 
 
-def password_hint(value):
-    """总览页里密码的打码展示（头尾各 4 位）。
-
-    旧版本会把数字密码原样落盘（见 users/create 的说明），手工编辑也可能写成
-    null / 列表。旧写法直接切片，单条坏记录就让 page_html 抛 TypeError，
-    regenerate_page 随之失败、整个控制台打不开（2026-11-03 修）。
-    """
-    if not isinstance(value, str) or not value:
-        return '（密码无效）'
-    return value[:4] + '****' + value[-4:]
+def password_hint(value, *, tail_only=False):
+    """列表和重名提示共用遮挡规则。短密码首尾会重叠，不展示任何原字符。"""
+    if not isinstance(value, str) or not value or not _utf8_encodable(value):
+        return '' if tail_only else '（密码无效）'
+    if len(value) <= 8:
+        return '' if tail_only else '********'
+    return value[-4:] if tail_only else value[:4] + '****' + value[-4:]
 
 
 def usage_percent(used_bytes, limit_bytes):
@@ -8975,12 +8972,21 @@ def password_taken(users, pwd, owner_uid):
     """
     if not isinstance(users, dict) or not isinstance(pwd, str) or not pwd:
         return False
-    return any(
-        uid != owner_uid and isinstance(u, dict)
-        and isinstance(u.get('password'), str) and u['password']
-        and hmac.compare_digest(u['password'], pwd)
-        for uid, u in users.items()
-    )
+    # compare_digest 只接受 ASCII 字符串或字节。与鉴权路径按相同字节比较。
+    candidate = pwd.encode('utf-8')
+    for uid, user in users.items():
+        if uid == owner_uid or not isinstance(user, dict):
+            continue
+        saved = user.get('password')
+        if not isinstance(saved, str) or not saved:
+            continue
+        try:
+            if hmac.compare_digest(saved.encode('utf-8'), candidate):
+                return True
+        except UnicodeEncodeError:
+            continue
+    return False
+
 
 def enforce_node_access(root, snapshot, force_ids=(), apply_lock=None,
                          skip_anytls=False, skip_tuic=False):
@@ -14093,6 +14099,7 @@ def serve(path):
                     client_auth = req_data.get('auth', '')
                     if not isinstance(client_auth, str):
                         raise ValueError('auth must be a string')
+                    auth_bytes = client_auth.encode('utf-8')
                     client_addr = req_data.get('addr', '')
                     if client_addr is None:
                         client_addr = ''
@@ -14163,7 +14170,12 @@ def serve(path):
                         password = uinfo.get('password')
                         if not isinstance(password, str) or not password:
                             continue
-                        if hmac.compare_digest(password.encode(), client_auth.encode()):
+                        try:
+                            saved = password.encode('utf-8')
+                        except UnicodeEncodeError:
+                            # 单个旧账号损坏不能阻断排在其后的正常用户。
+                            continue
+                        if hmac.compare_digest(saved, auth_bytes):
                             matched_uid, matched_user = uid, uinfo
                             break
 
@@ -17478,111 +17490,7 @@ def serve(path):
             return new_cfg
 
         def _h_post_manage_vmess(self, prefix):
-            """POST /manage-vmess —— 独立启停 VMess，不影响 Reality。
-
-            ⚠️ 关闭时**必须重载 Xray**：仅从 xray.json 删掉入站不会断开
-            已经建立的连接，Xray 只在重载时才会重建监听。所以即便 Reality
-            仍在运行，这里也要 restart 一次（不是 stop），
-            这样 Reality 的用户只会短暂重连，不会被整体停掉。
-            """
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            try:
-                body, code, message = _read_admin_body(self)
-                if code is not None:
-                    return self.reply_json(code, {'ok': False, 'error': message})
-                form = parse_qs(body)
-                action = form.get('action', ['toggle'])[0]
-                if action not in ('toggle', 'enable', 'disable'):
-                    return self.reply_json(400, {'ok': False, 'error': '未知的 VMess 操作类型，请刷新页面后重试'})
-                if hasattr(self, '_extend_deadline'):
-                    self._extend_deadline(120)
-                xray_path = Path('/etc/hysteria/xray.json')
-                try:
-                    config = _read_xray_json(xray_path, strict=True)
-                except (OSError, ValueError) as _xerr:
-                    return self.reply_json(500, {'ok': False, 'error':
-                        str(_xerr) if '未做任何修改' in str(_xerr) else 'xray.json 不是合法 JSON，未做任何修改'})
-                if config is not None and not isinstance(config, dict):
-                    return self.reply_json(500, {'ok': False, 'error':
-                        'xray.json 不是合法 JSON 对象，未做任何修改'})
-                enabled = bool(config) and has_managed_inbound(config, VMESS_INBOUND_TAG)
-                if action == 'toggle':
-                    action = 'disable' if enabled else 'enable'
-                if action == 'enable':
-                    if unit_suspended('xray'):
-                        return self.reply_json(409, {'ok': False, 'error':
-                            '节点因流量超额停用中，VMess 将在控制台恢复节点时一并恢复'})
-                    # _apply_vmess_enable 自己按「核心锁 → 协议锁」取锁。这里再套一层
-                    # 会在同一线程里二次获取不可重入的 core_operation_lock：请求永远
-                    # 挂起，核心 flock 一直被占，之后每轮撤销都失败（2026-11-03 修）。
-                    cfg = self._apply_vmess_enable()
-                    return self.reply_json(200, {'ok': True, 'active': True,
-                                                 'port': cfg['port'], 'uri': cfg['uri']})
-                if not enabled:
-                    return self.reply_json(200, {'ok': True, 'active': False,
-                                                 'message': 'VMess 本来就没有启用'})
-                with data_lock:
-                    closed_port = _valid_port(config_section(data, 'vmess_config').get('port')) or 0
-                # 在统一锁序内完成重读、删入站、更新 data['vmess_config']、save_data() 及异常增量回滚。
-                with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
-                    _xfn = globals().get('xray_unit_foreign')
-                    if callable(_xfn) and _xfn():
-                        _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                        raise _fcls(globals().get('XRAY_FOREIGN_ERROR', '本机已有不归本工具管理的 xray.service，已拒绝操作'))
-                    current = _read_xray_json(xray_path) or config
-                    if not isinstance(current, dict):
-                        current = config
-                    original_config = copy.deepcopy(current)
-                    _, _prev_in = managed_inbound_index(current, VMESS_INBOUND_TAG)
-                    prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
-                    with data_lock:
-                        old_state = copy.deepcopy(data.get('vmess_config'))
-                    remove_managed_inbound(current, VMESS_INBOUND_TAG)
-                    apply_xray_config_transaction(
-                        current, config_path=str(xray_path),
-                        binary='/usr/local/bin/xray',
-                        restart=not unit_suspended('xray'))
-                    with data_lock:
-                        # 保留 ws_path / 端口，只标停用（2026-11-03 修）：旧实现整段删除，
-                        # 再启用时换新的 ws_path、端口回到默认，已下发的订阅全部失效。
-                        _kept = dict(config_section(data, 'vmess_config'))
-                        _kept['enabled'] = False
-                        data['vmess_config'] = _kept
-                    try:
-                        save_data()
-                    except AtomicWriteDurabilityError:
-                        raise
-                    except OSError:
-                        try:
-                            with data_lock:
-                                _latest_clients = vmess_clients(data)
-                            rollback_cfg = _build_xray_inbound_rollback_config(
-                                xray_path, VMESS_INBOUND_TAG, prev_inbound,
-                                original_config, latest_clients=_latest_clients)
-                            if rollback_cfg is not None:
-                                apply_xray_config_transaction(
-                                    rollback_cfg, config_path=str(xray_path),
-                                    binary='/usr/local/bin/xray', restart=not unit_suspended('xray'))
-                        finally:
-                            with data_lock:
-                                if old_state is not None:
-                                    data['vmess_config'] = old_state
-                                else:
-                                    data.pop('vmess_config', None)
-                        raise
-                # 停用后同样重建连接页：否则订阅里仍带着已关闭的节点。
-                regenerate_page()
-                if closed_port and not close_protocol_port(closed_port, 'tcp', 'vmess_config'):
-                    return self.reply_json(500, {'ok': False, 'active': False,
-                        'error': 'VMess 已停用，但端口防火墙规则未能回收'})
-                return self.reply_json(200, {'ok': True, 'active': False})
-            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as exc:
-                return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
-            except AtomicWriteDurabilityError as exc:
-                return self.reply_json(503, {'ok': False, 'error': str(exc)})
-            except Exception as exc:
-                return self.reply_json(500, {'ok': False, 'error': str(exc)})
+            return self._route_manage_xray_tls('vmess')
 
         def _h_get_vmess_status(self, subpath):
             """GET /vmess-status —— 状态以**实际入站**为准，不看 data 里的残留配置。"""
@@ -18417,107 +18325,108 @@ def serve(path):
             })
 
         def _h_post_manage_vlessenc(self, prefix):
-            """POST /manage-vlessenc —— 独立启停 VLESS Encryption。
+            return self._route_manage_xray_tls('vlessenc')
 
-            与 VMess 同样的关键约束：关闭时只移除自己的入站并**重启** Xray
-            （restart 而非 stop），Reality / VMess 的用户只会短暂重连。
-            """
+        def _route_manage_xray_tls(self, protocol):
+            """VMess 和 VLESS Encryption 共用请求校验与停用流程，各自处理启用。"""
             if not self.is_authenticated():
                 return _reject_admin_request(self)
             try:
                 body, code, message = _read_admin_body(self)
                 if code is not None:
                     return self.reply_json(code, {'ok': False, 'error': message})
-                form = parse_qs(body)
-                action = form.get('action', ['toggle'])[0]
+                action = parse_qs(body).get('action', ['toggle'])[0]
+                is_vmess = protocol == 'vmess'
+                label = 'VMess' if is_vmess else 'VLESS Encryption'
                 if action not in ('toggle', 'enable', 'disable'):
-                    return self.reply_json(400, {'ok': False, 'error': '未知的 VLESS Encryption 操作类型，请刷新页面后重试'})
+                    return self.reply_json(400, {'ok': False, 'error': f'未知的 {label} 操作类型，请刷新页面后重试'})
                 if hasattr(self, '_extend_deadline'):
                     self._extend_deadline(120)
                 xray_path = Path('/etc/hysteria/xray.json')
                 try:
                     config = _read_xray_json(xray_path, strict=True)
-                except (OSError, ValueError) as _xerr:
+                except (OSError, ValueError) as exc:
                     return self.reply_json(500, {'ok': False, 'error':
-                        str(_xerr) if '未做任何修改' in str(_xerr) else 'xray.json 不是合法 JSON，未做任何修改'})
+                        str(exc) if '未做任何修改' in str(exc) else 'xray.json 不是合法 JSON，未做任何修改'})
                 if config is not None and not isinstance(config, dict):
                     return self.reply_json(500, {'ok': False, 'error':
                         'xray.json 不是合法 JSON 对象，未做任何修改'})
-                enabled = bool(config) and has_managed_inbound(config, VLESSENC_INBOUND_TAG)
+                tag = VMESS_INBOUND_TAG if is_vmess else VLESSENC_INBOUND_TAG
+                enabled = bool(config) and has_managed_inbound(config, tag)
                 if action == 'toggle':
                     action = 'disable' if enabled else 'enable'
                 if action == 'enable':
                     if unit_suspended('xray'):
                         return self.reply_json(409, {'ok': False, 'error':
-                            '节点因流量超额停用中，VLESS Encryption 将在控制台恢复节点时一并恢复'})
-                    # 锁由 _apply_vlessenc_enable 自己取，原因同 VMess（2026-11-03 修）。
-                    cfg = self._apply_vlessenc_enable()
+                            f'节点因流量超额停用中，{label} 将在控制台恢复节点时一并恢复'})
+                    # 两个启用方法都自行按「核心锁 → 文件锁 → 协议锁」取锁，外层再拿会自锁。
+                    cfg = self._apply_vmess_enable() if is_vmess else self._apply_vlessenc_enable()
                     return self.reply_json(200, {'ok': True, 'active': True,
                                                  'port': cfg['port'], 'uri': cfg['uri']})
                 if not enabled:
                     return self.reply_json(200, {'ok': True, 'active': False,
-                                                 'message': 'VLESS Encryption 本来就没有启用'})
-                with data_lock:
-                    closed_port = _valid_port(config_section(data, 'vlessenc_config').get('port')) or 0
-                # 在统一锁序内完成重读、删入站、更新 data['vlessenc_config']、save_data() 及异常增量回滚。
-                with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
-                    _xfn = globals().get('xray_unit_foreign')
-                    if callable(_xfn) and _xfn():
-                        _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                        raise _fcls(globals().get('XRAY_FOREIGN_ERROR', '本机已有不归本工具管理的 xray.service，已拒绝操作'))
-                    current = _read_xray_json(xray_path) or config
-                    if not isinstance(current, dict):
-                        current = config
-                    original_config = copy.deepcopy(current)
-                    _, _prev_in = managed_inbound_index(current, VLESSENC_INBOUND_TAG)
-                    prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
-                    with data_lock:
-                        old_state = copy.deepcopy(data.get('vlessenc_config'))
-                    remove_managed_inbound(current, VLESSENC_INBOUND_TAG)
-                    apply_xray_config_transaction(
-                        current, config_path=str(xray_path),
-                        binary='/usr/local/bin/xray',
-                        restart=not unit_suspended('xray'))
-                    with data_lock:
-                        # 保留密钥对与端口，只标停用（2026-11-03 修）：旧实现整段删除，
-                        # 再启用时重新生成 decryption / encryption，已下发的订阅全部失效。
-                        _kept = dict(config_section(data, 'vlessenc_config'))
-                        _kept['enabled'] = False
-                        data['vlessenc_config'] = _kept
-                    try:
-                        save_data()
-                    except AtomicWriteDurabilityError:
-                        raise
-                    except OSError:
-                        try:
-                            with data_lock:
-                                _latest_clients = vlessenc_clients(data)
-                            rollback_cfg = _build_xray_inbound_rollback_config(
-                                xray_path, VLESSENC_INBOUND_TAG, prev_inbound,
-                                original_config, latest_clients=_latest_clients)
-                            if rollback_cfg is not None:
-                                apply_xray_config_transaction(
-                                    rollback_cfg, config_path=str(xray_path),
-                                    binary='/usr/local/bin/xray', restart=not unit_suspended('xray'))
-                        finally:
-                            with data_lock:
-                                if old_state is not None:
-                                    data['vlessenc_config'] = old_state
-                                else:
-                                    data.pop('vlessenc_config', None)
-                        raise
-                # 停用后同样重建连接页：否则订阅里仍带着已关闭的节点。
+                                                 'message': f'{label} 本来就没有启用'})
+                config_key = protocol + '_config'
+                make_clients = vmess_clients if is_vmess else vlessenc_clients
+                closed_port = self._route_disable_xray_tls(xray_path, config, tag, config_key, make_clients)
                 regenerate_page()
-                if closed_port and not close_protocol_port(closed_port, 'tcp', 'vlessenc_config'):
+                if closed_port and not close_protocol_port(closed_port, 'tcp', config_key):
                     return self.reply_json(500, {'ok': False, 'active': False,
-                        'error': 'VLESS Encryption 已停用，但端口防火墙规则未能回收'})
+                        'error': f'{label} 已停用，但端口防火墙规则未能回收'})
                 return self.reply_json(200, {'ok': True, 'active': False})
-            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as exc:
+            except (_UnitSuspendedError, _ForeignUnitError) as exc:
                 return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
             except AtomicWriteDurabilityError as exc:
                 return self.reply_json(503, {'ok': False, 'error': str(exc)})
             except Exception as exc:
                 return self.reply_json(500, {'ok': False, 'error': str(exc)})
+
+        def _route_disable_xray_tls(self, xray_path, config, tag, config_key, make_clients):
+            """只移除本协议入站并重载共享 Xray。停机期间只写配置，避免重新拉起服务。"""
+            with data_lock:
+                closed_port = _valid_port(config_section(data, config_key).get('port')) or 0
+            with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                if xray_unit_foreign():
+                    raise _ForeignUnitError(XRAY_FOREIGN_ERROR)
+                current = _read_xray_json(xray_path) or config
+                if not isinstance(current, dict):
+                    current = config
+                original_config = copy.deepcopy(current)
+                _, inbound = managed_inbound_index(current, tag)
+                prev_inbound = copy.deepcopy(inbound) if isinstance(inbound, dict) else None
+                with data_lock:
+                    old_state = copy.deepcopy(data.get(config_key))
+                remove_managed_inbound(current, tag)
+                apply_xray_config_transaction(
+                    current, config_path=str(xray_path),
+                    binary='/usr/local/bin/xray', restart=not unit_suspended('xray'))
+                with data_lock:
+                    # 只标停用，保留端口、VMess 路径或 VLESS 密钥对，避免再次启用时旧订阅失效。
+                    section = dict(config_section(data, config_key))
+                    section['enabled'] = False
+                    data[config_key] = section
+                try:
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    raise
+                except OSError:
+                    try:
+                        with data_lock:
+                            latest_clients = make_clients(data)
+                        rollback_cfg = _build_xray_inbound_rollback_config(
+                            xray_path, tag, prev_inbound, original_config, latest_clients=latest_clients)
+                        if rollback_cfg is not None:
+                            apply_xray_config_transaction(
+                                rollback_cfg, config_path=str(xray_path),
+                                binary='/usr/local/bin/xray', restart=not unit_suspended('xray'))
+                    finally:
+                        with data_lock:
+                            if old_state is not None:
+                                data[config_key] = old_state
+                            else:
+                                data.pop(config_key, None)
+                    raise
+            return closed_port
 
         def _h_get_vlessenc_status(self, subpath):
             """GET /vlessenc-status —— 与 VMess 一致，以实际入站为准。"""
@@ -18851,7 +18760,7 @@ def serve(path):
                     # 密码被改、used_bytes 归零（已购/已用流量凭空消失）、有效期重算，
                     # 而用户拿到的是 200 成功响应。API 那条路径有 create_only 守卫，
                     # 网页表单这条没有。表单又不预填 id、不提示重名，重复提交很容易撞上。
-                    # 现在显式 409，并回显密码尾号帮机主确认自己是不是认错了人。
+                    # 重名只报告冲突。短密码和不可用的旧记录均省略尾号。
                     conflict = None
                     with data_lock:
                         if not isinstance(data.get('users'), dict):
@@ -18862,8 +18771,7 @@ def serve(path):
                         if not isinstance(existing, dict):   # 条目改坏＝不存在（2026-11-06 修）
                             existing = None
                         if existing is not None:
-                            _pw = existing.get('password')
-                            tail = _pw[-4:] if isinstance(_pw, str) else ''
+                            tail = password_hint(existing.get('password'), tail_only=True)
                             # 数据被改坏时 int('x') / int(inf) 会抛异常，这里只影响
                             # 一条提示文案，不值得让整个 409 变成 500（2026-10-30 修）。
                             _raw_used = existing.get('used_bytes')
@@ -18894,8 +18802,9 @@ def serve(path):
                             }
                     if conflict is not None:
                         if conflict[0] == 'exists':
+                            hint = f'当前密码尾号 {conflict[1]}，' if conflict[1] else ''
                             return self.reply(409, (
-                                f'用户 {user_id} 已存在（当前密码尾号 {conflict[1]}，已用 {conflict[2]} GB）。'
+                                f'用户 {user_id} 已存在（{hint}已用 {conflict[2]} GB）。'
                                 # Web 端没有「修改」入口（只有 REST API 的 users/update），
                                 # 旧文案会把管理员指向不存在的功能（2026-10-25 修）。
                                 '如需改参数请调用 REST API 的 users/update，或先删除该用户再重建。'

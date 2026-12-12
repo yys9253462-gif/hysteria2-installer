@@ -66,7 +66,7 @@ def _extract_func(name, extra_ns=None):
     mod = ast.Module(body=[copy.deepcopy(node)], type_ignores=[])
     ast.fix_missing_locations(mod)
     exec(compile(mod, f'<{name}>', 'exec'), ns)
-    if name in ('do_GET', 'do_POST', '_h_post_manage_anytls', '_h_post_manage_tuic'):
+    if name in ('do_GET', 'do_POST') or name.startswith('_h_post_manage_'):
         return with_routes(ns[name], ns)
     return ns[name]
 
@@ -805,7 +805,7 @@ class Batch69PortalSecurityAndReliabilityGuardsTests(unittest.TestCase):
                     'core_operation_lock': core_lock,
                     'core_operation_file_lock': lambda fl=file_lock: fl,
                     'reality_apply_lock': proto_lock,
-                    'apply_xray_config_transaction': spy_apply,
+                    'apply_xray_config_transaction': spy_apply, 'xray_unit_foreign': lambda: False,
                     'unit_suspended': lambda _: False,
                     'save_data': spy_save,
                     'regenerate_page': mock.Mock(),
