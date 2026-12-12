@@ -76,16 +76,6 @@ class HotSummaryTest(unittest.TestCase):
                 return
         self.fail('hot_summary 未定义')
 
-    def test_summary_still_full(self):
-        """完整 summary() 保持原语义（用户详情端点仍需要 gaps/sources）。"""
-        for node in ast.walk(RUNTIME_TREE):
-            if isinstance(node, ast.FunctionDef) and node.name == 'summary':
-                seg = ast.get_source_segment(RUNTIME_SRC, node)
-                self.assertIn("measurement_gaps", seg)
-                self.assertIn("current_online", seg)
-                return
-        self.fail('summary 未定义')
-
     def test_portal_hot_path_uses_hot_summary(self):
         """/traffic-speed 处理器必须走 usage_hot_summary 而非 usage_summary。"""
         for node in ast.walk(PORTAL_TREE):
@@ -113,6 +103,29 @@ class HotSummaryBehaviorTest(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
+
+    def test_summary_still_full(self):
+        """完整详情保留节点元数据和在线信息，修改返回值不能污染下一次查询。"""
+        import threading
+        import time
+        runtime = self._load_runtime()
+        gap = {'at': 100, 'reason': 'old'}
+        health = {'ok': True, 'sampled_at': time.time()}
+        state = {'usage_meter': {'gaps': [gap], 'health': {'hysteria': health}}}
+        meter = runtime.PortalMeter(state, threading.Lock(), lambda: None, {'hysteria': {'test': True}})
+        meter.live_snapshot = {'users': {'u': {'ok': True, 'ips': [{'ip': '192.0.2.1'}]}}}
+        meter.live_sampled_at = time.time()
+        row = meter.summary('u')
+        self.assertEqual(row['measurement_gaps'], [gap])
+        self.assertEqual(row['measurement_sources'], {'hysteria': health})
+        self.assertTrue(row['current_online']['ok'])
+        row['measurement_gaps'].clear()
+        row['measurement_sources']['hysteria'].clear()
+        row['current_online']['ips'].clear()
+        next_row = meter.summary('u')
+        self.assertEqual(len(next_row['measurement_gaps']), 1)
+        self.assertTrue(next_row['measurement_sources']['hysteria']['ok'])
+        self.assertEqual(next_row['current_online']['ips'], [{'ip': '192.0.2.1'}])
 
     def test_hot_summary_values_match_summary_scalars(self):
         """hot_summary 的标量字段值必须与完整 summary() 一致。"""

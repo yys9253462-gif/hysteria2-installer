@@ -12503,7 +12503,7 @@ def _make_user_routes(
     *, data, data_lock, state_write_lock, save_data, portal_path, meta_path, regenerate_page, apply_access,
     VALID_USER_ID_RE, _active_anytls_config, _active_reality_config, _active_tuic_config,
     _active_vlessenc_config, _active_vmess_config, _served_singbox_config, global_ip_deny, ip_tracker,
-    live_online_ips, speed_tracker, usage_list_summary,
+    live_online_ips, speed_tracker, usage_list_summaries,
 ):
     """账户创建、修改、续期、撤销与跨节点设备限制。"""
     # 每个门户实例的账户写请求串行完成内存变更、落盘和失败复原。
@@ -13427,13 +13427,14 @@ def _make_user_routes(
         def _route_users_list(self):
             # BUGFIX #10: 商城节点对账用, 列出所有动态用户 (脱敏不返回 password)
             users_out = []
-            node_gaps = []
-            node_sources = {}
             with data_lock:
                 # 和 /auth 在锁内用同一精度取时，整张用户表共用一次快照。
                 now_ts = time.time()
-                for uid, info in users_list_rows(data.get('users')):
-                    summary, node_gaps, node_sources = usage_list_summary(uid)
+                records = users_list_rows(data.get('users'))
+                summaries, node_gaps, node_sources = usage_list_summaries([uid for uid, _ in records])
+                if len(summaries) != len(records):
+                    raise RuntimeError('incomplete usage snapshot')
+                for (uid, info), summary in zip(records, summaries):
                     entry = users_list_entry(uid, info, ip_tracker, now_ts,
                                              summary, IP_TIMEOUT_SECONDS)
                     if entry is not None:
@@ -13894,44 +13895,21 @@ def _make_subscription_routes(
                 return self.reply(200, sing_json.encode('utf-8'), 'application/json',
                                   extra_headers=userinfo + subscription_profile_headers(m, target_uid, 'json'))
             elif action_file == 'qr.svg':
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    _qr_text, _qr_status = _qr_helper(uri, timeout=10, acquire_timeout=0.2, log_tag='share_qr_svg', run_fn=subprocess.run)
-                    if _qr_status == 'busy':
-                        return self.reply(429, '二维码生成繁忙，请稍后重试'.encode('utf-8'),
-                                          'text/plain; charset=utf-8',
-                                          extra_headers=(('Retry-After', '2'),))
-                    qr_bytes = (_qr_text or QR_UNAVAILABLE_SVG).encode('utf-8')
-                else:
-                    try:
-                        qr_bytes = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout
-                    except Exception:
-                        qr_bytes = b''
-                    if not _is_safe_svg_payload(qr_bytes):
-                        qr_bytes = QR_UNAVAILABLE_SVG.encode('utf-8')
-                    else:
-                        _norm_svg = globals().get('_normalize_qr_svg')
-                        if _norm_svg is not None:
-                            _norm_qr = _norm_svg(qr_bytes)
-                            qr_bytes = (_norm_qr or QR_UNAVAILABLE_SVG).encode('utf-8')
+                _qr_text, _qr_status = _render_qr_svg_cached(
+                    uri, timeout=10, acquire_timeout=0.2, log_tag='share_qr_svg', run_fn=subprocess.run)
+                if _qr_status == 'busy':
+                    return self.reply(429, '二维码生成繁忙，请稍后重试'.encode('utf-8'),
+                                      'text/plain; charset=utf-8',
+                                      extra_headers=(('Retry-After', '2'),))
+                qr_bytes = (_qr_text or QR_UNAVAILABLE_SVG).encode('utf-8')
                 return self.reply(200, qr_bytes, 'image/svg+xml')
             elif action_file == '':
                 _qr_busy = False
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    qr_svg, _qr_status = _qr_helper(uri, timeout=10, acquire_timeout=0.2, log_tag='share_page_qr', run_fn=subprocess.run)
-                    if _qr_status == 'busy':
-                        _qr_busy = True
-                        qr_svg = ''
-                else:
-                    try:
-                        qr_svg = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout.decode('utf-8', errors='replace')
-                    except Exception:
-                        qr_svg = ''
-                    if not _is_safe_svg_payload(qr_svg):
-                        qr_svg = ''
-                    elif globals().get('_normalize_qr_svg') is not None:
-                        qr_svg = globals()['_normalize_qr_svg'](qr_svg)
+                qr_svg, _qr_status = _render_qr_svg_cached(
+                    uri, timeout=10, acquire_timeout=0.2, log_tag='share_page_qr', run_fn=subprocess.run)
+                if _qr_status == 'busy':
+                    _qr_busy = True
+                    qr_svg = ''
                 # 与管理页 / 订阅同一套清洗（2026-11-06 修）：server_name 为数字、public_ip 为 null
                 # 时旧实现在 html.escape 处抛异常，每个客户的分享页都 500。
                 _insecure, server_name, _pub_clean, host = clean_node_identity(m)
@@ -13984,24 +13962,8 @@ def _make_subscription_routes(
                 vlessenc=_active_vlessenc_config(),
                 anytls=_served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE),
                 tuic=_served_singbox_config(_active_tuic_config(), TUIC_SERVICE))
-            qr_svg = ""
-            _qr_helper = globals().get('_render_qr_svg_cached')
-            if _qr_helper is not None:
-                qr_svg, _ = _qr_helper(uri, timeout=10, acquire_timeout=0.2, log_tag='qr_svg', run_fn=subprocess.run)
-            else:
-                try:
-                    qr_svg = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(), capture_output=True, check=True, timeout=10).stdout.decode('utf-8', errors='replace')
-                except Exception as exc:
-                    _log_ignored('qr_svg', exc)
-                _svg_ok = globals().get('_is_safe_svg_payload')
-                if '<svg' not in qr_svg:
-                    qr_svg = ""
-                elif _svg_ok is None or not _svg_ok(qr_svg):
-                    qr_svg = ""
-                if qr_svg:
-                    _norm_svg = globals().get('_normalize_qr_svg')
-                    if _norm_svg is not None:
-                        qr_svg = _norm_svg(qr_svg)
+            qr_svg, _ = _render_qr_svg_cached(
+                uri, timeout=10, acquire_timeout=0.2, log_tag='qr_svg', run_fn=subprocess.run)
 
             denial = user_access_denial(u_copy)
             _raw_note = u_copy.get('note')
@@ -15925,25 +15887,8 @@ def _make_proxy_routes(
                 host = meta_display_host(m)
                 host_part = '[' + host + ']' if ':' in host and not host.startswith('[') else host
                 uri = '%s://%s:%s@%s:%s' % (ptype, quote(username, safe=''), quote(password, safe=''), host_part, port)
-                qr_svg = ''
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    qr_svg, _ = _qr_helper(uri, timeout=3, acquire_timeout=0.2, log_tag='qr_svg', run_fn=subprocess.run)
-                else:
-                    try:
-                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(),
-                                            capture_output=True, timeout=3)
-                        if qr.returncode == 0:
-                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
-                            _svg_ok = globals().get('_is_safe_svg_payload')
-                            if _svg_ok is None or not _svg_ok(qr_svg):
-                                qr_svg = ''
-                            if qr_svg:
-                                _norm_svg = globals().get('_normalize_qr_svg')
-                                if _norm_svg is not None:
-                                    qr_svg = _norm_svg(qr_svg)
-                    except Exception as exc:
-                        _log_ignored('qr_svg', exc)
+                qr_svg, _ = _render_qr_svg_cached(
+                    uri, timeout=3, acquire_timeout=0.2, log_tag='qr_svg', run_fn=subprocess.run)
                 return 200, dict(entry, ok=True, applied=True, host=host, url=uri, qr=qr_svg,
                                  format='%s:%s:%s:%s' % (host, port, username, password), gost_active=True)
 
@@ -16694,33 +16639,16 @@ def _make_amnezia_routes(
                 return
 
             # 二维码走与门户其它二维码相同的缓存与信号量实现（qrencode 直接输出 SVG）
-            _qr_helper = globals().get('_render_qr_svg_cached')
-            if _qr_helper is not None:
-                _qr_text, _qr_status = _qr_helper(out, timeout=20, acquire_timeout=0.2, log_tag='awg_qr', run_fn=subprocess.run)
-                if _qr_status == 'busy':
-                    return self.reply(429, '二维码生成繁忙，请稍后重试'.encode('utf-8'),
-                                      'text/plain; charset=utf-8',
-                                      extra_headers=(('Retry-After', '2'),))
-                if not _qr_text:
-                    return self.reply(500, '二维码生成失败（服务器可能未安装 qrencode），请改用「下载配置」导入'
-                                      .encode('utf-8'))
-                qr_bytes = _qr_text.encode('utf-8')
-            else:
-                try:
-                    qr_bytes = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
-                                              input=out.encode('utf-8'),
-                                              capture_output=True, check=True, timeout=20).stdout
-                except Exception:
-                    return self.reply(500, '二维码生成失败（服务器可能未安装 qrencode），请改用「下载配置」导入'
-                                      .encode('utf-8'))
-                if not _is_safe_svg_payload(qr_bytes):
-                    return self.reply(500, '二维码内容异常，请改用「下载配置」导入'.encode('utf-8'))
-                _norm_svg = globals().get('_normalize_qr_svg')
-                if _norm_svg is not None:
-                    _norm_qr = _norm_svg(qr_bytes)
-                    if not _norm_qr:
-                        return self.reply(500, '二维码内容异常，请改用「下载配置」导入'.encode('utf-8'))
-                    qr_bytes = _norm_qr.encode('utf-8')
+            _qr_text, _qr_status = _render_qr_svg_cached(
+                out, timeout=20, acquire_timeout=0.2, log_tag='awg_qr', run_fn=subprocess.run)
+            if _qr_status == 'busy':
+                return self.reply(429, '二维码生成繁忙，请稍后重试'.encode('utf-8'),
+                                  'text/plain; charset=utf-8',
+                                  extra_headers=(('Retry-After', '2'),))
+            if not _qr_text:
+                return self.reply(500, '二维码生成失败（服务器可能未安装 qrencode），请改用「下载配置」导入'
+                                  .encode('utf-8'))
+            qr_bytes = _qr_text.encode('utf-8')
             return self.reply(200, qr_bytes, 'image/svg+xml')
 
         def _h_get_awg_state(self, subpath):
@@ -18820,25 +18748,8 @@ def _make_xray_routes(
             qr_svg = ''
             _uri = _clean_text(vcfg.get('uri'))
             if active and _uri:
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    qr_svg, _ = _qr_helper(_uri, timeout=3, acquire_timeout=0.2, log_tag='vmess_qr', run_fn=subprocess.run)
-                else:
-                    try:
-                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
-                                            input=_uri.encode('utf-8'),
-                                            capture_output=True, timeout=3)
-                        if qr.returncode == 0:
-                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
-                            _svg_ok = globals().get('_is_safe_svg_payload')
-                            if _svg_ok is None or not _svg_ok(qr_svg):
-                                qr_svg = ''
-                            if qr_svg:
-                                _norm_svg = globals().get('_normalize_qr_svg')
-                                if _norm_svg is not None:
-                                    qr_svg = _norm_svg(qr_svg)
-                    except Exception as exc:
-                        _log_ignored('vmess_qr', exc)
+                qr_svg, _ = _render_qr_svg_cached(
+                    _uri, timeout=3, acquire_timeout=0.2, log_tag='vmess_qr', run_fn=subprocess.run)
             return self.reply_json(200, {
                 'ok': True, 'installed': installed, 'active': active,
                 'config': {
@@ -18976,25 +18887,8 @@ def _make_xray_routes(
             qr_svg = ''
             _euri = _clean_text(ecfg.get('uri'))
             if active and _euri:
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    qr_svg, _ = _qr_helper(_euri, timeout=3, acquire_timeout=0.2, log_tag='vlessenc_qr', run_fn=subprocess.run)
-                else:
-                    try:
-                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
-                                            input=_euri.encode('utf-8'),
-                                            capture_output=True, timeout=3)
-                        if qr.returncode == 0:
-                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
-                            _svg_ok = globals().get('_is_safe_svg_payload')
-                            if _svg_ok is None or not _svg_ok(qr_svg):
-                                qr_svg = ''
-                            if qr_svg:
-                                _norm_svg = globals().get('_normalize_qr_svg')
-                                if _norm_svg is not None:
-                                    qr_svg = _norm_svg(qr_svg)
-                    except Exception as exc:
-                        _log_ignored('vlessenc_qr', exc)
+                qr_svg, _ = _render_qr_svg_cached(
+                    _euri, timeout=3, acquire_timeout=0.2, log_tag='vlessenc_qr', run_fn=subprocess.run)
             return self.reply_json(200, {
                 'ok': True, 'installed': installed, 'active': active,
                 'config': {
@@ -19038,24 +18932,8 @@ def _make_xray_routes(
             qr_svg = ''
             _ruri = _clean_text(rcfg.get('uri'))
             if is_active and _ruri:
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    qr_svg, _ = _qr_helper(_ruri, timeout=3, acquire_timeout=0.2, log_tag='reality_qr', run_fn=subprocess.run)
-                else:
-                    try:
-                        qr_res = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'],
-                                                input=_ruri.encode('utf-8'), capture_output=True, timeout=3)
-                        if qr_res.returncode == 0:
-                            qr_svg = qr_res.stdout.decode('utf-8', errors='replace')
-                            _svg_ok = globals().get('_is_safe_svg_payload')
-                            if _svg_ok is None or not _svg_ok(qr_svg):
-                                qr_svg = ''
-                            if qr_svg:
-                                _norm_svg = globals().get('_normalize_qr_svg')
-                                if _norm_svg is not None:
-                                    qr_svg = _norm_svg(qr_svg)
-                    except Exception:
-                        qr_svg = ''
+                qr_svg, _ = _render_qr_svg_cached(
+                    _ruri, timeout=3, acquire_timeout=0.2, log_tag='reality_qr', run_fn=subprocess.run)
 
             return self.reply_json(200, {
                 'ok': True,
@@ -19522,24 +19400,8 @@ def _make_singbox_routes(
                 uri = ''
             qr_svg = ''
             if running and uri:
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    qr_svg, _ = _qr_helper(uri, timeout=3, acquire_timeout=0.2, log_tag=protocol + '_qr', run_fn=subprocess.run)
-                else:
-                    try:
-                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode('utf-8'),
-                                            capture_output=True, timeout=3)
-                        if qr.returncode == 0:
-                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
-                            _svg_ok = globals().get('_is_safe_svg_payload')
-                            if _svg_ok is None or not _svg_ok(qr_svg):
-                                qr_svg = ''
-                            if qr_svg:
-                                _norm_svg = globals().get('_normalize_qr_svg')
-                                if _norm_svg is not None:
-                                    qr_svg = _norm_svg(qr_svg)
-                    except Exception as exc:
-                        _log_ignored(protocol + '_qr', exc)
+                qr_svg, _ = _render_qr_svg_cached(
+                    uri, timeout=3, acquire_timeout=0.2, log_tag=protocol + '_qr', run_fn=subprocess.run)
             return self.reply_json(200, {
                 'ok': True,
                 'installed': bool(version),
@@ -20879,24 +20741,22 @@ def serve(path):
                 'measurement_started_at': None, 'measurement_gaps': [],
                 'legacy_auth_value': legacy_used_bytes(data, uid)}
 
-    def usage_list_summary(uid):
-        """users/list 用的 usage_summary：measurement_gaps 不再逐用户复制（2026-10-28 修）。
-
-        gaps 是**整台节点**的计量缺口（最多 100 条），每个用户都一样。
-        原来每个用户各带一份完整拷贝：53 个用户的日本-东京 users/list 实测 628 KB，
-        超过控制台 256 KiB 读取上限被截断，对账/同步/开户全部失败。
-        现在每个用户只带条数，完整列表由调用方在信封里放一次（键名不变，
-        新版控制台读不到用户里的就用信封里的；单个用户的接口仍带完整列表）。
-        返回 (不含 gaps/sources 的 summary, gaps, sources)。
-        """
-        summary = usage_summary(uid)
-        gaps = summary.pop('measurement_gaps', None) or []
-        # measurement_sources 同样是**节点级**的（每个来源的健康快照），
-        # 每个用户带一份会让几百用户时响应再次逼近 256 KiB 上限
-        # （2026-10-30 修，与 gaps 同源问题）。信封里放一次，用户级留空。
-        sources = summary.pop('measurement_sources', None) or {}
-        summary['measurement_gap_count'] = len(gaps)
-        return summary, gaps, sources
+    def usage_list_summaries(uids):
+        """Teyir 对账以原表顺序读取，整台节点的缺口和来源只放在响应顶层。"""
+        if not uids:
+            return [], [], {}
+        batch = getattr(usage_meter, 'list_summaries', None)
+        if callable(batch):
+            return batch(uids)
+        # 旧计量运行时或未初始化时仍使用与单用户查询相同的字段。
+        rows, gaps, sources = [], [], {}
+        for uid in uids:
+            summary = usage_summary(uid)
+            gaps = summary.pop('measurement_gaps', None) or []
+            sources = summary.pop('measurement_sources', None) or {}
+            summary['measurement_gap_count'] = len(gaps)
+            rows.append(summary)
+        return rows, gaps, sources
 
     def usage_hot_summary(uid):
         """usage_summary 的热路径版（2026-10-28 修）。
@@ -21411,7 +21271,7 @@ def serve(path):
         _active_vlessenc_config=_active_vlessenc_config, _active_vmess_config=_active_vmess_config,
         _served_singbox_config=_served_singbox_config, global_ip_deny=global_ip_deny,
         ip_tracker=ip_tracker, live_online_ips=live_online_ips, speed_tracker=speed_tracker,
-        usage_list_summary=usage_list_summary,
+        usage_list_summaries=usage_list_summaries,
     )
     SubscriptionRoutes = _make_subscription_routes(
         data=data, data_lock=data_lock, portal_path=portal_path, meta_path=meta_path,

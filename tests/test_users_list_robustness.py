@@ -31,8 +31,8 @@ class UsersListRobustnessTests(unittest.TestCase):
 
         env = dict(portal.__dict__, time=SimpleNamespace(time=clock), data_lock=lock,
                    ip_tracker=tracker, data={'users': users},
-                   usage_list_summary=lambda uid: (
-                       {'measured_bytes': None, 'measurement_ok': False, 'legacy_auth_value': 0}, [], {}))
+                   usage_list_summaries=lambda uids: (
+                       [{'measured_bytes': None, 'measurement_ok': False, 'legacy_auth_value': 0} for _ in uids], [], {}))
         handler = SimpleNamespace(
             path='/api/v1/users/list?refresh=1',
             headers={'Content-Length': '2', 'Authorization': 'Bearer example'},

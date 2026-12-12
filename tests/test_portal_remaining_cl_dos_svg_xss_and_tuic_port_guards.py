@@ -1,6 +1,7 @@
 """回归测试：全门户残余 6 处 POST Content-Length 5000 位 DoS 清零、全部 9 处 qrencode SVG XSS/_is_safe_svg_payload 覆盖与坏字节容错、及 _apply_tuic_enable 端口校验。"""
 
 import ast
+from collections import OrderedDict
 import io
 import json
 import re
@@ -34,7 +35,7 @@ def _extract_handler_method(name, extra_ns=None):
                 'Path': Path,
                 'subprocess': subprocess,
                 'parse_qs': __import__('urllib.parse', fromlist=['parse_qs']).parse_qs,
-                '_is_safe_svg_payload': portal._is_safe_svg_payload,
+                '_render_qr_svg_cached': portal._render_qr_svg_cached,
                 '_valid_port': portal._valid_port,
                 '_log_ignored': lambda *a, **k: None,
                 'MASTER_USER_ID': portal.MASTER_USER_ID,
@@ -159,8 +160,10 @@ class TestPortalRemainingClDosSvgXssAndTuicPortGuards(unittest.TestCase):
             for proc, expect_empty in ((evil, True), (bad_utf8, False)):
                 h = _DummyHandler('0')
                 h._extend_deadline = lambda *a, **k: None
-                with mock.patch.object(subprocess, 'run', return_value=proc):
+                with mock.patch.object(portal, '_qr_svg_cache', OrderedDict()), \
+                     mock.patch.object(subprocess, 'run', return_value=proc) as runner:
                     fn(h, 'status')
+                    runner.assert_called_once()
                 code, payload = h.replies[0]
                 self.assertEqual(code, 200)
                 if expect_empty:

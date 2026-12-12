@@ -36,7 +36,7 @@ class UserCommitConsistencyTests(unittest.TestCase):
             _active_anytls_config=lambda: None, _active_reality_config=lambda: None,
             _active_tuic_config=lambda: None, _active_vlessenc_config=lambda: None, _active_vmess_config=lambda: None,
             _served_singbox_config=lambda *_: None, global_ip_deny={}, ip_tracker={}, speed_tracker={},
-            live_online_ips=lambda _: set(), usage_list_summary=Mock())
+            live_online_ips=lambda _: set(), usage_list_summaries=Mock())
         self.routes = routes
 
     def request(self):

@@ -552,62 +552,83 @@ class PortalMeter:
         with self.lock:
             return self._live_snapshot_locked()
 
-    def summary(self, uid):
-        with self.lock:
-            online_counts, online_sampled_at = self.online_counts, self.online_sampled_at
-            m=self.data.get('usage_meter',{}) if isinstance(self.data, dict) else {}
-            if not isinstance(m, dict):
-                m={}
-            health=m.get('health')
-            if not isinstance(health, dict):
-                health={}
-            enabled=self.enabled_sources()
-            fresh = self._sources_fresh(enabled, health)
-            measured=_measurement_total(m,enabled,uid)
-            initialized=measured is not None
-            gaps=m.get('gaps', [])
-            if not isinstance(gaps, list):
-                gaps=[{'reason': 'invalid_gaps_container'}]
-            safe_uid = uid if isinstance(uid, str) else None
-            user=_users_view(self.data).get(safe_uid,{}) if safe_uid is not None else {}
-            legacy=user.get('legacy_auth_value',user.get('used_bytes',0)) if isinstance(user,dict) else None
-            if isinstance(legacy, float) and not math.isfinite(legacy):
-                legacy = None
-            live = self._live_snapshot_locked()
-            live_entry = live['users'].get(safe_uid) if live and safe_uid is not None else None
-            if not isinstance(live_entry, dict):
-                live_entry={'ips': [], 'ok': False, 'hysteria_ok': False, 'reality_ok': False, 'error':'current online IP unavailable'}
-            online_fresh=(isinstance(online_counts, dict)
-                          and isinstance(online_sampled_at, (int, float))
-                          and _sample_fresh(online_counts, online_sampled_at,
-                                            getattr(self, '_online_clock', None), 30))
-            online_dev = None
-            if online_fresh:
-                raw_dev = online_counts.get(safe_uid, 0) if safe_uid is not None else 0
-                online_dev = raw_dev if (type(raw_dev) is int and raw_dev >= 0) else 0
-            return {'measured_bytes':measured,
-                'measurement_started_at':m.get('started_at'),
-                'measurement_ok':initialized and fresh and not _has_recent_gaps(m),
-                'measurement_current_ok': initialized and fresh,
-                'measurement_complete': initialized and not gaps,
-                'current_online': copy.deepcopy(live_entry),
-                'online_ip_scope': 'recent_authentication',
-                'online_devices': online_dev,
-                'online_devices_scope': 'hysteria_core_instances_only',
-                'measurement_scope':'since_measurement_started',
-                'measurement_sources':{s:(copy.deepcopy(health[s]) if isinstance(health.get(s), dict) else {}) for s in enabled},
-                'measurement_gaps':copy.deepcopy(gaps),
-                'legacy_auth_value':legacy}
-
-    def _hot_snapshot(self):
-        # Caller holds the meter lock throughout this request. Nothing survives into the next poll.
+    def _node_snapshot(self):
+        # 每个请求只判断一次来源与采样健康，调用方在整个请求中持有计量锁。
         meter = self.data.get('usage_meter') if isinstance(self.data, dict) else None
         meter = meter if isinstance(meter, dict) else {}
         health = meter.get('health')
         health = health if isinstance(health, dict) else {}
         enabled = self.enabled_sources()
-        healthy = self._sources_fresh(enabled, health)
-        return meter, enabled, healthy and not _has_recent_gaps(meter)
+        current = self._sources_fresh(enabled, health)
+        return meter, enabled, health, current, current and not _has_recent_gaps(meter)
+
+    def _summary_rows_locked(self, uids, *, compact):
+        meter, enabled, health, current, healthy = self._node_snapshot()
+        gaps = meter.get('gaps', [])
+        if not isinstance(gaps, list):
+            gaps = [{'reason': 'invalid_gaps_container'}]
+        gaps = copy.deepcopy(gaps)
+        sources = {name: copy.deepcopy(health[name]) if isinstance(health.get(name), dict) else {}
+                   for name in enabled}
+        live = self._live_snapshot_locked()
+        counts, at = self.online_counts, self.online_sampled_at
+        if not (isinstance(counts, dict) and isinstance(at, (int, float))
+                and _sample_fresh(counts, at, getattr(self, '_online_clock', None), 30)):
+            counts = None
+        users = _users_view(self.data)
+        rows = []
+        for uid in uids:
+            measured = _measurement_total(meter, enabled, uid)
+            initialized = measured is not None
+            safe_uid = uid if isinstance(uid, str) else None
+            user = users.get(safe_uid, {}) if safe_uid is not None else {}
+            legacy = user.get('legacy_auth_value', user.get('used_bytes', 0)) if isinstance(user, dict) else None
+            if isinstance(legacy, float) and not math.isfinite(legacy):
+                legacy = None
+            live_entry = live['users'].get(safe_uid) if live and safe_uid is not None else None
+            if isinstance(live_entry, dict):
+                live_entry = copy.deepcopy(live_entry)
+            else:
+                live_entry = {'ips': [], 'ok': False, 'hysteria_ok': False, 'reality_ok': False,
+                              'error': 'current online IP unavailable'}
+            devices = None
+            if counts is not None:
+                raw = counts.get(safe_uid, 0) if safe_uid is not None else 0
+                devices = raw if type(raw) is int and raw >= 0 else 0
+            row = {
+                'measured_bytes': measured,
+                'measurement_started_at': meter.get('started_at'),
+                'measurement_ok': initialized and healthy,
+                'measurement_current_ok': initialized and current,
+                'measurement_complete': initialized and not gaps,
+                'current_online': live_entry,
+                'online_ip_scope': 'recent_authentication',
+                'online_devices': devices,
+                'online_devices_scope': 'hysteria_core_instances_only',
+                'measurement_scope': 'since_measurement_started',
+            }
+            if not compact:
+                row['measurement_sources'] = sources
+                row['measurement_gaps'] = gaps
+            row['legacy_auth_value'] = legacy
+            if compact:
+                row['measurement_gap_count'] = len(gaps)
+            rows.append(row)
+        return rows, gaps, sources
+
+    def summary(self, uid):
+        with self.lock:
+            rows, _, _ = self._summary_rows_locked((uid,), compact=False)
+            return rows[0]
+
+    def list_summaries(self, uids):
+        """仅 users/list 使用。节点级缺口和来源在响应中各保留一份。"""
+        with self.lock:
+            return self._summary_rows_locked(uids, compact=True)
+
+    def _hot_snapshot(self):
+        meter, enabled, _, _, healthy = self._node_snapshot()
+        return meter, enabled, healthy
 
     @staticmethod
     def _hot_user(snapshot, uid):
