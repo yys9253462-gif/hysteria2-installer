@@ -70,7 +70,7 @@ class RealityIplimitWorkerGuardsTests(unittest.TestCase):
                                          next(n for n in ast.walk(TREE)
                                               if isinstance(n, ast.FunctionDef) and n.name == 'reality_iplimit_worker'))
             self.assertIn('isinstance(_raw_cfg, dict)', src, '未对 usage-meter-config.json 顶层结构做 dict 校验')
-            self.assertIn('isinstance(tr, dict)', src, '未对 ip_tracker 条目做 dict 校验')
+            self.assertEqual(portal.recent_ip_entries('corrupt', 100.5, 180), {})
             self.assertIn('time.monotonic()', src, 'enable_retry_at 退避未使用单调时钟 time.monotonic()')
 
     def test_worker_survives_malformed_ip_tracker_entry_without_dropping_rules(self):

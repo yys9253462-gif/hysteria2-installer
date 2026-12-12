@@ -44,7 +44,9 @@ class AdoptRegenAndWarpLockGuardsTests(unittest.TestCase):
         self.assertNotIn("_token = data['token']", body)
         self.assertIn("quote(str(access.get('username', '')), safe='')", body)
         self.assertIn("quote(str(access.get('password', '')), safe='')", body)
-        self.assertIn('math.isfinite(t)', body)
+        row = {'ok': 1000.375, 'future': 1000.875, 'old': 820.5, 'nan': float('nan'),
+               'inf': float('inf'), 'corrupt': True}
+        self.assertEqual(portal.recent_ip_entries(row, 1000.5, 180), {'ok': 1000.375})
 
     def test_manage_warp_probes_backend_outside_data_lock(self):
         """_h_post_manage_warp 不应在持有 data_lock 期间执行 warp_backend_installed() 文件系统探测。"""

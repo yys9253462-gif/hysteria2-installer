@@ -31,12 +31,9 @@ class IplimitBoolTsAndGostTlsPathsTests(unittest.TestCase):
             self.assertEqual(Path(key), legacy / 'key.pem')
 
     def test_reality_iplimit_worker_filters_bool_timestamps(self):
-        src = PORTAL.read_text(encoding='utf-8')
-        start = src.index('def reality_iplimit_worker():')
-        end = src.index('def usage_summary(uid):', start)
-        block = src[start:end]
-        self.assertIn('not isinstance(t, bool)', block,
-                      'reality_iplimit_worker 读取 ip_tracker 时间戳未排除 bool')
+        # 选择靠近时间戳 0 的时钟，两种布尔值被当数字时都在有效窗口内。
+        seen = {'a': True, 'b': False, 'c': 1.0, 'd': 0.0, 'e': 2.51}
+        self.assertEqual(portal.recent_ip_entries(seen, 2.5, 180), {'c': 1.0, 'd': 0.0})
 
 
 if __name__ == '__main__':

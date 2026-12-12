@@ -27,13 +27,13 @@ def _extract_regenerate_page(ns):
 class RegeneratePageAndShareCorruptDataTests(unittest.TestCase):
     def test_regenerate_page_survives_corrupt_ip_tracker_timestamps_and_filters_future_clock(self):
         """ip_tracker 含非数字或未来时间戳时，regenerate_page 不得抛 TypeError，且过滤非法/未来项。"""
-        now_ts = int(time.time())
+        now_ts = 1797000000.5
         data = {
             'token': 'tok_regen_1',
             'users': {'u1': {'password': 'p1', 'status': 'active'}},
         }
         ip_tracker = {
-            'u1': {'1.1.1.1': 'bad-ts', '2.2.2.2': None, '3.3.3.3': now_ts + 3600, '4.4.4.4': now_ts - 5},
+            'u1': {'1.1.1.1': 'bad-ts', '2.2.2.2': None, '3.3.3.3': now_ts + 3600, '4.4.4.4': now_ts - 0.125},
             'u_dead': {'5.5.5.5': 'bad-only'},
         }
         captured = {}
@@ -60,13 +60,17 @@ class RegeneratePageAndShareCorruptDataTests(unittest.TestCase):
             qr_svg_for=lambda u: '<svg/>',
             save_data=mock.Mock(),
             hashlib=hashlib,
-            time=time,
+            time=mock.Mock(time=mock.Mock(return_value=now_ts)),
         )
         regen = _extract_regenerate_page(ns)
         regen()
         self.assertIn('/tok_regen_1/clash.yaml', captured['subscription'])
         self.assertEqual(list(captured['users']['u1']['online_ips'].keys()), ['4.4.4.4'])
         self.assertNotIn('u_dead', ip_tracker)
+        self.assertEqual(ip_tracker['u1']['4.4.4.4'], now_ts - 0.125)
+        # 对控制台的输出仍是整数秒，不能改成浮点时间戳。
+        self.assertEqual(portal.active_online_ips({'u1': {'4.4.4.4': now_ts - 0.125}}, 'u1', now_ts, 120),
+                         [{'ip': '4.4.4.4', 'last_seen': int(now_ts)}])
 
     def test_share_and_user_config_routes_use_user_table_and_clean_node_identity(self):
         """/u/<uid> 与 /user-config 必须经 user_table(data) 读取用户，且 /u/<uid> 校验清洗后的真实节点身份。"""

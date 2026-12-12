@@ -62,7 +62,7 @@ class TestIndexRenderAndGetRouteGuards(unittest.TestCase):
                 'api_key': 'ak',
                 'token': 'tok123',
             },
-            'users_list_rows': portal.users_list_rows,
+            'display_user_snapshot': portal.display_user_snapshot,
             'user_table': portal.user_table,
             'ip_tracker': {
                 'alice': {

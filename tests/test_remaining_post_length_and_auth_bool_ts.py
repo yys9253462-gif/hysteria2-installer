@@ -6,13 +6,16 @@ import io
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from urllib.parse import parse_qs
 
 ROOT = Path(__file__).resolve().parents[1]
 PORTAL = ROOT / 'portal.py'
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
 import portal  # noqa: E402
+from test_auth_per_ip_limit import AuthEndToEndHarness  # noqa: E402
 
 
 def _extract(name, extra=None):
@@ -55,12 +58,12 @@ class RemainingPostLengthAndAuthBoolTsTests(unittest.TestCase):
             self.assertEqual(status, 400, f'{name} 接受了负 Content-Length 而不是返回 400')
 
     def test_auth_ip_tracker_filters_bool_timestamps(self):
-        src = PORTAL.read_text(encoding='utf-8')
-        start = src.index("if self.path == '/auth':")
-        end = src.index("if self.path.startswith('/api/v1/'):", start)
-        block = src[start:end]
-        self.assertEqual(block.count('not isinstance(t, bool)'), 2,
-                         '/auth 两处 ip_tracker 过滤都必须排除 bool 时间戳')
+        for limit in (0, 1):
+            with self.subTest(limit=limit), patch.object(portal.time, 'time', return_value=2.5):
+                h = AuthEndToEndHarness({'u': {'password': 'pw', 'status': 'active', 'ip_limit': limit}})
+                h.env['ip_tracker']['u'] = {'192.0.2.1': True, '192.0.2.2': False}
+                self.assertTrue(h.auth('pw', '192.0.2.3:1000')['ok'])
+                self.assertEqual(h.env['ip_tracker']['u'], {'192.0.2.3': 2.5})
 
 
 if __name__ == '__main__':

@@ -7767,6 +7767,32 @@ def users_list_rows(users):
     return list(users.items())
 
 
+IP_TIMEOUT_SECONDS = 180
+
+
+def recent_ip_entries(row, now, timeout):
+    """内存中的鉴权记录用秒级浮点时间。先比较原始时间，绝不把同秒连接误判成未来。"""
+    if not isinstance(row, dict):
+        return {}
+    return {ip: seen for ip, seen in row.items()
+            if isinstance(seen, (int, float)) and not isinstance(seen, bool)
+            and now - timeout < seen <= now}
+
+
+def display_user_snapshot(data, tracker, now, timeout, *, prune=False):
+    """调用方在 data_lock 内读取时钟并拍快照。只有重建页可清理失效用户的跟踪项。"""
+    current = {}
+    for uid, row in tracker.items():
+        entries = recent_ip_entries(row, now, timeout)
+        if entries:
+            current[uid] = entries
+    if prune:
+        for uid in tracker.keys() - current.keys():
+            tracker.pop(uid, None)
+    return {uid: dict(info, online_ips=current.get(uid, {}))
+            for uid, info in users_list_rows(user_table(data)) if isinstance(info, dict)}
+
+
 def active_online_ips(tracker, uid, now_ts, timeout):
     """某用户的在线 IP 列表；traker 条目损坏时返回空表而不是让整个列表接口 500。"""
     row = tracker.get(uid) if isinstance(tracker, dict) else None
@@ -12318,7 +12344,6 @@ def serve(path):
     except OSError as exc:
         raise SystemExit('[portal] 无法保存核心更新恢复状态: %s' % exc)
     ip_tracker = {}
-    IP_TIMEOUT_SECONDS = 180
     # 跨节点统一设备上限：控制台下发的 {uid: {ip: 过期时间}}，只在内存里（见 parse_ip_deny）。
     global_ip_deny = {}
     VALID_USER_ID_RE = USER_ID_RE
@@ -13317,13 +13342,7 @@ def serve(path):
                     now_ts = time.time()
                     hy2 = {}
                     for uid in limits:
-                        tr = ip_tracker.get(uid)
-                        hy2[uid] = (
-                            {ip for ip, t in tr.items()
-                             if isinstance(t, (int, float)) and not isinstance(t, bool)
-                             and 0 <= now_ts - t < IP_TIMEOUT_SECONDS}
-                            if isinstance(tr, dict) else set()
-                        )
+                        hy2[uid] = set(recent_ip_entries(ip_tracker.get(uid), now_ts, IP_TIMEOUT_SECONDS))
                 for uid in limits:
                     hy2[uid] |= live_online_ips(uid)
                 reality = read_reality_online_ips(binary, address, limits)
@@ -14353,36 +14372,10 @@ if __name__ == '__main__':
         access = read_access_file(access_file)
         host = meta_display_host(m)
 
-        now_ts = int(time.time())
-        display_users = {}
-        # 只把「拍快照」放在锁内，渲染与落盘放到锁外（2026-10-25 修）。
-        # page_html 在 2000 用户时约 27 ms，/auth 每个连接都要拿 data_lock，
-        # 持锁渲染会短暂阻塞新连接鉴权；而渲染本身不依赖锁。
+        # 与 /auth 使用同一精度，且在持锁后取时间；渲染、二维码和落盘都在锁外。
         with data_lock:
-            # 清理离线已久或时间戳已损坏的 ip_tracker 键，避免非数字时间戳导致 TypeError 白屏。
-            dead_uids = [
-                u for u, tr in ip_tracker.items()
-                if not isinstance(tr, dict)
-                or not any(isinstance(t, (int, float)) and not isinstance(t, bool)
-                           and math.isfinite(t) and 0 <= now_ts - t < IP_TIMEOUT_SECONDS for t in tr.values())
-            ]
-            for du in dead_uids:
-                ip_tracker.pop(du, None)
-
-            for uid, uinfo in users_list_rows(user_table(data)):
-                # 单条记录被手工改坏时跳过这一行，不能让整页渲染失败
-                # （regenerate_page 在 /auth 常见路径上，抛异常等于面板白屏）。
-                if not isinstance(uinfo, dict):
-                    continue
-                u_copy = dict(uinfo)
-                tracked = ip_tracker.get(uid)
-                u_copy['online_ips'] = (
-                    {ip: t for ip, t in tracked.items()
-                     if isinstance(t, (int, float)) and not isinstance(t, bool)
-                     and math.isfinite(t) and 0 <= now_ts - t < IP_TIMEOUT_SECONDS}
-                    if isinstance(tracked, dict) else {}
-                )
-                display_users[uid] = u_copy
+            display_users = display_user_snapshot(data, ip_tracker, time.time(), IP_TIMEOUT_SECONDS,
+                                                  prune=True)
             _api_key = data.get('api_key')
             raw_token = data.get('token')
             _token = raw_token if isinstance(raw_token, str) else ''
@@ -15482,13 +15475,13 @@ if __name__ == '__main__':
                     # （Hysteria 只会看 ok 字段；非 200 可能让它反复重试并刷日志。）
                     return self.reply_json(200, {'ok': False, 'msg': 'Auth service busy'})
 
-                now_ts = time.time()
                 # 🔴 锁内只做判定与状态更新，**不要在锁内写响应**（2026-10-29 修）。
                 # data_lock 是全局锁，/auth 又是每个新连接必走的路径；慢客户端
                 # 或发送缓冲区满时，reply_json 里的 socket 写入会阻塞（最长到
                 # 连接超时），期间所有请求都在排队，包括新的鉴权。
                 deny = None
                 with data_lock:
+                    now_ts = time.time()
                     users = user_table(data)
                     matched_uid, matched_user = None, None
                     for uid, uinfo in users.items():
@@ -15511,36 +15504,17 @@ if __name__ == '__main__':
                             ip_limit = user_ip_limit(matched_user)
                         except (ValueError, TypeError, OverflowError):
                             deny = deny or 'Invalid user record'
-                        if deny is None:
-                            # -------- 同时在线 IP 限制检查 -------- #
-                            if ip_limit > 0 and client_ip:
-                                raw_tracker = ip_tracker.get(matched_uid)
-                                active_ips = (
-                                    {ip: t for ip, t in raw_tracker.items()
-                                     if isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and 0 <= now_ts - t < IP_TIMEOUT_SECONDS}
-                                    if isinstance(raw_tracker, dict) else {}
-                                )
-                                ip_tracker[matched_uid] = active_ips
-                                # 已连着的设备即使超过 180 秒没重新鉴权也要算在内。
-                                # Reality 放行中的 IP 也占名额：两个协议共用同一个设备上限。
+                        if deny is None and client_ip:
+                            # 无设备上限也要剪掉过期地址。计量与 Reality 仅在需要判定上限时读取。
+                            active_ips = recent_ip_entries(ip_tracker.get(matched_uid), now_ts, IP_TIMEOUT_SECONDS)
+                            ip_tracker[matched_uid] = active_ips
+                            if ip_limit > 0:
                                 occupied = (set(active_ips) | live_online_ips(matched_uid)
                                             | reality_live_ips(matched_uid))
                                 if client_ip not in occupied and len(occupied) >= ip_limit:
                                     deny = f'Concurrent IP limit exceeded ({ip_limit} max)'
-                                else:
-                                    active_ips[client_ip] = now_ts
-                            elif client_ip:
-                                # 不限设备的用户同样剪掉过期 IP（2026-11-03 修）：旧实现只追加，
-                                # 换 IP 频繁的长期在线用户（移动网络 / CGNAT）表项无界增长，
-                                # users/list 与 /traffic-speed 每次都要遍历。
-                                tracker = ip_tracker.get(matched_uid)
-                                tracker = (
-                                    {ip: t for ip, t in tracker.items()
-                                     if isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and 0 <= now_ts - t < IP_TIMEOUT_SECONDS}
-                                    if isinstance(tracker, dict) else {}
-                                )
-                                tracker[client_ip] = now_ts
-                                ip_tracker[matched_uid] = tracker
+                            if deny is None:
+                                active_ips[client_ip] = now_ts
 
                 if deny == 'User not found':
                     self.record_auth_failure()
@@ -16274,8 +16248,8 @@ if __name__ == '__main__':
                         user_id, entries = parse_ip_deny(params, time.time())
                     except ValueError as exc:
                         return self.reply_json(400, {'ok': False, 'error': str(exc)})
-                    now_ts = time.time()
                     with data_lock:
+                        now_ts = time.time()
                         before = active_ip_deny(global_ip_deny, user_id, now_ts)
                         if entries:
                             global_ip_deny[user_id] = dict(entries)
@@ -16291,12 +16265,7 @@ if __name__ == '__main__':
                                     if isinstance(global_ip_deny.get(u), dict) else 0.0,
                                 )
                                 global_ip_deny.pop(oldest_uid, None)
-                        _raw_tracker = ip_tracker.get(user_id)
-                        recent = ({
-                            ip for ip, t in _raw_tracker.items()
-                            if isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t)
-                            and 0 <= now_ts - t < IP_TIMEOUT_SECONDS
-                        } if isinstance(_raw_tracker, dict) else set())
+                        recent = set(recent_ip_entries(ip_tracker.get(user_id), now_ts, IP_TIMEOUT_SECONDS))
                     # 只对「新加入拦截、且此刻在线」的 IP 踢一次：控制台每轮续期不会反复踢人。
                     fresh = set(entries) - before
                     online = recent | live_online_ips(user_id)
@@ -22436,22 +22405,8 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 access_file = root / 'portal-access.json'
                 access = read_access_file(access_file)
                 host = meta_display_host(m)
-                now_ts = int(time.time())
-                users = {}
                 with data_lock:
-                    for uid, u in users_list_rows(user_table(data)):
-                        if not isinstance(u, dict):
-                            continue
-                        u_copy = dict(u)
-                        tracked = ip_tracker.get(uid)
-                        u_copy['online_ips'] = (
-                            {ip: t for ip, t in tracked.items()
-                             if isinstance(t, (int, float)) and not isinstance(t, bool)
-                             and t == t and (t - t == 0)
-                             and 0 <= now_ts - t < IP_TIMEOUT_SECONDS}
-                            if isinstance(tracked, dict) else {}
-                        )
-                        users[uid] = u_copy
+                    users = display_user_snapshot(data, ip_tracker, time.time(), IP_TIMEOUT_SECONDS)
                     _api_key = data.get('api_key')
                     raw_token = data.get('token')
                     _token = raw_token if isinstance(raw_token, str) else ''
