@@ -64,6 +64,43 @@ sys.stdin.buffer.read(1)
 '''
 
 
+class UpdateHeadroomTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.proc = Path(temp.name) / 'proc'
+        self.root = Path(temp.name) / 'cgroup'
+        (self.proc / 'self').mkdir(parents=True)
+        (self.proc / 'self/cgroup').write_text('0::/system.slice/portal.service\n')
+        self.group = self.root / 'system.slice' / 'portal.service'
+        self.group.mkdir(parents=True)
+
+    def limits(self, group, ram, used, swap, swapped):
+        for field, value in [('memory.max', ram), ('memory.current', used),
+                             ('memory.swap.max', swap), ('memory.swap.current', swapped)]:
+            (group / field).write_text('max' if value is None else str(value * 1024**2))
+
+    def test_tightest_remaining_limits_win_across_parent_and_service(self):
+        (self.proc / 'meminfo').write_text('MemAvailable: 4000000 kB\nSwapFree: 2500000 kB\n')
+        self.limits(self.group, 96, 75, 48, 5)
+        self.limits(self.group.parent, 256, 240, None, 10)
+        self.assertEqual(portal._portal_update_headroom(self.proc, self.root), (16 + 43) * 1024**2)
+
+    def test_no_free_swap_and_namespace_root(self):
+        (self.proc / 'self/cgroup').write_text('0::/\n')
+        (self.proc / 'meminfo').write_text('MemAvailable: 131072 kB\nSwapFree: 0 kB\n')
+        self.limits(self.root, 96, 75, 48, 0)
+        self.assertEqual(portal._portal_update_headroom(self.proc, self.root), 21 * 1024**2)
+        self.limits(self.root, None, 20, None, 0)
+        self.assertEqual(portal._portal_update_headroom(self.proc, self.root), 128 * 1024**2)
+
+    def test_unreadable_limits_do_not_disable_syntax_validation(self):
+        self.assertIsNone(portal._portal_update_headroom(self.proc, self.root))
+        with patch.object(portal, '_portal_update_headroom', return_value=None):
+            with self.assertRaises(SyntaxError):
+                portal.PortalBundleTransaction.validate_source('portal.py', b'return 1')
+
+
 class PortalUpdateFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -151,6 +188,28 @@ class PortalUpdateFixture(unittest.TestCase):
 
 @unittest.skipIf(fcntl is None, 'requires POSIX flock; run on Linux')
 class PortalUpdateProcessLockTests(PortalUpdateFixture):
+    def test_low_memory_rejects_before_publication_and_releases_lock(self):
+        with patch.object(portal, '_portal_update_headroom', return_value=12 * 1024**2):
+            status, payload = self.update()
+        self.assertEqual(status, 500)
+        self.assertIs(payload['ok'], False)
+        self.assertIn('内存', payload['error'])
+        self.assertIn('256 MiB', payload['error'])
+        self.assert_original_bundle()
+        self.assertFalse(list(self.base.glob('*.bak-*')))
+        self.popen.assert_not_called()
+        self.assertEqual(self.probe(), 0)
+        self.assertFalse(self.lock.locked())
+
+    def test_compile_rejects_invalid_module_and_never_runs_download(self):
+        self.fetch.side_effect = [b'raise RuntimeError("never execute")', b'return 1']
+        status, payload = self.update()
+        self.assertEqual(status, 500)
+        self.assertIn('portal_assets.py', payload['error'])
+        self.assertEqual(self.fetch.call_count, 2)
+        self.assert_original_bundle()
+        self.popen.assert_not_called()
+
     def test_external_lock_rejects_handler_before_backup_or_write(self):
         self.spawn(HOLDER, self.lock_path)
         inode = self.lock_path.stat().st_ino

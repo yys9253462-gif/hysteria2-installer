@@ -574,7 +574,7 @@ class Batch76SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     return SimpleNamespace(returncode=0, stdout='notBefore=Jan  1 00:00:00 2020 GMT\n', stderr='')
                 raise AssertionError(cmd)
 
-            def call_vmess_cert(cert_path, extra_ns=None):
+            def prepare_vmess_cert(cert_path, extra_ns=None):
                 ns = {
                     '_resolve_live_cert': lambda *a: (cert_path, 'node.example.com', ['node.example.com'], False),
                     '_find_cert_key': lambda *a: key_file,
@@ -582,8 +582,10 @@ class Batch76SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 }
                 if extra_ns:
                     ns.update(extra_ns)
-                fn = _extract_portal_func('_vmess_certificate', ns)
-                return fn(SimpleNamespace(), 'node.example.com', 'VMess')
+                return _extract_portal_func('_vmess_certificate', ns)
+
+            def call_vmess_cert(cert_path, extra_ns=None):
+                return prepare_vmess_cert(cert_path, extra_ns)(SimpleNamespace(), 'node.example.com', 'VMess')
 
             # 3a) 正常 2 链常规文件通过
             got_c, got_k, got_sni = call_vmess_cert(valid_cert)
@@ -627,13 +629,15 @@ class Batch76SecurityAndReliabilityGuardsTests(unittest.TestCase):
             if hasattr(os, 'mkfifo'):
                 fifo = root / 'trap.fifo'
                 os.mkfifo(fifo)
+                # 计时只覆盖真实证书读取，排除遍历、复制和编译门户语法树的耗时。
+                read_cert = prepare_vmess_cert(fifo)
                 fd_dir = Path('/proc/self/fd')
                 before_fds = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else 0
-                t0 = time.monotonic()
                 with mock.patch.object(Path, 'is_file', return_value=True):
+                    t0 = time.monotonic()
                     with self.assertRaisesRegex(RuntimeError, '不是常规文件'):
-                        call_vmess_cert(fifo)
-                elapsed = time.monotonic() - t0
+                        read_cert(SimpleNamespace(), 'node.example.com', 'VMess')
+                    elapsed = time.monotonic() - t0
                 self.assertLess(elapsed, 1.0, f'真实 FIFO 读盘疑似阻塞耗时 {elapsed:.2f}s')
                 if fd_dir.is_dir():
                     after_fds = len(list(fd_dir.iterdir()))

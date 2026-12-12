@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -35,11 +36,12 @@ class CertPairCheckTests(unittest.TestCase):
                'printf "subjectAltName=%s" > %s.ext && '
                'openssl x509 -req -in %s.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days %d -extfile %s.ext -out %s.leaf 2>/dev/null && '
                'cat %s.leaf ca.crt > %s.full' % (name, name, name, san, name, name, days, name, name, name, name), d)
-        # 一天内过期（-days 1 签出来的证书离到期不足 86400 秒），与已过期同样要拒
+        # OpenSSL 的时间精度为整秒，刚签发时可能刚好还剩 86400 秒。
         sh('openssl req -newkey rsa:2048 -nodes -keyout old.key -out old.csr -subj /CN=old 2>/dev/null && '
            'printf "subjectAltName=DNS:hy2.example.com" > old.ext && '
            'openssl x509 -req -in old.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -extfile old.ext -out old.leaf 2>/dev/null && '
            'cat old.leaf ca.crt > old.full', d)
+        cls.old_issued_by = int(time.time())
 
         # 目标域名只出现在 O= 里、真正的名字是别的（2026-11-06 修：旧实现把它当成匹配）
         sh('openssl req -x509 -newkey rsa:2048 -nodes -keyout org.key -out org.full -days 30 '
@@ -61,6 +63,9 @@ class CertPairCheckTests(unittest.TestCase):
         self.assertEqual(self.check('_accept_cert_pair good.full good.key'), 'YES')
 
     def test_expired_rejected(self):
+        # 确保样本落在不足一天的区间内，避免同秒执行时误测等号边界。
+        if int(time.time()) <= self.old_issued_by:
+            time.sleep(1)
         self.assertEqual(self.check('_accept_cert_pair old.full old.key'), 'NO')
 
     def test_mismatched_key_rejected(self):

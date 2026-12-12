@@ -1,7 +1,6 @@
 """仅监听回环地址；公网 TLS 由 Hysteria 的 masquerade proxy 提供。
 采用现代轻奢 Tab 导航系统，解耦节点连接、多用户管理（支持 IP 限制与实时流量统计）与集群 API 凭据。
 """
-import ast
 import collections
 import signal
 import calendar
@@ -2558,6 +2557,46 @@ def _replace_portal_file(dest, payload, mode):
             _log_ignored('portal_update.cleanup', exc)
 
 
+def _portal_update_headroom(proc=Path('/proc'), cgroup=Path('/sys/fs/cgroup')):
+    """估算门户还能使用的内存与交换空间。取主机和 cgroup v2 各级剩余额度的下界。"""
+    ram, swap = [], []
+    try:
+        for line in (proc / 'meminfo').read_text(encoding='ascii').splitlines():
+            fields = line.split()
+            if len(fields) == 3 and fields[2] == 'kB' and fields[1].isdigit():
+                if fields[0] == 'MemAvailable:':
+                    ram.append(int(fields[1]) * 1024)
+                elif fields[0] == 'SwapFree:':
+                    swap.append(int(fields[1]) * 1024)
+    except (OSError, ValueError):
+        pass
+
+    group = cgroup
+    try:
+        for line in (proc / 'self/cgroup').read_text(encoding='utf-8').splitlines():
+            if line.startswith('0::/'):
+                parts = line[4:].split('/')
+                if '..' not in parts:
+                    group = cgroup.joinpath(*parts)
+                break
+    except (OSError, ValueError):
+        pass
+
+    while True:
+        for prefix, budgets in (('memory', ram), ('memory.swap', swap)):
+            try:
+                limit = (group / (prefix + '.max')).read_text(encoding='ascii').strip()
+                if limit.isdigit():
+                    used = int((group / (prefix + '.current')).read_text(encoding='ascii'))
+                    budgets.append(max(0, int(limit) - used))
+            except (OSError, ValueError):
+                continue
+        if group == cgroup:
+            break
+        group = group.parent
+    return min(ram) + min(swap, default=0) if ram else None
+
+
 class PortalBundleTransaction:
     """调用方持有跨进程锁。先备齐旧版，写入成功后才登记对应的补偿动作。"""
 
@@ -2566,6 +2605,17 @@ class PortalBundleTransaction:
         self.stamp = '%s-%s-%s' % (time.strftime('%Y%m%d-%H%M%S'), os.getpid(), os.urandom(4).hex())
         self.backups = []
         self.created = []
+
+    @staticmethod
+    def validate_source(name, content):
+        # 原生 Python 3.12 门户编译当前约 1.2 MiB 的主程序时会额外占用约 75 MiB。
+        # 给同时运行的鉴权请求留出余量。没有可读的资源指标时仍按正常流程校验。
+        if name == 'portal.py' or len(content) >= 1024 ** 2:
+            available = _portal_update_headroom()
+            if available is not None and available < max(96 * 1024 ** 2, 72 * len(content)):
+                raise MemoryError('门户内存余量不足')
+        # 只编译，绝不执行下载内容。避免同时构造完整的 Python AST 对象树。
+        compile(content.decode('utf-8'), name, 'exec', dont_inherit=True)
 
     def _prepare(self, fetched, pending):
         for name, content in fetched:
@@ -15505,7 +15555,11 @@ if __name__ == '__main__':
                                 '取不到 %s（三个源均失败或内容与 %s 不符）—— 已放弃更新，面板保持原样'
                                 % (fname, ref[:7])})
                         try:
-                            ast.parse(content.decode('utf-8'))
+                            PortalBundleTransaction.validate_source(fname, content)
+                        except MemoryError:
+                            return self.reply_json(500, {'ok': False, 'error':
+                                '门户内存不足，已取消更新，原文件未改动。请检查可用内存和服务限制'
+                                '（建议为门户预留 256 MiB），或通过终端升级。'})
                         except Exception as e:
                             return self.reply_json(500, {'ok': False, 'error':
                                 '%s 未通过 Python 语法校验（%s）—— 已放弃更新' % (fname, e)})
