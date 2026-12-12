@@ -2,65 +2,27 @@
 
 import ast
 import json
-import math
-import re
 import sys
 import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import parse_qs
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
 import portal  # noqa: E402
-
-PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8')
-PORTAL_TREE = ast.parse(PORTAL_SRC)
+from portal_handler_fixture import handler_node, with_routes  # noqa: E402
 
 
 def _extract_do_get(extra_ns):
-    for node in ast.walk(PORTAL_TREE):
-        if isinstance(node, ast.FunctionDef) and node.name == 'do_GET':
-            src = ast.get_source_segment(PORTAL_SRC, node)
-            dedented = '\n'.join(line[8:] if line.startswith('        ') else line for line in src.splitlines())
-            ns = {
-                'json': json,
-                're': re,
-                'math': math,
-                'hmac': __import__('hmac'),
-                'time': __import__('time'),
-                'Path': Path,
-                'parse_qs': parse_qs,
-                'VALID_USER_ID_RE': portal.USER_ID_RE,
-                'RESERVED_USER_IDS': portal.RESERVED_USER_IDS,
-                'ANYTLS_SERVICE': portal.ANYTLS_SERVICE,
-                'TUIC_SERVICE': portal.TUIC_SERVICE,
-                'QR_UNAVAILABLE_SVG': portal.QR_UNAVAILABLE_SVG,
-                '_STATUS_PILL_TEXT': portal._STATUS_PILL_TEXT,
-                'user_table': portal.user_table,
-                'user_view_key': portal.user_view_key,
-                'user_share_available': portal.user_share_available,
-                'share_unavailable_reason': portal.share_unavailable_reason,
-                'share_unavailable_html': portal.share_unavailable_html,
-                'clean_node_identity': portal.clean_node_identity,
-                '_clean_host_scalar': portal._clean_host_scalar,
-                '_valid_port': portal._valid_port,
-                'artifacts': portal.artifacts,
-                'subscription_userinfo': portal.subscription_userinfo,
-                'subscription_profile_headers': portal.subscription_profile_headers,
-                'user_access_denial': portal.user_access_denial,
-                '_expiry_text': portal._expiry_text,
-                '_safe_int': portal._safe_int,
-                '_display_ip_limit': portal._display_ip_limit,
-                'user_page_html': portal.user_page_html,
-                'resolve_subscription_port': portal.resolve_subscription_port,
-                '_log_ignored': lambda *a, **kw: None,
-            }
-            ns.update(extra_ns)
-            exec(dedented, ns)
-            return ns['do_GET']
-    raise AssertionError('未找到 do_GET')
+    ns = dict(portal.__dict__, VALID_USER_ID_RE=portal.USER_ID_RE,
+              _log_ignored=lambda *a, **kw: None)
+    ns.update(extra_ns)
+    method = handler_node('do_GET')
+    exec(compile(ast.Module(body=[method], type_ignores=[]), '<do_GET>', 'exec'), ns)
+    return with_routes(ns['do_GET'], ns)
 
 
 class _FakeGetHandler:
@@ -95,6 +57,34 @@ class _FakeGetHandler:
 
 
 class SharePageUserConfigIdentitySvgAndFiniteExpiryGuardsTests(unittest.TestCase):
+    def test_corrupt_user_table_stops_both_routes_before_meta_or_artifacts(self):
+        for users in (['broken'], {'u1': 7}):
+            for path in ('/tok1/u/u1', '/tok1/user-config?user_id=u1'):
+                with self.subTest(users=users, path=path):
+                    read = Mock(side_effect=AssertionError('损坏用户不应构造连接配置'))
+                    get = _extract_do_get({
+                        'data': {'token': 'tok1', 'users': users},
+                        'data_lock': threading.Lock(), 'session_secret': 'sec',
+                        'read_meta_file': read, 'artifacts': read, 'meta_path': Path('unused'),
+                    })
+                    handler = _FakeGetHandler(path)
+                    get(handler)
+                    self.assertEqual(handler.resp[0], 404)
+                    read.assert_not_called()
+
+    def test_share_failure_counted_once_for_missing_user_and_invalid_key(self):
+        get = _extract_do_get({
+            'data': {'token': 'tok1', 'users': {'u1': {'status': 'active', 'password': 'pw1'}}},
+            'data_lock': threading.Lock(), 'session_secret': 'sec',
+        })
+        for path in ('/tok1/u/u1?k=invalid', '/tok1/u/missing?k=invalid', '/tok1/u/u1?k=%E6%B5%8B'):
+            with self.subTest(path=path):
+                handler = _FakeGetHandler(path, authed=False)
+                handler.record_failure = Mock()
+                get(handler)
+                self.assertEqual(handler.resp[:2], (403, b'Access denied: invalid key'))
+                handler.record_failure.assert_called_once_with()
+
     def test_share_route_rejects_control_char_meta_identity_instead_of_localhost(self):
         """u/<uid> 面对仅含控制字符/空白的损坏 server_name/public_ip 必须返回 503，不得回落 localhost。"""
         data = {'token': 'tok1', 'users': {'u1': {'password': 'pw1', 'status': 'active', 'view_nonce': 'n1'}}}
@@ -110,7 +100,7 @@ class SharePageUserConfigIdentitySvgAndFiniteExpiryGuardsTests(unittest.TestCase
             '_active_anytls_config': lambda: None,
             '_active_tuic_config': lambda: None,
             '_served_singbox_config': lambda cfg, svc: None,
-            'subprocess': SimpleNamespace(run=lambda *a, **kw: SimpleNamespace(stdout=b'<svg></svg>')),
+            'subprocess': SimpleNamespace(run=lambda *a, **kw: SimpleNamespace(stdout=b'<svg></svg>', returncode=0)),
         })
         h = _FakeGetHandler('/tok1/u/u1', authed=True)
         fn(h)
@@ -145,6 +135,8 @@ class SharePageUserConfigIdentitySvgAndFiniteExpiryGuardsTests(unittest.TestCase
                 }
             },
         }
+        qrencode = Mock(return_value=SimpleNamespace(
+            returncode=0, stdout=b'<svg><script>alert(1)</script></svg>'))
         fn = _extract_do_get({
             'data': data,
             'data_lock': threading.Lock(),
@@ -157,10 +149,12 @@ class SharePageUserConfigIdentitySvgAndFiniteExpiryGuardsTests(unittest.TestCase
             '_active_anytls_config': lambda: None,
             '_active_tuic_config': lambda: None,
             '_served_singbox_config': lambda cfg, svc: None,
-            'subprocess': SimpleNamespace(run=lambda *a, **kw: SimpleNamespace(stdout=b'<svg><script>alert(1)</script></svg>')),
+            'subprocess': SimpleNamespace(run=qrencode),
+            '_render_qr_svg_cached': None,  # 此用例覆盖无缓存助手时原有的 SVG 校验路径。
         })
         h = _FakeGetHandler('/tok1/user-config?user_id=u1', authed=True)
         fn(h)
+        qrencode.assert_called_once()
         status, payload = h.resp
         self.assertEqual(status, 200)
         # 严格 allow_nan=False 必须能正常序列化

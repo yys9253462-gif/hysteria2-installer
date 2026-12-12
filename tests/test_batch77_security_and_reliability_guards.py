@@ -130,21 +130,8 @@ def _load_serve_nested(name: str, extra_ns: dict, nonlocal_to_global: bool = Fal
 
 
 def _extract_api_delete_fn(extra_ns: dict):
-    """提取 POST /api/v1/users/delete 分支并封装为可调用方法。"""
-    branch = next(
-        n for n in ast.walk(PORTAL_TREE)
-        if isinstance(n, ast.If)
-        and isinstance(n.test, ast.Compare)
-        and any(isinstance(v, ast.Constant) and v.value == 'users/delete' for v in n.test.comparators)
-    )
-    fn = ast.parse('def api_delete(self, params):\n    pass').body[0]
-    fn.body = copy.deepcopy(branch.body)
-    ns = dict(portal.__dict__)
-    ns.update(extra_ns)
-    mod = ast.Module(body=[fn], type_ignores=[])
-    ast.fix_missing_locations(mod)
-    exec(compile(mod, '<portal:users/delete>', 'exec'), ns)
-    return ns['api_delete']
+    """在同一沙箱中直接运行销户处理方法，避免把路由分发误当成业务逻辑。"""
+    return _load_serve_nested('_route_users_delete', extra_ns)[0]
 
 
 def _extract_iplimit_enable_branch():

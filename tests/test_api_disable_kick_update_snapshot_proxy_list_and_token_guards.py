@@ -14,26 +14,23 @@ from unittest.mock import Mock
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / 'tests'))
 
 import portal  # noqa: E402
-
-TREE = ast.parse((REPO / 'portal.py').read_text(encoding='utf-8'))
+from portal_handler_fixture import handler_node, with_routes  # noqa: E402
 
 
 def _extract_method(name, extra_env):
-    node = next(
-        n for n in ast.walk(TREE)
-        if isinstance(n, ast.FunctionDef) and n.name == name
-    )
+    node = handler_node(name)
     env = dict(portal.__dict__)
     env['copy'] = copy
     env['AtomicWriteDurabilityError'] = portal.AtomicWriteDurabilityError
     env.update(extra_env)
     exec(
-        compile(ast.fix_missing_locations(ast.Module(body=[copy.deepcopy(node)], type_ignores=[])), f'<{name}>', 'exec'),
+        compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), f'<{name}>', 'exec'),
         env,
     )
-    return env[name]
+    return with_routes(env[name], env)
 
 
 class _FakeApiHandler:

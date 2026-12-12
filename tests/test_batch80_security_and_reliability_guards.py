@@ -25,7 +25,10 @@ from urllib.parse import parse_qs
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(ROOT / 'tests') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'tests'))
 
+from portal_handler_fixture import handler_node  # noqa: E402
 import portal  # noqa: E402
 import portal_assets  # noqa: E402
 
@@ -1090,12 +1093,8 @@ cmd_update --line 3
     @unittest.skipUnless(NODE_BIN, '需要 Node.js 执行用户弹窗前端沙盒测试')
     def test_80_07_user_config_live_share_key_and_modal_close_seq_guard(self):
         """#80-7：GET /user-config 须返回与 /u/ 同源的实时 share_key；前端关闭弹窗须递增序号拒晚到回包并同步刷新密钥。"""
-        # 1) 后端路由实测：抽取 do_GET 中的 user-config 路由块真实运行
-        uc_start = PORTAL_SRC.index("            if subpath == 'user-config' or subpath.startswith('user-config?'):")
-        uc_end = PORTAL_SRC.index('            # ---------------- AmneziaWG (AWG) ----------------', uc_start)
-        uc_lines = PORTAL_SRC[uc_start:uc_end].splitlines()
-        uc_body = '\n'.join(ln[8:] if ln.startswith('        ') else ln for ln in uc_lines)
-        wrapper = 'def _handle_user_config(self, subpath):\n' + uc_body
+        # 1) 编译实际用户配置处理方法，验证两次请求间密钥轮换会立即生效。
+        route = handler_node('_route_user_config')
 
         with tempfile.TemporaryDirectory(prefix='hy2-b80-uc-') as td:
             meta_file = Path(td) / 'client_meta.json'
@@ -1158,9 +1157,10 @@ cmd_update --line 3
                 '_served_singbox_config': lambda cfg, svc: None,
                 '_render_qr_svg_cached': lambda uri, **kw: ('<svg></svg>', 'ok'),
             })
-            exec(compile(wrapper, '<b80-7>', 'exec'), env)
+            exec(compile(ast.Module(body=[route], type_ignores=[]), '<b80-7>', 'exec'), env)
+            handle_config = env[route.name]
 
-            env['_handle_user_config'](_FakeUcHandler(), 'user-config?user_id=alice')
+            handle_config(_FakeUcHandler(), 'user-config?user_id=alice')
             self.assertEqual(len(replies), 1)
             code1, body1 = replies[0]
             self.assertEqual(code1, 200)
@@ -1170,7 +1170,7 @@ cmd_update --line 3
             # 轮换 session_secret 与 view_nonce 后立即反映新密钥
             data['session_secret'] = 'sec-v2-rotated'
             data['users']['alice']['view_nonce'] = 'n2'
-            env['_handle_user_config'](_FakeUcHandler(), 'user-config?user_id=alice')
+            handle_config(_FakeUcHandler(), 'user-config?user_id=alice')
             code2, body2 = replies[1]
             self.assertEqual(code2, 200)
             exp2 = portal.user_view_key('sec-v2-rotated', 'alice', 'n2')

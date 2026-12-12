@@ -1,6 +1,5 @@
 """回归测试：REST API users/delete 并发回滚保留与 users/create、users/update 密码控制字符拦截。"""
 import ast
-import copy
 import io
 import json
 import re
@@ -12,17 +11,18 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import portal  # noqa: E402
+from portal_handler_fixture import handler_node, with_routes  # noqa: E402
 
 
 def _extract_api_post(data, save_data):
-    tree = ast.parse(Path(portal.__file__).read_text(encoding='utf-8'))
+    fn = handler_node('do_POST')
     branch = next(
-        n for n in ast.walk(tree)
+        n for n in ast.walk(fn)
         if isinstance(n, ast.If) and ast.unparse(n.test) == "self.path.startswith('/api/v1/')"
     )
-    fn = ast.parse('def handle(self):\n    pass').body[0]
-    fn.body = [copy.deepcopy(branch)]
+    fn.body = [branch]
     env = dict(
         portal.__dict__,
         data=data,
@@ -37,7 +37,7 @@ def _extract_api_post(data, save_data):
     )
     exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])),
                  '<api-users-guards>', 'exec'), env)
-    return env['handle']
+    return with_routes(env['do_POST'], env)
 
 
 def _call_api(fn, path, payload):

@@ -6,10 +6,13 @@
 """
 import ast
 import copy
+import sys
 from pathlib import Path
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tests'))
+from portal_handler_fixture import handler_node  # noqa: E402
 TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
 META = object()
 PEERS = object()
@@ -93,13 +96,8 @@ class AwgConfDownloadPeersTests(unittest.TestCase):
         import subprocess
         from types import SimpleNamespace
         from urllib.parse import parse_qs
-        route = next(n for n in ast.walk(TREE) if isinstance(n, ast.If)
-                     and isinstance(n.test, ast.Compare)
-                     and isinstance(n.test.comparators[0], ast.Tuple)
-                     and [getattr(e, 'value', None) for e in n.test.comparators[0].elts]
-                     == ['awg-conf', 'awg-qr.svg'])
-        fn = ast.parse('def route(self, awg_route):\n    pass').body[0]
-        fn.body = copy.deepcopy(route.body)
+        fn = handler_node('_route_awg_file')
+        fn.name = 'route'
         env = load()
         env.update(
             re=re, socket=socket, subprocess=subprocess, parse_qs=parse_qs,

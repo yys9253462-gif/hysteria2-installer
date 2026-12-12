@@ -1,30 +1,27 @@
 """回归测试：门户所有对外主机与自签标记读取均应经 clean_node_identity / meta_display_host 清洗。"""
 import ast
 import importlib.util
-import io
-import json
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
+from portal_handler_fixture import handler_node, with_routes  # noqa: E402
+
 SPEC = importlib.util.spec_from_file_location('portal_meta_host_test', ROOT / 'portal.py')
 portal = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(portal)
-TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
 
 
 def _extract_method(name, ns):
-    for node in ast.walk(TREE):
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            mod = ast.Module(body=[node], type_ignores=[])
-            ast.fix_missing_locations(mod)
-            exec(compile(mod, str(ROOT / 'portal.py'), 'exec'), ns)
-            return ns[name]
-    raise AssertionError('找不到方法: ' + name)
+    mod = ast.Module(body=[handler_node(name)], type_ignores=[])
+    exec(compile(mod, str(ROOT / 'portal.py'), 'exec'), ns)
+    return with_routes(ns[name], ns) if name == 'do_GET' else ns[name]
 
 
 class MetaDisplayHostConsistencyTests(unittest.TestCase):
@@ -95,6 +92,7 @@ class MetaDisplayHostConsistencyTests(unittest.TestCase):
         self.assertEqual(replies[-1][1]['host'], 'vpn.example.com')
 
         handler.path = '/api/v1/capabilities'
+        ns['_singbox_version'] = lambda: None
         ns['_cert_summary'] = lambda *a: {}
         ns['_core_version'] = lambda: ''
         ns['_systemd_state'] = lambda *a: 'inactive'

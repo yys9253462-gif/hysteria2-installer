@@ -10,12 +10,13 @@ data_lock 是全局锁，/auth（每个新连接必经）与所有管理请求�
 """
 import ast
 import copy
-import io
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import handler_node  # noqa: E402
 import re
 import threading
 import unittest
-from urllib.parse import urlencode
 
 ROOT = Path(__file__).resolve().parents[1]
 TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
@@ -66,13 +67,7 @@ class ConflictBranchTests(unittest.TestCase):
     """冲突分支：锁内只判定，锁外回包，且不写入数据。"""
 
     def run_api_create(self, users, params, password_taken_result):
-        node = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef)
-                    and n.name == '_h_post_do_upgrade_impl')
-        # users/create 分支在 do_POST 里，直接取该 elif 分支体。
-        create = next(n for n in ast.walk(TREE) if isinstance(n, ast.If)
-                      and isinstance(n.test, ast.Compare)
-                      and any(isinstance(c, ast.Constant) and c.value == 'users/create'
-                              for c in n.test.comparators))
+        fn = handler_node('_route_users_create')
         state = {'users': copy.deepcopy(users)}
         env = dict(data=state, data_lock=threading.RLock(),
                    VALID_USER_ID_RE=re.compile(r'^[a-z_]+$'),
@@ -87,9 +82,6 @@ class ConflictBranchTests(unittest.TestCase):
                    now_ts=1000, params=dict(params, user_id='probe'),
                    pwd='pw', expires=2000, ip_limit=0, limit_bytes=0,
                    want_active=True, note='')
-        fn = ast.parse('def create(self):\n    pass').body[0]
-        fn.body = copy.deepcopy(create.body)
-        # 只执行到写入为止：后续同步/渲染依赖大量闭包，这里替换成 no-op 返回。
         exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])),
                      '<create>', 'exec'), env)
 
@@ -97,11 +89,7 @@ class ConflictBranchTests(unittest.TestCase):
             def reply_json(self, status, payload):
                 return status, payload
 
-        try:
-            result = env['create'](Handler())
-        except NameError:
-            # 走到需要真实闭包的分支（开户成功路径）时，说明没有提前返回。
-            result = ('continued', None)
+        result = env['_route_users_create'](Handler(), env['params'], env['now_ts'])
         return result, state
 
     def test_existing_user_conflict_returns_409_without_mutation(self):

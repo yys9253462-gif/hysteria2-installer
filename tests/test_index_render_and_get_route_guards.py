@@ -1,5 +1,4 @@
 import ast
-import copy
 import sys
 import threading
 import time
@@ -10,17 +9,9 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+sys.path.insert(0, str(REPO / 'tests'))
 import portal  # noqa: E402
-
-SOURCE = (REPO / 'portal.py').read_text(encoding='utf-8')
-TREE = ast.parse(SOURCE)
-
-
-def _extract_handler_method(name):
-    for node in ast.walk(TREE):
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return ast.get_source_segment(SOURCE, node)
-    raise AssertionError(f'missing method {name}')
+from portal_handler_fixture import handler_node, handler_source  # noqa: E402
 
 
 class TestIndexRenderAndGetRouteGuards(unittest.TestCase):
@@ -40,7 +31,6 @@ class TestIndexRenderAndGetRouteGuards(unittest.TestCase):
 
     def test_render_index_page_quotes_credentials_and_includes_online_ips(self):
         """_render_index_page 必须对订阅凭据做 URL 编码，并像 regenerate_page 一样填充 online_ips。"""
-        src = _extract_handler_method('_render_index_page')
         captured = {}
 
         def fake_page_html(m, uri, subscription, clash, sing, users=None, **kwargs):
@@ -80,8 +70,9 @@ class TestIndexRenderAndGetRouteGuards(unittest.TestCase):
             'time': time,
             '_log_ignored': lambda tag, exc: captured.setdefault('err', exc),
         }
-        exec('class _H:\n' + '\n'.join('    ' + ln for ln in src.splitlines()), ns)
-        html_out = ns['_H']()._render_index_page()
+        method = handler_node('_render_index_page')
+        exec(compile(ast.Module(body=[method], type_ignores=[]), '<render-index>', 'exec'), ns)
+        html_out = ns['_render_index_page'](object())
         self.assertEqual(html_out, '<html>ok</html>', f'unexpected error: {captured.get("err")}')
         self.assertIn('https://u%401:p%232%3A3%2F4@node.example.com:443/tok123/clash.yaml',
                       captured['subscription'])
@@ -90,10 +81,9 @@ class TestIndexRenderAndGetRouteGuards(unittest.TestCase):
 
     def test_do_get_guards_deepcopy_svg_and_non_string_awg_endpoint(self):
         """do_GET 须深拷贝 users/get 快照、校验分享页/user-config 的 SVG 输出并清洗非字符串 AWG endpoint。"""
-        src = _extract_handler_method('do_GET')
-        self.assertIn("copy.deepcopy", src)
-        self.assertIn("if '<svg' not in qr_svg:", src)
-        self.assertIn("isinstance(p.get('endpoint'), str)", src)
+        self.assertIn("copy.deepcopy", handler_source('_route_user_get'))
+        self.assertIn("if '<svg' not in qr_svg:", handler_source('_route_user_config'))
+        self.assertIn("isinstance(p.get('endpoint'), str)", handler_source('_route_awg_file'))
 
 
 if __name__ == '__main__':

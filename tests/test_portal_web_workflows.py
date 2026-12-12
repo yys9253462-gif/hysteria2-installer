@@ -21,6 +21,8 @@ import sys  # noqa: E402
 sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[1]))
 
 import portal
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import handler_node, with_routes  # noqa: E402
 
 SOURCE = Path(portal.__file__).read_text(encoding='utf-8')
 TREE = ast.parse(SOURCE)
@@ -30,6 +32,8 @@ def extract_method(name, namespace):
     node = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == name)
     module = ast.Module(body=[copy.deepcopy(node)], type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), '<isolated-web-handler>', 'exec'), namespace)
+    if name in ("do_GET", "do_POST"):
+        return with_routes(namespace[name], namespace)
     return namespace[name]
 
 
@@ -147,12 +151,8 @@ class WebWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(calls.count(access_path), 2)
 
     def test_api_renew_cannot_set_quota_on_master_account(self):
-        branch = next(n for n in ast.walk(TREE) if isinstance(n, ast.If)
-                      and isinstance(n.test, ast.Compare)
-                      and any(isinstance(c, ast.Constant) and c.value == 'users/renew'
-                              for c in n.test.comparators))
-        fn = ast.parse('def renew(self, params, now_ts):\n    pass').body[0]
-        fn.body = copy.deepcopy(branch.body)
+        fn = handler_node('_route_users_renew')
+        fn.name = 'renew'
         exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])),
                      '<renew>', 'exec'), self.ns)
         user = {'password': 'master-test-only', 'status': 'active', 'expires_at': 2085974400,
@@ -167,12 +167,8 @@ class WebWorkflowTests(unittest.TestCase):
         self.sync.assert_not_called()
 
     def test_api_renew_rejects_corrupt_expiry_without_mutation(self):
-        branch = next(n for n in ast.walk(TREE) if isinstance(n, ast.If)
-                      and isinstance(n.test, ast.Compare)
-                      and any(isinstance(c, ast.Constant) and c.value == 'users/renew'
-                              for c in n.test.comparators))
-        fn = ast.parse('def renew(self, params, now_ts):\n    pass').body[0]
-        fn.body = copy.deepcopy(branch.body)
+        fn = handler_node('_route_users_renew')
+        fn.name = 'renew'
         exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])),
                      '<renew>', 'exec'), self.ns)
         user = {'expires_at': 'invalid', 'limit_bytes': 100}

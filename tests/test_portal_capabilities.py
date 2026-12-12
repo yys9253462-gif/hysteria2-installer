@@ -7,37 +7,81 @@
   新端点的价值就在于「让 Bearer 通道也能读到能力」。
 
 同时钉死一条安全边界：
-  capabilities **只报能力与状态，绝不报凭据**（私钥/公钥/UUID/api_key/密码）。
+  capabilities 可报告客户端所需的公开参数，绝不透传私钥、UUID、API 密钥或密码。
 """
+import ast
+import json
 import sys
+import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import portal
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
+import portal  # noqa: E402
+from portal_handler_fixture import handler_node, handler_source, with_routes  # noqa: E402
+
+
+def probe_capabilities(*, authorized=True, **overrides):
+    """使用真实 GET 分发和能力路由，隔离主机文件、外部进程与节点状态。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+
+        def isolated_path(name):
+            raw = str(name)
+            if raw.startswith(('/etc/', '/usr/')):
+                return root / raw.lstrip('/')
+            return Path(name)
+
+        ns = dict(
+            portal.__dict__, Path=isolated_path, data={}, data_lock=threading.Lock(),
+            meta_path=root / 'client_meta.json', read_meta_file=lambda _: {},
+            _cert_summary=lambda *_: {}, _singbox_version=lambda: None, AWG_SVC_NAME='amneziawg-server',
+            _active_anytls_config=lambda: None, _active_tuic_config=lambda: None,
+            subprocess=SimpleNamespace(run=lambda *_a, **_kw: SimpleNamespace(stdout='inactive')),
+        )
+        ns.update(overrides)
+        verify = Mock(return_value=authorized)
+        reply = Mock()
+        handler = SimpleNamespace(
+            path='/api/v1/capabilities?refresh=1',
+            headers={'Authorization': 'Bearer example'} if authorized else {},
+            verify_api_key=verify, check_rate_limit=lambda **kw: True, reply_json=reply,
+        )
+        node = handler_node('do_GET')
+        exec(compile(ast.Module(body=[node], type_ignores=[]), '<do_GET>', 'exec'), ns)
+        with_routes(ns['do_GET'], ns)(handler)
+        verify.assert_called_once_with()
+        reply.assert_called_once()
+        return reply.call_args.args
 
 
 class TestCapabilitiesEndpoint(unittest.TestCase):
-    def setUp(self):
-        self.src = (Path(portal.__file__).parent / 'portal.py').read_text(encoding='utf-8')
-        self.start = self.src.find("if sub == 'capabilities':")
-        self.assertGreater(self.start, 0, '找不到 capabilities 端点')
-        # 截到下一个同级分支
-        end = self.src.find("if sub == 'node/meta':", self.start)
-        self.block = self.src[self.start:end if end > 0 else self.start + 6000]
+    @classmethod
+    def setUpClass(cls):
+        cls.block = handler_source('_route_capabilities')
 
     # ---------- 存在性与注册 ----------
 
     def test_endpoint_registered_in_bearer_channel(self):
         """必须挂在 /api/v1/（Bearer）分支里 —— 这正是它存在的理由。"""
-        bearer = self.src.find("if sub == 'capabilities':")
-        section = self.src.rfind('def do_GET', 0, bearer)
-        self.assertGreater(section, 0)
-        head = self.src[section:bearer]
+        head = handler_source('do_GET')
         self.assertIn("self.path.startswith('/api/v1/')", head,
                       'capabilities 必须位于 Bearer 鉴权分支内')
-        self.assertIn('verify_api_key()', head,
-                      '必须经过 api_key 校验')
+        self.assertIn('verify_api_key()', head, '必须经过 api_key 校验')
+        read_meta = Mock(return_value={})
+        status, denied = probe_capabilities(authorized=False, read_meta_file=read_meta)
+        self.assertEqual(status, 401)
+        self.assertFalse(denied['ok'])
+        read_meta.assert_not_called()
+        status, result = probe_capabilities(read_meta_file=read_meta)
+        self.assertEqual(status, 200)
+        self.assertTrue(result['ok'])
+        read_meta.assert_called_once()
 
     def test_portal_version_constant_exists(self):
         self.assertTrue(hasattr(portal, 'PORTAL_VERSION'),
@@ -56,6 +100,19 @@ class TestCapabilitiesEndpoint(unittest.TestCase):
         self.assertIn('_reality_public_params(d_snap[\'reality\'])', body)
         self.assertNotIn('api_key', body)
         self.assertNotIn('auth_password', body)
+
+        private = 'internal-only-placeholder'
+        public = dict(public_key='example-public', short_id='abcd1234', dest_sni='example.com', port=8443)
+        data = dict(api_key=private, reality_config=dict(public, private_key=private, uuid=private, other=private))
+        status, response = probe_capabilities(
+            data=data, read_meta_file=lambda _: {'auth_password': private, 'public_ip': '203.0.113.5'})
+        self.assertEqual(status, 200)
+        self.assertNotIn(private, json.dumps(response))
+        actual = response['protocols']['vless_reality']
+        for field, value in public.items():
+            self.assertEqual(actual[field], value)
+        self.assertIs(actual['configured'], True)
+        self.assertIs(response['protocols']['hysteria2']['installed'], True)
 
     def test_configured_flag_is_boolean_not_value(self):
         """`configured` 只能是布尔，不能顺手把私钥带出去。"""
@@ -111,6 +168,11 @@ class TestCapabilitiesEndpoint(unittest.TestCase):
         self.assertIn("'active': d_snap['reality_inbound']", self.block,
                       'Reality 的 active 应使用入站状态，而不是 _svc_active(\'xray\')')
         self.assertNotIn("'active': _svc_active('xray')", self.block)
+        # 主机进程即使都在运行，仍不可把缺失的 Reality 入站报为可用。
+        status, response = probe_capabilities(
+            subprocess=SimpleNamespace(run=lambda *_a, **_kw: SimpleNamespace(stdout='active')))
+        self.assertEqual(status, 200)
+        self.assertIs(response['protocols']['vless_reality']['active'], False)
 
 
 if __name__ == '__main__':

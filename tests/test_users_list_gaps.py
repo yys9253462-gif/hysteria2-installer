@@ -4,7 +4,6 @@ gaps 是整台节点共用的计量缺口（最多 100 条）。原来每个用�
 53 个用户的节点 users/list 达 628 KB，被控制台 256 KiB 读取上限截断。
 现在每个用户只带 measurement_gap_count，完整列表在信封里出现一次。
 """
-import ast
 import json
 import sys
 import unittest
@@ -35,16 +34,20 @@ class UsersListGapsTest(PortalServer):
             self.assertEqual(users[uid]['measurement_gap_count'], len(body['measurement_gaps']))
 
 
-class UsersListSourceTest(unittest.TestCase):
     def test_both_users_list_handlers_use_list_summary(self):
-        # 网页管理通道与 REST API 通道各有一个 users/list，两处都不能再直接展开 usage_summary。
-        src = (ROOT / 'portal.py').read_text(encoding='utf-8')
-        ast.parse(src)
-        # 2026-10-30：measurement_sources 也提到信封级（同样是节点级数据），
-        # 用户级只留标量；返回签名随之变成三元组。
-        self.assertEqual(src.count("'measurement_gaps': node_gaps"), 2)
-        self.assertEqual(src.count("'measurement_sources': node_sources"), 2)
-        self.assertEqual(src.count('summary, node_gaps, node_sources = usage_list_summary(uid)'), 2)
+        # 真实 GET/POST 均应返回同一份信封字段，不能重复到每个账号上。
+        for payload in (None, {}):
+            with self.subTest(payload=payload):
+                status, body = self.api('users/list', payload)
+                self.assertEqual(status, 200, body)
+                self.assertIn('measurement_gaps', body)
+                self.assertIn('measurement_sources', body)
+                self.assertEqual(body['count'], len(body['users']))
+                self.assertGreater(body['count'], 0)
+                for user in body['users']:
+                    self.assertNotIn('measurement_gaps', user)
+                    self.assertNotIn('measurement_sources', user)
+                    self.assertEqual(user['measurement_gap_count'], len(body['measurement_gaps']))
 
 
 if __name__ == '__main__':

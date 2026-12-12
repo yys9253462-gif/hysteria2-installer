@@ -21,7 +21,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(ROOT / 'tests') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'tests'))
 
+from portal_handler_fixture import with_routes  # noqa: E402
 import portal  # noqa: E402
 import portal_assets  # noqa: E402
 
@@ -179,19 +182,9 @@ def _load_serve_fn(name: str, extra_ns: dict, nonlocal_to_global: bool = False):
 
 
 def _extract_api_post_fn(extra_ns: dict):
-    """提取 do_POST 中的 /api/v1/ 分支，供用户接口恢复准入与改密待踢测试使用。"""
-    branch = next(
-        n for n in ast.walk(PORTAL_TREE)
-        if isinstance(n, ast.If) and ast.unparse(n.test) == "self.path.startswith('/api/v1/')"
-    )
-    fn = ast.parse('def handle(self):\n    pass').body[0]
-    fn.body = [copy.deepcopy(branch)]
-    ns = dict(portal.__dict__)
-    ns.update(extra_ns)
-    mod = ast.Module(body=[fn], type_ignores=[])
-    ast.fix_missing_locations(mod)
-    exec(compile(mod, '<portal:api-v1>', 'exec'), ns)
-    return ns['handle']
+    """从实际 POST 入口走完请求解析和用户接口分发，所有处理方法共享注入的状态。"""
+    fn, ns = _load_serve_fn('do_POST', extra_ns)
+    return with_routes(fn, ns)
 
 
 class _DummyLockCtx:

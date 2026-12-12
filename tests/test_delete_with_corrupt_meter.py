@@ -14,23 +14,17 @@ from urllib.parse import urlencode
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import handler_node  # noqa: E402
 
 SOURCE = (ROOT / 'portal.py').read_text(encoding='utf-8')
 TREE = ast.parse(SOURCE)
 BAD_METERS = ({'totals': None}, {'totals': []}, {'totals': 'broken'}, ['broken'])
 
 
-def api_delete_branch():
-    return next(n for n in ast.walk(TREE) if isinstance(n, ast.If)
-                and isinstance(n.test, ast.Compare)
-                and any(isinstance(v, ast.Constant) and v.value == 'users/delete'
-                        for v in n.test.comparators))
-
-
 def run_api_delete(usage_meter, user='probe', present=True):
-    branch = api_delete_branch()
-    fn = ast.parse('def delete(self, params):\n    pass').body[0]
-    fn.body = copy.deepcopy(branch.body)
+    fn = handler_node('_route_users_delete')
+    fn.name = 'delete'
     users = {'admin_master': {'password': 'master-test-only'}}
     if present:
         users[user] = {'password': 'test-only'}

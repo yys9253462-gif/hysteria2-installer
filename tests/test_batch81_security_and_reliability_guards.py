@@ -1,5 +1,6 @@
 """第八十一批门户 2.94 七项安全加固回归测试（防服务端请求伪造、同源防跨站、可信网关、安全头、登录状态头与保留标识）。"""
 
+import ast
 import ipaddress
 import os
 import re
@@ -12,7 +13,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(ROOT / 'tests') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'tests'))
 
+from portal_handler_fixture import handler_node, handler_source  # noqa: E402
 import portal  # noqa: E402
 
 PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8').replace('\r\n', '\n')
@@ -226,11 +230,25 @@ class Batch81Portal294SecurityHardeningTests(unittest.TestCase):
         self.assertIn("self.send_header('X-Login-Success', 'admin')", login_blk)
         self.assertIn('return self.reply(401,', login_blk)
 
-        # /u/ 路由阻断保留用户标识
-        u_idx = PORTAL_SRC.index("if not VALID_USER_ID_RE.match(target_uid):")
-        u_blk = PORTAL_SRC[u_idx:u_idx + 350]
+        # 仅检查分享处理方法，避免另一处同名 ID 校验改变顺序后误命中。
+        share = handler_source('_route_share')
+        u_idx = share.index("if not VALID_USER_ID_RE.match(target_uid):")
+        u_blk = share[u_idx:u_idx + 350]
         self.assertIn('if target_uid in RESERVED_USER_IDS:', u_blk)
         self.assertIn("return self.reply(403, b'Access denied')", u_blk)
+
+        # 保留账号必须在鉴权和读取配置前直接返回 403，分享页和下载路由都要覆盖。
+        route = handler_node('_route_share')
+        env = dict(portal.__dict__, VALID_USER_ID_RE=portal.USER_ID_RE)
+        exec(compile(ast.Module(body=[route], type_ignores=[]), '<portal:share>', 'exec'), env)
+        for uid in (portal.MASTER_USER_ID, 'placeholder'):
+            for suffix in ('', '/clash.yaml?k=sample'):
+                with self.subTest(uid=uid, suffix=suffix):
+                    handler = mock.Mock(spec=['reply', 'is_authenticated'])
+                    handler.reply.side_effect = lambda status, body: (status, body)
+                    reply = env[route.name](handler, 'u/' + uid + suffix, 'tok')
+                    self.assertEqual(reply, (403, b'Access denied'))
+                    handler.is_authenticated.assert_not_called()
 
 
 if __name__ == '__main__':

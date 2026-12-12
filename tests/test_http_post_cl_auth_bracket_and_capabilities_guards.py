@@ -12,6 +12,8 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import with_routes  # noqa: E402
 
 PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8')
 PORTAL_TREE = ast.parse(PORTAL_SRC)
@@ -50,7 +52,7 @@ def _extract_handler_method(name, extra_ns):
             }
             ns.update(extra_ns)
             exec(dedented, ns)
-            return ns[name]
+            return with_routes(ns[name], ns) if name in ("do_GET", "do_POST") else ns[name]
     raise AssertionError(f'未找到方法 {name}')
 
 

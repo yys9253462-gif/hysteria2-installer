@@ -22,7 +22,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(ROOT / 'tests') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'tests'))
 
+from portal_handler_fixture import with_routes  # noqa: E402
 import portal  # noqa: E402
 
 PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8').replace('\r\n', '\n')
@@ -124,6 +127,8 @@ def _extract_portal_func(name: str, extra_ns=None, base_ns=None):
         ns.update(extra_ns)
     mod = ast.Module(body=[copy.deepcopy(node)], type_ignores=[])
     exec(compile(ast.fix_missing_locations(mod), f'<b76-{name}>', 'exec'), ns)
+    if name in ('do_GET', 'do_POST'):
+        return with_routes(ns[name], ns)
     return ns[name]
 
 

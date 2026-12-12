@@ -22,7 +22,10 @@ from urllib.parse import parse_qs, urlencode
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(ROOT / 'tests') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'tests'))
 
+from portal_handler_fixture import with_routes  # noqa: E402
 import portal  # noqa: E402
 import portal_assets  # noqa: E402
 
@@ -93,6 +96,8 @@ def _extract_portal_func(name: str, extra_ns=None, base_ns=None):
         ns.update(extra_ns)
     mod = ast.Module(body=[copy.deepcopy(node)], type_ignores=[])
     exec(compile(ast.fix_missing_locations(mod), f'<b75-{name}>', 'exec'), ns)
+    if name in ('do_GET', 'do_POST'):
+        return with_routes(ns[name], ns)
     return ns[name]
 
 
@@ -583,18 +588,10 @@ class Batch75SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     self.assertEqual(extended, [], f'{action} 非法名称 {bad_name!r} 不应申领重型槽')
                     awg_run_mock.assert_not_called()
 
-        # 3) GET awg-conf / awg-qr.svg 入口注入旧正则同样拦截
-        route = next(
-            n for n in ast.walk(PORTAL_TREE)
-            if isinstance(n, ast.If)
-            and isinstance(n.test, ast.Compare)
-            and isinstance(n.test.comparators[0], ast.Tuple)
-            and [getattr(e, 'value', None) for e in n.test.comparators[0].elts] == ['awg-conf', 'awg-qr.svg']
-        )
-        fn_ast = ast.parse('def route(self, awg_route):\n    pass').body[0]
-        fn_ast.body = copy.deepcopy(route.body)
-        get_env = dict(
-            portal.__dict__,
+        # 3) 携带查询串经过真实 GET 分发，下载和二维码入口都必须独立拒绝非法名称。
+        get_fn = _extract_portal_func('do_GET', dict(
+            data={'token': 'tok'},
+            data_lock=threading.RLock(),
             parse_qs=parse_qs,
             VALID_AWG_NAME_RE=legacy_re,
             awg_installed=lambda: True,
@@ -604,20 +601,24 @@ class Batch75SecurityAndReliabilityGuardsTests(unittest.TestCase):
             awg_endpoint_error=lambda _: '',
             awg_err_tail=lambda *a: 'err',
             awg_run=awg_run_mock,
-        )
-        exec(compile(ast.fix_missing_locations(ast.Module(body=[fn_ast], type_ignores=[])), '<b75-awg-get>', 'exec'), get_env)
-        for bad_name in ('--endpoint', '-h', '.', '..'):
-            with self.subTest(entry='awg-conf', name=bad_name):
-                sent = {}
-                h = SimpleNamespace(
-                    path='/tok/awg-conf?' + urlencode({'name': bad_name}),
-                    is_authenticated=lambda: True,
-                    _extend_deadline=lambda *a, **k: True,
-                    reply=lambda status, body, *a, **kw: sent.update(status=status, body=body),
-                )
-                get_env['route'](h, 'awg-conf')
-                self.assertEqual(sent.get('status'), 400, sent)
-                awg_run_mock.assert_not_called()
+        ))
+        for route in ('awg-conf', 'awg-qr.svg'):
+            for bad_name in ('--endpoint', '-h', '.', '..'):
+                with self.subTest(entry=route, name=bad_name):
+                    sent = {}
+                    h = SimpleNamespace(
+                        path=f'/tok/{route}?' + urlencode({'name': bad_name}),
+                        headers={},
+                        check_rate_limit=lambda bucket: True,
+                        _has_valid_web_credential=lambda *a, **kw: True,
+                        is_authenticated=lambda: True,
+                        _extend_deadline=lambda *a, **k: True,
+                        reply=lambda status, body, *a, **kw: sent.update(status=status, body=body),
+                    )
+                    get_fn(h)
+                    self.assertEqual(sent.get('status'), 400, sent)
+                    self.assertIn('客户端名称不合法', sent['body'].decode('utf-8'))
+                    awg_run_mock.assert_not_called()
 
     # ------------------------------------------------------------------ #75-6
     def test_75_06_reality_reset_rechecks_under_lock_and_disable_computes_port_under_lock(self):

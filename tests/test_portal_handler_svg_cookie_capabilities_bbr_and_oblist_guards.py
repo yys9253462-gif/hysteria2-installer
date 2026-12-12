@@ -1,25 +1,19 @@
 """回归测试：Handler 的 SVG 安全校验、登录/登出 Cookie 路径注入防护、capabilities 与 bbr-status/ob_list 的读盘上限/符号链接/编码/注释与脏字段守卫。"""
 
-import ast
-import copy
-import os
-import re
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
 
 import portal  # noqa: E402
+from portal_handler_fixture import handler_source  # noqa: E402
+from test_portal_capabilities import probe_capabilities  # noqa: E402
 
 SRC = (ROOT / 'portal.py').read_text(encoding='utf-8')
-TREE = ast.parse(SRC)
 
 
 class TestPortalHandlerSvgCookieCapabilitiesBbrAndOblistGuards(unittest.TestCase):
@@ -68,32 +62,16 @@ class TestPortalHandlerSvgCookieCapabilitiesBbrAndOblistGuards(unittest.TestCase
 
     def test_capabilities_version_parser_strips_inline_comment(self):
         """/api/v1/capabilities 的 PORTAL_VERSION 解析必须正确剥离行内注释且保持无额外依赖。"""
-        start = SRC.index("if sub == 'capabilities':")
-        anchor = SRC.index("portal_version =", start)
-        anchor = SRC.rfind('\n', 0, anchor) + 1
-        end = SRC.index("return self.reply_json(200, {", anchor)
-        block = SRC[anchor:end]
-        lines = block.splitlines()
-        indent = min(len(ln) - len(ln.lstrip()) for ln in lines if ln.strip())
-        dedented = '\n'.join(ln[indent:] if len(ln) >= indent else ln for ln in lines)
-
         with tempfile.TemporaryDirectory() as td:
             fake_portal = Path(td) / 'portal.py'
             fake_portal.write_bytes(b"PORTAL_VERSION = '2.99'  # \xb0\xb1 inline comment\n")
-            ns = {
-                'Path': Path,
-                '__file__': str(fake_portal),
-                'PORTAL_VERSION': '2.00',
-            }
-            exec(compile(dedented, '<cap_ver>', 'exec'), ns)
-            self.assertEqual(ns['portal_version'], '2.99')
+            status, payload = probe_capabilities(__file__=str(fake_portal), PORTAL_VERSION='2.00')
+            self.assertEqual(status, 200)
+            self.assertEqual(payload['portal_version'], '2.99')
 
     def test_capabilities_xray_read_and_subprocesses_hardened(self):
         """/api/v1/capabilities 必须使用受限读盘、字典校验，且 _svc_active/_bbr_now 使用 UTF-8 替换解码。"""
-        start = SRC.index("if sub == 'capabilities':")
-        end = SRC.index("if sub.startswith('users/get/'):", start)
-        block = SRC[start:end]
-
+        block = handler_source('_route_capabilities')
         self.assertIn('lstat()', block, 'capabilities 读 xray.json 必须用 lstat() 拒符号链接并检查体积')
         self.assertIn('isinstance(_xcfg, dict)', block, 'capabilities 必须校验 xray.json 顶层为 dict')
         self.assertGreaterEqual(block.count("errors='replace'"), 3,
@@ -101,17 +79,13 @@ class TestPortalHandlerSvgCookieCapabilitiesBbrAndOblistGuards(unittest.TestCase
 
     def test_bbr_status_and_ob_list_guards(self):
         """_h_get_bbr_status 与 _ob_list 必须对 sysctl/读盘加编码、常规文件/体积上限，并过滤非字符串 bbr_target_version。"""
-        bbr_start = SRC.index("def _h_get_bbr_status(self, subpath):")
-        bbr_end = SRC.index("def _ob_list(self):", bbr_start)
-        bbr_block = SRC[bbr_start:bbr_end]
-
+        bbr_block = handler_source('_h_get_bbr_status')
         self.assertIn("errors='replace'", bbr_block, '_h_get_bbr_status 的 _sysctl_read 与配置读取必须加 errors=\'replace\'')
         self.assertIn('lstat()', bbr_block, '_h_get_bbr_status 读 99-bbr.conf 必须检查符号链接与体积上限')
         self.assertIn('isinstance(raw_target_ver, str)', bbr_block, '_h_get_bbr_status 必须过滤非字符串 bbr_target_version')
 
-        ob_start = bbr_end
-        ob_end = SRC.index("return self.reply_json(200, {", ob_start)
-        ob_block = SRC[ob_start:ob_end]
+        ob_method = handler_source('_ob_list')
+        ob_block = ob_method[:ob_method.index('return self.reply_json(200, {')]
         self.assertIn('lstat()', ob_block, '_ob_list 读 config.yaml 必须检查符号链接与体积上限')
 
 

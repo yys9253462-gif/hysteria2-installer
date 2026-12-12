@@ -1,7 +1,6 @@
 """回归测试：users/ip-deny 容忍损坏 ip_tracker 时间戳，并在 global_ip_deny 膨胀时回收已过期条目。"""
 
 import ast
-import copy
 import sys
 import threading
 import unittest
@@ -11,18 +10,13 @@ ROOT = Path(__file__).resolve().parents[1]
 PORTAL = ROOT / 'portal.py'
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import handler_node  # noqa: E402
 
 
 def _run_ip_deny(params, ip_tracker, global_ip_deny, now_ts=2000.0):
-    tree = ast.parse(PORTAL.read_text(encoding='utf-8'))
-    branch = next(
-        n for n in ast.walk(tree)
-        if isinstance(n, ast.If)
-        and isinstance(n.test, ast.Compare)
-        and any(isinstance(v, ast.Constant) and v.value == 'users/ip-deny' for v in n.test.comparators)
-    )
-    fn = ast.parse('def handle(self, params):\n    pass').body[0]
-    fn.body = copy.deepcopy(branch.body)
+    fn = handler_node('_route_users_ip_deny')
+    fn.name = 'handle'
     kicked_calls = []
     env = dict(portal.__dict__)
     env.update({

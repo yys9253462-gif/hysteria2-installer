@@ -17,66 +17,54 @@ from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
 import portal  # noqa: E402
-
-PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8')
-PORTAL_TREE = ast.parse(PORTAL_SRC)
+from portal_handler_fixture import handler_node, with_routes  # noqa: E402
 
 
 def _extract_api_v1_branch(extra_ns):
-    for node in ast.walk(PORTAL_TREE):
-        if isinstance(node, ast.FunctionDef) and node.name == 'do_POST':
-            for child in ast.walk(node):
-                if (isinstance(child, ast.If)
-                        and isinstance(child.test, ast.Call)
-                        and isinstance(child.test.func, ast.Attribute)
-                        and child.test.func.attr == 'startswith'
-                        and child.test.args
-                        and isinstance(child.test.args[0], ast.Constant)
-                        and child.test.args[0].value == '/api/v1/'):
-                    src = ast.get_source_segment(PORTAL_SRC, child)
-                    lines = src.splitlines()
-                    indent = len(lines[0]) - len(lines[0].lstrip())
-                    body = ['def _run(self):']
-                    for line in lines:
-                        body.append('    ' + (line[indent:] if len(line) >= indent else line))
-                    ns = {
-                        'json': json,
-                        're': re,
-                        'math': math,
-                        'time': time,
-                        'copy': copy,
-                        'secrets': secrets,
-                        'Path': Path,
-                        '_utf8_encodable': portal._utf8_encodable,
-                        'VALID_USER_ID_RE': portal.USER_ID_RE,
-                        'MASTER_USER_ID': portal.MASTER_USER_ID,
-                        'RESERVED_USER_IDS': portal.RESERVED_USER_IDS,
-                        'user_id_shareable': portal.user_id_shareable,
-                        'password_taken': portal.password_taken,
-                        'pending_revocations': portal.pending_revocations,
-                        'rotate_user_view_key_on_change': portal.rotate_user_view_key_on_change,
-                        'reconcile_meter_usage': portal.reconcile_meter_usage,
-                        'restore_meter_user': portal.restore_meter_user,
-                        'drop_meter_totals': portal.drop_meter_totals,
-                        'reality_registry': portal.reality_registry,
-                        'config_section': portal.config_section,
-                        'artifacts': portal.artifacts,
-                        'reality_uri_for_user': portal.reality_uri_for_user,
-                        'reality_uuid_for_user': portal.reality_uuid_for_user,
-                        'vmess_uri_for_user': portal.vmess_uri_for_user,
-                        'vmess_uuid_for_user': portal.vmess_uuid_for_user,
-                        'vlessenc_uri_for_user': portal.vlessenc_uri_for_user,
-                        'anytls_uri_for_user': portal.anytls_uri_for_user,
-                        'tuic_uri_for_user': portal.tuic_uri_for_user,
-                        'AtomicWriteDurabilityError': portal.AtomicWriteDurabilityError,
-                        'ANYTLS_SERVICE': portal.ANYTLS_SERVICE,
-                        'TUIC_SERVICE': portal.TUIC_SERVICE,
-                    }
-                    ns.update(extra_ns)
-                    exec('\n'.join(body), ns)
-                    return ns['_run']
-    raise AssertionError('未找到 POST /api/v1/ 分支')
+    fn = handler_node('do_POST')
+    branch = next(
+        node for node in ast.walk(fn)
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "self.path.startswith('/api/v1/')"
+    )
+    fn.body = [branch]
+    ns = {
+        'json': json,
+        're': re,
+        'math': math,
+        'time': time,
+        'copy': copy,
+        'secrets': secrets,
+        'Path': Path,
+        '_utf8_encodable': portal._utf8_encodable,
+        'VALID_USER_ID_RE': portal.USER_ID_RE,
+        'MASTER_USER_ID': portal.MASTER_USER_ID,
+        'RESERVED_USER_IDS': portal.RESERVED_USER_IDS,
+        'user_id_shareable': portal.user_id_shareable,
+        'password_taken': portal.password_taken,
+        'pending_revocations': portal.pending_revocations,
+        'rotate_user_view_key_on_change': portal.rotate_user_view_key_on_change,
+        'reconcile_meter_usage': portal.reconcile_meter_usage,
+        'restore_meter_user': portal.restore_meter_user,
+        'drop_meter_totals': portal.drop_meter_totals,
+        'reality_registry': portal.reality_registry,
+        'config_section': portal.config_section,
+        'artifacts': portal.artifacts,
+        'reality_uri_for_user': portal.reality_uri_for_user,
+        'reality_uuid_for_user': portal.reality_uuid_for_user,
+        'vmess_uri_for_user': portal.vmess_uri_for_user,
+        'vmess_uuid_for_user': portal.vmess_uuid_for_user,
+        'vlessenc_uri_for_user': portal.vlessenc_uri_for_user,
+        'anytls_uri_for_user': portal.anytls_uri_for_user,
+        'tuic_uri_for_user': portal.tuic_uri_for_user,
+        'AtomicWriteDurabilityError': portal.AtomicWriteDurabilityError,
+        'ANYTLS_SERVICE': portal.ANYTLS_SERVICE,
+        'TUIC_SERVICE': portal.TUIC_SERVICE,
+    }
+    ns.update(extra_ns)
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), '<api-v1>', 'exec'), ns)
+    return with_routes(ns['do_POST'], ns)
 
 
 class _FakeApiHandler:

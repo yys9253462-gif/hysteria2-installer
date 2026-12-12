@@ -14,25 +14,16 @@ from urllib.parse import urlencode
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / 'tests'))
 
 import portal  # noqa: E402
-
-SOURCE = (REPO / 'portal.py').read_text(encoding='utf-8')
-TREE = ast.parse(SOURCE)
-
-
-def _extract_method(name):
-    node = next(
-        n for n in ast.walk(TREE)
-        if isinstance(n, ast.FunctionDef) and n.name == name
-    )
-    return node
+from portal_handler_fixture import handler_node, handler_source  # noqa: E402
 
 
 class PortalUserPasswordBoundsLockFreeSaveAndEgressCapsTests(unittest.TestCase):
     def test_manage_user_rejects_overlong_password(self):
         """网页表单 _h_post_manage_user 超过 256 字符密码必须返回 400 且不写入 data['users']。"""
-        node = _extract_method('_h_post_manage_user')
+        node = handler_node('_h_post_manage_user')
         state = {'users': {}}
         env = dict(portal.__dict__)
         env.update({
@@ -68,45 +59,38 @@ class PortalUserPasswordBoundsLockFreeSaveAndEgressCapsTests(unittest.TestCase):
 
     def test_users_create_rejects_non_string_userid_bool_numbers_and_overlong_password(self):
         """REST users/create 须拦截非字符串 user_id、布尔数值（True/False）与超 256 字符密码。"""
-        start = SOURCE.index("if sub == 'users/create':")
-        end = SOURCE.index("if sub == 'users/update':", start)
-        create_block = SOURCE[start:end]
+        create_block = handler_source('_route_users_create')
         self.assertIn("not isinstance(params.get('user_id'), str)", create_block)
         self.assertIn("previous_reality_users", create_block)
         self.assertIn("data.pop('reality_users', None)", create_block)
         self.assertIn("len(pwd) > 256", create_block)
         self.assertIn("isinstance(_v, bool)", create_block)
 
-        upd_start = SOURCE.index("if sub == 'users/update':")
-        upd_end = SOURCE.index("if sub == 'users/delete':", upd_start)
-        update_block = SOURCE[upd_start:upd_end]
+        update_block = handler_source('_route_users_update')
         self.assertIn("len(params['password']) > 256", update_block)
 
     def test_users_update_and_renew_call_save_data_outside_data_lock(self):
         """REST users/update 与 users/renew 均不可在 with data_lock 锁内调用 save_data()，防止慢盘 fsync 阻塞全节点 /auth。"""
-        for label, start_marker, end_marker in (
-            ('users/update', "if sub == 'users/update':", "elif sub == 'users/renew':"),
-            ('users/renew', "elif sub == 'users/renew':", "elif sub == 'users/delete':"),
+        for label, method in (
+            ('users/update', '_route_users_update'),
+            ('users/renew', '_route_users_renew'),
         ):
-            s_idx = SOURCE.index(start_marker)
-            e_idx = SOURCE.index(end_marker, s_idx)
-            lines = SOURCE[s_idx:e_idx].splitlines()
-            lock_line_idx = next(i for i, l in enumerate(lines) if l.strip() == 'with data_lock:')
-            base_indent = len(lines[lock_line_idx]) - len(lines[lock_line_idx].lstrip())
-            in_lock_lines = []
-            for line in lines[lock_line_idx + 1:]:
-                if line.strip() and (len(line) - len(line.lstrip())) <= base_indent:
-                    break
-                in_lock_lines.append(line)
-            self.assertFalse(
-                any('save_data()' in l for l in in_lock_lines),
-                f'{label} 仍在 data_lock 锁内调用 save_data()，会阻塞并发 /auth 鉴权',
-            )
+            fn = handler_node(method)
+            locks = [node for node in ast.walk(fn) if isinstance(node, ast.With)
+                     and any(isinstance(item.context_expr, ast.Name) and item.context_expr.id == 'data_lock'
+                             for item in node.items)]
+            saves = [node for node in ast.walk(fn) if isinstance(node, ast.Call)
+                     and isinstance(node.func, ast.Name) and node.func.id == 'save_data']
+            self.assertTrue(locks, f'{label} 未找到 data_lock')
+            self.assertTrue(saves, f'{label} 未找到 save_data()')
+            for lock in locks:
+                self.assertFalse(any(node in saves for node in ast.walk(lock)),
+                                 f'{label} 仍在 data_lock 锁内调用 save_data()，会阻塞并发 /auth 鉴权')
 
     def test_manage_warp_and_outbounds_enforce_rule_and_outbound_caps(self):
         """_h_post_manage_warp 与 _ob_manage 须分别限制分流规则（<=500）与自定义出站（<=64）上限。"""
         # 1) _h_post_manage_warp 满 500 条时拒绝新增第 501 条
-        node_w = _extract_method('_h_post_manage_warp')
+        node_w = handler_node('_h_post_manage_warp')
         existing_rules = [{'domain': f'd{i}.example.com', 'outbound': 'warp_socks'} for i in range(500)]
         state_w = {'warp_enabled': True, 'warp_rules': existing_rules}
         env_w = dict(portal.__dict__)
@@ -132,7 +116,7 @@ class PortalUserPasswordBoundsLockFreeSaveAndEgressCapsTests(unittest.TestCase):
         self.assertEqual(len(state_w['warp_rules']), 500)
 
         # 2) _ob_manage 满 500 条分流规则拒绝新增第 501 条，且满 64 条自定义出站拒绝新增第 65 条
-        node_o = _extract_method('_ob_manage')
+        node_o = handler_node('_ob_manage')
         existing_outs = [
             {'name': f'ob{i}', 'type': 'socks5', 'addr': f'127.0.0.1:{20000 + i}'}
             for i in range(64)

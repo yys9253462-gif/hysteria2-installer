@@ -24,7 +24,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(ROOT / 'tests') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'tests'))
 
+from portal_handler_fixture import handler_source, with_routes  # noqa: E402
 import portal  # noqa: E402
 
 PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8').replace('\r\n', '\n')
@@ -137,6 +140,8 @@ def _extract_portal_method(name: str, extra_ns=None, base_ns=None):
         ns.update(extra_ns)
     mod = ast.Module(body=[copy.deepcopy(node)], type_ignores=[])
     exec(compile(ast.fix_missing_locations(mod), f'<b74-{name}>', 'exec'), ns)
+    if name in ('do_GET', 'do_POST'):
+        return with_routes(ns[name], ns)
     return ns[name]
 
 
@@ -185,9 +190,7 @@ class Batch74SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 self.assertEqual(fn(bad), '', f'非法 ws_path={bad!r} 必须返回空串')
 
         # 确认 capabilities 代码段改用 _clean_ws_path 而非 _clean_host_scalar 清洗 ws_path
-        cap_start = PORTAL_SRC.index("if sub == 'capabilities':")
-        cap_end = PORTAL_SRC.index("if sub == 'node/meta':", cap_start)
-        cap_block = PORTAL_SRC[cap_start:cap_end]
+        cap_block = handler_source('_route_capabilities')
         self.assertIn("_clean_ws_path(d_snap['vmess'].get('ws_path'))", cap_block)
         self.assertNotIn("_clean_host_scalar(d_snap['vmess'].get('ws_path'))", cap_block)
 

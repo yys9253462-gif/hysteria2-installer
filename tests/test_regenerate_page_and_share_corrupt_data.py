@@ -3,7 +3,6 @@
 import hashlib
 import sys
 import threading
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -12,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
+from portal_handler_fixture import handler_source  # noqa: E402
 
 
 def _extract_regenerate_page(ns):
@@ -74,19 +74,14 @@ class RegeneratePageAndShareCorruptDataTests(unittest.TestCase):
 
     def test_share_and_user_config_routes_use_user_table_and_clean_node_identity(self):
         """/u/<uid> 与 /user-config 必须经 user_table(data) 读取用户，且 /u/<uid> 校验清洗后的真实节点身份。"""
-        src = (ROOT / 'portal.py').read_text(encoding='utf-8')
-        u_start = src.index("if subpath.startswith('u/'):")
-        u_end = src.index("# 2. 版本检查与更新 API", u_start)
-        u_block = src[u_start:u_end]
+        u_block = handler_source('_route_share')
         self.assertNotIn("data.get('users', {}).get(target_uid)", u_block,
                          '/u/<uid> 直接访问 data.get("users", {})，当 users 损坏为列表时会抛 AttributeError')
         self.assertIn('user_table(data).get(target_uid)', u_block)
         self.assertNotIn("if not (m.get('server_name') or m.get('public_ip')):", u_block,
                          '/u/<uid> 仅判断原始 m 字段，非字符串 server_name 会绕过校验退回 localhost')
 
-        uc_start = src.index("if subpath == 'user-config' or subpath.startswith('user-config?'):")
-        uc_end = src.index("m = read_meta_file(meta_path)", uc_start)
-        uc_block = src[uc_start:uc_end]
+        uc_block = handler_source('_route_user_config')
         self.assertNotIn("data.get('users', {}).get(target_uid)", uc_block,
                          '/user-config 直接访问 data.get("users", {})，当 users 损坏为列表时会抛 AttributeError')
         self.assertIn('user_table(data).get(target_uid)', uc_block)

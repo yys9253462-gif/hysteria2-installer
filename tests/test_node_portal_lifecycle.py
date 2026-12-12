@@ -7,6 +7,9 @@ import secrets
 import time
 import unittest
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import handler_node  # noqa: E402
 
 SOURCE = Path(__file__).resolve().parents[1] / 'portal.py'
 TREE = ast.parse(SOURCE.read_text(encoding='utf-8'))
@@ -80,8 +83,7 @@ class Lifecycle(unittest.TestCase):
         self.assertIs(env['guard'](), False)
 
     def test_master_create_guard_executes_before_business_code(self):
-        branch = next(n for n in ast.walk(TREE) if isinstance(n, ast.If)
-                      and ast.unparse(n.test) == "sub == 'users/create'")
+        branch = handler_node('_route_users_create')
         # ID 格式、只含点（2026-11-04）、保留名三道守卫都要跑。
         guards = [branch.body[1], branch.body[2], branch.body[3]]
         class Handler:

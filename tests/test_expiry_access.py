@@ -1,6 +1,8 @@
 import sys,unittest,json,tempfile,pathlib,ast,threading,re
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]));import portal
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from portal_handler_fixture import handler_node  # noqa: E402
 class Resp:
  def __init__(self,obj):self.obj=obj
  def __enter__(self):return self
@@ -29,9 +31,7 @@ class ExpiryTests(unittest.TestCase):
    with patch.object(portal.urllib.request,'urlopen',side_effect=OSError('offline')):
     with self.assertRaises(OSError):portal.enforce_node_access(p,{'users':{}},['deleted'])
  def test_delete_failure_returns_retryable_503(self):
-  source=pathlib.Path(portal.__file__).read_text(encoding='utf-8');tree=ast.parse(source)
-  branch=next(n for n in ast.walk(tree) if isinstance(n,ast.If) and isinstance(n.test,ast.Compare) and any(isinstance(v,ast.Constant) and v.value=='users/delete' for v in n.test.comparators))
-  f=ast.parse('def delete(self,params):\n pass').body[0];f.body=branch.body
+  f=handler_node('_route_users_delete');f.name='delete'
   state={'users':{'probe':{'status':'active'}}};env={'data':state,'data_lock':threading.RLock(),'regenerate_page':lambda:None,'reality_registry':portal.reality_registry,'VALID_USER_ID_RE':re.compile('^[a-z]+$'),'MASTER_USER_ID':'admin_master','ip_tracker':{},'speed_tracker':{},'global_ip_deny':{},'drop_meter_totals':portal.drop_meter_totals,'pending_revocations':portal.pending_revocations,'apply_access':lambda ids:False,'copy':__import__('copy'),'save_data':lambda:None,'AtomicWriteDurabilityError':portal.AtomicWriteDurabilityError}
   exec(compile(ast.fix_missing_locations(ast.Module(body=[f],type_ignores=[])),'branch','exec'),env)
   class Fake:

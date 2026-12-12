@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
-from test_portal_web_workflows import extract_method  # noqa: E402
+from portal_handler_fixture import handler_node, handler_source  # noqa: E402
 
 
 class _TrackableLock:
@@ -83,24 +83,21 @@ class ApiUserDurabilityAndApplyAccessTests(unittest.TestCase):
 
     def test_set_status_skips_regenerate_page_on_durability_uncertain(self):
         """users/set_status 遇到 AtomicWriteDurabilityError 时不得再调用 regenerate_page，应返回 503。"""
-        src = (ROOT / 'portal.py').read_text(encoding='utf-8')
-        start = src.index("elif sub == 'users/set_status':")
-        end = src.index("elif sub == 'users/list':", start)
-        block = src[start:end]
-        self.assertIn('if not durability_uncertain:\n                        regenerate_page()', block,
-                      'users/set_status 缺少 durability_uncertain 护栏')
+        fn = handler_node('_route_users_set_status')
+        refreshes = {n for n in ast.walk(fn) if isinstance(n, ast.Call)
+                     and isinstance(n.func, ast.Name) and n.func.id == 'regenerate_page'}
+        guarded = {stmt.value for n in ast.walk(fn) if isinstance(n, ast.If)
+                   and ast.unparse(n.test) == 'not durability_uncertain'
+                   for stmt in n.body if isinstance(stmt, ast.Expr)}
+        self.assertTrue(refreshes, 'users/set_status 缺少 regenerate_page()')
+        self.assertTrue(refreshes <= guarded, 'users/set_status 缺少 durability_uncertain 护栏')
 
     def test_users_create_and_renew_tolerate_none_used_bytes_and_limit_bytes(self):
         """已有用户的 used_bytes 或 limit_bytes 为 None/非数字时，users/create 与 users/renew 不得抛异常。"""
-        src = (ROOT / 'portal.py').read_text(encoding='utf-8')
-        create_start = src.index("if sub == 'users/create':")
-        create_end = src.index("elif sub == 'users/update':", create_start)
-        create_block = src[create_start:create_end]
+        create_block = handler_source('_route_users_create')
         self.assertNotIn("int(existing.get('used_bytes', 0))", create_block)
 
-        renew_start = src.index("elif sub == 'users/renew':")
-        renew_end = src.index("elif sub == 'users/delete':", renew_start)
-        renew_block = src[renew_start:renew_end]
+        renew_block = handler_source('_route_users_renew')
         self.assertNotIn("int(u.get('limit_bytes', 0))", renew_block)
 
 

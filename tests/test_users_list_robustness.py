@@ -1,7 +1,9 @@
 """users/list 遇到损坏的用户记录或 ip_tracker 残留格式不能整表 500。"""
 import ast
-import copy
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import handler_node  # noqa: E402
 import threading
 import time
 import unittest
@@ -11,19 +13,10 @@ TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
 HELPERS = {'users_list_rows', 'active_online_ips', 'users_list_entry', '_display_ip_limit', 'user_ip_limit'}
 
 
-def branch(value):
-    return next(n for n in ast.walk(TREE) if isinstance(n, ast.If)
-                and isinstance(n.test, ast.Compare)
-                and any(isinstance(v, ast.Constant) and v.value == value
-                        for v in n.test.comparators))
-
-
 def load(extra_globals=None):
-    nodes = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in HELPERS]
-    nodes.append(branch('users/list'))
-    body = copy.deepcopy(nodes[:-1])
-    fn = ast.parse('def listing(self):\n    pass').body[0]
-    fn.body = copy.deepcopy(nodes[-1].body)
+    body = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in HELPERS]
+    fn = handler_node('_route_users_list')
+    fn.name = 'listing'
     env = dict(extra_globals or {})
     exec(compile(ast.fix_missing_locations(ast.Module(body=body + [fn], type_ignores=[])),
                  '<users-list>', 'exec'), env)
