@@ -23,10 +23,13 @@ const el = tag => {
           addEventListener(t, f) { (listeners[t] = listeners[t] || []).push(f); }};
 };
 const rows = Array.from({length: 45}, (_, i) => Object.assign(el('TR'), {dataset: {state: 'active', search: 'u' + i}}));
-const tbody = Object.assign(el('TBODY'), {querySelectorAll: () => rows});
+const scroller = {scrollTop: 700};
+const count = {focus() { this.focused = true; }, parentElement: {scrollIntoView() { this.shown = true; }}};
+const tbody = Object.assign(el('TBODY'), {querySelectorAll: () => rows,
+  closest: sel => sel === '.user-table-scroll' ? scroller : null});
 const pager = Object.assign(el('DIV'), {appendChild(c) { made.push(c); return c; }});
 Object.defineProperty(pager, 'textContent', {get: () => '', set: () => { made = []; }});
-const ids = {'user-tbody': tbody, 'user-pager': pager};
+const ids = {'user-tbody': tbody, 'user-pager': pager, 'user-count': count};
 const document = {getElementById: id => ids[id] || null, createElement: tag => el(String(tag).toUpperCase())};
 """
 
@@ -34,8 +37,14 @@ CHECKS = r"""
 const snapshot = () => made.filter(m => m.tagName === 'BUTTON')
   .map(b => [b.textContent, b.attrs['aria-label'] || null, b.attrs['aria-current'] || null]);
 const first = snapshot();
+const assert = require('assert');
+assert.strictEqual(count.focused, undefined);
 const next = made.filter(m => m.tagName === 'BUTTON').pop();
 next.listeners.click[0]();
+assert.strictEqual(scroller.scrollTop, 0);
+assert(count.focused && count.parentElement.shown);
+assert.strictEqual(rows[19].style.display, 'none');
+assert.strictEqual(rows[20].style.display, '');
 console.log(JSON.stringify({first, second: snapshot()}));
 """
 

@@ -26,6 +26,35 @@ function restoreModalFocus() {}
 
 @unittest.skipUnless(NODE, 'requires node')
 class ModalEscapeTests(unittest.TestCase):
+    def test_tab_wraps_in_details_dialog_and_skips_collapsed_content(self):
+        s = portal.SCRIPT
+        start = s.index('function closeUserModal() {')
+        end = s.index('\n});\n', s.index("if (e.key !== 'Escape'", start)) + 5
+        checks = r"""
+globalThis.getComputedStyle = () => ({visibility:'visible'});
+const control = (collapsed=false) => ({
+  tabIndex:0, focus() { document.activeElement=this; },
+  getClientRects: () => [{}], matches: sel => collapsed && sel.includes('details:not([open])')
+});
+const first=control(), last=control(), folded=control(true);
+document.querySelector = sel => sel.includes('#user-modal.show') ? uModal : null;
+uModal.querySelectorAll = () => [first, last, folded];
+function tab(shiftKey) {
+  let prevented=false;
+  for (const fn of keyHandlers) fn({key:'Tab',shiftKey,preventDefault(){prevented=true;}});
+  return prevented;
+}
+first.focus();
+assert(!tab(false));
+assert(tab(true));
+assert.strictEqual(document.activeElement, last);
+assert(tab(false));
+assert.strictEqual(document.activeElement, first);
+"""
+        r = subprocess.run([NODE, '-e', HARNESS + s[start:end] + checks],
+                           capture_output=True, text=True, encoding='utf-8', timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_escape_closes_open_modal_unless_confirm_is_up(self):
         s = portal.SCRIPT
         start = s.index('function closeUserModal() {')

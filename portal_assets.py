@@ -3533,7 +3533,17 @@ if (btnRebootServer) {
       b.setAttribute('aria-label', opts.name || ('第 ' + label + ' 页'));
       if (opts.active) { b.className = 'active'; b.setAttribute('aria-current', 'page'); }
       b.disabled = !!opts.disabled;
-      b.addEventListener('click', () => { page = target; render(); });
+      b.addEventListener('click', () => {
+        page = target;
+        render();
+        // 分页按钮会重新生成。桌面重置表内滚动，移动端从本页第一条开始。
+        const scroller = tbody.closest && tbody.closest('.user-table-scroll');
+        if (scroller) scroller.scrollTop = 0;
+        if (countEl) {
+          countEl.focus({preventScroll: true});
+          countEl.parentElement.scrollIntoView({block: 'start'});
+        }
+      });
       pager.appendChild(b);
     };
     btn('‹', page - 1, { disabled: page === 1, name: '上一页' });
@@ -4407,6 +4417,26 @@ function closeUserModal() {
     restoreModalFocus();
   }
 }
+// 详情异步载入，按键时重新读取可聚焦控件，避免 Tab 进入弹窗背后的删除表单。
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Tab' || document.querySelector('#custom-confirm-modal.show')) return;
+  const dialog = document.querySelector('#user-modal.show, #proxy-modal.show');
+  if (!dialog) return;
+  const controls = Array.from(dialog.querySelectorAll(
+    'button, a[href], input, textarea, select, summary, [tabindex]'
+  )).filter(el => {
+    if (el.tabIndex < 0 || el.disabled || getComputedStyle(el).visibility !== 'visible') return false;
+    // 折叠的 details 内容在部分浏览器仍有布局尺寸，但只有 summary 可聚焦。
+    if (el.matches('details:not([open]) > :not(summary), details:not([open]) > :not(summary) *')) return false;
+    return el.getClientRects().length > 0;
+  });
+  const active = document.activeElement;
+  const first = controls[0], last = controls[controls.length - 1];
+  if (!controls.includes(active) || active === (e.shiftKey ? first : last)) {
+    e.preventDefault();
+    if (first) (e.shiftKey ? last : first).focus();
+  }
+});
 // Esc 关闭专属连接 / 代理详情弹窗（2026-11-06 加）：确认框已支持 Esc，这两个此前只能点 × 或遮罩。
 // 确认框开着时它自己的 Esc 处理优先，这里不抢。
 document.addEventListener('keydown', e => {

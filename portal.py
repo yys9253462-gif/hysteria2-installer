@@ -4410,7 +4410,7 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
         <option value="active">仅正常</option>
         <option value="inactive">仅异常（到期/超额/停用）</option>
       </select>
-      <span class="user-count" id="user-count"></span>
+      <span class="user-count" id="user-count" tabindex="-1"></span>
     </div>
     <div class="user-table-wrap user-table-scroll">
       <table class="user-table">
