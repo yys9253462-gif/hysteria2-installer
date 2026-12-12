@@ -123,8 +123,15 @@ class SessionExpiryTest(PortalServer):
         return f'hy2_session={token}.{iat}.{sig}'
 
     def logged_in(self, cookie):
-        _, body = self.request(self.prefix, headers={'Cookie': cookie})
-        return 'teyir-join-card' in body
+        status, body = self.request(self.prefix, headers={'Cookie': cookie})
+        self.assertEqual(status, 200)
+        # 登录页也加载公共 CSS，选择器不能作为已经登录的证据。
+        admin = 'id="teyir-join-card"' in body
+        self.assertNotEqual(admin, 'class="login-form"' in body)
+        if not admin:
+            self.assertNotIn('id="teyir-pass-val"', body)
+            self.assertNotIn('id="api-key-val"', body)
+        return admin
 
     def test_fresh_session_is_accepted(self):
         self.assertTrue(self.logged_in(self.cookie()))

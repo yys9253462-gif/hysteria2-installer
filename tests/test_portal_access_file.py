@@ -106,7 +106,7 @@ class CorruptAccessFilePortalTest(unittest.TestCase):
         except urllib.error.HTTPError as e:
             status, body = e.code, e.read().decode('utf-8', 'replace')
         self.assertEqual(status, 200, body[:200])
-        self.assertIn('teyir-join-card', body)
+        self.assertIn('id="teyir-join-card"', body)
 
 
 if __name__ == '__main__':
