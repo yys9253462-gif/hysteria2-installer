@@ -11055,7 +11055,846 @@ def persist_interrupted_core_job(portal_path, data):
     return changed
 
 
+# ---- 整机流量与超额停用（2026-10-14，供主控制台的节点流量限额使用）----
+#
+# 计量口径：只取**默认路由所在的网卡**（/proc/net/route 与 ipv6_route 中
+# 目的地全零的那张），因为 VPS 商家按物理出口网卡计费。把所有网卡加起来
+# 会把 WARP / AWG 等隧道接口上的流量再算一遍（它们最终也走物理网卡）。
+# 计数器是开机以来的累计值；控制台用 boot_id 识别重启造成的归零。
+_TUNNEL_IFACE_PREFIXES = ('lo', 'wg', 'warp', 'awg', 'tun', 'tap', 'docker', 'veth', 'br-', 'virbr')
+
+
+def node_default_ifaces():
+    ifaces = set()
+    try:
+        with open('/proc/net/route', encoding='utf-8', errors='replace') as fh:
+            next(fh, None)
+            for line in fh:
+                parts = line.split()
+                if len(parts) > 2 and parts[1] == '00000000':
+                    if len(parts) > 3:
+                        raw_flags = parts[3]
+                        if not (raw_flags.isascii() and len(raw_flags) <= 16):
+                            continue
+                        try:
+                            flags = int(raw_flags, 16)
+                        except ValueError:
+                            continue
+                        if not (flags & 0x1):
+                            continue
+                    if len(parts) > 7 and parts[7] != '00000000':
+                        continue
+                    ifaces.add(parts[0])
+    except OSError:
+        pass
+    try:
+        with open('/proc/net/ipv6_route', encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 10 and parts[0] == '0' * 32 and parts[1] == '00':
+                    raw_flags = parts[8]
+                    if not (raw_flags.isascii() and len(raw_flags) <= 16):
+                        continue
+                    try:
+                        flags = int(raw_flags, 16)
+                    except ValueError:
+                        continue
+                    # 仅采信已启用（RTF_UP=0x1）且非拒绝（RTF_REJECT=0x200）的 IPv6 默认路由
+                    if not (flags & 0x1) or (flags & 0x200):
+                        continue
+                    ifaces.add(parts[9])
+    except OSError:
+        pass
+    physical = {i for i in ifaces if not i.startswith(_TUNNEL_IFACE_PREFIXES)}
+    return sorted(physical or ifaces)
+
+
+def node_traffic_counters():
+    wanted = set(node_default_ifaces())
+    rx = tx = 0
+    seen = []
+    try:
+        with open('/proc/net/dev', encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                if ':' not in line:
+                    continue
+                name, rest = line.split(':', 1)
+                name = name.strip()
+                if name not in wanted:
+                    continue
+                cols = rest.split()
+                if len(cols) < 9:
+                    continue
+                rx_raw, tx_raw = cols[0], cols[8]
+                if not (rx_raw.isascii() and rx_raw.isdigit() and len(rx_raw) <= 24
+                        and tx_raw.isascii() and tx_raw.isdigit() and len(tx_raw) <= 24):
+                    continue
+                rx_val, tx_val = int(rx_raw), int(tx_raw)
+                rx += rx_val
+                tx += tx_val
+                seen.append(name)
+    except OSError:
+        pass
+    try:
+        boot_id = Path('/proc/sys/kernel/random/boot_id').read_text(encoding='utf-8', errors='replace').strip()
+    except OSError:
+        boot_id = ''
+    return {'rx_bytes': rx, 'tx_bytes': tx, 'interfaces': seen, 'boot_id': boot_id}
+
+
+def _unit_active(unit):
+    if not isinstance(unit, str) or not unit or unit.startswith('-'):
+        return False
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in unit):
+        return False
+    try:
+        return subprocess.run(['systemctl', 'is-active', unit], capture_output=True,
+                              text=True, encoding='utf-8', errors='replace',
+                              timeout=5).stdout.strip() == 'active'
+    except Exception:
+        return False
+
+
+def _fetch_repo_file(filename, marker=None, min_size=1024, ref="main", expect_blob=None):
+    """从多个源依次尝试获取仓库里的某个文件，返回内容字节；全失败返回 None。
+
+    ⚠️ 不能只用 raw.githubusercontent.com：实测 push 后数分钟仍返回旧内容，
+    而且【不把查询串算进缓存键】—— 加 ?cb=<时间戳> 也没用。
+    实测同一时刻：api.github.com（Accept: vnd.github.raw）与 jsDelivr 都是最新，
+    raw 滞后。顺序：API（权威）→ jsDelivr（无限速）→ raw（兜底）。
+    与 install.sh 中 awg_fetch_ctl 的策略保持一致。
+
+    expect_blob 不为 None 时，每个源取回的内容都必须与它（git blob sha）一致：
+    jsDelivr / raw 可能返回与所 pin commit 不符的内容（缓存污染或 CDN 侧篡改），
+    只比对 marker 挡不住 —— 只要内容里含 marker 且语法合法就会被写盘。
+    """
+    if (not isinstance(filename, str)
+            or not re.fullmatch(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*', filename)
+            or any(part in ('', '.', '..') for part in filename.split('/'))):
+        raise ValueError("invalid repo filename")
+    if not isinstance(ref, str) or (ref != "main" and not re.fullmatch(r"[0-9a-f]{40}", ref)):
+        raise ValueError("invalid immutable ref")
+    if expect_blob is not None and (not isinstance(expect_blob, str) or not re.fullmatch(r"[0-9a-f]{40}", expect_blob)):
+        raise ValueError("invalid expected blob sha")
+    sources = [
+        ('https://api.github.com/repos/' + AWG_REPO + '/contents/' + filename + '?ref=' + ref,
+         {'User-Agent': 'Mozilla/5.0', 'Accept': 'application/vnd.github.raw'}),
+        ('https://cdn.jsdelivr.net/gh/' + AWG_REPO + '@' + ref + '/' + filename,
+         {'User-Agent': 'Mozilla/5.0'}),
+        ('https://raw.githubusercontent.com/' + AWG_REPO + '/' + ref + '/' + filename,
+         {'User-Agent': 'Mozilla/5.0'}),
+    ]
+    for url, headers in sources:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                try:
+                    content = resp.read(4 * 1024 * 1024 + 1)
+                except TypeError:
+                    content = resp.read()
+                if len(content) > 4 * 1024 * 1024:
+                    raise ValueError('远端源码文件响应过大')
+            # 体积 + 关键字双重校验，挡住错误页
+            if len(content) > min_size and (marker is None or marker in content):
+                if expect_blob is not None and git_blob_sha(content) != expect_blob:
+                    continue          # 与所 pin commit 的内容不符，换下一个源
+                return content
+        except Exception:
+            continue
+    return None
+
+
+def _local_blob_sha(path):
+    try:
+        p = Path(path)
+        if p.is_symlink() or not p.is_file() or p.lstat().st_size > 8 * 1024 * 1024:
+            return None
+        return git_blob_sha(p.read_bytes())
+    except Exception:
+        return None
+
+
+def _remote_blob_sha(filename, marker=None, ref="main"):
+    """取远端文件的 git blob sha（**只**走 contents API 的 JSON）。
+
+    🔴 2026-10-27：旧实现在 API 失败时会退回「下载内容后自己算 blob sha」——
+    那样"预期身份"就来自待校验的内容本身，比对恒成立，等于没有身份校验。
+    现在 API 拿不到就返回 None，调用方必须 fail-closed（放弃更新）。
+    marker 参数仅为兼容既有调用点保留，此处不再用于下载内容。
+    """
+    if (not isinstance(filename, str)
+            or not re.fullmatch(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*', filename)
+            or any(part in ('', '.', '..') for part in filename.split('/'))):
+        return None
+    if not isinstance(ref, str) or (ref != 'main' and not re.fullmatch(r'[0-9a-f]{40}', ref)):
+        return None
+    try:
+        url = ('https://api.github.com/repos/' + AWG_REPO + '/contents/'
+               + filename + '?ref=' + ref)
+        req = urllib.request.Request(url, headers={
+            'User-Agent': 'Mozilla/5.0',
+            'Accept': 'application/vnd.github+json',
+        })
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            try:
+                raw = resp.read(2 * 1024 * 1024 + 1)
+            except TypeError:
+                raw = resp.read()
+            if len(raw) > 2 * 1024 * 1024:
+                raise ValueError('远端摘要响应过大')
+            info = json.loads(raw.decode('utf-8', errors='replace'))
+        sha = info.get('sha', '') if isinstance(info, dict) else ''
+        if isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{40}', sha):
+            return sha
+    except Exception as exc:
+        _log_ignored('awg_remote_sha', exc)
+    return None
+
+
+# ------------------------------------------------------------------
+# gost 入站代理的 systemd 单元
+#
+# ⚠️ 这份内容必须与 install.sh 里 install_gost() 写出的**完全一致**。
+# 曾经两处不一致（install.sh 有 ExecReload、portal.py 没有），后果是:
+# 门户走 reload_gost() 调 `systemctl reload gost` 时, 因为 unit 缺 ExecReload
+# 而 CanReload=no, systemctl 返回码 3 且"什么都没做" —— 新代理端口永远不监听.
+# tests/test_portal_gost_reload.py 有断言钉死两处一致, 改一处必须同步另一处.
+#
+# 三个要点:
+#   1) `ExecReload=/bin/kill -HUP $MAINPID` —— gost v3 支持 SIGHUP 重载配置
+#      (已实测: 改 gost.yml 后 kill -HUP, 端口 42197->42198 成功切换).
+#   2) `-R 30s` —— gost 官方的周期自动重载. 这是**兜底**: 即使门户侧的
+#      reload/restart 因任何原因失败, 配置也会在 30 秒内自动生效.
+#      实测 v3.3.0 有效 (改配置后 2 秒内完成重载).
+#   3) `ExecStartPost` 轮询 ss 确认端口已监听 —— 把"active 但无监听"的
+#      静默故障变成**启动失败**, 从而触发 systemd 重试而不是假装健康.
+# ------------------------------------------------------------------
+# 启动自检脚本: 从 gost.yml 解析出所有监听端口, 逐个确认已监听.
+# 无代理配置 (services 为空) 时直接放行 —— 那是合法状态.
+# 目的: 把"systemd 说 active、实际没监听"的静默故障转成**启动失败**, 交给 systemd 重试.
+#
+# 写成独立脚本文件 (/usr/local/lib/hy2-gost-selfcheck) 而不是塞进 unit 的
+# ExecStartPost 一行里, 是因为后者要嵌套四层引号 (systemd -> sh -c -> python3 -c
+# -> JSON), 极难读也极易写错. 独立文件把复杂度降到一层.
+GOST_SELFCHECK_PATH = Path('/usr/local/lib/hy2-gost-selfcheck')
+GOST_SELFCHECK_SCRIPT = '''#!/usr/bin/env python3
+"""确认 /etc/hysteria/gost.yml 里声明监听的服务端口都真的在监听.
+
+由 gost.service 的 ExecStartPost 调用. 无代理配置时返回 0 (合法状态).
+任何端口 5 秒内未监听 -> 返回 1, 使 systemd 判定本次启动失败并重试,
+而不是留下一个 "active 但无监听" 的假健康状态.
+"""
+import json
+import os
+import socket
+import sys
+import time
+
+CFG = '/etc/hysteria/gost.yml'
+
+
+def listening(port):
+    for fam, addr in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
+        s = None
+        try:
+            s = socket.socket(fam, socket.SOCK_STREAM)
+            s.settimeout(1)
+            if s.connect_ex((addr, port)) == 0:
+                return True
+        except OSError:
+            pass
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+    return False
+
+
+def main():
+    try:
+        if os.path.islink(CFG):
+            raise OSError('配置文件不允许为符号链接')
+        try:
+            if os.lstat(CFG).st_size > 4 * 1024 * 1024:
+                raise ValueError('配置文件超过 4 MiB 上限')
+        except FileNotFoundError:
+            pass
+        with open(CFG, encoding='utf-8', errors='replace') as fh:
+            data = json.load(fh)
+        svc = data.get('services') if isinstance(data, dict) else []
+        if not isinstance(svc, list):
+            svc = []
+    except Exception as exc:                     # 配置读不了 -> 交给 gost 自己报错
+        print('selfcheck: 无法读取配置: %s' % exc, file=sys.stderr)
+        return 0
+
+    ports = []
+    for s in svc:
+        if not isinstance(s, dict):
+            continue
+        addr = str(s.get('addr') or '')
+        tail = addr.rsplit(':', 1)[-1]
+        if tail.isascii() and tail.isdigit() and len(tail) <= 5:
+            port = int(tail)
+            if 1 <= port <= 65535:
+                ports.append(port)
+    ports = sorted(set(ports))
+    if not ports:
+        return 0                                  # 尚无代理, 合法
+
+    deadline = time.monotonic() + 5
+    missing = list(ports)
+    while time.monotonic() < deadline:
+        missing = [p for p in ports if not listening(p)]
+        if not missing:
+            return 0
+        time.sleep(0.5)
+    print('selfcheck: 端口未监听: %s' % missing, file=sys.stderr)
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+'''
+
+GOST_UNIT_CONTENT = (
+    '[Unit]\n'
+    'Description=GOST Proxy Service (SOCKS5/HTTP/HTTPS inbound)\n'
+    'After=network-online.target\n'
+    'Wants=network-online.target\n'
+    '\n'
+    '[Service]\n'
+    'Type=simple\n'
+    'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s\n'
+    '# 平滑重载: gost v3 收到 SIGHUP 会重新读取 -C 指定的配置文件\n'
+    'ExecReload=/bin/kill -HUP $MAINPID\n'
+    'Restart=always\n'
+    'RestartSec=3\n'
+    'LimitNOFILE=65535\n'
+    '# 启动自检: 确认 gost.yml 里声明的端口都真的监听了, 否则视为启动失败\n'
+    'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix() + '\n'
+    '\n'
+    '[Install]\n'
+    'WantedBy=multi-user.target\n'
+)
+
+
+def gost_status():
+    """检测 gost 服务运行状态。"""
+    try:
+        out = subprocess.run(['systemctl', 'is-active', 'gost'], capture_output=True,
+                             text=True, encoding='utf-8', errors='replace',
+                             timeout=3).stdout.strip()
+        return out == 'active'
+    except Exception:
+        return False
+
+
+def write_gost_selfcheck():
+    """把启动自检脚本原子写到 GOST_SELFCHECK_PATH (unit 的 ExecStartPost 调用).
+
+    install.sh 的 install_gost() 会写同一份内容; 这里再写一次是为了覆盖
+    "服务器上已装过旧版 gost、unit 却没有自检" 的情况。返回是否写成功。
+    """
+    tmp_path = None
+    fd = None
+    try:
+        if GOST_SELFCHECK_PATH.is_symlink():
+            return False
+        GOST_SELFCHECK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = GOST_SELFCHECK_PATH.with_name(
+            GOST_SELFCHECK_PATH.name + '.tmp.' + os.urandom(4).hex())
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, 'O_NOFOLLOW'):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(tmp_path), flags, 0o755)
+        try:
+            with os.fdopen(fd, 'wb') as fh:
+                fd = None
+                fh.write(GOST_SELFCHECK_SCRIPT.encode('utf-8'))
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = None
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        os.chmod(str(tmp_path), 0o755)
+        os.replace(str(tmp_path), str(GOST_SELFCHECK_PATH))
+        if hasattr(os, 'O_DIRECTORY') and hasattr(os, 'fsync'):
+            try:
+                _dfd = os.open(str(GOST_SELFCHECK_PATH.parent), os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(_dfd)
+                finally:
+                    os.close(_dfd)
+            except OSError:
+                pass
+        tmp_path = None
+        return True
+    except OSError as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        _log_ignored('gost_selfcheck_write', exc)
+        return False
+
+
+def gost_owned():
+    """gost 是本工具装的：有所有权标记，且单元指向本工具的配置（与一键安装同一判据）。"""
+    unit = Path('/etc/systemd/system/gost.service')
+    marker = Path('/etc/hysteria/.hy2-gost-owned')
+    try:
+        if marker.is_symlink() or not marker.is_file() or unit.is_symlink() or not unit.is_file():
+            return False
+        if unit.lstat().st_size > 1024 * 1024:
+            return False
+        return ('ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s'
+                in unit.read_bytes().decode('utf-8', errors='replace'))
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def ensure_gost_unit():
+    """幂等地把 gost.service 补齐成当前标准内容（缺 ExecReload / -R / 自检就重写）.
+
+    为什么必须做：老机器上的 unit 是历史版本生成的（没有 ExecReload、
+    没有 -R、没有自检）。只在"一键安装 gost"时覆写 unit 是不够的 ——
+    老用户不重装就永远拿不到修复，而 reload_gost() 又依赖 unit 里的
+    ExecReload 才能平滑重载。所以每次改配置前先自愈一次。
+
+    判据用**逐项包含**而不是整体比较：comment 行的措辞变化不该触发重写，
+    真正影响行为的三项（ExecReload / -R / ExecStartPost）才是关键。
+    只在确实缺失时才写盘 + daemon-reload，避免无谓重启。
+    """
+    unit_path = Path('/etc/systemd/system/gost.service')
+    # 不是本工具的 gost 一律不碰（2026-11-04 修）：旧实现在新增 / 删除代理时把机主自己
+    # 的 gost.service 整份改写成指向 /etc/hysteria/gost.yml，并重启，原有服务全部停掉。
+    if unit_path.is_symlink():
+        return
+    if unit_path.exists() and not gost_owned():
+        return
+    try:
+        if unit_path.exists():
+            if unit_path.lstat().st_size > 1024 * 1024:
+                return
+            current = unit_path.read_bytes().decode('utf-8', errors='replace')
+        else:
+            current = ''
+    except (OSError, UnicodeDecodeError):
+        return
+    needed = ('ExecReload=/bin/kill -HUP $MAINPID',
+              '-R 30s',
+              'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix())
+    # ExecStartPost 指向的脚本必须真的在（2026-11-13 修）：脚本不在时 systemd 把每次启动都判为
+    # 失败并停掉 gost，入站代理全部不可用。旧实现单元齐全就返回、不管脚本被删；写脚本失败也
+    # 悄悄吞掉，照样换上引用它的新单元。
+    if all(s in current for s in needed) and GOST_SELFCHECK_PATH.is_file():
+        return                                   # 已是最新, 不做任何事
+    try:
+        if not write_gost_selfcheck():
+            return                               # 留着旧单元，至少还能启动
+        if all(s in current for s in needed):
+            return                               # 只是补回脚本，单元不用动
+        tmp_unit = unit_path.with_name(unit_path.name + '.tmp.' + os.urandom(4).hex())
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+        if hasattr(os, 'O_NOFOLLOW'):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(str(tmp_unit), flags, 0o644)
+            with os.fdopen(fd, 'wb') as fh:
+                fh.write(GOST_UNIT_CONTENT.encode('utf-8'))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(str(tmp_unit), 0o644)
+            os.replace(str(tmp_unit), str(unit_path))
+        except BaseException:
+            tmp_unit.unlink(missing_ok=True)
+            raise
+        subprocess.run(['systemctl', 'daemon-reload'], capture_output=True, timeout=5)
+    except Exception as exc:
+        _log_ignored('gost_unit_install', exc)
+
+
+# ------------------------------------------------------------------
+# AmneziaWG (AWG) 支持
+#
+# 设计取舍：门户不重新实现 AWG 的配置生成逻辑，而是调用 shell 侧的
+# /usr/local/bin/hy2-awgctl（由 install.sh 安装）。这样命令行菜单与 Web
+# 门户共用同一套实现，不会出现两份逻辑漂移 —— 考虑到 S1-S4/H1-H4 必须
+# 两端逐字节一致，重复实现的风险太高。
+# ------------------------------------------------------------------
+AWG_CTL = '/usr/local/bin/hy2-awgctl'
+AWG_DIR_PATH = Path('/etc/amnezia/amneziawg')
+AWG_META_PATH = AWG_DIR_PATH / 'awg_meta.json'
+AWG_PEERS_PATH = AWG_DIR_PATH / 'awg_peers.json'
+AWG_CONF_PATH = AWG_DIR_PATH / 'awg0.conf'
+AWG_GO_PATH = Path('/usr/local/bin/amneziawg-go')
+AWG_SVC_NAME = 'amneziawg-server'
+
+# AmneziaWG 客户端名称：与 awgctl.sh 及安装脚本保持一致，须以字母或数字开头
+VALID_AWG_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,31}$')
+# AmneziaWG 连接地址（endpoint）：域名或 IP 字面量，可带可选端口。
+# 🔴 必须禁掉换行/空白：endpoint 会被渲染进客户端 .conf 文件
+# （render_client_config 的 `Endpoint = ${endpoint}:${port}`），
+# 一个带换行的值能往配置里注入任意行（2026-10-28 修）。
+# 允许 IPv6 字面量（含冒号）与域名（含连字符/点/下划线）。
+VALID_AWG_ENDPOINT_RE = re.compile(
+    r'^[A-Za-z0-9_.\-]+(?::[0-9]{1,5})?$|^\[[0-9A-Fa-f:.]+\](?::[0-9]{1,5})?$')
+
+
+def awg_endpoint_error(endpoint):
+    if not isinstance(endpoint, str) or not VALID_AWG_ENDPOINT_RE.fullmatch(endpoint):
+        return '连接地址只能是域名或 IP（可带 :端口），不允许换行、空格或特殊字符'
+    # 与 awgctl 的 validate_endpoint 同一规则（2026-11-04 修）：形状对了还得真是个主机，
+    # 旧规则放过 "..." / "[:]" / "[1.2.3.4]"，客户端拿到后永远握不上手。
+    host = endpoint
+    if host.startswith('['):
+        inner = host[1:host.index(']')]
+        try:
+            if ipaddress.ip_address(inner).version != 6:
+                raise ValueError
+        except ValueError:
+            return '方括号里必须是 IPv6 地址'
+    else:
+        host = host.rsplit(':', 1)[0] if ':' in host else host
+        if len(host) > 253 or not re.fullmatch(
+                r'([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*'
+                r'[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?', host):
+            return '连接地址不是有效的域名或 IPv4'
+        # 末段全是数字只能是 IPv4（顶级域不会全是数字，2026-11-12 修）：旧规则放过
+        # 999.1.1.1 / 1.2.3 / 12345，客户端拿去当域名解析，永远握不上手。
+        if host.rsplit('.', 1)[-1].isdigit():
+            try:
+                ipaddress.IPv4Address(host)
+            except ValueError:
+                return '连接地址不是有效的域名或 IPv4'
+    port_match = re.search(r':([0-9]+)$', endpoint)
+    if port_match:
+        raw_port = port_match.group(1)
+        if len(raw_port) > 5:
+            return '连接地址中的端口必须是 1-65535'
+        port = int(raw_port, 10)
+        if not 1 <= port <= 65535:
+            return '连接地址中的端口必须是 1-65535'
+        if 20000 <= port <= 40000:
+            return '连接地址端口落在 Hysteria2 跳跃区间 20000-40000 内，AWG 无法收到握手包'
+    return ''
+
+
+def awg_read_json(path, default):
+    try:
+        p = Path(path)
+        if p.is_symlink() or not p.is_file() or p.lstat().st_size > 2 * 1024 * 1024:
+            return default
+        return json.loads(p.read_bytes().decode('utf-8', errors='replace'))
+    except Exception as exc:
+        _log_ignored('read_json', exc)
+    return default
+
+
+def awg_installed():
+    return AWG_CONF_PATH.exists() and AWG_GO_PATH.exists()
+
+
+def awg_active():
+    try:
+        out = subprocess.run(['systemctl', 'is-active', AWG_SVC_NAME],
+                             capture_output=True, text=True,
+                             encoding='utf-8', errors='replace', timeout=3).stdout.strip()
+        return out == 'active'
+    except Exception:
+        return False
+
+
+def ensure_awgctl(force=False):
+    """确保 hy2-awgctl 可用；缺失时从主仓库拉取（与 install.sh 的策略一致）。
+
+    force=True 时即使已存在也重新获取，且仅在内容变化时才替换 —— 否则已经装过
+    AWG 的机器会把引擎永久冻结在首次安装的版本上。
+
+    🔴 2026-10-27：先把 main 固定成 40 位 commit，再用该 commit 的 blob 身份
+    比对取回内容。旧实现直接取 `?ref=main` 且只 grep 一个字符串标记，
+    main 被推入恶意提交就会把 hy2-awgctl 刷成攻击者版本并以 root 执行。
+    """
+    target_path = Path(AWG_CTL)
+    if target_path.is_symlink():
+        return False
+    if not force and target_path.exists():
+        return True
+    try:
+        ref = resolve_update_ref('main')
+        expected = _remote_blob_sha('awgctl.sh', marker=b'hy2-awgctl', ref=ref)
+        if not expected:
+            return False
+        content = _fetch_repo_file('awgctl.sh', marker=b'hy2-awgctl', min_size=2048,
+                                   ref=ref, expect_blob=expected)
+        if content is None:
+            return False
+        # 内容一致就直接返回，避免无谓改写
+        if force and target_path.exists() and not target_path.is_symlink():
+            try:
+                if target_path.lstat().st_size <= 4 * 1024 * 1024 and target_path.read_bytes() == content:
+                    return True
+            except Exception:
+                pass
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix='.hy2-awgctl-', suffix='.sh.tmp', dir=str(target_path.parent))
+        replaced = False
+        try:
+            with os.fdopen(fd, 'wb') as fh:
+                fd = None
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_name, 0o755)
+            os.replace(tmp_name, str(target_path))
+            if hasattr(os, 'O_DIRECTORY') and hasattr(os, 'fsync'):
+                try:
+                    _dfd = os.open(str(target_path.parent), os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(_dfd)
+                    finally:
+                        os.close(_dfd)
+                except OSError:
+                    pass
+            replaced = True
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if not replaced:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+        return True
+    except Exception:
+        return False
+
+
+def awg_err_tail(rc, out, err, limit=700):
+    text = (err or '').strip() or (out or '').strip()
+    return text[-limit:] if text else '退出码 ' + str(rc)
+
+
+def awg_peers():
+    """peers.json 里的客户端列表；容器或条目被改坏时跳过，不抛异常。
+
+    awg_state 与下载 .conf / 二维码的路由共用这一份清洗规则：旧的下载路由
+    直接 `p.get(...)`，peers 里只要有一条 null / 字符串，所有客户端的配置
+    都下载不了（do_GET 没有兜底，连接被掐断）。
+    """
+    peers_doc = awg_read_json(AWG_PEERS_PATH, {})
+    peers_raw = peers_doc.get('peers') if isinstance(peers_doc, dict) else None
+    return [p for p in peers_raw if isinstance(p, dict)] if isinstance(peers_raw, list) else []
+
+
+def awg_state():
+    meta = awg_read_json(AWG_META_PATH, {})
+    if not isinstance(meta, dict):
+        meta = {}
+    # peers 文件是 awgctl.sh 写的 JSON：被截断/手工改坏时 `peers` 可能是
+    # 字符串或含非 dict 条目。旧写法 len() / p.get() 直接抛异常，
+    # 整个 /awg-state 端点 500，面板的 AWG 卡片整块空白。
+    peers_raw = awg_peers()
+    line = str(meta.get('line', '3') or '3')
+    if line not in ('2', '3'):
+        line = '3'
+    _clean_scalar = lambda v: (
+        v.strip()
+        if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
+        else ''
+    )
+    _clean_created = lambda v: (
+        v.strip()
+        if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
+        else (v if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and (v - v == 0) else '')
+    )
+    _raw_port = meta.get('port')
+    _port_val = 0
+    if isinstance(_raw_port, int) and not isinstance(_raw_port, bool) and 1 <= _raw_port <= 65535:
+        _port_val = _raw_port
+    elif isinstance(_raw_port, str):
+        _ps = _raw_port.strip()
+        if _ps.isascii() and _ps.isdigit() and len(_ps) <= 5 and not _ps.startswith('0') and 1 <= int(_ps) <= 65535:
+            _port_val = int(_ps)
+    clean_peers = []
+    for p in peers_raw:
+        _pname = _clean_scalar(p.get('name'))
+        if not _pname:
+            continue
+        clean_peers.append({
+            'name': _pname,
+            'address': _clean_scalar(p.get('address')),
+            'endpoint': _clean_scalar(p.get('endpoint')),
+            'created_at': _clean_created(p.get('created_at')),
+        })
+    return {
+        'ok': True,
+        'installed': awg_installed(),
+        'active': awg_active(),
+        'line': line,
+        'port': str(_port_val) if _port_val else '',
+        'endpoint': _clean_scalar(meta.get('endpoint')),
+        'peer_count': len(clean_peers),
+        'ctl': Path(AWG_CTL).exists(),
+        # 注意：只回传非敏感字段，私钥与预共享密钥绝不下发到前端
+        'peers': clean_peers,
+    }
+
+
+class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    # 默认 listen backlog 只有 5，东京实测开机以来溢出 208 次（2026-11-02）。
+    request_queue_size = 128
+
+    # 🔴 2026-10-31（事故级）：并发槽必须**按用途分开**。
+    #
+    # 原来只有一个 BoundedSemaphore(8)，/auth 与「安装 / 更新 / 卸载 / 重启」
+    # 共用同一个池子。长端点的死线被抬到 120–600 秒，也就是
+    # **8 个并发长任务就能把池子占满十分钟**；池满时 process_request 直接
+    # shutdown_request —— /auth 也在此列，而它是 Hysteria 每个新连接的必经
+    # 之路。运维在面板点几次长操作 → 全节点新连接全部鉴权失败，
+    # 用户侧只看到「节点突然连不上」，面板与 journal 里一个字都没有
+    # （shutdown_request 静默关连接，不打日志）。
+    #
+    # 现在分两个池：
+    #   heavy_slots —— 只有耗时不可控的重型端点申领（容量 4）。
+    #                  满了立刻回 409，而不是排队（这些操作有副作用，
+    #                  排队十分钟后突然执行比明确拒绝更糟）。
+    #   quick_slots —— 其它所有请求，含 /auth（容量 32）。
+    def __init__(self, *args, **kwargs):
+        self.heavy_slots = threading.BoundedSemaphore(4)
+        self.quick_slots = threading.BoundedSemaphore(32)
+        self._heavy = {}          # request -> True，表示已申领 heavy_slot
+        self.deadlines = {}
+        self.deadline_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+        threading.Thread(target=self.watch_deadlines, daemon=True).start()
+
+    def claim_heavy(self, request):
+        """把本请求标记为重型任务；返回 False 表示重型槽已满。
+
+        幂等：同一个 request 重复申领只占一个槽（端点里可能多处续期）。
+        """
+        with self.deadline_lock:
+            if request in self._heavy:
+                return True
+        if not self.heavy_slots.acquire(blocking=False):
+            return False
+        duplicate = False
+        with self.deadline_lock:
+            if request in self._heavy:
+                duplicate = True
+            else:
+                self._heavy[request] = True
+        if duplicate:
+            self.heavy_slots.release()
+        return True
+
+    def extend_deadline(self, request, seconds):
+        """长操作续期连接死线（2026-10-28 修）。
+
+        🔴 30 秒死线曾无差别杀掉所有合法的慢端点：install-gost /
+        install-xray / install-warp / do-upgrade / awg update 的
+        subprocess 超时给到 180-420 秒，但连接在 30 秒整就被
+        watch_deadlines 关闭 —— 用户在面板点「安装」永远收到
+        "Empty reply from server"，日志里只有一条 BrokenPipeError。
+        处理线程继续跑完全程、副作用全部发生，唯独响应送不出去。
+
+        处理办法：慢端点在开始前调一次本方法，把该连接的死线抬到
+        覆盖自己的最长操作时长。死线防的是「连接挂着不动」的
+        slow-loris 行为，不是防「服务端正在干活」。
+        """
+        # 拦截布尔、非数值、非有限（nan/inf）与非正数，避免 nan 写坏死线导致连接逃逸看门狗。
+        # 不依赖 math 模块，兼容隔离单测命名空间。
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            return
+        seconds = float(seconds)
+        if not (seconds > 0 and seconds < float('inf')):
+            return
+        seconds = min(seconds, 3600.0)
+        with self.deadline_lock:
+            if request in self.deadlines:
+                self.deadlines[request] = max(self.deadlines[request],
+                                              time.monotonic() + seconds)
+
+    def watch_deadlines(self):
+        while True:
+            time.sleep(0.25)
+            try:
+                now = time.monotonic()
+                expired = []
+                with self.deadline_lock:
+                    for connection, deadline in list(self.deadlines.items()):
+                        if now >= deadline:
+                            self.deadlines.pop(connection, None)
+                            expired.append(connection)
+                for connection in expired:
+                    try:
+                        connection.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            except Exception:
+                pass
+
+    def process_request(self, request, address):
+        if not self.quick_slots.acquire(blocking=False):
+            # 打一行日志：旧实现在这里静默关连接，排障时完全看不出
+            # 「刚才拒绝了哪个来源的请求」。
+            print('[portal] quick slots exhausted, dropping request from %s'
+                  % (address,), file=sys.stderr)
+            self.shutdown_request(request)
+            return
+        with self.deadline_lock:
+            self.deadlines[request] = time.monotonic() + 30
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            with self.deadline_lock:
+                self.deadlines.pop(request, None)
+                heavy = self._heavy.pop(request, False)
+            self.quick_slots.release()
+            # BoundedSemaphore 多余释放会抛 ValueError：只有真申领过才还。
+            if heavy:
+                self.heavy_slots.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            with self.deadline_lock:
+                self.deadlines.pop(request, None)
+                heavy = self._heavy.pop(request, False)
+            if heavy:
+                self.heavy_slots.release()
+            self.quick_slots.release()
+
+
 def serve(path):
+    # 以本次服务启动时的程序位置为准，配置目录可能由调用方另行指定。
+    PORTAL_SELF = Path(__file__).resolve()
     portal_path = Path(path)
     if portal_path.is_symlink():
         raise OSError('portal.json 不允许为符号链接')
@@ -11176,16 +12015,6 @@ def serve(path):
     # 跨节点统一设备上限：控制台下发的 {uid: {ip: 过期时间}}，只在内存里（见 parse_ip_deny）。
     global_ip_deny = {}
     VALID_USER_ID_RE = USER_ID_RE
-    # AmneziaWG 客户端名称：与 awgctl.sh 及安装脚本保持一致，须以字母或数字开头
-    VALID_AWG_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,31}$')
-    # AmneziaWG 连接地址（endpoint）：域名或 IP 字面量，可带可选端口。
-    # 🔴 必须禁掉换行/空白：endpoint 会被渲染进客户端 .conf 文件
-    # （render_client_config 的 `Endpoint = ${endpoint}:${port}`），
-    # 一个带换行的值能往配置里注入任意行（2026-10-28 修）。
-    # 允许 IPv6 字面量（含冒号）与域名（含连字符/点/下划线）。
-    VALID_AWG_ENDPOINT_RE = re.compile(
-        r'^[A-Za-z0-9_.\-]+(?::[0-9]{1,5})?$|^\[[0-9A-Fa-f:.]+\](?::[0-9]{1,5})?$')
-
     def close_protocol_port(port, proto, exclude_key):
         p = _strict_port(port)
         if not p or proto not in ('tcp', 'udp'):
@@ -11232,44 +12061,6 @@ def serve(path):
         if protocol_port_in_use(p, proto, snap, xray_config, exclude_key):
             return True
         return firewall_port(p, proto, open_=False)
-
-    def awg_endpoint_error(endpoint):
-        if not isinstance(endpoint, str) or not VALID_AWG_ENDPOINT_RE.fullmatch(endpoint):
-            return '连接地址只能是域名或 IP（可带 :端口），不允许换行、空格或特殊字符'
-        # 与 awgctl 的 validate_endpoint 同一规则（2026-11-04 修）：形状对了还得真是个主机，
-        # 旧规则放过 "..." / "[:]" / "[1.2.3.4]"，客户端拿到后永远握不上手。
-        host = endpoint
-        if host.startswith('['):
-            inner = host[1:host.index(']')]
-            try:
-                if ipaddress.ip_address(inner).version != 6:
-                    raise ValueError
-            except ValueError:
-                return '方括号里必须是 IPv6 地址'
-        else:
-            host = host.rsplit(':', 1)[0] if ':' in host else host
-            if len(host) > 253 or not re.fullmatch(
-                    r'([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*'
-                    r'[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?', host):
-                return '连接地址不是有效的域名或 IPv4'
-            # 末段全是数字只能是 IPv4（顶级域不会全是数字，2026-11-12 修）：旧规则放过
-            # 999.1.1.1 / 1.2.3 / 12345，客户端拿去当域名解析，永远握不上手。
-            if host.rsplit('.', 1)[-1].isdigit():
-                try:
-                    ipaddress.IPv4Address(host)
-                except ValueError:
-                    return '连接地址不是有效的域名或 IPv4'
-        port_match = re.search(r':([0-9]+)$', endpoint)
-        if port_match:
-            raw_port = port_match.group(1)
-            if len(raw_port) > 5:
-                return '连接地址中的端口必须是 1-65535'
-            port = int(raw_port, 10)
-            if not 1 <= port <= 65535:
-                return '连接地址中的端口必须是 1-65535'
-            if 20000 <= port <= 40000:
-                return '连接地址端口落在 Hysteria2 跳跃区间 20000-40000 内，AWG 无法收到握手包'
-        return ''
 
     # 实时速率计算滑动窗口数据结构: {uid: [(timestamp, total_bytes_tx, total_bytes_rx)]}
     speed_tracker = {}
@@ -11481,106 +12272,9 @@ def serve(path):
                 return obj
             return json.dumps(_scrub_finite(data), ensure_ascii=False, allow_nan=False).encode('utf-8')
 
-    # ---- 整机流量与超额停用（2026-10-14，供主控制台的节点流量限额使用）----
-    #
-    # 计量口径：只取**默认路由所在的网卡**（/proc/net/route 与 ipv6_route 中
-    # 目的地全零的那张），因为 VPS 商家按物理出口网卡计费。把所有网卡加起来
-    # 会把 WARP / AWG 等隧道接口上的流量再算一遍（它们最终也走物理网卡）。
-    # 计数器是开机以来的累计值；控制台用 boot_id 识别重启造成的归零。
-    _TUNNEL_IFACE_PREFIXES = ('lo', 'wg', 'warp', 'awg', 'tun', 'tap', 'docker', 'veth', 'br-', 'virbr')
-
-    def node_default_ifaces():
-        ifaces = set()
-        try:
-            with open('/proc/net/route', encoding='utf-8', errors='replace') as fh:
-                next(fh, None)
-                for line in fh:
-                    parts = line.split()
-                    if len(parts) > 2 and parts[1] == '00000000':
-                        if len(parts) > 3:
-                            raw_flags = parts[3]
-                            if not (raw_flags.isascii() and len(raw_flags) <= 16):
-                                continue
-                            try:
-                                flags = int(raw_flags, 16)
-                            except ValueError:
-                                continue
-                            if not (flags & 0x1):
-                                continue
-                        if len(parts) > 7 and parts[7] != '00000000':
-                            continue
-                        ifaces.add(parts[0])
-        except OSError:
-            pass
-        try:
-            with open('/proc/net/ipv6_route', encoding='utf-8', errors='replace') as fh:
-                for line in fh:
-                    parts = line.split()
-                    if len(parts) >= 10 and parts[0] == '0' * 32 and parts[1] == '00':
-                        raw_flags = parts[8]
-                        if not (raw_flags.isascii() and len(raw_flags) <= 16):
-                            continue
-                        try:
-                            flags = int(raw_flags, 16)
-                        except ValueError:
-                            continue
-                        # 仅采信已启用（RTF_UP=0x1）且非拒绝（RTF_REJECT=0x200）的 IPv6 默认路由
-                        if not (flags & 0x1) or (flags & 0x200):
-                            continue
-                        ifaces.add(parts[9])
-        except OSError:
-            pass
-        physical = {i for i in ifaces if not i.startswith(_TUNNEL_IFACE_PREFIXES)}
-        return sorted(physical or ifaces)
-
-    def node_traffic_counters():
-        wanted = set(node_default_ifaces())
-        rx = tx = 0
-        seen = []
-        try:
-            with open('/proc/net/dev', encoding='utf-8', errors='replace') as fh:
-                for line in fh:
-                    if ':' not in line:
-                        continue
-                    name, rest = line.split(':', 1)
-                    name = name.strip()
-                    if name not in wanted:
-                        continue
-                    cols = rest.split()
-                    if len(cols) < 9:
-                        continue
-                    rx_raw, tx_raw = cols[0], cols[8]
-                    if not (rx_raw.isascii() and rx_raw.isdigit() and len(rx_raw) <= 24
-                            and tx_raw.isascii() and tx_raw.isdigit() and len(tx_raw) <= 24):
-                        continue
-                    rx_val, tx_val = int(rx_raw), int(tx_raw)
-                    rx += rx_val
-                    tx += tx_val
-                    seen.append(name)
-        except OSError:
-            pass
-        try:
-            boot_id = Path('/proc/sys/kernel/random/boot_id').read_text(encoding='utf-8', errors='replace').strip()
-        except OSError:
-            boot_id = ''
-        return {'rx_bytes': rx, 'tx_bytes': tx, 'interfaces': seen, 'boot_id': boot_id}
-
     # 超额停用只停**对外提供代理**的服务，portal 自己不停 —— 否则控制台
     # 下个周期就没法远程恢复。停之前记下哪些本来是开着的，恢复时只启动它们，
     # 不会把机主有意关掉的服务顺手拉起来。
-
-    def _unit_active(unit):
-        if not isinstance(unit, str) or not unit or unit.startswith('-'):
-            return False
-        if any(ord(ch) <= 32 or ord(ch) == 127 for ch in unit):
-            return False
-        try:
-            return subprocess.run(['systemctl', 'is-active', unit], capture_output=True,
-                                  text=True, encoding='utf-8', errors='replace',
-                                  timeout=5).stdout.strip() == 'active'
-        except Exception:
-            return False
-
     traffic_suspend_lock = threading.Lock()
 
     def unit_suspended(unit):
@@ -12360,491 +13054,6 @@ def serve(path):
             return (loc[:7], '', False)
         return (loc[:7], rem[:7], loc != rem)
 
-    def gost_status():
-        """检测 gost 服务运行状态。"""
-        try:
-            out = subprocess.run(['systemctl', 'is-active', 'gost'], capture_output=True,
-                                 text=True, encoding='utf-8', errors='replace',
-                                 timeout=3).stdout.strip()
-            return out == 'active'
-        except Exception:
-            return False
-
-    def write_gost_selfcheck():
-        """把启动自检脚本原子写到 GOST_SELFCHECK_PATH (unit 的 ExecStartPost 调用).
-
-        install.sh 的 install_gost() 会写同一份内容; 这里再写一次是为了覆盖
-        "服务器上已装过旧版 gost、unit 却没有自检" 的情况。返回是否写成功。
-        """
-        tmp_path = None
-        fd = None
-        try:
-            if GOST_SELFCHECK_PATH.is_symlink():
-                return False
-            GOST_SELFCHECK_PATH.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = GOST_SELFCHECK_PATH.with_name(
-                GOST_SELFCHECK_PATH.name + '.tmp.' + os.urandom(4).hex())
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-            if hasattr(os, 'O_NOFOLLOW'):
-                flags |= os.O_NOFOLLOW
-            fd = os.open(str(tmp_path), flags, 0o755)
-            try:
-                with os.fdopen(fd, 'wb') as fh:
-                    fd = None
-                    fh.write(GOST_SELFCHECK_SCRIPT.encode('utf-8'))
-                    fh.flush()
-                    os.fsync(fh.fileno())
-            except BaseException:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                    fd = None
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
-            os.chmod(str(tmp_path), 0o755)
-            os.replace(str(tmp_path), str(GOST_SELFCHECK_PATH))
-            if hasattr(os, 'O_DIRECTORY') and hasattr(os, 'fsync'):
-                try:
-                    _dfd = os.open(str(GOST_SELFCHECK_PATH.parent), os.O_RDONLY | os.O_DIRECTORY)
-                    try:
-                        os.fsync(_dfd)
-                    finally:
-                        os.close(_dfd)
-                except OSError:
-                    pass
-            tmp_path = None
-            return True
-        except OSError as exc:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            _log_ignored('gost_selfcheck_write', exc)
-            return False
-
-    def gost_owned():
-        """gost 是本工具装的：有所有权标记，且单元指向本工具的配置（与一键安装同一判据）。"""
-        unit = Path('/etc/systemd/system/gost.service')
-        marker = Path('/etc/hysteria/.hy2-gost-owned')
-        try:
-            if marker.is_symlink() or not marker.is_file() or unit.is_symlink() or not unit.is_file():
-                return False
-            if unit.lstat().st_size > 1024 * 1024:
-                return False
-            return ('ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s'
-                    in unit.read_bytes().decode('utf-8', errors='replace'))
-        except (OSError, UnicodeDecodeError):
-            return False
-
-    def ensure_gost_unit():
-        """幂等地把 gost.service 补齐成当前标准内容（缺 ExecReload / -R / 自检就重写）.
-
-        为什么必须做：老机器上的 unit 是历史版本生成的（没有 ExecReload、
-        没有 -R、没有自检）。只在"一键安装 gost"时覆写 unit 是不够的 ——
-        老用户不重装就永远拿不到修复，而 reload_gost() 又依赖 unit 里的
-        ExecReload 才能平滑重载。所以每次改配置前先自愈一次。
-
-        判据用**逐项包含**而不是整体比较：comment 行的措辞变化不该触发重写，
-        真正影响行为的三项（ExecReload / -R / ExecStartPost）才是关键。
-        只在确实缺失时才写盘 + daemon-reload，避免无谓重启。
-        """
-        unit_path = Path('/etc/systemd/system/gost.service')
-        # 不是本工具的 gost 一律不碰（2026-11-04 修）：旧实现在新增 / 删除代理时把机主自己
-        # 的 gost.service 整份改写成指向 /etc/hysteria/gost.yml，并重启，原有服务全部停掉。
-        if unit_path.is_symlink():
-            return
-        if unit_path.exists() and not gost_owned():
-            return
-        try:
-            if unit_path.exists():
-                if unit_path.lstat().st_size > 1024 * 1024:
-                    return
-                current = unit_path.read_bytes().decode('utf-8', errors='replace')
-            else:
-                current = ''
-        except (OSError, UnicodeDecodeError):
-            return
-        needed = ('ExecReload=/bin/kill -HUP $MAINPID',
-                  '-R 30s',
-                  'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix())
-        # ExecStartPost 指向的脚本必须真的在（2026-11-13 修）：脚本不在时 systemd 把每次启动都判为
-        # 失败并停掉 gost，入站代理全部不可用。旧实现单元齐全就返回、不管脚本被删；写脚本失败也
-        # 悄悄吞掉，照样换上引用它的新单元。
-        if all(s in current for s in needed) and GOST_SELFCHECK_PATH.is_file():
-            return                                   # 已是最新, 不做任何事
-        try:
-            if not write_gost_selfcheck():
-                return                               # 留着旧单元，至少还能启动
-            if all(s in current for s in needed):
-                return                               # 只是补回脚本，单元不用动
-            tmp_unit = unit_path.with_name(unit_path.name + '.tmp.' + os.urandom(4).hex())
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
-            if hasattr(os, 'O_NOFOLLOW'):
-                flags |= os.O_NOFOLLOW
-            try:
-                fd = os.open(str(tmp_unit), flags, 0o644)
-                with os.fdopen(fd, 'wb') as fh:
-                    fh.write(GOST_UNIT_CONTENT.encode('utf-8'))
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.chmod(str(tmp_unit), 0o644)
-                os.replace(str(tmp_unit), str(unit_path))
-            except BaseException:
-                tmp_unit.unlink(missing_ok=True)
-                raise
-            subprocess.run(['systemctl', 'daemon-reload'], capture_output=True, timeout=5)
-        except Exception as exc:
-            _log_ignored('gost_unit_install', exc)
-
-    # ------------------------------------------------------------------
-    # AmneziaWG (AWG) 支持
-    #
-    # 设计取舍：门户不重新实现 AWG 的配置生成逻辑，而是调用 shell 侧的
-    # /usr/local/bin/hy2-awgctl（由 install.sh 安装）。这样命令行菜单与 Web
-    # 门户共用同一套实现，不会出现两份逻辑漂移 —— 考虑到 S1-S4/H1-H4 必须
-    # 两端逐字节一致，重复实现的风险太高。
-    # ------------------------------------------------------------------
-    AWG_CTL = '/usr/local/bin/hy2-awgctl'
-    AWG_DIR_PATH = Path('/etc/amnezia/amneziawg')
-    AWG_META_PATH = AWG_DIR_PATH / 'awg_meta.json'
-    AWG_PEERS_PATH = AWG_DIR_PATH / 'awg_peers.json'
-    AWG_CONF_PATH = AWG_DIR_PATH / 'awg0.conf'
-    AWG_GO_PATH = Path('/usr/local/bin/amneziawg-go')
-    AWG_SVC_NAME = 'amneziawg-server'
-    # 当前运行的面板文件本身（用于与远端比对版本）
-    PORTAL_SELF = Path(__file__).resolve()
-
-    # ------------------------------------------------------------------
-    # gost 入站代理的 systemd 单元
-    #
-    # ⚠️ 这份内容必须与 install.sh 里 install_gost() 写出的**完全一致**。
-    # 曾经两处不一致（install.sh 有 ExecReload、portal.py 没有），后果是:
-    # 门户走 reload_gost() 调 `systemctl reload gost` 时, 因为 unit 缺 ExecReload
-    # 而 CanReload=no, systemctl 返回码 3 且"什么都没做" —— 新代理端口永远不监听.
-    # tests/test_portal_gost_reload.py 有断言钉死两处一致, 改一处必须同步另一处.
-    #
-    # 三个要点:
-    #   1) `ExecReload=/bin/kill -HUP $MAINPID` —— gost v3 支持 SIGHUP 重载配置
-    #      (已实测: 改 gost.yml 后 kill -HUP, 端口 42197->42198 成功切换).
-    #   2) `-R 30s` —— gost 官方的周期自动重载. 这是**兜底**: 即使门户侧的
-    #      reload/restart 因任何原因失败, 配置也会在 30 秒内自动生效.
-    #      实测 v3.3.0 有效 (改配置后 2 秒内完成重载).
-    #   3) `ExecStartPost` 轮询 ss 确认端口已监听 —— 把"active 但无监听"的
-    #      静默故障变成**启动失败**, 从而触发 systemd 重试而不是假装健康.
-    # ------------------------------------------------------------------
-    # 启动自检脚本: 从 gost.yml 解析出所有监听端口, 逐个确认已监听.
-    # 无代理配置 (services 为空) 时直接放行 —— 那是合法状态.
-    # 目的: 把"systemd 说 active、实际没监听"的静默故障转成**启动失败**, 交给 systemd 重试.
-    #
-    # 写成独立脚本文件 (/usr/local/lib/hy2-gost-selfcheck) 而不是塞进 unit 的
-    # ExecStartPost 一行里, 是因为后者要嵌套四层引号 (systemd -> sh -c -> python3 -c
-    # -> JSON), 极难读也极易写错. 独立文件把复杂度降到一层.
-    GOST_SELFCHECK_PATH = Path('/usr/local/lib/hy2-gost-selfcheck')
-    GOST_SELFCHECK_SCRIPT = '''#!/usr/bin/env python3
-"""确认 /etc/hysteria/gost.yml 里声明监听的服务端口都真的在监听.
-
-由 gost.service 的 ExecStartPost 调用. 无代理配置时返回 0 (合法状态).
-任何端口 5 秒内未监听 -> 返回 1, 使 systemd 判定本次启动失败并重试,
-而不是留下一个 "active 但无监听" 的假健康状态.
-"""
-import json
-import os
-import socket
-import sys
-import time
-
-CFG = '/etc/hysteria/gost.yml'
-
-
-def listening(port):
-    for fam, addr in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
-        s = None
-        try:
-            s = socket.socket(fam, socket.SOCK_STREAM)
-            s.settimeout(1)
-            if s.connect_ex((addr, port)) == 0:
-                return True
-        except OSError:
-            pass
-        finally:
-            if s is not None:
-                try:
-                    s.close()
-                except OSError:
-                    pass
-    return False
-
-
-def main():
-    try:
-        if os.path.islink(CFG):
-            raise OSError('配置文件不允许为符号链接')
-        try:
-            if os.lstat(CFG).st_size > 4 * 1024 * 1024:
-                raise ValueError('配置文件超过 4 MiB 上限')
-        except FileNotFoundError:
-            pass
-        with open(CFG, encoding='utf-8', errors='replace') as fh:
-            data = json.load(fh)
-        svc = data.get('services') if isinstance(data, dict) else []
-        if not isinstance(svc, list):
-            svc = []
-    except Exception as exc:                     # 配置读不了 -> 交给 gost 自己报错
-        print('selfcheck: 无法读取配置: %s' % exc, file=sys.stderr)
-        return 0
-
-    ports = []
-    for s in svc:
-        if not isinstance(s, dict):
-            continue
-        addr = str(s.get('addr') or '')
-        tail = addr.rsplit(':', 1)[-1]
-        if tail.isascii() and tail.isdigit() and len(tail) <= 5:
-            port = int(tail)
-            if 1 <= port <= 65535:
-                ports.append(port)
-    ports = sorted(set(ports))
-    if not ports:
-        return 0                                  # 尚无代理, 合法
-
-    deadline = time.monotonic() + 5
-    missing = list(ports)
-    while time.monotonic() < deadline:
-        missing = [p for p in ports if not listening(p)]
-        if not missing:
-            return 0
-        time.sleep(0.5)
-    print('selfcheck: 端口未监听: %s' % missing, file=sys.stderr)
-    return 1
-
-
-if __name__ == '__main__':
-    sys.exit(main())
-'''
-
-    GOST_UNIT_CONTENT = (
-        '[Unit]\n'
-        'Description=GOST Proxy Service (SOCKS5/HTTP/HTTPS inbound)\n'
-        'After=network-online.target\n'
-        'Wants=network-online.target\n'
-        '\n'
-        '[Service]\n'
-        'Type=simple\n'
-        'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml -R 30s\n'
-        '# 平滑重载: gost v3 收到 SIGHUP 会重新读取 -C 指定的配置文件\n'
-        'ExecReload=/bin/kill -HUP $MAINPID\n'
-        'Restart=always\n'
-        'RestartSec=3\n'
-        'LimitNOFILE=65535\n'
-        '# 启动自检: 确认 gost.yml 里声明的端口都真的监听了, 否则视为启动失败\n'
-        'ExecStartPost=' + GOST_SELFCHECK_PATH.as_posix() + '\n'
-        '\n'
-        '[Install]\n'
-        'WantedBy=multi-user.target\n'
-    )
-
-    def awg_read_json(path, default):
-        try:
-            p = Path(path)
-            if p.is_symlink() or not p.is_file() or p.lstat().st_size > 2 * 1024 * 1024:
-                return default
-            return json.loads(p.read_bytes().decode('utf-8', errors='replace'))
-        except Exception as exc:
-            _log_ignored('read_json', exc)
-        return default
-
-    def awg_installed():
-        return AWG_CONF_PATH.exists() and AWG_GO_PATH.exists()
-
-    def awg_active():
-        try:
-            out = subprocess.run(['systemctl', 'is-active', AWG_SVC_NAME],
-                                 capture_output=True, text=True,
-                                 encoding='utf-8', errors='replace', timeout=3).stdout.strip()
-            return out == 'active'
-        except Exception:
-            return False
-
-    def _fetch_repo_file(filename, marker=None, min_size=1024, ref="main", expect_blob=None):
-        """从多个源依次尝试获取仓库里的某个文件，返回内容字节；全失败返回 None。
-
-        ⚠️ 不能只用 raw.githubusercontent.com：实测 push 后数分钟仍返回旧内容，
-        而且【不把查询串算进缓存键】—— 加 ?cb=<时间戳> 也没用。
-        实测同一时刻：api.github.com（Accept: vnd.github.raw）与 jsDelivr 都是最新，
-        raw 滞后。顺序：API（权威）→ jsDelivr（无限速）→ raw（兜底）。
-        与 install.sh 中 awg_fetch_ctl 的策略保持一致。
-
-        expect_blob 不为 None 时，每个源取回的内容都必须与它（git blob sha）一致：
-        jsDelivr / raw 可能返回与所 pin commit 不符的内容（缓存污染或 CDN 侧篡改），
-        只比对 marker 挡不住 —— 只要内容里含 marker 且语法合法就会被写盘。
-        """
-        if (not isinstance(filename, str)
-                or not re.fullmatch(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*', filename)
-                or any(part in ('', '.', '..') for part in filename.split('/'))):
-            raise ValueError("invalid repo filename")
-        if not isinstance(ref, str) or (ref != "main" and not re.fullmatch(r"[0-9a-f]{40}", ref)):
-            raise ValueError("invalid immutable ref")
-        if expect_blob is not None and (not isinstance(expect_blob, str) or not re.fullmatch(r"[0-9a-f]{40}", expect_blob)):
-            raise ValueError("invalid expected blob sha")
-        sources = [
-            ('https://api.github.com/repos/' + AWG_REPO + '/contents/' + filename + '?ref=' + ref,
-             {'User-Agent': 'Mozilla/5.0', 'Accept': 'application/vnd.github.raw'}),
-            ('https://cdn.jsdelivr.net/gh/' + AWG_REPO + '@' + ref + '/' + filename,
-             {'User-Agent': 'Mozilla/5.0'}),
-            ('https://raw.githubusercontent.com/' + AWG_REPO + '/' + ref + '/' + filename,
-             {'User-Agent': 'Mozilla/5.0'}),
-        ]
-        for url, headers in sources:
-            try:
-                req = urllib.request.Request(url, headers=headers)
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    try:
-                        content = resp.read(4 * 1024 * 1024 + 1)
-                    except TypeError:
-                        content = resp.read()
-                    if len(content) > 4 * 1024 * 1024:
-                        raise ValueError('远端源码文件响应过大')
-                # 体积 + 关键字双重校验，挡住错误页
-                if len(content) > min_size and (marker is None or marker in content):
-                    if expect_blob is not None and _git_blob_sha(content) != expect_blob:
-                        continue          # 与所 pin commit 的内容不符，换下一个源
-                    return content
-            except Exception:
-                continue
-        return None
-
-    def _git_blob_sha(data):
-        """按 git 的算法算 blob sha：sha1("blob <len>\\0" + content)。
-
-        这样本地文件可以直接与 GitHub contents API 返回的 sha 比对，
-        既权威又不需要下载远端内容（API 只回一个 JSON）。
-        """
-        return hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\x00' + data).hexdigest()
-
-    def _local_blob_sha(path):
-        try:
-            p = Path(path)
-            if p.is_symlink() or not p.is_file() or p.lstat().st_size > 8 * 1024 * 1024:
-                return None
-            return _git_blob_sha(p.read_bytes())
-        except Exception:
-            return None
-
-    def _remote_blob_sha(filename, marker=None, ref="main"):
-        """取远端文件的 git blob sha（**只**走 contents API 的 JSON）。
-
-        🔴 2026-10-27：旧实现在 API 失败时会退回「下载内容后自己算 blob sha」——
-        那样"预期身份"就来自待校验的内容本身，比对恒成立，等于没有身份校验。
-        现在 API 拿不到就返回 None，调用方必须 fail-closed（放弃更新）。
-        marker 参数仅为兼容既有调用点保留，此处不再用于下载内容。
-        """
-        if (not isinstance(filename, str)
-                or not re.fullmatch(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*', filename)
-                or any(part in ('', '.', '..') for part in filename.split('/'))):
-            return None
-        if not isinstance(ref, str) or (ref != 'main' and not re.fullmatch(r'[0-9a-f]{40}', ref)):
-            return None
-        try:
-            url = ('https://api.github.com/repos/' + AWG_REPO + '/contents/'
-                   + filename + '?ref=' + ref)
-            req = urllib.request.Request(url, headers={
-                'User-Agent': 'Mozilla/5.0',
-                'Accept': 'application/vnd.github+json',
-            })
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                try:
-                    raw = resp.read(2 * 1024 * 1024 + 1)
-                except TypeError:
-                    raw = resp.read()
-                if len(raw) > 2 * 1024 * 1024:
-                    raise ValueError('远端摘要响应过大')
-                info = json.loads(raw.decode('utf-8', errors='replace'))
-            sha = info.get('sha', '') if isinstance(info, dict) else ''
-            if isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{40}', sha):
-                return sha
-        except Exception as exc:
-            _log_ignored('awg_remote_sha', exc)
-        return None
-
-    def ensure_awgctl(force=False):
-        """确保 hy2-awgctl 可用；缺失时从主仓库拉取（与 install.sh 的策略一致）。
-
-        force=True 时即使已存在也重新获取，且仅在内容变化时才替换 —— 否则已经装过
-        AWG 的机器会把引擎永久冻结在首次安装的版本上。
-
-        🔴 2026-10-27：先把 main 固定成 40 位 commit，再用该 commit 的 blob 身份
-        比对取回内容。旧实现直接取 `?ref=main` 且只 grep 一个字符串标记，
-        main 被推入恶意提交就会把 hy2-awgctl 刷成攻击者版本并以 root 执行。
-        """
-        target_path = Path(AWG_CTL)
-        if target_path.is_symlink():
-            return False
-        if not force and target_path.exists():
-            return True
-        try:
-            ref = resolve_update_ref('main')
-            expected = _remote_blob_sha('awgctl.sh', marker=b'hy2-awgctl', ref=ref)
-            if not expected:
-                return False
-            content = _fetch_repo_file('awgctl.sh', marker=b'hy2-awgctl', min_size=2048,
-                                       ref=ref, expect_blob=expected)
-            if content is None:
-                return False
-            # 内容一致就直接返回，避免无谓改写
-            if force and target_path.exists() and not target_path.is_symlink():
-                try:
-                    if target_path.lstat().st_size <= 4 * 1024 * 1024 and target_path.read_bytes() == content:
-                        return True
-                except Exception:
-                    pass
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(
-                prefix='.hy2-awgctl-', suffix='.sh.tmp', dir=str(target_path.parent))
-            replaced = False
-            try:
-                with os.fdopen(fd, 'wb') as fh:
-                    fd = None
-                    fh.write(content)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.chmod(tmp_name, 0o755)
-                os.replace(tmp_name, str(target_path))
-                if hasattr(os, 'O_DIRECTORY') and hasattr(os, 'fsync'):
-                    try:
-                        _dfd = os.open(str(target_path.parent), os.O_RDONLY | os.O_DIRECTORY)
-                        try:
-                            os.fsync(_dfd)
-                        finally:
-                            os.close(_dfd)
-                    except OSError:
-                        pass
-                replaced = True
-            finally:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                if not replaced:
-                    try:
-                        os.unlink(tmp_name)
-                    except OSError:
-                        pass
-            return True
-        except Exception:
-            return False
-
     def awg_run(args, timeout=420, refuse_if_suspended=False):
         """调用 hy2-awgctl。返回 (returncode, stdout, stderr)。
 
@@ -12864,184 +13073,36 @@ if __name__ == '__main__':
                                   encoding='utf-8', errors='replace', timeout=timeout)
         return proc.returncode, proc.stdout, proc.stderr
 
-    def awg_err_tail(rc, out, err, limit=700):
-        text = (err or '').strip() or (out or '').strip()
-        return text[-limit:] if text else '退出码 ' + str(rc)
-
-    def awg_peers():
-        """peers.json 里的客户端列表；容器或条目被改坏时跳过，不抛异常。
-
-        awg_state 与下载 .conf / 二维码的路由共用这一份清洗规则：旧的下载路由
-        直接 `p.get(...)`，peers 里只要有一条 null / 字符串，所有客户端的配置
-        都下载不了（do_GET 没有兜底，连接被掐断）。
-        """
-        peers_doc = awg_read_json(AWG_PEERS_PATH, {})
-        peers_raw = peers_doc.get('peers') if isinstance(peers_doc, dict) else None
-        return [p for p in peers_raw if isinstance(p, dict)] if isinstance(peers_raw, list) else []
-
-    def awg_state():
-        meta = awg_read_json(AWG_META_PATH, {})
-        if not isinstance(meta, dict):
-            meta = {}
-        # peers 文件是 awgctl.sh 写的 JSON：被截断/手工改坏时 `peers` 可能是
-        # 字符串或含非 dict 条目。旧写法 len() / p.get() 直接抛异常，
-        # 整个 /awg-state 端点 500，面板的 AWG 卡片整块空白。
-        peers_raw = awg_peers()
-        line = str(meta.get('line', '3') or '3')
-        if line not in ('2', '3'):
-            line = '3'
-        _clean_scalar = lambda v: (
-            v.strip()
-            if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
-            else ''
-        )
-        _clean_created = lambda v: (
-            v.strip()
-            if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
-            else (v if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and (v - v == 0) else '')
-        )
-        _raw_port = meta.get('port')
-        _port_val = 0
-        if isinstance(_raw_port, int) and not isinstance(_raw_port, bool) and 1 <= _raw_port <= 65535:
-            _port_val = _raw_port
-        elif isinstance(_raw_port, str):
-            _ps = _raw_port.strip()
-            if _ps.isascii() and _ps.isdigit() and len(_ps) <= 5 and not _ps.startswith('0') and 1 <= int(_ps) <= 65535:
-                _port_val = int(_ps)
-        clean_peers = []
-        for p in peers_raw:
-            _pname = _clean_scalar(p.get('name'))
-            if not _pname:
-                continue
-            clean_peers.append({
-                'name': _pname,
-                'address': _clean_scalar(p.get('address')),
-                'endpoint': _clean_scalar(p.get('endpoint')),
-                'created_at': _clean_created(p.get('created_at')),
-            })
-        return {
-            'ok': True,
-            'installed': awg_installed(),
-            'active': awg_active(),
-            'line': line,
-            'port': str(_port_val) if _port_val else '',
-            'endpoint': _clean_scalar(meta.get('endpoint')),
-            'peer_count': len(clean_peers),
-            'ctl': Path(AWG_CTL).exists(),
-            # 注意：只回传非敏感字段，私钥与预共享密钥绝不下发到前端
-            'peers': clean_peers,
-        }
+    def _active_xray_config(key, tag):
+        """仅在托管入站可用时为订阅提供配置，避免下发停用后残留的记录。"""
+        cfg = _read_xray_json('/etc/hysteria/xray.json')
+        if cfg is None or not managed_inbound_active(cfg, tag):
+            return None
+        with data_lock:
+            return dict(config_section(data, key)) or None
 
     def _active_reality_config():
-        """Reality 的配置，**仅在托管入站真的存在时**返回，否则 None。
-
-        为什么按入站判断而不是 data['reality_config']：后者是「上次生成成功」
-        的残留。Reality 被停掉后它还在，照着它生成订阅会下发一个连不上的节点。
-        """
-        _rx = globals().get('_read_xray_json')
-        if _rx is not None:
-            cfg = _rx('/etc/hysteria/xray.json')
-        else:
-            _xp = Path('/etc/hysteria/xray.json')
-            try:
-                if not _xp.exists() or (_xp.is_symlink() is True):
-                    cfg = None
-                else:
-                    _st_sz = getattr(_xp.lstat(), 'st_size', 0)
-                    if isinstance(_st_sz, int) and _st_sz > 4 * 1024 * 1024:
-                        cfg = None
-                    else:
-                        _raw = _xp.read_bytes()
-                        _txt = _raw.decode('utf-8', errors='replace') if isinstance(_raw, (bytes, bytearray)) else _xp.read_text(encoding='utf-8')
-                        cfg = json.loads(_txt)
-            except (OSError, ValueError):
-                cfg = None
-            if not isinstance(cfg, dict):
-                cfg = None
-        if cfg is None or not managed_inbound_active(cfg, REALITY_INBOUND_TAG):
-            return None
-        with data_lock:
-            # 值可能是数字/字符串：dict(7) 抛 TypeError，订阅生成与状态卡片
-            # 都会 500（配置只应来自本模块写入，但旧版本可直接编辑）。
-            _r = data.get('reality_config')
-            rcfg = dict(_r) if isinstance(_r, dict) else {}
-        return rcfg or None
+        return _active_xray_config('reality_config', REALITY_INBOUND_TAG)
 
     def _active_vmess_config():
-        """VMess 的配置，同样以托管入站是否存在为准。"""
-        _rx = globals().get('_read_xray_json')
-        if _rx is not None:
-            cfg = _rx('/etc/hysteria/xray.json')
-        else:
-            _xp = Path('/etc/hysteria/xray.json')
-            try:
-                if not _xp.exists() or (_xp.is_symlink() is True):
-                    cfg = None
-                else:
-                    _st_sz = getattr(_xp.lstat(), 'st_size', 0)
-                    if isinstance(_st_sz, int) and _st_sz > 4 * 1024 * 1024:
-                        cfg = None
-                    else:
-                        _raw = _xp.read_bytes()
-                        _txt = _raw.decode('utf-8', errors='replace') if isinstance(_raw, (bytes, bytearray)) else _xp.read_text(encoding='utf-8')
-                        cfg = json.loads(_txt)
-            except (OSError, ValueError):
-                cfg = None
-            if not isinstance(cfg, dict):
-                cfg = None
-        if cfg is None or not managed_inbound_active(cfg, VMESS_INBOUND_TAG):
-            return None
-        with data_lock:
-            _v = data.get('vmess_config')
-            vcfg = dict(_v) if isinstance(_v, dict) else {}
-        return vcfg or None
+        return _active_xray_config('vmess_config', VMESS_INBOUND_TAG)
 
     def _active_vlessenc_config():
-        """VLESS Encryption 的配置，同样以托管入站是否存在为准。"""
-        _rx = globals().get('_read_xray_json')
-        if _rx is not None:
-            cfg = _rx('/etc/hysteria/xray.json')
-        else:
-            _xp = Path('/etc/hysteria/xray.json')
-            try:
-                if not _xp.exists() or (_xp.is_symlink() is True):
-                    cfg = None
-                else:
-                    _st_sz = getattr(_xp.lstat(), 'st_size', 0)
-                    if isinstance(_st_sz, int) and _st_sz > 4 * 1024 * 1024:
-                        cfg = None
-                    else:
-                        _raw = _xp.read_bytes()
-                        _txt = _raw.decode('utf-8', errors='replace') if isinstance(_raw, (bytes, bytearray)) else _xp.read_text(encoding='utf-8')
-                        cfg = json.loads(_txt)
-            except (OSError, ValueError):
-                cfg = None
-            if not isinstance(cfg, dict):
-                cfg = None
-        if cfg is None or not managed_inbound_active(cfg, VLESSENC_INBOUND_TAG):
-            return None
+        return _active_xray_config('vlessenc_config', VLESSENC_INBOUND_TAG)
+
+    def _active_singbox_config(key, filename):
+        """停用后仍保留参数。只有显式启用且配置文件存在才返回快照。"""
         with data_lock:
-            _e = data.get('vlessenc_config')
-            ecfg = dict(_e) if isinstance(_e, dict) else {}
-        return ecfg or None
+            cfg = dict(config_section(data, key))
+        if not cfg.get('enabled') or not (portal_path.parent / filename).exists():
+            return None
+        return cfg
 
     def _active_anytls_config():
-        """AnyTLS 的配置：已启用且 sing-box 配置文件在才算（停用后只保留 secret）。"""
-        with data_lock:
-            _a = data.get('anytls_config')
-            acfg = dict(_a) if isinstance(_a, dict) else {}
-        if not acfg.get('enabled') or not (portal_path.parent / ANYTLS_CONFIG_NAME).exists():
-            return None
-        return acfg
+        return _active_singbox_config('anytls_config', ANYTLS_CONFIG_NAME)
 
     def _active_tuic_config():
-        """TUIC 的配置：已启用且 tuic.json 在才算（停用后只保留 secret 与端口）。"""
-        with data_lock:
-            _t = data.get('tuic_config')
-            tcfg = dict(_t) if isinstance(_t, dict) else {}
-        if not tcfg.get('enabled') or not (portal_path.parent / TUIC_CONFIG_NAME).exists():
-            return None
-        return tcfg
+        return _active_singbox_config('tuic_config', TUIC_CONFIG_NAME)
 
     def _served_singbox_config(cfg, service):
         """给订阅用：sing-box 协议还得服务在跑才下发（2026-11-04 修）。
@@ -21988,136 +22049,6 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 self.connection.shutdown(socket.SHUT_WR)
             except Exception:
                 pass
-
-    class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
-        daemon_threads = True
-        # 默认 listen backlog 只有 5，东京实测开机以来溢出 208 次（2026-11-02）。
-        request_queue_size = 128
-
-        # 🔴 2026-10-31（事故级）：并发槽必须**按用途分开**。
-        #
-        # 原来只有一个 BoundedSemaphore(8)，/auth 与「安装 / 更新 / 卸载 / 重启」
-        # 共用同一个池子。长端点的死线被抬到 120–600 秒，也就是
-        # **8 个并发长任务就能把池子占满十分钟**；池满时 process_request 直接
-        # shutdown_request —— /auth 也在此列，而它是 Hysteria 每个新连接的必经
-        # 之路。运维在面板点几次长操作 → 全节点新连接全部鉴权失败，
-        # 用户侧只看到「节点突然连不上」，面板与 journal 里一个字都没有
-        # （shutdown_request 静默关连接，不打日志）。
-        #
-        # 现在分两个池：
-        #   heavy_slots —— 只有耗时不可控的重型端点申领（容量 4）。
-        #                  满了立刻回 409，而不是排队（这些操作有副作用，
-        #                  排队十分钟后突然执行比明确拒绝更糟）。
-        #   quick_slots —— 其它所有请求，含 /auth（容量 32）。
-        def __init__(self, *args, **kwargs):
-            self.heavy_slots = threading.BoundedSemaphore(4)
-            self.quick_slots = threading.BoundedSemaphore(32)
-            self._heavy = {}          # request -> True，表示已申领 heavy_slot
-            self.deadlines = {}
-            self.deadline_lock = threading.Lock()
-            super().__init__(*args, **kwargs)
-            threading.Thread(target=self.watch_deadlines, daemon=True).start()
-
-        def claim_heavy(self, request):
-            """把本请求标记为重型任务；返回 False 表示重型槽已满。
-
-            幂等：同一个 request 重复申领只占一个槽（端点里可能多处续期）。
-            """
-            with self.deadline_lock:
-                if request in self._heavy:
-                    return True
-            if not self.heavy_slots.acquire(blocking=False):
-                return False
-            duplicate = False
-            with self.deadline_lock:
-                if request in self._heavy:
-                    duplicate = True
-                else:
-                    self._heavy[request] = True
-            if duplicate:
-                self.heavy_slots.release()
-            return True
-
-        def extend_deadline(self, request, seconds):
-            """长操作续期连接死线（2026-10-28 修）。
-
-            🔴 30 秒死线曾无差别杀掉所有合法的慢端点：install-gost /
-            install-xray / install-warp / do-upgrade / awg update 的
-            subprocess 超时给到 180-420 秒，但连接在 30 秒整就被
-            watch_deadlines 关闭 —— 用户在面板点「安装」永远收到
-            "Empty reply from server"，日志里只有一条 BrokenPipeError。
-            处理线程继续跑完全程、副作用全部发生，唯独响应送不出去。
-
-            处理办法：慢端点在开始前调一次本方法，把该连接的死线抬到
-            覆盖自己的最长操作时长。死线防的是「连接挂着不动」的
-            slow-loris 行为，不是防「服务端正在干活」。
-            """
-            # 拦截布尔、非数值、非有限（nan/inf）与非正数，避免 nan 写坏死线导致连接逃逸看门狗。
-            # 不依赖 math 模块，兼容隔离单测命名空间。
-            if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
-                return
-            seconds = float(seconds)
-            if not (seconds > 0 and seconds < float('inf')):
-                return
-            seconds = min(seconds, 3600.0)
-            with self.deadline_lock:
-                if request in self.deadlines:
-                    self.deadlines[request] = max(self.deadlines[request],
-                                                  time.monotonic() + seconds)
-
-        def watch_deadlines(self):
-            while True:
-                time.sleep(0.25)
-                try:
-                    now = time.monotonic()
-                    expired = []
-                    with self.deadline_lock:
-                        for connection, deadline in list(self.deadlines.items()):
-                            if now >= deadline:
-                                self.deadlines.pop(connection, None)
-                                expired.append(connection)
-                    for connection in expired:
-                        try:
-                            connection.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                except Exception:
-                    pass
-
-        def process_request(self, request, address):
-            if not self.quick_slots.acquire(blocking=False):
-                # 打一行日志：旧实现在这里静默关连接，排障时完全看不出
-                # 「刚才拒绝了哪个来源的请求」。
-                print('[portal] quick slots exhausted, dropping request from %s'
-                      % (address,), file=sys.stderr)
-                self.shutdown_request(request)
-                return
-            with self.deadline_lock:
-                self.deadlines[request] = time.monotonic() + 30
-            try:
-                super().process_request(request, address)
-            except BaseException:
-                with self.deadline_lock:
-                    self.deadlines.pop(request, None)
-                    heavy = self._heavy.pop(request, False)
-                self.quick_slots.release()
-                # BoundedSemaphore 多余释放会抛 ValueError：只有真申领过才还。
-                if heavy:
-                    self.heavy_slots.release()
-                raise
-
-        def process_request_thread(self, request, address):
-            try:
-                super().process_request_thread(request, address)
-            finally:
-                with self.deadline_lock:
-                    self.deadlines.pop(request, None)
-                    heavy = self._heavy.pop(request, False)
-                if heavy:
-                    self.heavy_slots.release()
-                self.quick_slots.release()
-
-
 
     server = ThreadingHTTPServer(('127.0.0.1', _bind_port), Handler)
     server.requests, server.failures, server.api_requests = [], [], []

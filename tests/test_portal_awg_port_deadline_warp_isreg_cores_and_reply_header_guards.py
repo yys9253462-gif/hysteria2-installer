@@ -3,6 +3,8 @@
 import unittest
 from pathlib import Path
 
+from portal_handler_fixture import handler_source
+
 REPO = Path(__file__).resolve().parents[1]
 SOURCE = (REPO / 'portal.py').read_text(encoding='utf-8')
 
@@ -40,9 +42,7 @@ class PortalAwgPortDeadlineWarpIsregCoresAndReplyHeaderGuardsTests(unittest.Test
         c_block = SOURCE[c_start:c_end]
         self.assertIn("ord(ch) >= 32 and ord(ch) != 127", c_block)
 
-        r_start = SOURCE.index('def reply(self, code, body')
-        r_end = SOURCE.index('class ThreadingHTTPServer', r_start)
-        r_block = SOURCE[r_start:r_end]
+        r_block = handler_source('reply')
         self.assertIn("ord(ch) <= 32 or ord(ch) == 127 or ch == ':'", r_block)
         self.assertIn("''.join(ch for ch in str(mime) if ord(ch) >= 32 and ord(ch) != 127)", r_block)
 

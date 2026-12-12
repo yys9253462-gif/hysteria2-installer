@@ -125,11 +125,7 @@ class AuthLimiterBoundsTest(unittest.TestCase):
 
 class ListenBacklogTest(unittest.TestCase):
     def test_request_queue_size_is_128(self):
-        cls = next(n for n in ast.walk(TREE) if isinstance(n, ast.ClassDef)
-                   and n.name == 'ThreadingHTTPServer')
-        values = {t.id: ast.literal_eval(n.value) for n in cls.body if isinstance(n, ast.Assign)
-                  for t in n.targets if isinstance(t, ast.Name)}
-        self.assertEqual(values.get('request_queue_size'), 128)
+        self.assertEqual(portal.ThreadingHTTPServer.request_queue_size, 128)
 
 
 class LogLevelDropinTest(unittest.TestCase):

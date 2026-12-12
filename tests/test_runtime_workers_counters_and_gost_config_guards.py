@@ -43,11 +43,9 @@ class RuntimeWorkersCountersAndGostConfigGuardsTests(unittest.TestCase):
         def fake_open(*args, **kwargs):
             raise OSError('proc unavailable')
 
-        fn = _load_serve_nested('node_traffic_counters', {
-            'node_default_ifaces': lambda: ['eth0'],
-            'open': fake_open,
-        })
-        res = fn()
+        with mock.patch.object(portal, 'node_default_ifaces', return_value=['eth0']), \
+             mock.patch('builtins.open', side_effect=fake_open):
+            res = portal.node_traffic_counters()
         self.assertEqual(res['rx_bytes'], 0)
         self.assertEqual(res['tx_bytes'], 0)
         self.assertEqual(res['interfaces'], [])

@@ -184,25 +184,8 @@ class ErrorQualityTest(unittest.TestCase):
 class DeadlineBehaviorTest(unittest.TestCase):
     """extend_deadline 的行为级验证（不依赖真实 socket）。"""
 
-    def _make_server_cls(self):
-        # 从源码提取 ThreadingHTTPServer 的方法定义，避开完整 serve() 依赖
-        ns = {'threading': __import__('threading'),
-              'time': __import__('time'),
-              'socket': __import__('socket'),
-              'HTTPServer': object, 'ThreadingMixIn': object}
-        src = ast.get_source_segment(PORTAL_SRC, TREE)
-        m = re.search(
-            r'(class ThreadingHTTPServer.*?)(?=\n    server = ThreadingHTTPServer)',
-            PORTAL_SRC, re.S)
-        self.assertIsNotNone(m)
-        body = '\n'.join(line[4:] if line.startswith('    ') else line
-                         for line in m.group(1).splitlines())
-        body = body.replace('ThreadingMixIn, HTTPServer', 'object')
-        exec(compile(ast.parse(body), '<test>', 'exec'), ns)
-        return ns['ThreadingHTTPServer']
-
     def test_extend_deadline_only_grows(self):
-        cls = self._make_server_cls()
+        cls = portal.ThreadingHTTPServer
         srv = cls.__new__(cls)
         srv.deadlines = {}
         srv.deadline_lock = __import__('threading').Lock()
@@ -220,7 +203,7 @@ class DeadlineBehaviorTest(unittest.TestCase):
         self.assertGreaterEqual(srv.deadlines[fake_conn], after)
 
     def test_extend_deadline_unknown_connection_is_noop(self):
-        cls = self._make_server_cls()
+        cls = portal.ThreadingHTTPServer
         srv = cls.__new__(cls)
         srv.deadlines = {}
         srv.deadline_lock = __import__('threading').Lock()

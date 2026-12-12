@@ -3,6 +3,8 @@ import http.client
 import importlib.util
 import sys
 import unittest
+import tempfile
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -16,18 +18,6 @@ def _load_portal_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def _extract_serve_def(func_name):
-    tree = ast.parse(PORTAL_PATH.read_text(encoding='utf-8'))
-    serve_fn = next(
-        n for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == 'serve'
-    )
-    for node in serve_fn.body:
-        if isinstance(node, ast.FunctionDef) and node.name == func_name:
-            return ast.unparse(node)
-    raise AssertionError(f'未找到 serve 内函数: {func_name}')
 
 
 def _extract_handler_method(method_name):
@@ -85,44 +75,35 @@ class UnlockPingFetchRepoAwgctlAndUpgradeGuardTests(unittest.TestCase):
         self.assertEqual(seen_cmds[0][-2:], ['--', '1.1.1.1'])
 
     def test_fetch_repo_file_and_remote_blob_sha_reject_traversal_or_query_injection(self):
-        src_fetch = _extract_serve_def('_fetch_repo_file')
-        src_sha = _extract_serve_def('_remote_blob_sha')
-        called = []
-
-        def fail_urlopen(*args, **kwargs):
-            called.append(args)
-            raise AssertionError('非法参数不得发起任何网络请求')
-
-        ns = {
-            're': __import__('re'),
-            'AWG_REPO': 'example/repo',
-            'urllib': type('U', (), {
-                'request': type('R', (), {
-                    'Request': staticmethod(lambda url, headers=None: url),
-                    'urlopen': staticmethod(fail_urlopen),
-                })(),
-            })(),
-            'json': __import__('json'),
-            '_log_ignored': lambda *a: None,
-            '_git_blob_sha': lambda b: '',
-        }
-        exec(compile(src_fetch + '\n\n' + src_sha, str(PORTAL_PATH), 'exec'), ns)
-
-        for bad_name in ('../secret', 'a?b=1', 'a#frag', 'a b', '', '/etc/passwd'):
-            with self.subTest(bad_name=bad_name):
-                with self.assertRaises(ValueError):
-                    ns['_fetch_repo_file'](bad_name)
-                self.assertIsNone(ns['_remote_blob_sha'](bad_name))
-        self.assertIsNone(ns['_remote_blob_sha']('portal.py', ref='main&evil=1'))
-        self.assertEqual(called, [])
+        module = _load_portal_module()
+        with mock.patch.object(module.urllib.request, 'urlopen') as fetch:
+            for bad_name in ('../secret', 'a?b=1', 'a#frag', 'a b', '', '/etc/passwd'):
+                with self.subTest(bad_name=bad_name):
+                    with self.assertRaises(ValueError):
+                        module._fetch_repo_file(bad_name)
+                    self.assertIsNone(module._remote_blob_sha(bad_name))
+            self.assertIsNone(module._remote_blob_sha('portal.py', ref='main&evil=1'))
+            fetch.assert_not_called()
 
     def test_do_upgrade_reality_online_checks_missing_module_spec(self):
         src = _extract_handler_method('_h_post_do_upgrade_impl')
         self.assertIn('spec is None or spec.loader is None', src)
 
     def test_ensure_awgctl_guards_fd_cleanup_in_finally(self):
-        src = _extract_serve_def('ensure_awgctl')
-        self.assertIn('if fd is not None:', src)
+        module = _load_portal_module()
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / 'test-helper'
+            target.write_bytes(b'original')
+            with mock.patch.object(module, 'AWG_CTL', str(target)), \
+                 mock.patch.object(module, 'resolve_update_ref', return_value='a' * 40), \
+                 mock.patch.object(module, '_remote_blob_sha', return_value='b' * 40), \
+                 mock.patch.object(module, '_fetch_repo_file', return_value=b'new'), \
+                 mock.patch.object(module.os, 'fdopen', side_effect=OSError('open failed')), \
+                 mock.patch.object(module.os, 'close', wraps=module.os.close) as close:
+                self.assertFalse(module.ensure_awgctl(force=True))
+                close.assert_called_once()
+            self.assertEqual(target.read_bytes(), b'original')
+            self.assertEqual(list(Path(td).iterdir()), [target])
 
 
 if __name__ == '__main__':

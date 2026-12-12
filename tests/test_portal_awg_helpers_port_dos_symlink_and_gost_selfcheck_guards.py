@@ -47,7 +47,7 @@ def _load_funcs(*names, extra_ns=None):
 class TestPortalAwgHelpersPortDosSymlinkAndGostSelfcheckGuards(unittest.TestCase):
     def test_awg_read_json_and_local_blob_sha_reject_symlinks_and_oversized_files(self):
         """awg_read_json 须拒绝符号链接与超 2 MiB 文件；_local_blob_sha 须拒绝符号链接与超 8 MiB 文件。"""
-        ns = _load_funcs('awg_read_json', '_git_blob_sha', '_local_blob_sha')
+        ns = _load_funcs('awg_read_json', 'git_blob_sha', '_local_blob_sha')
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             big = root / 'big.json'

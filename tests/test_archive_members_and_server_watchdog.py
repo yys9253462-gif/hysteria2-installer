@@ -1,6 +1,8 @@
 """回归测试：归档成员反斜杠/NUL 拦截、HTTP 服务器死线看门狗锁外关闭与防退出、claim_heavy 幂等不漏槽及启动校验类型安全。"""
 
-import ast
+import socket
+import threading
+from unittest import mock
 import sys
 import unittest
 from pathlib import Path
@@ -20,18 +22,40 @@ class ArchiveMembersAndServerWatchdogTests(unittest.TestCase):
                     fn([bad, 'xray'], 'xray')
 
     def test_watch_deadlines_shuts_down_outside_lock_and_guards_exceptions(self):
-        start = SRC.index('        def watch_deadlines(self):')
-        end = SRC.index('        def process_request(self, request, address):', start)
-        body = SRC[start:end]
-        self.assertIn('expired = []', body, 'watch_deadlines 应在锁内摘出超时连接、在锁外执行 shutdown')
-        self.assertIn('except Exception:', body, 'watch_deadlines 循环体应兜底异常防止看门狗线程永久死亡')
+        server = object.__new__(portal.ThreadingHTTPServer)
+        server.deadline_lock = threading.Lock()
+        connection, live = mock.Mock(), mock.Mock()
+        server.deadlines = {connection: 5, live: 20}
+        locked = []
+        connection.shutdown.side_effect = lambda how: locked.append(server.deadline_lock.locked())
+        # 第一轮时钟异常，第二轮仍要处理过期连接，第三轮在循环外结束测试。
+        with mock.patch.object(portal.time, 'sleep', side_effect=[None, None, StopIteration]), \
+             mock.patch.object(portal.time, 'monotonic', side_effect=[RuntimeError('clock'), 10]):
+            with self.assertRaises(StopIteration):
+                server.watch_deadlines()
+        self.assertEqual(locked, [False])
+        connection.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        live.shutdown.assert_not_called()
+        self.assertEqual(server.deadlines, {live: 20})
 
     def test_claim_heavy_releases_duplicate_acquire_under_lock(self):
-        start = SRC.index('        def claim_heavy(self, request):')
-        end = SRC.index('        def extend_deadline(self, request, seconds):', start)
-        body = SRC[start:end]
-        self.assertIn('self.heavy_slots.release()', body,
-                      'claim_heavy 二次加锁若发现已登记必须立即归还多余信号量，防止槽位泄漏')
+        server = object.__new__(portal.ThreadingHTTPServer)
+        server.deadline_lock = threading.Lock()
+        server._heavy = {}
+        server.heavy_slots = mock.Mock()
+        request = object()
+
+        def concurrent_claim(blocking):
+            # 在两次检查之间模拟另一个线程已经成功登记同一连接。
+            with server.deadline_lock:
+                server._heavy[request] = True
+            return True
+
+        server.heavy_slots.acquire.side_effect = concurrent_claim
+        self.assertTrue(server.claim_heavy(request))
+        self.assertTrue(server.claim_heavy(request))
+        server.heavy_slots.acquire.assert_called_once_with(blocking=False)
+        server.heavy_slots.release.assert_called_once_with()
 
     def test_startup_missing_config_check_handles_corrupt_non_dict_section(self):
         start = SRC.index('    # 已启用但配置文件不在：')

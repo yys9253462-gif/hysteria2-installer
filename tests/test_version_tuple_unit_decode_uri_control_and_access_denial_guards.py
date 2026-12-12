@@ -16,16 +16,6 @@ if str(ROOT) not in sys.path:
 import portal  # noqa: E402
 
 
-def _extract_gost_helpers(ns):
-    src = (ROOT / "portal.py").read_text(encoding="utf-8")
-    start = src.index("    def gost_owned():")
-    end = src.index("    # ------------------------------------------------------------------\n    # AmneziaWG", start)
-    lines = src[start:end].splitlines()
-    dedented = "\n".join(ln[4:] if ln.startswith("    ") else ln for ln in lines)
-    exec(compile(dedented, "<gost_helpers>", "exec"), ns)
-    return ns["gost_owned"], ns["ensure_gost_unit"]
-
-
 class VersionUnitUriAndAccessDenialGuardTests(unittest.TestCase):
     """验证第五十八批第 2 项的 5 组边界防护。"""
 
@@ -68,15 +58,8 @@ class VersionUnitUriAndAccessDenialGuardTests(unittest.TestCase):
                     return owned_flag
                 return orig_path(p)
 
-            ns = dict(
-                portal.__dict__,
-                Path=fake_path,
-                GOST_SELFCHECK_PATH=Path(td) / "selfcheck.sh",
-                GOST_UNIT_CONTENT="ExecStart=/usr/local/bin/gost",
-                write_gost_selfcheck=mock.Mock(return_value=False),
-            )
-            gost_owned, _ensure = _extract_gost_helpers(ns)
-            self.assertFalse(gost_owned(), "损坏的 gost.service 应保守返回 False 而不抛 UnicodeDecodeError")
+            with mock.patch.object(portal, 'Path', fake_path):
+                self.assertFalse(portal.gost_owned(), "损坏的 gost.service 应保守返回 False 而不抛 UnicodeDecodeError")
 
     def test_protocol_uris_reject_invalid_user_id_and_strip_control_chars_from_label_and_secret(self):
         """VMess/AnyTLS/TUIC/VLESS-Enc 直链须拒空或非字符串 user_id、剥离标签控制字符并拦截脏 secret。"""

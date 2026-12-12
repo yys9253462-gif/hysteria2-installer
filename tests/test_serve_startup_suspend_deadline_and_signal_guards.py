@@ -1,7 +1,6 @@
 """回归测试：门户启动端口校验、超额停用逐单元隔离、死线续期参数防护、证书状态 SAN 容错与退出信号防重入。"""
 
 import ast
-import math
 import subprocess
 import sys
 import unittest
@@ -29,18 +28,7 @@ def _extract_nested_func(parent_name, target_name):
 class ServeStartupSuspendDeadlineAndSignalGuardsTests(unittest.TestCase):
     def test_extend_deadline_rejects_nan_inf_bool_and_non_positive_seconds(self):
         """extend_deadline 必须忽略 nan/inf/bool/非正数/非数值，避免死线被写坏逃逸看门狗。"""
-        cls_node = _extract_nested_func('serve', 'ThreadingHTTPServer')
-        method_node = next(
-            n for n in cls_node.body
-            if isinstance(n, ast.FunctionDef) and n.name == 'extend_deadline'
-        )
-        src = ast.get_source_segment(PORTAL_SRC, method_node)
-        ns = {'math': math, 'time': __import__('time')}
-        exec('def _dummy():\n    pass\n', ns)
-        # 去掉类方法缩进后编译成独立函数验证真实行为
-        dedented = '\n'.join(line[8:] if line.startswith('        ') else line for line in src.splitlines())
-        exec(dedented, ns)
-        extend_deadline = ns['extend_deadline']
+        extend_deadline = portal.ThreadingHTTPServer.extend_deadline
 
         class FakeServer:
             def __init__(self):
