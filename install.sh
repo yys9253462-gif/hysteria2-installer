@@ -5203,10 +5203,28 @@ portal_files_ok() {
     for f in $PORTAL_FILES $METER_FILES; do
         _pylist+=("${dir}/${f}")
     done
+    # 本地副本可能来自不同版本，每份文件都合法却缺少新版门户要导入的资源。
+    # 只读语法树，不导入或执行候选代码。别名取原名，局部定义不算模块导出。
     python3 -I -c '
-import ast, sys
+import ast, os, sys
+required, provided = set(), set()
 for p in sys.argv[1:]:
-    ast.parse(open(p, encoding="utf-8").read())
+    with open(p, encoding="utf-8") as src:
+        tree = ast.parse(src.read(), filename=p)
+    if os.path.basename(p) == "portal.py":
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "portal_assets":
+                required.update(alias.name for alias in node.names)
+    elif os.path.basename(p) == "portal_assets.py":
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                provided.update(t.id for t in node.targets if isinstance(t, ast.Name))
+            elif isinstance(node, ast.AnnAssign) and node.value is not None and isinstance(node.target, ast.Name):
+                provided.add(node.target.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                provided.add(node.name)
+if not required.issubset(provided):
+    sys.exit(1)
 ' "${_pylist[@]}" 2>/dev/null || return 1
     return 0
 }

@@ -1,4 +1,4 @@
-"""真执行安装/更新校验：旧计量缓存不能与新面板混装。"""
+"""真执行安装/更新校验：旧计量模块和缺少导出名称的前端资源不能与新面板混装。"""
 import os
 import shutil
 import subprocess
@@ -16,13 +16,18 @@ FILES = ['portal.py', 'portal_assets.py'] + [p.name for p in ROOT.glob('usage-me
 class MeterBundleGuardTests(unittest.TestCase):
     def run_shell(self, script, root):
         path = root / 'test.sh'
-        path.write_text(script, encoding='utf-8', newline='\n')
+        path.write_bytes(script.encode('utf-8'))
         return subprocess.run([BASH, str(path)], cwd=root, capture_output=True,
-                              text=True, encoding='utf-8', errors='replace')
+                              text=True, encoding='utf-8', errors='replace', timeout=60)
 
-    def test_installer_rejects_old_runtime_and_old_core(self):
+    def check_bundle(self, root):
         source = (ROOT / 'install.sh').read_text(encoding='utf-8')
         function = source.split('portal_files_ok() {', 1)[1].split('\n}\n', 1)[0]
+        lists = [line for line in source.splitlines() if line.startswith(('PORTAL_FILES=', 'METER_FILES='))]
+        return self.run_shell('\n'.join(lists) + '\nportal_files_ok() {' + function +
+                              '\n}\nportal_files_ok "$PWD"\n', root)
+
+    def test_installer_rejects_old_runtime_and_old_core(self):
         for stale in ('', 'usage-meter-runtime-20261007-v1.py', 'usage-meter-core-20261007-v1.py'):
             with self.subTest(stale=stale), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -31,10 +36,38 @@ class MeterBundleGuardTests(unittest.TestCase):
                 if stale:
                     p = root / stale
                     p.write_text(p.read_text(encoding='utf-8').replace('2026-10-12-real-usage-v2', 'old'), encoding='utf-8')
-                result = self.run_shell('PORTAL_FILES="portal.py portal_assets.py"\nMETER_FILES="' +
-                    ' '.join(f for f in FILES if f.startswith('usage-meter')) +
-                    '"\nportal_files_ok() {' + function + '\n}\nportal_files_ok "$PWD"\n', root)
+                result = self.check_bundle(root)
                 self.assertEqual(result.returncode == 0, not bool(stale), result.stderr)
+
+    def test_installer_checks_asset_imports_without_executing_candidate(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in FILES:
+                if name.startswith('usage-meter'):
+                    shutil.copyfile(ROOT / name, root / name)
+            sentinel = 'from pathlib import Path\nPath("executed").touch()\n'
+            (root / 'portal.py').write_text(sentinel + (
+                'try:\n'
+                '    from portal_assets import (SCRIPT, THEME_SCRIPT, portal_icon as icon)\n'
+                'except ImportError:\n'
+                '    raise SystemExit(1)\n'
+                'def page_html(): pass\n'
+            ), encoding='utf-8')
+            theme = 'THEME_SCRIPT = r"theme"\n'
+            icon = 'def portal_icon(name): return name\n'
+            for case, body, expected in (
+                ('complete', theme + icon, True),
+                ('old_assets', '', False),
+                ('nested_only', icon + 'def helper():\n    ' + theme, False),
+                ('annotation_only', icon + 'THEME_SCRIPT: str\n', False),
+                ('local_alias_only', theme + 'def icon(name): return name\n', False),
+            ):
+                with self.subTest(case=case):
+                    (root / 'portal_assets.py').write_text(
+                        sentinel + 'SCRIPT = r"ok"\n' + body, encoding='utf-8')
+                    result = self.check_bundle(root)
+                    self.assertFalse((root / 'executed').exists(), '校验阶段执行了候选代码')
+                    self.assertEqual(result.returncode == 0, expected, result.stderr)
 
     def test_terminal_upgrade_is_all_or_nothing_when_cache_is_stale(self):
         source = (ROOT / 'install.sh').read_text(encoding='utf-8')
