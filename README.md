@@ -96,13 +96,21 @@ HY2_CERT_TYPE=3 HY2_DOMAIN=hy2.example.com HY2_EMAIL=me@example.com bash install
 
 AmneziaWG 的底层工具是 `hy2-awgctl`（`peer-add`、`peer-del`、`qr`、`client-conf`、`update --line 2` 等）。注意：AWG 端口不能落在 20000-40000（会被端口跳跃规则劫持），默认从 50000-59000 选取；切换 2.x / 3.x 协议线会让已发放的客户端配置全部失效。
 
+## Web 控制中心
+
+在「系统与版本」中选择「一键更新面板」即可更新门户。面板和 Hysteria 2 核心分别更新。更新前请保留终端访问方式，确认服务有足够内存完成下载和语法校验。如果出现 502，先检查 `journalctl -u hysteria-portal --since "10 minutes ago"` 和 `systemctl show hysteria-portal -p MemoryMax -p MemorySwapMax`，确认服务恢复后再核对版本。
+
+桌面端可以收起侧栏，手机端点左上角打开菜单。登录页、控制中心和个人订阅页都支持深色模式，浏览器只在本地保存主题偏好。原有的页面书签继续有效。
+
+「节点导入」的「隐藏凭据」只遮住当前页二维码和链接，复制和下载仍然可用。其他页面和地址栏仍可能包含敏感信息，请勿公开截图。
+
 ## 📲 客户端
 
 安装结束会显示私密信息页地址和登录凭据，登录后可以：
 
 - 扫码或复制 `hysteria2://` 链接（v2rayN、NekoBox、Shadowrocket 等）；
 - 复制 Clash.Meta / Mihomo 订阅地址，或下载 sing-box 配置；
-- 在「多用户管理」里给每个用户生成专属分享链接（免登录，只能看自己的配置）。
+- 在「用户管理」里点击「专属连接」获取个人订阅页（免登录，只能看自己的配置）。
 
 ## 🔗 接入 Teyir 控制台
 
