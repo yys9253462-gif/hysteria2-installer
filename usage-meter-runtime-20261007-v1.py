@@ -53,7 +53,31 @@ def _parse_ts(raw):
     return val
 
 
-def _source_fresh(health, source, max_age=30):
+class _SampleClock:
+    """仅绑定本进程采到的对象和原始时间戳，绝不写入计量文件。"""
+
+    def __init__(self, record, sampled_at, tick):
+        self.record = record
+        self.sampled_at = sampled_at
+        self.tick = tick
+
+    def matches(self, record, sampled_at):
+        return (self.record is record and type(self.sampled_at) is type(sampled_at)
+                and self.sampled_at == sampled_at)
+
+
+def _sample_fresh(record, raw, clock, max_age):
+    if clock is not None and clock.matches(record, raw):
+        return 0 <= time.monotonic_ns() - clock.tick < max_age * 1_000_000_000
+    # 冷启动、恢复备份或外部替换的记录没有可信的单调时间。
+    try:
+        when = _parse_ts(raw)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return False
+    return 0 <= time.time() - when < max_age
+
+
+def _source_fresh(health, source, max_age=30, clock=None):
     """某来源的健康条目是否新鲜且可用。
 
     health 里的 sampled_at 可能缺失、为空或不是合法 ISO（恢复旧备份、
@@ -69,12 +93,7 @@ def _source_fresh(health, source, max_age=30):
     entry = health.get(source)
     if not isinstance(entry, dict) or not entry.get('ok'):
         return False
-    raw = entry.get('sampled_at')
-    try:
-        when = _parse_ts(raw)
-    except (TypeError, ValueError, OSError, OverflowError):
-        return False
-    return 0 <= time.time() - when < max_age
+    return _sample_fresh(entry, entry.get('sampled_at'), clock, max_age)
 
 
 _recent_gaps_cache = {'key': None, 'value': []}
@@ -260,6 +279,9 @@ class PortalMeter:
         self.on_speed=on_speed
         self.sample_times={}
         self.failed_sources=set()
+        self._source_clocks = {}
+        self._online_clock = None
+        self._live_clock = None
         self.online_counts=None
         self.online_sampled_at=0
         self.live_snapshot=None
@@ -312,10 +334,13 @@ class PortalMeter:
             # 后者在 .get 上抛 AttributeError，用户页随之 500。
             try:
                 online=(readers.read_hysteria_online(cfg.get('url'),cfg.get('secret')),time.time())
+                online_clock = _SampleClock(*online, time.monotonic_ns())
             except Exception:
                 online=(None,0)
+                online_clock = None
             with self.lock:
                 self.online_counts,self.online_sampled_at=online
+                self._online_clock = online_clock
             return counters
         return readers.read_xray(cfg.get('binary'),cfg.get('address'))
 
@@ -323,18 +348,22 @@ class PortalMeter:
         if self.read == self._read and time.monotonic() >= self.live_next_at:
             try:
                 snapshot=readers.read_live_connections()
+                live_clock = _SampleClock(snapshot, time.time(), time.monotonic_ns())
                 with self.lock:
                     self.live_snapshot=snapshot
-                    self.live_sampled_at=time.time()
+                    self.live_sampled_at = live_clock.sampled_at
+                    self._live_clock = live_clock
             except Exception:
                 with self.lock:
                     self.live_snapshot=None
                     self.live_sampled_at=0
+                    self._live_clock = None
             finally:
                 # 无论本次采集耗时多长或是否异常，均在完成后启动 15 秒冷却，防止慢采集引发连续轮询风暴。
                 self.live_next_at=time.monotonic()+15
         for source in self.configured_sources():
             cfg=self.config.get(source)
+            tick = time.monotonic_ns()
             now=datetime.now(timezone.utc).isoformat()
             try:
                 if not cfg: raise RuntimeError('source_not_configured')
@@ -379,7 +408,8 @@ class PortalMeter:
                                                 active_users=active_users)
                     if not isinstance(meter.get('health'), dict):
                         meter['health']={}
-                    meter['health'][source]={'ok':True,'sampled_at':now,'error':''}
+                    entry = {'ok':True,'sampled_at':now,'error':''}
+                    meter['health'][source] = entry
                     meter.setdefault('started_at',now)
                     old=self.data.get('usage_meter')
                     user_changes=[]
@@ -405,6 +435,7 @@ class PortalMeter:
                         user_after={k: user[k] for k in ('used_bytes', 'legacy_auth_value')}
                         user_changes.append((uid, user, user_before, user_after))
                     applied_meter=copy.deepcopy(meter)
+                    self._carry_source_clocks(raw_meter, meter, source)
                     self.data['usage_meter']=meter
                     sampled=time.monotonic()
                     previous=self.sample_times.get(source)
@@ -432,9 +463,9 @@ class PortalMeter:
                             if old is None and not meter:
                                 self.data.pop('usage_meter',None)
                         raise
-                with self.lock:
                     self.failed_sources.discard(source)
-                self.sample_times[source]=sampled
+                    self.sample_times[source]=sampled
+                    self._source_clocks[source] = _SampleClock(entry, now, tick)
                 if self.on_speed is not None and math.isfinite(interval) and interval > 0:
                     for uid, pair in deltas.items():
                         if not isinstance(pair, (tuple, list)) or len(pair) != 2:
@@ -445,6 +476,7 @@ class PortalMeter:
                             print(f'[meter] on_speed failed: {type(exc).__name__}', file=sys.stderr)
             except Exception as exc:
                 with self.lock:
+                    self._source_clocks.pop(source, None)
                     if not isinstance(self.data, dict):
                         self.failed_sources.add(source)
                         print('[meter] invalid portal data container', file=sys.stderr)
@@ -484,6 +516,38 @@ class PortalMeter:
                             if old_meter is missing and not failed_meter:
                                 self.data.pop('usage_meter',None)
 
+    def _carry_source_clocks(self, original, cloned, source):
+        """poll 每个来源各复制一次计量表。只有内部复制的其他来源能沿用原采样时刻。"""
+        health = original.get('health')
+        if not isinstance(health, dict):
+            return
+        for name, clock in self._source_clocks.items():
+            old = health.get(name)
+            new = cloned['health'].get(name)
+            if (name != source and isinstance(old, dict) and old == new
+                    and clock.matches(old, old.get('sampled_at'))):
+                clock.record = new
+
+    def _sources_fresh(self, enabled, health):
+        failed = getattr(self, 'failed_sources', ())
+        clocks = getattr(self, '_source_clocks', {})
+        return bool(enabled) and all(
+            name not in failed and _source_fresh(health, name, clock=clocks.get(name))
+            for name in enabled)
+
+    def _live_snapshot_locked(self):
+        snapshot, at = self.live_snapshot, self.live_sampled_at
+        if (isinstance(snapshot, dict) and isinstance(snapshot.get('users'), dict)
+                and isinstance(at, (int, float))
+                and _sample_fresh(snapshot, at, getattr(self, '_live_clock', None), 45)):
+            return snapshot
+        return None
+
+    def current_live_snapshot(self):
+        """只读快照，供门户的在线 IP 判定与用户列表共用同一有效期。"""
+        with self.lock:
+            return self._live_snapshot_locked()
+
     def summary(self, uid):
         with self.lock:
             online_counts, online_sampled_at = self.online_counts, self.online_sampled_at
@@ -494,7 +558,7 @@ class PortalMeter:
             if not isinstance(health, dict):
                 health={}
             enabled=self.enabled_sources()
-            fresh=bool(enabled) and all(s not in getattr(self, 'failed_sources', set()) and _source_fresh(health, s) for s in enabled)
+            fresh = self._sources_fresh(enabled, health)
             measured=_measurement_total(m,enabled,uid)
             initialized=measured is not None
             gaps=m.get('gaps', [])
@@ -505,21 +569,14 @@ class PortalMeter:
             legacy=user.get('legacy_auth_value',user.get('used_bytes',0)) if isinstance(user,dict) else None
             if isinstance(legacy, float) and not math.isfinite(legacy):
                 legacy = None
-            now_ts=time.time()
-            live_fresh=(isinstance(self.live_snapshot, dict)
-                        and isinstance(self.live_snapshot.get('users'), dict)
-                        and isinstance(self.live_sampled_at, (int, float))
-                        and not isinstance(self.live_sampled_at, bool)
-                        and math.isfinite(self.live_sampled_at)
-                        and 0 <= now_ts - self.live_sampled_at < 45)
-            live_entry=self.live_snapshot['users'].get(safe_uid) if (live_fresh and safe_uid is not None) else None
+            live = self._live_snapshot_locked()
+            live_entry = live['users'].get(safe_uid) if live and safe_uid is not None else None
             if not isinstance(live_entry, dict):
                 live_entry={'ips': [], 'ok': False, 'hysteria_ok': False, 'reality_ok': False, 'error':'current online IP unavailable'}
             online_fresh=(isinstance(online_counts, dict)
                           and isinstance(online_sampled_at, (int, float))
-                          and not isinstance(online_sampled_at, bool)
-                          and math.isfinite(online_sampled_at)
-                          and 0 <= now_ts - online_sampled_at < 30)
+                          and _sample_fresh(online_counts, online_sampled_at,
+                                            getattr(self, '_online_clock', None), 30))
             online_dev = None
             if online_fresh:
                 raw_dev = online_counts.get(safe_uid, 0) if safe_uid is not None else 0
@@ -545,8 +602,7 @@ class PortalMeter:
         health = meter.get('health')
         health = health if isinstance(health, dict) else {}
         enabled = self.enabled_sources()
-        failed = getattr(self, 'failed_sources', set())
-        healthy = bool(enabled) and all(s not in failed and _source_fresh(health, s) for s in enabled)
+        healthy = self._sources_fresh(enabled, health)
         return meter, enabled, healthy and not _has_recent_gaps(meter)
 
     @staticmethod

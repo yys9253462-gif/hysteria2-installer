@@ -20570,13 +20570,16 @@ def serve(path):
         """
         if usage_meter is None:
             return set()
-        snapshot = getattr(usage_meter, 'live_snapshot', None)
-        sampled_at = getattr(usage_meter, 'live_sampled_at', 0)
-        if (not isinstance(snapshot, dict)
-                or isinstance(sampled_at, bool)
-                or not isinstance(sampled_at, (int, float))
-                or not math.isfinite(sampled_at)
-                or time.time() - sampled_at >= 45):
+        current = getattr(usage_meter, 'current_live_snapshot', None)
+        if callable(current):
+            snapshot = current()
+        else:
+            snapshot = getattr(usage_meter, 'live_snapshot', None)
+            sampled_at = getattr(usage_meter, 'live_sampled_at', 0)
+            if (isinstance(sampled_at, bool) or not isinstance(sampled_at, (int, float))
+                    or not math.isfinite(sampled_at) or not 0 <= time.time() - sampled_at < 45):
+                return set()
+        if not isinstance(snapshot, dict):
             return set()
         users_map = snapshot.get('users')
         row = users_map.get(uid) if isinstance(users_map, dict) else None
