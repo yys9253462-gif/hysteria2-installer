@@ -24,7 +24,7 @@ class PortalSaveKeepsCliWritesTests(unittest.TestCase):
         nodes = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in ('save_data', '_prepare_save_payload')]
         env = {'data': data, 'data_lock': threading.RLock(), 'json': json, 'hashlib': hashlib,
                'portal_path': path, 'atomic_write_private': portal.atomic_write_private,
-               'portal_state_file_lock': lambda *_: contextlib.nullcontext(), 'contextlib': contextlib,
+               'state_write_lock': threading.RLock(), 'portal_state_file_lock': lambda *_: contextlib.nullcontext(), 'contextlib': contextlib,
                'disk_state': {'digest': digest}, 'merge_cli_owned_state': portal.merge_cli_owned_state}
         exec(compile(ast.Module(body=nodes, type_ignores=[]), '<save>', 'exec'), env)
         return env

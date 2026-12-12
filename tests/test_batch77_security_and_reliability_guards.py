@@ -113,7 +113,7 @@ def _load_serve_nested(name: str, extra_ns: dict, nonlocal_to_global: bool = Fal
             ast.Global(names=stmt.names) if isinstance(stmt, ast.Nonlocal) else stmt
             for stmt in fn_copy.body
         ]
-    ns = dict(portal.__dict__)
+    ns = dict(portal.__dict__, state_write_lock=threading.RLock())
     ns.update(extra_ns)
     mod = ast.Module(body=[fn_copy], type_ignores=[])
     ast.fix_missing_locations(mod)
@@ -481,7 +481,7 @@ class Batch77SecurityAndReliabilityGuardsTests(unittest.TestCase):
             fn, ns = _load_serve_nested('apply_access', {
                 'data': data,
                 'data_lock': threading.RLock(),
-                'access_apply_lock': threading.RLock(),
+                'state_write_lock': threading.RLock(), 'access_apply_lock': threading.RLock(),
                 'reality_apply_lock': threading.RLock(),
                 'portal_path': Path('/tmp/portal.json'),
                 'blocked_user_ids': lambda: frozenset(blocked_set),

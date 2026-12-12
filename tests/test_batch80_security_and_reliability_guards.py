@@ -4,7 +4,6 @@ import ast
 import contextlib
 import copy
 import hashlib
-import hmac
 import io
 import json
 import math
@@ -515,7 +514,7 @@ class Batch80SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 'time': time,
                 'portal_path': p,
                 'atomic_write_private': tracked_write,
-                'portal_state_file_lock': blocking_file_lock,
+                'state_write_lock': threading.RLock(), 'portal_state_file_lock': blocking_file_lock,
                 'contextlib': contextlib,
                 'disk_state': {'digest': hashlib.sha256(raw).digest()},
                 'merge_cli_owned_state': portal.merge_cli_owned_state,
@@ -586,7 +585,7 @@ class Batch80SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 'time': time,
                 'portal_path': p,
                 'atomic_write_private': lambda path, payload: (abba_writes.append(threading.current_thread().name), portal.atomic_write_private(path, payload)),
-                'portal_state_file_lock': abba_file_lock,
+                'state_write_lock': threading.RLock(), 'portal_state_file_lock': abba_file_lock,
                 'contextlib': contextlib,
                 'disk_state': {'digest': hashlib.sha256(p.read_bytes()).digest()},
                 'merge_cli_owned_state': portal.merge_cli_owned_state,
@@ -635,7 +634,7 @@ class Batch80SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 'time': time,
                 'portal_path': p,
                 'atomic_write_private': portal.atomic_write_private,
-                'portal_state_file_lock': portal.portal_state_file_lock,
+                'state_write_lock': threading.RLock(), 'portal_state_file_lock': portal.portal_state_file_lock,
                 'contextlib': contextlib,
                 'disk_state': {'digest': hashlib.sha256(p.read_bytes()).digest()},
                 'merge_cli_owned_state': portal.merge_cli_owned_state,
@@ -705,7 +704,7 @@ class Batch80SecurityAndReliabilityGuardsTests(unittest.TestCase):
                         'time': time,
                         'portal_path': p,
                         'atomic_write_private': portal.atomic_write_private,
-                        'portal_state_file_lock': portal.portal_state_file_lock,
+                        'state_write_lock': threading.RLock(), 'portal_state_file_lock': portal.portal_state_file_lock,
                         'contextlib': contextlib,
                         'disk_state': {'digest': hashlib.sha256(p.read_bytes()).digest()},
                         'merge_cli_owned_state': portal.merge_cli_owned_state,

@@ -33,6 +33,7 @@ class ExpiryTests(unittest.TestCase):
  def test_delete_failure_returns_retryable_503(self):
   f=handler_node('_route_users_delete');f.name='delete'
   state={'users':{'probe':{'status':'active'}}};env={'data':state,'data_lock':threading.RLock(),'regenerate_page':lambda:None,'reality_registry':portal.reality_registry,'VALID_USER_ID_RE':re.compile('^[a-z]+$'),'MASTER_USER_ID':'admin_master','ip_tracker':{},'speed_tracker':{},'global_ip_deny':{},'drop_meter_totals':portal.drop_meter_totals,'pending_revocations':portal.pending_revocations,'apply_access':lambda ids:False,'copy':__import__('copy'),'save_data':lambda:None,'AtomicWriteDurabilityError':portal.AtomicWriteDurabilityError}
+  env.update(state_write_lock=threading.RLock(), _refresh_user_page=portal._refresh_user_page)
   exec(compile(ast.fix_missing_locations(ast.Module(body=[f],type_ignores=[])),'branch','exec'),env)
   class Fake:
    def reply_json(self,status,body):return status,body

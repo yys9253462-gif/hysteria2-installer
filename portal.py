@@ -12439,13 +12439,76 @@ def _make_session_routes(
     return SessionRoutes
 
 
+def _restore_user_fields(user, previous, fields):
+    """仅复原本次请求改动的字段，保留写盘期间计量线程更新的 used_bytes。"""
+    for field in fields:
+        if field in previous:
+            user[field] = previous[field]
+        else:
+            user.pop(field, None)
+
+
+def _user_meter_rollback(data, user_id, previous, record):
+    """仅复原本户对账调整和退役标识，保留并发计量的新用量。"""
+    staged_used = record['used_bytes']
+    had_meter = 'usage_meter' in data
+    meter = config_section(data, 'usage_meter')
+    had_adjustments = 'adjustments' in meter
+    adjustments = config_section(meter, 'adjustments')
+    had_adjustment = user_id in adjustments
+    adjustment = adjustments.get(user_id)
+    retired = meter.get('retired_users')
+    position = retired.index(user_id) if isinstance(retired, list) and user_id in retired else None
+
+    def rollback():
+        # 采样会原地更新临时账户记录。撤回绝对用量调整时保留本次落盘期间新增的字节。
+        if isinstance(previous, dict):
+            before = previous.get('used_bytes', 0)
+            sampled = record.get('used_bytes')
+            if type(before) is int and before >= 0 and type(sampled) is int:
+                if sampled != staged_used:
+                    previous['used_bytes'] = max(0, before + sampled - staged_used)
+                if 'legacy_auth_value' not in previous and 'legacy_auth_value' in record:
+                    previous['legacy_auth_value'] = before if before != staged_used else record['legacy_auth_value']
+        current = data.get('usage_meter')
+        if not isinstance(current, dict):
+            return
+        entries = current.get('adjustments')
+        if isinstance(entries, dict):
+            if had_adjustment:
+                entries[user_id] = adjustment
+            else:
+                entries.pop(user_id, None)
+            if not entries and not had_adjustments:
+                current.pop('adjustments', None)
+        users = current.get('retired_users')
+        if position is not None and isinstance(users, list) and user_id not in users:
+            users.insert(position, user_id)
+        if not had_meter and not current:
+            data.pop('usage_meter', None)
+    return rollback
+
+
+def _refresh_user_page(regenerate_page):
+    """已保存的权限变更必须继续同步，派生页面失败单独报告。"""
+    try:
+        regenerate_page()
+        return True
+    except Exception as exc:
+        _log_ignored('user_page_refresh', exc)
+        return False
+
+
 def _make_user_routes(
-    *, data, data_lock, save_data, portal_path, meta_path, regenerate_page, apply_access,
+    *, data, data_lock, state_write_lock, save_data, portal_path, meta_path, regenerate_page, apply_access,
     VALID_USER_ID_RE, _active_anytls_config, _active_reality_config, _active_tuic_config,
     _active_vlessenc_config, _active_vmess_config, _served_singbox_config, global_ip_deny, ip_tracker,
     live_online_ips, speed_tracker, usage_list_summary,
 ):
     """账户创建、修改、续期、撤销与跨节点设备限制。"""
+    # 每个门户实例的账户写请求串行完成内存变更、落盘和失败复原。
+    # 保存之前释放 data_lock。协议同步和网络响应在写锁外执行，鉴权不需要写锁。
+
     class UserRoutes:
         def _kick_old_password_sessions(self, user_id):
             """改密码后断开该用户的 Hy2 会话（2026-11-03 修）。
@@ -12559,167 +12622,159 @@ def _make_user_routes(
             save_err_msg = ''
             _missing_meter = object()
             previous_record = None
-            previous_meter = _missing_meter
             previous_reality_users = _missing_meter
-            with data_lock:
-                _raw_users = data.get('users')
-                users_map = _raw_users if isinstance(_raw_users, dict) else {}
-                existing = users_map.get(user_id)
-                # 条目被改坏时按「不存在」覆盖掉（2026-11-06 修）：否则
-                # `'view_nonce' in existing` / existing.get 抛 TypeError/AttributeError，
-                # 坏条目也没法通过重建修复。
-                if not isinstance(existing, dict):
-                    existing = None
-                # 只认明确的真值：字符串 "0"/"false" 不该被当成 true。
-                _create_only = str(params.get('create_only', '')).strip().lower() in ('1', 'true', 'yes', 'on')
-                if _create_only and existing is not None:
-                    conflict = (409, 'User already exists')
-                elif existing is None and user_id in pending_revocations(data):
-                    # 同名旧账号的收回还没完成（2026-11-04 修）：此时重建，worker 每 5 秒
-                    # 会把新账号当成待收回对象踢下线，故障不消失就一直踢。
-                    conflict = (409, 'Revocation of the previous account with this user_id is still pending; retry later')
-                elif params.get('password') and password_taken(users_map, pwd, user_id):
-                    conflict = (409, 'Password already in use by another user')
-                if conflict is None:
-                    record = {
-                        'password': pwd,
-                        'expires_at': expires,
-                        'ip_limit': ip_limit,
-                        'limit_bytes': limit_bytes,
-                        'used_bytes': initial_used,
-                        'status': 'active' if want_active else 'disabled',
-                        'created_at': now_ts,
-                        'note': note,
-                        'view_nonce': secrets.token_hex(8),
-                    }
-                    if existing is not None:
-                        # 更新已有用户不能换 nonce，否则发出去的分享链接会失效。
-                        if 'view_nonce' in existing:
-                            record['view_nonce'] = existing['view_nonce']
-                        else:
-                            record.pop('view_nonce')
-                        # 显式传入的字段以本次请求为准；没传才保留旧值
-                        # （2026-10-29 修：旧实现无条件保留旧 status/用量，
-                        # 控制台对账时传 active=false 或 limit_bytes 会被静默忽略）。
-                        if 'used_bytes' not in params:
-                            _old_used = existing.get('used_bytes')
-                            if isinstance(_old_used, bool):
-                                record['used_bytes'] = 0
+            with state_write_lock:
+                with data_lock:
+                    _raw_users = data.get('users')
+                    users_map = _raw_users if isinstance(_raw_users, dict) else {}
+                    existing = users_map.get(user_id)
+                    # 条目被改坏时按「不存在」覆盖掉（2026-11-06 修）：否则
+                    # `'view_nonce' in existing` / existing.get 抛 TypeError/AttributeError，
+                    # 坏条目也没法通过重建修复。
+                    if not isinstance(existing, dict):
+                        existing = None
+                    # 只认明确的真值：字符串 "0"/"false" 不该被当成 true。
+                    _create_only = str(params.get('create_only', '')).strip().lower() in ('1', 'true', 'yes', 'on')
+                    if _create_only and existing is not None:
+                        conflict = (409, 'User already exists')
+                    elif existing is None and user_id in pending_revocations(data):
+                        # 同名旧账号的收回还没完成（2026-11-04 修）：此时重建，worker 每 5 秒
+                        # 会把新账号当成待收回对象踢下线，故障不消失就一直踢。
+                        conflict = (409, 'Revocation of the previous account with this user_id is still pending; retry later')
+                    elif params.get('password') and password_taken(users_map, pwd, user_id):
+                        conflict = (409, 'Password already in use by another user')
+                    if conflict is None:
+                        record = {
+                            'password': pwd,
+                            'expires_at': expires,
+                            'ip_limit': ip_limit,
+                            'limit_bytes': limit_bytes,
+                            'used_bytes': initial_used,
+                            'status': 'active' if want_active else 'disabled',
+                            'created_at': now_ts,
+                            'note': note,
+                            'view_nonce': secrets.token_hex(8),
+                        }
+                        if existing is not None:
+                            # 更新已有用户不能换 nonce，否则发出去的分享链接会失效。
+                            if 'view_nonce' in existing:
+                                record['view_nonce'] = existing['view_nonce']
                             else:
-                                try:
-                                    record['used_bytes'] = max(0, int(_old_used or 0))
-                                except (TypeError, ValueError, OverflowError):
+                                record.pop('view_nonce')
+                            # 显式传入的字段以本次请求为准；没传才保留旧值
+                            # （2026-10-29 修：旧实现无条件保留旧 status/用量，
+                            # 控制台对账时传 active=false 或 limit_bytes 会被静默忽略）。
+                            if 'used_bytes' not in params:
+                                _old_used = existing.get('used_bytes')
+                                if isinstance(_old_used, bool):
                                     record['used_bytes'] = 0
-                        record['created_at'] = existing.get('created_at', now_ts)
-                        if 'legacy_auth_value' in existing:
-                            record['legacy_auth_value'] = existing['legacy_auth_value']
-                        if 'active' not in params:
-                            record['status'] = existing.get('status', 'active')
-                        for param, field in (('password', 'password'), ('ip_limit', 'ip_limit'),
-                                             ('traffic_gb', 'limit_bytes'), ('note', 'note')):
-                            if ((param not in params and not (param == 'traffic_gb' and 'limit_bytes' in params))
-                                    or (param == 'password' and not params.get(param))):
-                                record[field] = existing.get(field, record[field])
-                        # traffic_gb 与 limit_bytes 都没传时才沿用旧配额，损坏非数值时回退 0。
-                        if 'traffic_gb' not in params and 'limit_bytes' not in params:
-                            _old_lim = existing.get('limit_bytes')
-                            if isinstance(_old_lim, bool):
-                                record['limit_bytes'] = 0
-                            else:
-                                try:
-                                    record['limit_bytes'] = max(0, int(_old_lim or 0))
-                                except (TypeError, ValueError, OverflowError):
+                                else:
+                                    try:
+                                        record['used_bytes'] = max(0, int(_old_used or 0))
+                                    except (TypeError, ValueError, OverflowError):
+                                        record['used_bytes'] = 0
+                            record['created_at'] = existing.get('created_at', now_ts)
+                            if 'legacy_auth_value' in existing:
+                                record['legacy_auth_value'] = existing['legacy_auth_value']
+                            if 'active' not in params:
+                                record['status'] = existing.get('status', 'active')
+                            for param, field in (('password', 'password'), ('ip_limit', 'ip_limit'),
+                                                 ('traffic_gb', 'limit_bytes'), ('note', 'note')):
+                                if ((param not in params and not (param == 'traffic_gb' and 'limit_bytes' in params))
+                                        or (param == 'password' and not params.get(param))):
+                                    record[field] = existing.get(field, record[field])
+                            # traffic_gb 与 limit_bytes 都没传时才沿用旧配额，损坏非数值时回退 0。
+                            if 'traffic_gb' not in params and 'limit_bytes' not in params:
+                                _old_lim = existing.get('limit_bytes')
+                                if isinstance(_old_lim, bool):
                                     record['limit_bytes'] = 0
-                        if 'duration_days' not in params and 'expires_at' not in params:
-                            record['expires_at'] = existing.get('expires_at', record['expires_at'])
-                    if existing is not None:
-                        rotate_user_view_key_on_change(existing, record)
-                        password_changed = (isinstance(existing, dict)
-                                            and existing.get('password') != record.get('password'))
-                    previous_record = copy.deepcopy(existing)
-                    previous_meter = (copy.deepcopy(data['usage_meter'])
-                                      if 'usage_meter' in data else _missing_meter)
-                    previous_reality_users = (copy.deepcopy(data['reality_users'])
-                                              if 'reality_users' in data else _missing_meter)
-                    if conflict is None and 'used_bytes' in params:
-                        save_err_msg = 'Reconciliation save failed; disk state may require verification'
-                        try:
-                            reconcile_meter_usage(data, user_id, initial_used)
+                                else:
+                                    try:
+                                        record['limit_bytes'] = max(0, int(_old_lim or 0))
+                                    except (TypeError, ValueError, OverflowError):
+                                        record['limit_bytes'] = 0
+                            if 'duration_days' not in params and 'expires_at' not in params:
+                                record['expires_at'] = existing.get('expires_at', record['expires_at'])
+                        if existing is not None:
+                            rotate_user_view_key_on_change(existing, record)
+                            password_changed = (isinstance(existing, dict)
+                                                and existing.get('password') != record.get('password'))
+                        previous_had_user = user_id in users_map
+                        previous_record = copy.deepcopy(users_map.get(user_id))
+                        rollback_meter = _user_meter_rollback(data, user_id, previous_record, record)
+                        previous_reality_users = (copy.deepcopy(data['reality_users'])
+                                                  if 'reality_users' in data else _missing_meter)
+                        if conflict is None and 'used_bytes' in params:
+                            save_err_msg = 'Reconciliation save failed; disk state may require verification'
+                            try:
+                                reconcile_meter_usage(data, user_id, initial_used)
+                                restore_meter_user(data, user_id)
+                                if not isinstance(data.get('users'), dict):
+                                    data['users'] = {}
+                                data['users'][user_id] = record
+                            except ValueError:
+                                rollback_meter()
+                                conflict = (409, 'Invalid meter ledger; reconciliation not applied')
+                        elif conflict is None:
+                            save_err_msg = 'User save failed; disk state may require verification'
                             restore_meter_user(data, user_id)
                             if not isinstance(data.get('users'), dict):
                                 data['users'] = {}
                             data['users'][user_id] = record
-                        except ValueError:
-                            if previous_meter is _missing_meter:
-                                data.pop('usage_meter', None)
+                        if conflict is None:
+                            pwd, expires = record['password'], record['expires_at']
+                            ip_limit, limit_bytes = record['ip_limit'], record['limit_bytes']
+                            status_after = record.get('status', 'active')
+                            _uaa = globals().get('user_access_allowed')
+                            if callable(_uaa):
+                                _access_ok = _uaa(record, now=now_ts)
                             else:
-                                data['usage_meter'] = previous_meter
-                            conflict = (409, 'Invalid meter ledger; reconciliation not applied')
-                    elif conflict is None:
-                        save_err_msg = 'User save failed; disk state may require verification'
-                        restore_meter_user(data, user_id)
-                        if not isinstance(data.get('users'), dict):
-                            data['users'] = {}
-                        data['users'][user_id] = record
-                    if conflict is None:
-                        pwd, expires = record['password'], record['expires_at']
-                        ip_limit, limit_bytes = record['ip_limit'], record['limit_bytes']
-                        status_after = record.get('status', 'active')
-                        _uaa = globals().get('user_access_allowed')
-                        if callable(_uaa):
-                            _access_ok = _uaa(record, now=now_ts)
-                        else:
-                            _exp_val = record.get('expires_at')
-                            _lim_val = record.get('limit_bytes')
-                            _used_val = record.get('used_bytes')
-                            _exp_over = (
-                                isinstance(_exp_val, (int, float)) and not isinstance(_exp_val, bool)
-                                and _exp_val > 0 and _exp_val <= now_ts
+                                _exp_val = record.get('expires_at')
+                                _lim_val = record.get('limit_bytes')
+                                _used_val = record.get('used_bytes')
+                                _exp_over = (
+                                    isinstance(_exp_val, (int, float)) and not isinstance(_exp_val, bool)
+                                    and _exp_val > 0 and _exp_val <= now_ts
+                                )
+                                _quota_over = (
+                                    isinstance(_lim_val, (int, float)) and not isinstance(_lim_val, bool)
+                                    and isinstance(_used_val, (int, float)) and not isinstance(_used_val, bool)
+                                    and _lim_val > 0 and _used_val >= _lim_val
+                                )
+                                _access_ok = (status_after == 'active') and not _exp_over and not _quota_over
+                            existing_revoked = (existing is not None) and (
+                                status_after != 'active' or not _access_ok
                             )
-                            _quota_over = (
-                                isinstance(_lim_val, (int, float)) and not isinstance(_lim_val, bool)
-                                and isinstance(_used_val, (int, float)) and not isinstance(_used_val, bool)
-                                and _lim_val > 0 and _used_val >= _lim_val
-                            )
-                            _access_ok = (status_after == 'active') and not _exp_over and not _quota_over
-                        existing_revoked = (existing is not None) and (
-                            status_after != 'active' or not _access_ok
-                        )
-                        # 同步 Reality 账号表（2026-10-03）：一个 Hy2 用户
-                        # 对应一个 VLESS UUID，开户即生效。
-                        reality_registry(data)
-                        rcfg = dict(config_section(data, 'reality_config'))
-                        vcfg_active = dict(config_section(data, 'vmess_config'))
-                        ecfg_active = dict(config_section(data, 'vlessenc_config'))
+                            # 同步 Reality 账号表（2026-10-03）：一个 Hy2 用户
+                            # 对应一个 VLESS UUID，开户即生效。
+                            reality_registry(data)
+                            rcfg = dict(config_section(data, 'reality_config'))
+                            vcfg_active = dict(config_section(data, 'vmess_config'))
+                            ecfg_active = dict(config_section(data, 'vlessenc_config'))
+                if conflict is None:
+                    # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
+                    try:
+                        save_data()
+                    except AtomicWriteDurabilityError:
+                        # 文件已替换：保留新值并继续同步协议，随后返回不确定状态。
+                        durability_uncertain = True
+                    except OSError:
+                        with data_lock:
+                            if not previous_had_user:
+                                if isinstance(data.get('users'), dict):
+                                    data['users'].pop(user_id, None)
+                            else:
+                                if not isinstance(data.get('users'), dict):
+                                    data['users'] = {}
+                                data['users'][user_id] = previous_record
+                            rollback_meter()
+                            if previous_reality_users is _missing_meter:
+                                data.pop('reality_users', None)
+                            else:
+                                data['reality_users'] = previous_reality_users
+                        conflict = (503, save_err_msg)
             if conflict is not None:
-                # 锁已释放，现在才写响应。
                 return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
-            # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
-            try:
-                save_data()
-            except AtomicWriteDurabilityError:
-                # 文件已替换：保留新值并继续同步协议，随后返回不确定状态。
-                durability_uncertain = True
-            except OSError:
-                with data_lock:
-                    if previous_record is None:
-                        if isinstance(data.get('users'), dict):
-                            data['users'].pop(user_id, None)
-                    else:
-                        if not isinstance(data.get('users'), dict):
-                            data['users'] = {}
-                        data['users'][user_id] = previous_record
-                    if previous_meter is _missing_meter:
-                        data.pop('usage_meter', None)
-                    else:
-                        data['usage_meter'] = previous_meter
-                    if previous_reality_users is _missing_meter:
-                        data.pop('reality_users', None)
-                    else:
-                        data['reality_users'] = previous_reality_users
-                return self.reply_json(503, {'ok': False, 'error': save_err_msg})
-            if not durability_uncertain:
-                regenerate_page()
             # 新密码或既有账号对账停权已落盘：在备用协议同步之前即刻踢断旧主协议会话，
             # 防止备用协议返回 503 且重试后因密码或状态差分归零导致永久漏踢。
             if (password_changed or existing_revoked) and hasattr(self, '_kick_old_password_sessions'):
@@ -12742,17 +12797,15 @@ def _make_user_routes(
                     except Exception as _kerr:
                         _log_ignored('create_kick_queue', _kerr)
 
-            # 受控对账开户必须确认Reality生效；失败可GET→update同值重试。
-            if _create_only and Path('/etc/hysteria/xray.json').exists():
-                if not self._sync_reality_clients():
-                    return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
-            else:
-                if not self._sync_reality_clients():
-                    return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
+            page_ok = durability_uncertain or _refresh_user_page(regenerate_page)
+            if not self._sync_reality_clients():
+                return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
             if durability_uncertain:
                 return self.reply_json(503, {'ok': False,
                     'error': 'Reconciliation saved but durability uncertain; verify and retry'})
 
+            if not page_ok:
+                return self.reply_json(503, {'ok': False, 'error': 'User change saved but page refresh failed; verify current state'})
             rcfg = _active_reality_config()
             vcfg_active = _active_vmess_config()
             ecfg_active = _active_vlessenc_config()
@@ -12874,73 +12927,71 @@ def _make_user_routes(
             access_revoked = False
             result = None
             previous = None
-            with data_lock:
-                _raw_users = data.get('users')
-                users_map = _raw_users if isinstance(_raw_users, dict) else {}
-                u = users_map.get(user_id)
-                if not isinstance(u, dict):   # 条目改坏同样按不存在（2026-11-06 修）
-                    conflict = (404, 'User not found')
-                elif 'password' in changes and password_taken(users_map, changes['password'], user_id):
-                    conflict = (409, 'Password already in use by another user')
-                else:
-                    previous = copy.deepcopy(u)
-                    u.update(changes)
-                    password_changed = previous.get('password') != u.get('password')
-                    status_disabled = u.get('status') == 'disabled'
-                    now_ts = int(time.time())
-                    _uaa = globals().get('user_access_allowed')
-                    if callable(_uaa):
-                        access_revoked = not _uaa(u, now=now_ts)
+            with state_write_lock:
+                with data_lock:
+                    _raw_users = data.get('users')
+                    users_map = _raw_users if isinstance(_raw_users, dict) else {}
+                    u = users_map.get(user_id)
+                    if not isinstance(u, dict):   # 条目改坏同样按不存在（2026-11-06 修）
+                        conflict = (404, 'User not found')
+                    elif 'password' in changes and password_taken(users_map, changes['password'], user_id):
+                        conflict = (409, 'Password already in use by another user')
                     else:
-                        _st_val = u.get('status', 'active')
-                        _exp_val = u.get('expires_at')
-                        _lim_val = u.get('limit_bytes', 0)
-                        _used_val = u.get('used_bytes', 0)
-                        _exp_bad = False
-                        if _exp_val is not None:
-                            if isinstance(_exp_val, bool):
-                                _exp_bad = True
+                        previous = copy.deepcopy(u)
+                        u.update(changes)
+                        password_changed = previous.get('password') != u.get('password')
+                        status_disabled = u.get('status') == 'disabled'
+                        now_ts = int(time.time())
+                        _uaa = globals().get('user_access_allowed')
+                        if callable(_uaa):
+                            access_revoked = not _uaa(u, now=now_ts)
+                        else:
+                            _st_val = u.get('status', 'active')
+                            _exp_val = u.get('expires_at')
+                            _lim_val = u.get('limit_bytes', 0)
+                            _used_val = u.get('used_bytes', 0)
+                            _exp_bad = False
+                            if _exp_val is not None:
+                                if isinstance(_exp_val, bool):
+                                    _exp_bad = True
+                                else:
+                                    try:
+                                        _exp_f = float(_exp_val)
+                                        _exp_bad = (not (float('-inf') < _exp_f < float('inf'))) or (_exp_f <= now_ts)
+                                    except (TypeError, ValueError, OverflowError):
+                                        _exp_bad = True
+                            _quota_bad = False
+                            if isinstance(_lim_val, bool) or isinstance(_used_val, bool):
+                                _quota_bad = True
                             else:
                                 try:
-                                    _exp_f = float(_exp_val)
-                                    _exp_bad = (not (float('-inf') < _exp_f < float('inf'))) or (_exp_f <= now_ts)
+                                    if ((isinstance(_lim_val, float) and (not (float('-inf') < _lim_val < float('inf')) or not _lim_val.is_integer()))
+                                            or (isinstance(_used_val, float) and (not (float('-inf') < _used_val < float('inf')) or not _used_val.is_integer()))):
+                                        _quota_bad = True
+                                    else:
+                                        _lim_i = int(_lim_val)
+                                        _used_i = int(_used_val)
+                                        _quota_bad = (_lim_i < 0 or _used_i < 0 or (_lim_i > 0 and _used_i >= _lim_i))
                                 except (TypeError, ValueError, OverflowError):
-                                    _exp_bad = True
-                        _quota_bad = False
-                        if isinstance(_lim_val, bool) or isinstance(_used_val, bool):
-                            _quota_bad = True
-                        else:
-                            try:
-                                if ((isinstance(_lim_val, float) and (not (float('-inf') < _lim_val < float('inf')) or not _lim_val.is_integer()))
-                                        or (isinstance(_used_val, float) and (not (float('-inf') < _used_val < float('inf')) or not _used_val.is_integer()))):
                                     _quota_bad = True
-                                else:
-                                    _lim_i = int(_lim_val)
-                                    _used_i = int(_used_val)
-                                    _quota_bad = (_lim_i < 0 or _used_i < 0 or (_lim_i > 0 and _used_i >= _lim_i))
-                            except (TypeError, ValueError, OverflowError):
-                                _quota_bad = True
-                        access_revoked = (_st_val != 'active') or _exp_bad or _quota_bad
-                    rotate_user_view_key_on_change(previous, u)
-                    result = {k: copy.deepcopy(v) for k, v in u.items() if k not in ('password', 'view_nonce')}
-                    # 与 users/list 对齐：同时给 traffic_* 与原始名，任一套都能读到。
-                    result.setdefault('traffic_limit_bytes', result.get('limit_bytes', 0))
-                    result.setdefault('traffic_used_bytes', result.get('used_bytes', 0))
+                            access_revoked = (_st_val != 'active') or _exp_bad or _quota_bad
+                        rotate_user_view_key_on_change(previous, u)
+                        result = {k: copy.deepcopy(v) for k, v in u.items() if k not in ('password', 'view_nonce')}
+                        # 与 users/list 对齐：同时给 traffic_* 与原始名，任一套都能读到。
+                        result.setdefault('traffic_limit_bytes', result.get('limit_bytes', 0))
+                        result.setdefault('traffic_used_bytes', result.get('used_bytes', 0))
+                if conflict is None:
+                    # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
+                    try:
+                        save_data()
+                    except AtomicWriteDurabilityError:
+                        durability_uncertain = True
+                    except OSError:
+                        with data_lock:
+                            _restore_user_fields(u, previous, (*changes, 'view_nonce'))
+                        conflict = (503, 'User update save failed; disk state may require verification')
             if conflict is not None:
-                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
                 return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
-            # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
-            try:
-                save_data()
-            except AtomicWriteDurabilityError:
-                durability_uncertain = True
-            except OSError:
-                with data_lock:
-                    if isinstance(data.get('users'), dict):
-                        data['users'][user_id] = previous
-                return self.reply_json(503, {'ok': False, 'error': 'User update save failed; disk state may require verification'})
-            if not durability_uncertain:
-                regenerate_page()
             # 新密码/停用态/到期超额停权已落盘：先踢断 Hy2 在线会话，不被备用协议同步失败阻断，
             # 避免 503 重试时差分归零而永久漏踢既有会话；踢断失败入队待撤权队列重试，改密失败同步登记 _pending_password_kicks。
             if (password_changed or status_disabled or access_revoked) and hasattr(self, '_kick_old_password_sessions'):
@@ -12979,11 +13030,14 @@ def _make_user_routes(
                             data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
                         return self.reply_json(503, {'ok': False, 'error': 'Pending revocation clear save failed; retry required'})
             # 即使同值也重试权威同步；不得因上次写入已落盘而吞掉重载失败。
+            page_ok = durability_uncertain or _refresh_user_page(regenerate_page)
             if not self._sync_reality_clients():
                 return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
             if durability_uncertain:
                 return self.reply_json(503, {'ok': False,
                     'error': 'User update saved but durability uncertain; verify and retry'})
+            if not page_ok:
+                return self.reply_json(503, {'ok': False, 'error': 'User change saved but page refresh failed; verify current state'})
             return self.reply_json(200, {'ok': True, 'user_id': user_id, 'user': result})
 
         def _route_users_renew(self, params, now_ts):
@@ -13010,73 +13064,71 @@ def _make_user_routes(
             conflict = None
             durability_uncertain = False
             previous = None
-            with data_lock:
-                _raw_users = data.get('users')
-                u = _raw_users.get(user_id) if isinstance(_raw_users, dict) else None
-                # 条目被改成数字 / 字符串时按不存在处理（2026-11-06 修）：`not u` 放行后
-                # u.get 抛 AttributeError，续费在锁内 500。
-                if not isinstance(u, dict):
-                    conflict = (404, 'User not found')
-                else:
-                    # expires_at 可能是 None（「永久」的表示方式之一）：
-                    # max(None, int) 会抛 TypeError，而这里在锁内、无兜底，
-                    # 连接会被直接掐断（2026-10-29 修）。
-                    try:
-                        # 永久账号（未设到期）续费只加流量（2026-11-12 修，与下面不限量同理）：
-                        # 旧实现 int(None or 0) 当成早已过期，写成「今天 + N 天」，extend_days
-                        # 缺省 30 —— 商城只想加流量时，永久用户被悄悄改成 30 天后停。
-                        raw_expiry = u.get('expires_at')
-                        if isinstance(raw_expiry, bool):
-                            raise ValueError()
-                        if isinstance(raw_expiry, float) and (not math.isfinite(raw_expiry) or not raw_expiry.is_integer()):
-                            raise ValueError()
-                        if isinstance(raw_expiry, str) and (not raw_expiry.strip().isascii() or len(raw_expiry.strip()) > 24):
-                            raise ValueError()
-                        if raw_expiry is None:
-                            new_expiry = None
-                        else:
-                            base_time = max(int(raw_expiry), now_ts)
-                            new_expiry = int(base_time) + days * 86400
-                        # limit_bytes=0 表示不限量：加流量不能把它变成「只有本次加的量」，
-                        # 已用超过这个量的用户续费后反而立刻被停（2026-11-04 修）。
-                        raw_limit = u.get('limit_bytes')
-                        if isinstance(raw_limit, bool):
-                            raise ValueError()
-                        if isinstance(raw_limit, float) and (not math.isfinite(raw_limit) or not raw_limit.is_integer()):
-                            raise ValueError()
-                        if isinstance(raw_limit, str) and (not raw_limit.strip().isascii() or len(raw_limit.strip()) > 24):
-                            raise ValueError()
-                        old_limit = int(raw_limit or 0)
-                        new_limit = old_limit + added_bytes if old_limit > 0 else old_limit
-                        if ((new_expiry is not None and not 0 <= new_expiry <= 253402300799)
-                                or not 0 <= new_limit <= 2**63 - 1):
-                            raise ValueError()
-                    except (ValueError, TypeError, OverflowError):
-                        conflict = (400, 'Renewal exceeds supported limits')
-                    else:
-                        # 不能无条件写 status='active'：管理员因滥用手动停用的
-                        # 用户，控制台一续费就会被静默恢复可用（2026-10-29 修）。
-                        # 到期与否由 expires_at 判定，不依赖 status。
-                        previous = copy.deepcopy(u)
-                        u.update(expires_at=new_expiry, limit_bytes=new_limit)
-                        exp_at = u['expires_at']
-                        lim_b = u.get('limit_bytes', 0)
-                        status_now = u.get('status', 'active')
-            if conflict is not None:
-                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
-            # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
-            try:
-                save_data()
-            except AtomicWriteDurabilityError:
-                durability_uncertain = True
-            except OSError:
+            with state_write_lock:
                 with data_lock:
-                    if isinstance(data.get('users'), dict):
-                        data['users'][user_id] = previous
-                return self.reply_json(503, {'ok': False, 'error': 'Renewal save failed; disk state may require verification'})
-            if not durability_uncertain:
-                regenerate_page()
+                    _raw_users = data.get('users')
+                    u = _raw_users.get(user_id) if isinstance(_raw_users, dict) else None
+                    # 条目被改成数字 / 字符串时按不存在处理（2026-11-06 修）：`not u` 放行后
+                    # u.get 抛 AttributeError，续费在锁内 500。
+                    if not isinstance(u, dict):
+                        conflict = (404, 'User not found')
+                    else:
+                        # expires_at 可能是 None（「永久」的表示方式之一）：
+                        # max(None, int) 会抛 TypeError，而这里在锁内、无兜底，
+                        # 连接会被直接掐断（2026-10-29 修）。
+                        try:
+                            # 永久账号（未设到期）续费只加流量（2026-11-12 修，与下面不限量同理）：
+                            # 旧实现 int(None or 0) 当成早已过期，写成「今天 + N 天」，extend_days
+                            # 缺省 30 —— 商城只想加流量时，永久用户被悄悄改成 30 天后停。
+                            raw_expiry = u.get('expires_at')
+                            if isinstance(raw_expiry, bool):
+                                raise ValueError()
+                            if isinstance(raw_expiry, float) and (not math.isfinite(raw_expiry) or not raw_expiry.is_integer()):
+                                raise ValueError()
+                            if isinstance(raw_expiry, str) and (not raw_expiry.strip().isascii() or len(raw_expiry.strip()) > 24):
+                                raise ValueError()
+                            if raw_expiry is None:
+                                new_expiry = None
+                            else:
+                                base_time = max(int(raw_expiry), now_ts)
+                                new_expiry = int(base_time) + days * 86400
+                            # limit_bytes=0 表示不限量：加流量不能把它变成「只有本次加的量」，
+                            # 已用超过这个量的用户续费后反而立刻被停（2026-11-04 修）。
+                            raw_limit = u.get('limit_bytes')
+                            if isinstance(raw_limit, bool):
+                                raise ValueError()
+                            if isinstance(raw_limit, float) and (not math.isfinite(raw_limit) or not raw_limit.is_integer()):
+                                raise ValueError()
+                            if isinstance(raw_limit, str) and (not raw_limit.strip().isascii() or len(raw_limit.strip()) > 24):
+                                raise ValueError()
+                            old_limit = int(raw_limit or 0)
+                            new_limit = old_limit + added_bytes if old_limit > 0 else old_limit
+                            if ((new_expiry is not None and not 0 <= new_expiry <= 253402300799)
+                                    or not 0 <= new_limit <= 2**63 - 1):
+                                raise ValueError()
+                        except (ValueError, TypeError, OverflowError):
+                            conflict = (400, 'Renewal exceeds supported limits')
+                        else:
+                            # 不能无条件写 status='active'：管理员因滥用手动停用的
+                            # 用户，控制台一续费就会被静默恢复可用（2026-10-29 修）。
+                            # 到期与否由 expires_at 判定，不依赖 status。
+                            previous = copy.deepcopy(u)
+                            u.update(expires_at=new_expiry, limit_bytes=new_limit)
+                            exp_at = u['expires_at']
+                            lim_b = u.get('limit_bytes', 0)
+                            status_now = u.get('status', 'active')
+                if conflict is None:
+                    # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
+                    try:
+                        save_data()
+                    except AtomicWriteDurabilityError:
+                        durability_uncertain = True
+                    except OSError:
+                        with data_lock:
+                            _restore_user_fields(u, previous, ('expires_at', 'limit_bytes'))
+                        conflict = (503, 'Renewal save failed; disk state may require verification')
+            if conflict is not None:
+                return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
             # 续费落盘后若锁内重判用户已恢复准入且无未完成改密踢断，则清理残留待撤销记录并持久化。
             _clear_fn = globals().get('_clear_restored_pending_revocation_in_lock')
             _need_clear_save = False
@@ -13094,11 +13146,14 @@ def _make_user_routes(
                     return self.reply_json(503, {'ok': False, 'error': 'Pending revocation clear save failed; retry required'})
             # 续费后立即同步协议客户端：过期用户续费后不必等 5 秒的
             # 后台 worker 才恢复连接。
+            page_ok = durability_uncertain or _refresh_user_page(regenerate_page)
             if not self._sync_reality_clients():
                 return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
             if durability_uncertain:
                 return self.reply_json(503, {'ok': False,
                     'error': 'Renewal saved but durability uncertain; verify and retry'})
+            if not page_ok:
+                return self.reply_json(503, {'ok': False, 'error': 'User change saved but page refresh failed; verify current state'})
             return self.reply_json(200, {'ok': True, 'user_id': user_id,
                                          'expires_at': exp_at, 'limit_bytes': lim_b,
                                          'traffic_gb': round(lim_b / (1024**3), 3),
@@ -13147,111 +13202,119 @@ def _make_user_routes(
             # 与 Web 表单同一条保护：机主账号注销 = 主密码在 /auth 里失效。
             if user_id == MASTER_USER_ID:
                 return self.reply_json(400, {'ok': False, 'error': 'Cannot delete the master account'})
-            with data_lock:
-                _raw_users = data.get('users')
-                users_map = _raw_users if isinstance(_raw_users, dict) else {}
-                previous_global_deny = copy.deepcopy(global_ip_deny.get(user_id))
-                previous_had_pending_key = '_pending_revocations' in data
-                previous_user_was_pending = user_id in pending_revocations(data)
-                meter_obj = data.get('usage_meter')
-                previous_had_meter_total = False
-                previous_meter_total = None
-                previous_had_meter_adj = False
-                previous_meter_adj = None
-                previous_had_retired_key = False
-                previous_retired_val = None
-                previous_user_was_retired = False
-                if isinstance(meter_obj, dict):
-                    totals_obj = meter_obj.get('totals')
-                    if isinstance(totals_obj, dict) and user_id in totals_obj:
-                        previous_had_meter_total = True
-                        previous_meter_total = copy.deepcopy(totals_obj[user_id])
-                    adj_obj = meter_obj.get('adjustments')
-                    if isinstance(adj_obj, dict) and user_id in adj_obj:
-                        previous_had_meter_adj = True
-                        previous_meter_adj = copy.deepcopy(adj_obj[user_id])
-                    previous_had_retired_key = 'retired_users' in meter_obj
-                    previous_retired_val = copy.deepcopy(meter_obj.get('retired_users'))
-                    if isinstance(previous_retired_val, list):
-                        previous_user_was_retired = user_id in previous_retired_val
-                previous = {
-                    'user': copy.deepcopy(users_map.get(user_id)),
-                    'ip': copy.deepcopy(ip_tracker.get(user_id)),
-                    'speed': copy.deepcopy(speed_tracker.get(user_id)),
-                }
-                previous_had_user = user_id in users_map
-                data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
-                # Even an already-absent account may have a live IP-deny row;
-                # successful idempotent deletion must clear that stale scope.
-                global_ip_deny.pop(user_id, None)
-                if previous_had_user:
-                    data['users'].pop(user_id, None)
-                    # 已删用户的累计用量不再有人读，留着只会让 portal.json 越写越大。
-                    # 计数器游标不能删：服务没重启时同名用户再出现会被重复计数；
-                    # 服务重启换 epoch 时 usage-meter-core 会自然丢弃它们。
-                    drop_meter_totals(data, user_id)
-                    ip_tracker.pop(user_id, None)
-                    speed_tracker.pop(user_id, None)
-                    reality_registry(data)
-            durability_uncertain = False
-            try:
-                save_data()
-            except AtomicWriteDurabilityError:
-                # 文件已替换但目录 fsync 失败：仍须立即执行 apply_access 踢人撤权，并返回可重试 503。
-                durability_uncertain = True
-            except OSError:
+            conflict = None
+            with state_write_lock:
                 with data_lock:
-                    if previous_had_user:
-                        if not isinstance(data.get('users'), dict):
-                            data['users'] = {}
-                        data['users'][user_id] = previous['user']
-                    if not previous_user_was_pending:
-                        remaining_pending = sorted(pending_revocations(data) - {user_id})
-                        if remaining_pending or previous_had_pending_key:
-                            data['_pending_revocations'] = remaining_pending
-                        else:
-                            data.pop('_pending_revocations', None)
+                    _raw_users = data.get('users')
+                    users_map = _raw_users if isinstance(_raw_users, dict) else {}
+                    previous_global_deny = copy.deepcopy(global_ip_deny.get(user_id))
+                    previous_had_pending_key = '_pending_revocations' in data
+                    previous_user_was_pending = user_id in pending_revocations(data)
                     meter_obj = data.get('usage_meter')
+                    previous_had_meter_total = False
+                    previous_meter_total = None
+                    previous_had_meter_adj = False
+                    previous_meter_adj = None
+                    previous_had_retired_key = False
+                    previous_retired_val = None
+                    previous_user_was_retired = False
                     if isinstance(meter_obj, dict):
-                        if previous_had_meter_total and isinstance(meter_obj.get('totals'), dict):
-                            meter_obj['totals'][user_id] = previous_meter_total
-                        if previous_had_meter_adj and isinstance(meter_obj.get('adjustments'), dict):
-                            meter_obj['adjustments'][user_id] = previous_meter_adj
-                        if not previous_user_was_retired and isinstance(meter_obj.get('retired_users'), list):
-                            rem_retired = [uid for uid in meter_obj['retired_users'] if uid != user_id]
-                            if rem_retired:
-                                meter_obj['retired_users'] = rem_retired
-                            elif not previous_had_retired_key:
-                                meter_obj.pop('retired_users', None)
-                            elif isinstance(previous_retired_val, list):
-                                meter_obj['retired_users'] = []
-                            else:
-                                meter_obj['retired_users'] = previous_retired_val
-                    if previous['ip'] is None:
-                        ip_tracker.pop(user_id, None)
-                    else:
-                        ip_tracker[user_id] = previous['ip']
-                    if previous['speed'] is None:
-                        speed_tracker.pop(user_id, None)
-                    else:
-                        speed_tracker[user_id] = previous['speed']
-                    if previous_global_deny is not None:
-                        global_ip_deny[user_id] = previous_global_deny
+                        totals_obj = meter_obj.get('totals')
+                        if isinstance(totals_obj, dict) and user_id in totals_obj:
+                            previous_had_meter_total = True
+                            previous_meter_total = copy.deepcopy(totals_obj[user_id])
+                        adj_obj = meter_obj.get('adjustments')
+                        if isinstance(adj_obj, dict) and user_id in adj_obj:
+                            previous_had_meter_adj = True
+                            previous_meter_adj = copy.deepcopy(adj_obj[user_id])
+                        previous_had_retired_key = 'retired_users' in meter_obj
+                        previous_retired_val = copy.deepcopy(meter_obj.get('retired_users'))
+                        if isinstance(previous_retired_val, list):
+                            previous_user_was_retired = user_id in previous_retired_val
+                    registry = data.get('reality_users')
+                    had_uuid = isinstance(registry, dict) and user_id in registry
+                    previous = {
+                        'uuid': registry[user_id] if had_uuid else None,
+                        'user': copy.deepcopy(users_map.get(user_id)),
+                        'ip': copy.deepcopy(ip_tracker.get(user_id)),
+                        'speed': copy.deepcopy(speed_tracker.get(user_id)),
+                    }
+                    previous_had_user = user_id in users_map
+                    data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
+                    # Even an already-absent account may have a live IP-deny row;
+                    # successful idempotent deletion must clear that stale scope.
+                    global_ip_deny.pop(user_id, None)
                     if previous_had_user:
+                        data['users'].pop(user_id, None)
+                        # 已删用户的累计用量不再有人读，留着只会让 portal.json 越写越大。
+                        # 计数器游标不能删：服务没重启时同名用户再出现会被重复计数；
+                        # 服务重启换 epoch 时 usage-meter-core 会自然丢弃它们。
+                        drop_meter_totals(data, user_id)
+                        ip_tracker.pop(user_id, None)
+                        speed_tracker.pop(user_id, None)
                         reality_registry(data)
-                return self.reply_json(503, {'ok': False,
-                    'error': 'User deletion was not saved; no access changes were applied'})
+                durability_uncertain = False
+                try:
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    # 文件已替换但目录 fsync 失败：仍须立即执行 apply_access 踢人撤权，并返回可重试 503。
+                    durability_uncertain = True
+                except OSError:
+                    with data_lock:
+                        if previous_had_user:
+                            if not isinstance(data.get('users'), dict):
+                                data['users'] = {}
+                            data['users'][user_id] = previous['user']
+                        if not previous_user_was_pending:
+                            remaining_pending = sorted(pending_revocations(data) - {user_id})
+                            if remaining_pending or previous_had_pending_key:
+                                data['_pending_revocations'] = remaining_pending
+                            else:
+                                data.pop('_pending_revocations', None)
+                        meter_obj = data.get('usage_meter')
+                        if isinstance(meter_obj, dict):
+                            if previous_had_meter_total and isinstance(meter_obj.get('totals'), dict):
+                                meter_obj['totals'][user_id] = previous_meter_total
+                            if previous_had_meter_adj and isinstance(meter_obj.get('adjustments'), dict):
+                                meter_obj['adjustments'][user_id] = previous_meter_adj
+                            if not previous_user_was_retired and isinstance(meter_obj.get('retired_users'), list):
+                                rem_retired = [uid for uid in meter_obj['retired_users'] if uid != user_id]
+                                if rem_retired:
+                                    meter_obj['retired_users'] = rem_retired
+                                elif not previous_had_retired_key:
+                                    meter_obj.pop('retired_users', None)
+                                elif isinstance(previous_retired_val, list):
+                                    meter_obj['retired_users'] = []
+                                else:
+                                    meter_obj['retired_users'] = previous_retired_val
+                        if previous['ip'] is None:
+                            ip_tracker.pop(user_id, None)
+                        else:
+                            ip_tracker[user_id] = previous['ip']
+                        if previous['speed'] is None:
+                            speed_tracker.pop(user_id, None)
+                        else:
+                            speed_tracker[user_id] = previous['speed']
+                        if previous_global_deny is not None:
+                            global_ip_deny[user_id] = previous_global_deny
+                        # 删除时 registry 已移除了该项，重新派生会丢失历史自定义 UUID。
+                        if previous_had_user and had_uuid:
+                            data['reality_users'][user_id] = previous['uuid']
+                    conflict = (503, 'User deletion was not saved; no access changes were applied')
+            if conflict is not None:
+                return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
             deleted = previous_had_user
             # 销户已落盘（含目录同步不确定分支）：先立即踢断主协议在线会话，再刷新页面与同步备用协议。
             if hasattr(self, '_kick_old_password_sessions'):
                 self._kick_old_password_sessions(user_id)
-            if not durability_uncertain:
-                regenerate_page()
+            page_ok = durability_uncertain or _refresh_user_page(regenerate_page)
             if not apply_access([user_id]):
                 return self.reply_json(503, {'ok': False, 'error': 'Access revocation pending; retry required'})
             if durability_uncertain:
                 return self.reply_json(503, {'ok': False,
                     'error': 'User deletion saved but durability uncertain; verify and retry'})
+            if not page_ok:
+                return self.reply_json(503, {'ok': False, 'error': 'User change saved but page refresh failed; verify current state'})
             return self.reply_json(200, {'ok': True, 'access_revoked': True, 'message': 'User deleted' if deleted else 'User already absent; revocation confirmed'})
 
         def _route_users_set_status(self, params):
@@ -13274,32 +13337,32 @@ def _make_user_routes(
                 return self.reply_json(400, {'ok': False, 'error': 'Cannot disable the master account'})
             durability_uncertain = False
             previous = None
-            with data_lock:
-                _raw_users = data.get('users')
-                u = _raw_users.get(user_id) if isinstance(_raw_users, dict) else None
-                # 同上：`not u` 对 7 / "x" 为假，随后 u.get / u['status'] 抛异常，
-                # 滥用用户根本停不掉（2026-11-06 修）。
-                missing = not isinstance(u, dict)
-                if not missing:
-                    previous = copy.deepcopy(u)
-                    before = u.get('status', 'active')
-                    u['status'] = want
-                    rotate_user_view_key_on_change(previous, u)
-            if missing:
-                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                return self.reply_json(404, {'ok': False, 'error': 'User not found'})
-            # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
-            try:
-                save_data()
-            except AtomicWriteDurabilityError:
-                durability_uncertain = True
-            except OSError:
+            conflict = None
+            with state_write_lock:
                 with data_lock:
-                    if isinstance(data.get('users'), dict):
-                        data['users'][user_id] = previous
-                return self.reply_json(503, {'ok': False, 'error': 'User status save failed; disk state may require verification'})
-            if not durability_uncertain:
-                regenerate_page()
+                    _raw_users = data.get('users')
+                    u = _raw_users.get(user_id) if isinstance(_raw_users, dict) else None
+                    # 同上：`not u` 对 7 / "x" 为假，随后 u.get / u['status'] 抛异常，
+                    # 滥用用户根本停不掉（2026-11-06 修）。
+                    if not isinstance(u, dict):
+                        conflict = (404, 'User not found')
+                    else:
+                        previous = copy.deepcopy(u)
+                        before = u.get('status', 'active')
+                        u['status'] = want
+                        rotate_user_view_key_on_change(previous, u)
+                if conflict is None:
+                    # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
+                    try:
+                        save_data()
+                    except AtomicWriteDurabilityError:
+                        durability_uncertain = True
+                    except OSError:
+                        with data_lock:
+                            _restore_user_fields(u, previous, ('status', 'view_nonce'))
+                        conflict = (503, 'User status save failed; disk state may require verification')
+            if conflict is not None:
+                return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
             # 停用态已落盘：在备用协议同步之前即刻踢断 Hy2 在线会话，防止备用协议故障拖延封禁生效。
             if want != 'active' and hasattr(self, '_kick_old_password_sessions'):
                 if self._kick_old_password_sessions(user_id) is False:
@@ -13343,11 +13406,14 @@ def _make_user_routes(
             # 只在**状态真的变了**时才同步：重复调用同一状态
             # （changed=False）不该触发 xray 重载 —— 面板可能轮询式调用，
             # 每次都重启会撞 systemd 的 start-limit（10-03 踩过）。
+            page_ok = durability_uncertain or _refresh_user_page(regenerate_page)
             if not self._sync_reality_clients():
                 return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
             if durability_uncertain:
                 return self.reply_json(503, {'ok': False,
                     'error': 'User status saved but durability uncertain; verify and retry'})
+            if not page_ok:
+                return self.reply_json(503, {'ok': False, 'error': 'User change saved but page refresh failed; verify current state'})
             return self.reply_json(200, {
                 'ok': True,
                 'user_id': user_id,
@@ -13455,63 +13521,6 @@ def _make_user_routes(
                         return self.reply(400, QUOTA_RANGE_ERROR)
                     limit_bytes = int(traffic_gb * (1024**3)) if traffic_gb > 0 else 0
                     note = re.sub(r'[\x00-\x1f\x7f]', ' ', form.get('note', [''])[0]).strip()[:200]
-                    # 🔴 2026-10-09 修：原来是无条件赋值，同名 id 会被**静默覆盖** ——
-                    # 密码被改、used_bytes 归零（已购/已用流量凭空消失）、有效期重算，
-                    # 而用户拿到的是 200 成功响应。API 那条路径有 create_only 守卫，
-                    # 网页表单这条没有。表单又不预填 id、不提示重名，重复提交很容易撞上。
-                    # 重名只报告冲突。短密码和不可用的旧记录均省略尾号。
-                    conflict = None
-                    with data_lock:
-                        if not isinstance(data.get('users'), dict):
-                            data['users'] = {}
-                        previous_had_user = user_id in data['users']
-                        previous_user = copy.deepcopy(data['users'].get(user_id))
-                        existing = data['users'].get(user_id)
-                        if not isinstance(existing, dict):   # 条目改坏＝不存在（2026-11-06 修）
-                            existing = None
-                        if existing is not None:
-                            tail = password_hint(existing.get('password'), tail_only=True)
-                            # 数据被改坏时 int('x') / int(inf) 会抛异常，这里只影响
-                            # 一条提示文案，不值得让整个 409 变成 500（2026-10-30 修）。
-                            _raw_used = existing.get('used_bytes')
-                            if isinstance(_raw_used, bool):
-                                _used = 0
-                            else:
-                                try:
-                                    _used = max(0, int(_raw_used or 0))
-                                except (TypeError, ValueError, OverflowError):
-                                    _used = 0
-                            used_gb = round(_used / (1024 ** 3), 2)
-                            conflict = ('exists', tail, used_gb)
-                        elif password_taken(data['users'], pwd, user_id):
-                            conflict = ('password',)
-                        elif user_id in pending_revocations(data):
-                            conflict = ('pending',)
-                        else:
-                            data['users'][user_id] = {
-                                'password': pwd,
-                                'expires_at': now_ts + days * 86400,
-                                'ip_limit': ip_limit,
-                                'limit_bytes': limit_bytes,
-                                'used_bytes': 0,
-                                'status': 'active',
-                                'created_at': now_ts,
-                                'note': note,
-                                'view_nonce': secrets.token_hex(8),
-                            }
-                    if conflict is not None:
-                        if conflict[0] == 'exists':
-                            hint = f'当前密码尾号 {conflict[1]}，' if conflict[1] else ''
-                            return self.reply(409, (
-                                f'用户 {user_id} 已存在（{hint}已用 {conflict[2]} GB）。'
-                                # Web 端没有「修改」入口（只有 REST API 的 users/update），
-                                # 旧文案会把管理员指向不存在的功能（2026-10-25 修）。
-                                '如需改参数请调用 REST API 的 users/update，或先删除该用户再重建。'
-                            ).encode('utf-8'))
-                        if conflict[0] == 'pending':
-                            return self.reply(409, ('同名旧账号 %s 的收回尚未完成，请稍后再建（或先排查节点服务）。'
-                                                    % user_id).encode('utf-8'))
-                        return self.reply(409, '该密码已被其他用户使用，请换一个（留空则自动生成）。'.encode('utf-8'))
                 elif action == 'delete' and user_id:
                     # 🔴 admin_master 不能被注销：它的 password 就是 Hysteria 的
                     # auth_password（机主本人的主密码）。/auth 是遍历 data['users']
@@ -13520,126 +13529,211 @@ def _make_user_routes(
                     # 只能重装。所以这里必须拒绝，UI 那边也不渲染删除按钮。
                     if user_id == MASTER_USER_ID:
                         return self.reply(400, '机主账号不能删除'.encode('utf-8'))
-                    delete_missing = False
-                    with data_lock:
-                        users_map = user_table(data)
-                        if user_id not in users_map:
-                            delete_missing = True
-                        else:
-                            previous_had_user = True
-                            previous_user = copy.deepcopy(users_map.get(user_id))
-                            previous_had_pending_key = '_pending_revocations' in data
-                            previous_user_was_pending = user_id in pending_revocations(data)
-                            meter_obj = data.get('usage_meter')
-                            if isinstance(meter_obj, dict):
-                                totals_obj = meter_obj.get('totals')
-                                if isinstance(totals_obj, dict) and user_id in totals_obj:
-                                    previous_had_meter_total = True
-                                    previous_meter_total = copy.deepcopy(totals_obj[user_id])
-                                adj_obj = meter_obj.get('adjustments')
-                                if isinstance(adj_obj, dict) and user_id in adj_obj:
-                                    previous_had_meter_adj = True
-                                    previous_meter_adj = copy.deepcopy(adj_obj[user_id])
-                                previous_had_retired_key = 'retired_users' in meter_obj
-                                previous_retired_val = copy.deepcopy(meter_obj.get('retired_users'))
-                                if isinstance(previous_retired_val, list):
-                                    previous_user_was_retired = user_id in previous_retired_val
-                            previous_ip = copy.deepcopy(ip_tracker.get(user_id)) if user_id in ip_tracker else None
-                            previous_speed = copy.deepcopy(speed_tracker.get(user_id)) if user_id in speed_tracker else None
-                            previous_deny = copy.deepcopy(global_ip_deny.get(user_id)) if user_id in global_ip_deny else None
-                            data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
-                            if isinstance(data.get('users'), dict):
-                                data['users'].pop(user_id, None)
-                            # 已删用户的累计用量不再有人读，留着只会让 portal.json 越写越大。
-                            # 计数器游标不能删：服务没重启时同名用户再出现会被重复计数；
-                            # 服务重启换 epoch 时 usage-meter-core 会自然丢弃它们。
-                            drop_meter_totals(data, user_id)
-                            if user_id in ip_tracker:
-                                del ip_tracker[user_id]
-                            # 速率样本同理：不删的话，同名用户重建后第一轮
-                            # 速率会沿用旧样本算出尖峰（2026-10-25 修）。
-                            speed_tracker.pop(user_id, None)
-                            # IP deny 的作用域绑定 user_id；同名重建必须从干净状态开始。
-                            global_ip_deny.pop(user_id, None)
-                    if delete_missing:
-                        # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                        return self.reply(404, '该用户已不存在（可能已在别处删除），请刷新页面'.encode('utf-8'))
 
-                durability_uncertain = False
-                try:
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    # 文件已替换但目录 fsync 失败：仍须执行协议同步/撤权，并返回明确 503。
-                    durability_uncertain = True
-                except OSError:
-                    with data_lock:
-                        if previous_had_user:
+                conflict = None
+                delete_missing = False
+                with state_write_lock:
+                    if action == 'create':
+                        # 🔴 2026-10-09 修：原来是无条件赋值，同名 id 会被**静默覆盖** ——
+                        # 密码被改、used_bytes 归零（已购/已用流量凭空消失）、有效期重算，
+                        # 而用户拿到的是 200 成功响应。API 那条路径有 create_only 守卫，
+                        # 网页表单这条没有。表单又不预填 id、不提示重名，重复提交很容易撞上。
+                        # 重名只报告冲突。短密码和不可用的旧记录均省略尾号。
+                        with data_lock:
                             if not isinstance(data.get('users'), dict):
                                 data['users'] = {}
-                            data['users'][user_id] = previous_user
-                        else:
-                            if isinstance(data.get('users'), dict):
-                                data['users'].pop(user_id, None)
-                        if action == 'delete':
-                            if not previous_user_was_pending:
-                                remaining_pending = sorted(pending_revocations(data) - {user_id})
-                                if remaining_pending or previous_had_pending_key:
-                                    data['_pending_revocations'] = remaining_pending
+                            previous_had_user = user_id in data['users']
+                            previous_user = copy.deepcopy(data['users'].get(user_id))
+                            existing = data['users'].get(user_id)
+                            if not isinstance(existing, dict):   # 条目改坏＝不存在（2026-11-06 修）
+                                existing = None
+                            if existing is not None:
+                                tail = password_hint(existing.get('password'), tail_only=True)
+                                # 数据被改坏时 int('x') / int(inf) 会抛异常，这里只影响
+                                # 一条提示文案，不值得让整个 409 变成 500（2026-10-30 修）。
+                                _raw_used = existing.get('used_bytes')
+                                if isinstance(_raw_used, bool):
+                                    _used = 0
                                 else:
-                                    data.pop('_pending_revocations', None)
-                            meter_obj = data.get('usage_meter')
-                            if isinstance(meter_obj, dict):
-                                if previous_had_meter_total and isinstance(meter_obj.get('totals'), dict):
-                                    meter_obj['totals'][user_id] = previous_meter_total
-                                if previous_had_meter_adj and isinstance(meter_obj.get('adjustments'), dict):
-                                    meter_obj['adjustments'][user_id] = previous_meter_adj
-                                if not previous_user_was_retired and isinstance(meter_obj.get('retired_users'), list):
-                                    rem_retired = [uid for uid in meter_obj['retired_users'] if uid != user_id]
-                                    if rem_retired:
-                                        meter_obj['retired_users'] = rem_retired
-                                    elif not previous_had_retired_key:
-                                        meter_obj.pop('retired_users', None)
-                                    elif isinstance(previous_retired_val, list):
-                                        meter_obj['retired_users'] = []
-                                    else:
-                                        meter_obj['retired_users'] = previous_retired_val
-                            if previous_ip is None:
-                                ip_tracker.pop(user_id, None)
+                                    try:
+                                        _used = max(0, int(_raw_used or 0))
+                                    except (TypeError, ValueError, OverflowError):
+                                        _used = 0
+                                used_gb = round(_used / (1024 ** 3), 2)
+                                conflict = ('exists', tail, used_gb)
+                            elif password_taken(data['users'], pwd, user_id):
+                                conflict = ('password',)
+                            elif user_id in pending_revocations(data):
+                                conflict = ('pending',)
                             else:
-                                ip_tracker[user_id] = previous_ip
-                            if previous_speed is None:
+                                data['users'][user_id] = {
+                                    'password': pwd,
+                                    'expires_at': now_ts + days * 86400,
+                                    'ip_limit': ip_limit,
+                                    'limit_bytes': limit_bytes,
+                                    'used_bytes': 0,
+                                    'status': 'active',
+                                    'created_at': now_ts,
+                                    'note': note,
+                                    'view_nonce': secrets.token_hex(8),
+                                }
+                                created_user = data['users'][user_id]
+                                submitted = dict(created_user)
+                    else:
+                        with data_lock:
+                            users_map = user_table(data)
+                            if user_id not in users_map:
+                                delete_missing = True
+                            else:
+                                previous_had_user = True
+                                previous_user = copy.deepcopy(users_map.get(user_id))
+                                registry = data.get('reality_users')
+                                had_uuid = isinstance(registry, dict) and user_id in registry
+                                if had_uuid:
+                                    previous_uuid = registry.pop(user_id)
+                                previous_had_pending_key = '_pending_revocations' in data
+                                previous_user_was_pending = user_id in pending_revocations(data)
+                                meter_obj = data.get('usage_meter')
+                                if isinstance(meter_obj, dict):
+                                    totals_obj = meter_obj.get('totals')
+                                    if isinstance(totals_obj, dict) and user_id in totals_obj:
+                                        previous_had_meter_total = True
+                                        previous_meter_total = copy.deepcopy(totals_obj[user_id])
+                                    adj_obj = meter_obj.get('adjustments')
+                                    if isinstance(adj_obj, dict) and user_id in adj_obj:
+                                        previous_had_meter_adj = True
+                                        previous_meter_adj = copy.deepcopy(adj_obj[user_id])
+                                    previous_had_retired_key = 'retired_users' in meter_obj
+                                    previous_retired_val = copy.deepcopy(meter_obj.get('retired_users'))
+                                    if isinstance(previous_retired_val, list):
+                                        previous_user_was_retired = user_id in previous_retired_val
+                                previous_ip = copy.deepcopy(ip_tracker.get(user_id)) if user_id in ip_tracker else None
+                                previous_speed = copy.deepcopy(speed_tracker.get(user_id)) if user_id in speed_tracker else None
+                                previous_deny = copy.deepcopy(global_ip_deny.get(user_id)) if user_id in global_ip_deny else None
+                                data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
+                                if isinstance(data.get('users'), dict):
+                                    data['users'].pop(user_id, None)
+                                # 已删用户的累计用量不再有人读，留着只会让 portal.json 越写越大。
+                                # 计数器游标不能删：服务没重启时同名用户再出现会被重复计数；
+                                # 服务重启换 epoch 时 usage-meter-core 会自然丢弃它们。
+                                drop_meter_totals(data, user_id)
+                                if user_id in ip_tracker:
+                                    del ip_tracker[user_id]
+                                # 速率样本同理：不删的话，同名用户重建后第一轮
+                                # 速率会沿用旧样本算出尖峰（2026-10-25 修）。
                                 speed_tracker.pop(user_id, None)
-                            else:
-                                speed_tracker[user_id] = previous_speed
-                            if previous_deny is None:
+                                # IP deny 的作用域绑定 user_id；同名重建必须从干净状态开始。
                                 global_ip_deny.pop(user_id, None)
-                            else:
-                                global_ip_deny[user_id] = previous_deny
-                    raise
+                    if conflict is None and not delete_missing:
+                        durability_uncertain = False
+                        try:
+                            save_data()
+                        except AtomicWriteDurabilityError:
+                            # 文件已替换但目录 fsync 失败：仍须执行协议同步/撤权，并返回明确 503。
+                            durability_uncertain = True
+                        except OSError:
+                            with data_lock:
+                                if previous_had_user:
+                                    if not isinstance(data.get('users'), dict):
+                                        data['users'] = {}
+                                    data['users'][user_id] = previous_user
+                                else:
+                                    if isinstance(data.get('users'), dict):
+                                        data['users'].pop(user_id, None)
+                                if action == 'delete':
+                                    if had_uuid:
+                                        data['reality_users'][user_id] = previous_uuid
+                                    if not previous_user_was_pending:
+                                        remaining_pending = sorted(pending_revocations(data) - {user_id})
+                                        if remaining_pending or previous_had_pending_key:
+                                            data['_pending_revocations'] = remaining_pending
+                                        else:
+                                            data.pop('_pending_revocations', None)
+                                    meter_obj = data.get('usage_meter')
+                                    if isinstance(meter_obj, dict):
+                                        if previous_had_meter_total and isinstance(meter_obj.get('totals'), dict):
+                                            meter_obj['totals'][user_id] = previous_meter_total
+                                        if previous_had_meter_adj and isinstance(meter_obj.get('adjustments'), dict):
+                                            meter_obj['adjustments'][user_id] = previous_meter_adj
+                                        if not previous_user_was_retired and isinstance(meter_obj.get('retired_users'), list):
+                                            rem_retired = [uid for uid in meter_obj['retired_users'] if uid != user_id]
+                                            if rem_retired:
+                                                meter_obj['retired_users'] = rem_retired
+                                            elif not previous_had_retired_key:
+                                                meter_obj.pop('retired_users', None)
+                                            elif isinstance(previous_retired_val, list):
+                                                meter_obj['retired_users'] = []
+                                            else:
+                                                meter_obj['retired_users'] = previous_retired_val
+                                    if previous_ip is None:
+                                        ip_tracker.pop(user_id, None)
+                                    else:
+                                        ip_tracker[user_id] = previous_ip
+                                    if previous_speed is None:
+                                        speed_tracker.pop(user_id, None)
+                                    else:
+                                        speed_tracker[user_id] = previous_speed
+                                    if previous_deny is None:
+                                        global_ip_deny.pop(user_id, None)
+                                    else:
+                                        global_ip_deny[user_id] = previous_deny
+                            raise
+                if conflict is not None:
+                    if conflict[0] == 'exists':
+                        hint = f'当前密码尾号 {conflict[1]}，' if conflict[1] else ''
+                        return self.reply(409, (
+                            f'用户 {user_id} 已存在（{hint}已用 {conflict[2]} GB）。'
+                            # Web 端没有「修改」入口（只有 REST API 的 users/update），
+                            # 旧文案会把管理员指向不存在的功能（2026-10-25 修）。
+                            '如需改参数请调用 REST API 的 users/update，或先删除该用户再重建。'
+                        ).encode('utf-8'))
+                    if conflict[0] == 'pending':
+                        return self.reply(409, ('同名旧账号 %s 的收回尚未完成，请稍后再建（或先排查节点服务）。'
+                                                % user_id).encode('utf-8'))
+                    return self.reply(409, '该密码已被其他用户使用，请换一个（留空则自动生成）。'.encode('utf-8'))
+                if delete_missing:
+                    # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                    return self.reply(404, '该用户已不存在（可能已在别处删除），请刷新页面'.encode('utf-8'))
+
                 if action == 'delete' and hasattr(self, '_kick_old_password_sessions'):
                     # 网页端销户已落盘（含目录同步不确定分支）：先立即踢断主协议在线会话，再同步备用协议与刷新页面。
                     self._kick_old_password_sessions(user_id)
                 if not self._sync_reality_clients():
-                    with data_lock:
-                        if action == 'delete' or durability_uncertain:
-                            revoked_pending = True
-                        else:
-                            revoked_pending = False
-                            if not previous_had_user:
-                                if isinstance(data.get('users'), dict):
-                                    data['users'].pop(user_id, None)
-                            else:
-                                data.setdefault('users', {})[user_id] = previous_user
-                    if revoked_pending:
-                        # 锁外重建页面并持久化：用户已删仅待断开连接，页面状态须与最新 users 对齐。
+                    if action == 'delete' or durability_uncertain:
                         if not durability_uncertain:
                             regenerate_page()
                         return self.reply(503, '用户操作已落盘，但节点状态同步尚未确认，后台会自动重试；请稍后刷新页面确认'
                                           .encode('utf-8'))
-                    try:
-                        save_data()
-                    except Exception as rb_exc:
-                        _log_ignored('manage_user_rollback_save', rb_exc)
+                    # 部分协议可能已经放行。撤回本次开户时同时持久化撤销任务，供后台重试。
+                    with state_write_lock:
+                        with data_lock:
+                            current = user_table(data).get(user_id)
+                            # 同一用户的后续编辑优先。仅计量线程推进用量时，仍须收回失败开户。
+                            superseded = current is not created_user or any(
+                                current.get(key) != value for key, value in submitted.items() if key != 'used_bytes'
+                            )
+                            if not superseded:
+                                if not previous_had_user:
+                                    data['users'].pop(user_id, None)
+                                    drop_meter_totals(data, user_id)
+                                    ip_tracker.pop(user_id, None)
+                                    speed_tracker.pop(user_id, None)
+                                    global_ip_deny.pop(user_id, None)
+                                else:
+                                    data['users'][user_id] = previous_user
+                                data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
+                        rollback_failed = False
+                        if not superseded:
+                            try:
+                                save_data()
+                            except OSError as rb_exc:
+                                _log_ignored('manage_user_rollback_save', rb_exc)
+                                rollback_failed = True
+                    if superseded:
+                        return self.reply(503, '节点同步失败，用户状态已变化，请刷新页面核对'.encode('utf-8'))
+                    revoked = self._sync_reality_clients()
+                    if not revoked or rollback_failed:
+                        return self.reply(503, '开户回滚或协议撤销尚未确认，请稍后刷新页面核对'.encode('utf-8'))
                     return self.reply(503, 'Reality 同步失败，用户操作已撤销，请检查服务后重试'.encode('utf-8'))
 
                 if durability_uncertain:
@@ -19971,6 +20065,9 @@ def serve(path):
             return False
 
     data_lock = threading.RLock()
+    # 整份状态落盘。账户请求从改动开始到保存或回滚结束都占用这把锁，
+    # 其他保存者不能在间隙把尚未提交的账户状态带入自己的文件。
+    state_write_lock = threading.RLock()
     portal_upgrade_lock = threading.Lock()
     warp_apply_lock = threading.Lock()
     egress_mutate_lock = threading.Lock()
@@ -20072,7 +20169,8 @@ def serve(path):
                 if isinstance(force_ids, (list, tuple, set, frozenset))
                 else set()
             )
-            with data_lock:
+            # 只同步已经完成保存或回滚的账户，不能把随后写盘失败的用户发给协议进程。
+            with state_write_lock, data_lock:
                 _pk_fn = globals().get('pending_password_kicks')
                 _cur_pw_kicks = _pk_fn(data) if callable(_pk_fn) else set()
                 pending=pending_revocations(data) | _cur_pw_kicks | clean_force
@@ -20184,7 +20282,7 @@ def serve(path):
 
     def save_data():
         # 严格锁序 + AB-BA 死锁免疫（第 80 批 #80-3）：
-        # 1) 外层先获取跨进程文件锁 portal_state_file_lock，使普通调用者在等待慢盘 fsync 或
+        # 1) 在本进程写锁内获取跨进程文件锁 portal_state_file_lock，使普通调用者在等待慢盘 fsync 或
         #    外部 CLI 进程文件锁期间绝不占用 data_lock，全节点 /auth 毫秒级零阻塞；
         # 2) 拿到文件锁后以短超时尝试获取 data_lock（data_lock.acquire(timeout=0.05)）：
         #    - 若调用方已持 data_lock 重入（如计量线程 save_meter_data() 在 poll() 锁内落盘），
@@ -20197,7 +20295,7 @@ def serve(path):
         _rel = getattr(data_lock, 'release', None)
         _sleep = getattr(globals().get('time'), 'sleep', None)
         while True:
-            with portal_state_file_lock(portal_path.parent):
+            with state_write_lock, portal_state_file_lock(portal_path.parent):
                 if callable(_acq) and callable(_rel):
                     if _acq(timeout=0.05):
                         try:
@@ -20381,8 +20479,15 @@ def serve(path):
         # restart cannot lose the new counter baseline or its accumulated usage.
         if _meter_last_save[0] is not None and 0 <= now - _meter_last_save[0] < METER_SAVE_INTERVAL:
             return
-        save_data()
-        _meter_last_save[0] = now
+        # poll 已持 data_lock，不能反向等待正在保存或回滚的账户请求。
+        # 忙时只推迟落盘，不推进节流时钟，下一轮会携带累计值重试。
+        if not state_write_lock.acquire(blocking=False):
+            return
+        try:
+            save_data()
+            _meter_last_save[0] = now
+        finally:
+            state_write_lock.release()
 
     # ---- 节点总流量限额独立 5 秒守护线程（硬熔断 + 防复活 + 月度自动重置）----
     node_quota_lock = threading.Lock()
@@ -20551,6 +20656,7 @@ def serve(path):
                                               portal_path.parent / 'usage-meter-config.json',
                                               on_speed=_meter_speed_sample)
         usage_meter.user_allowed = user_metered
+        usage_meter.state_write_lock = state_write_lock
     except Exception as _usage_exc:
         print('[portal] 真实计量未初始化: ' + type(_usage_exc).__name__, file=sys.stderr)
 
@@ -21297,6 +21403,7 @@ def serve(path):
         sign_session=sign_session, verify_session=verify_session,
     )
     UserRoutes = _make_user_routes(
+        state_write_lock=state_write_lock,
         data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
         meta_path=meta_path, regenerate_page=regenerate_page, apply_access=apply_access,
         VALID_USER_ID_RE=VALID_USER_ID_RE, _active_anytls_config=_active_anytls_config,

@@ -2,6 +2,7 @@ import json
 import sys
 import tempfile
 import unittest
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -154,7 +155,7 @@ class TestEncodingHardening(unittest.TestCase):
 
     def test_save_data_serializes_portal_json_as_utf8(self):
         """save_data 写出的 portal.json 是 UTF-8（锁行为，不匹配源码字符串）。"""
-        import ast, contextlib, copy, hashlib, json, tempfile, threading
+        import ast, contextlib, copy, hashlib, json, tempfile
         src = Path(portal.__file__).read_text(encoding='utf-8')
         tree = ast.parse(src)
         serve = next(node for node in tree.body
@@ -168,7 +169,7 @@ class TestEncodingHardening(unittest.TestCase):
             env = {'data': data, 'data_lock': threading.RLock(), 'json': json, 'hashlib': hashlib,
                    'contextlib': contextlib, 'portal_path': path,
                    'atomic_write_private': lambda p, b: Path(p).write_bytes(b),
-                   'portal_state_file_lock': lambda *_: contextlib.nullcontext(),
+                   'state_write_lock': threading.RLock(), 'portal_state_file_lock': lambda *_: contextlib.nullcontext(),
                    'disk_state': {'digest': hashlib.sha256(b'{}').digest()},
                    'merge_cli_owned_state': lambda *_: None}
             exec(compile(ast.Module(body=nodes, type_ignores=[]), '<save>', 'exec'), env)

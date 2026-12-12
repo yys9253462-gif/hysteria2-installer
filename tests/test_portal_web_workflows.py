@@ -30,6 +30,7 @@ TREE = ast.parse(SOURCE)
 
 
 def extract_method(name, namespace):
+    namespace.setdefault('state_write_lock', threading.RLock())
     namespace.setdefault('_read_admin_body', portal._read_admin_body)
     namespace.setdefault('_reject_admin_request', portal._reject_admin_request)
     node = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == name)
@@ -65,6 +66,7 @@ class WebWorkflowTests(unittest.TestCase):
         self.save = Mock()
         self.reload = Mock(return_value=True)
         self.ns = dict(portal.__dict__, Path=fake_path, data=self.data, data_lock=threading.RLock(),
+                       state_write_lock=threading.RLock(),
                        xray_unit_foreign=lambda: False, singbox_unit_foreign=lambda: False,
                        _require_owned_xray_unit=Mock(), _require_owned_singbox_units=Mock(), gost_owned=lambda: True,
                        save_data=self.save, regenerate_page=self.save, meta_path=self.meta,
@@ -1837,7 +1839,7 @@ class WebWorkflowTests(unittest.TestCase):
         ns = dict(self.ns)
         state = {'users': {}, '_pending_revocations': ['qa-user']}
         lock = threading.RLock()
-        ns.update(data=state, data_lock=lock, access_apply_lock=threading.RLock(),
+        ns.update(data=state, data_lock=lock, access_apply_lock=threading.RLock(), state_write_lock=threading.RLock(),
                   pending_revocations=portal.pending_revocations,
                   blocked_user_ids=lambda: set(),
                   copy=copy, acquire_core_operation_lock=Mock(return_value=41),

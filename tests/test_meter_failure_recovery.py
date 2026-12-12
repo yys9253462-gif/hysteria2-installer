@@ -95,7 +95,7 @@ class MeterRecoveryTests(unittest.TestCase):
         env = {'data': {'users': {}}, 'data_lock': threading.RLock(),
                'json': __import__('json'), 'portal_path': Path('/fixture/portal.json'),
                'atomic_write_private': write, 'Path': Mock(return_value=fallback),
-               'portal_state_file_lock': lambda *_: __import__('contextlib').nullcontext(), 'contextlib': __import__('contextlib'),
+               'state_write_lock': threading.RLock(), 'portal_state_file_lock': lambda *_: __import__('contextlib').nullcontext(), 'contextlib': __import__('contextlib'),
                'hashlib': __import__('hashlib'), 'disk_state': {'digest': b''},
                'merge_cli_owned_state': lambda *_: None}
         exec(compile(ast.Module(body=nodes, type_ignores=[]), '<portal-save>', 'exec'), env)
@@ -115,7 +115,7 @@ class MeterRecoveryTests(unittest.TestCase):
                     and n.name == 'save_meter_data')
         save = Mock()
         clock = SimpleNamespace(monotonic=lambda: 5)
-        env = {'time': clock, '_meter_last_save': [None], 'METER_SAVE_INTERVAL': 60,
+        env = {'time': clock, 'state_write_lock': threading.RLock(), '_meter_last_save': [None], 'METER_SAVE_INTERVAL': 60,
                'save_data': save}
         exec(compile(ast.Module(body=[node], type_ignores=[]), '<meter-save>', 'exec'), env)
         env['save_meter_data']()
@@ -128,7 +128,7 @@ class MeterRecoveryTests(unittest.TestCase):
                     and n.name == 'save_meter_data')
         save = Mock(side_effect=[OSError('disk full'), None])
         clock = SimpleNamespace(monotonic=lambda: 100)
-        env = {'time': clock, '_meter_last_save': [None], 'METER_SAVE_INTERVAL': 60,
+        env = {'time': clock, 'state_write_lock': threading.RLock(), '_meter_last_save': [None], 'METER_SAVE_INTERVAL': 60,
                'save_data': save}
         exec(compile(ast.Module(body=[node], type_ignores=[]), '<meter-save>', 'exec'), env)
         with self.assertRaises(OSError):

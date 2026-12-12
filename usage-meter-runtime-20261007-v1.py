@@ -1,4 +1,5 @@
 """门户计量运行时：真实累计同步到 used_bytes；旧值另存 legacy_auth_value，不混入新窗口。"""
+import contextlib
 import copy
 import errno
 import importlib.util
@@ -266,6 +267,7 @@ class PortalMeter:
         self.data, self.lock, self.save, self.config=data,lock,save,config
         self.read=read or self._read
         self.user_allowed = None
+        self.state_write_lock = contextlib.nullcontext()
         self.epoch=epoch or readers.service_epoch
         self.running=running
         # Xray 装了但没在跑时 reality 记在这里，由 poll() 每轮刷新。
@@ -386,8 +388,10 @@ class PortalMeter:
                 if self.epoch(service)!=before: raise RuntimeError('service_changed_during_read')
                 # self.lock 是门户共享的可重入 data_lock：采样写入、保存及
                 # 失败回滚必须是同一事务，避免对账看到未提交的累计。
+                # 读完核心后，先等账户写入提交或回滚，再判断是否给账户累计。
+                # 如果在账户临时停用时前移计数器游标，写盘失败后将丢掉该段用量。
                 # on_speed 留在锁外，避免回调引入额外锁顺序。
-                with self.lock:
+                with self.state_write_lock, self.lock:
                     if not isinstance(self.data, dict):
                         raise ValueError('invalid portal data container')
                     raw_meter=self.data.get('usage_meter',{})
