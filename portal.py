@@ -8369,90 +8369,70 @@ def _singbox_sync_service_state(service, service_active):
     return False, True, state
 
 
-def sync_anytls_users(root, snapshot, apply=None, service_active=None, force_ids=()):
-    """把 anytls.json 的 users 对齐到当前准入名单（停用/到期/超额/删除即收回）。
-
-    名单没变且无待补重启或强制撤权时什么也不做；盘面变更后在活跃态必须重启以踢断旧长连接。
-    服务明确处于 inactive/failed 时只写盘并记入待重启集合，不拉起服务；
-    生产默认路径遇 activating/reloading/deactivating/超时空串等非确定态且需撤权时按故障关闭抛错。
-    """
-    path = Path(root) / ANYTLS_CONFIG_NAME
-    # snapshot 是 apply_access 的深拷贝，正常一定是 dict；但 refresh/selfheal
-    # 也会传进来，损坏时 `.get` 抛异常会让整轮撤销失败（用户撤不回来）。
+def _sync_singbox_users(root, snapshot, apply, service_active, force_ids, *,
+                        label, section_name, file_name, service, inbound_tag, lock, build_users):
+    """两种 sing-box 入站共用名单同步规则，独立持锁、独立记录待重启状态。"""
     if not isinstance(snapshot, dict):
         return False
-    section = snapshot.get('anytls_config')
-    if not (isinstance(section, dict) and section.get('enabled')):
+    section = snapshot.get(section_name)
+    if not isinstance(section, dict) or not section.get('enabled'):
         return False
-    apply = apply or apply_anytls_config
-    pending_key = _singbox_pending_restart_key(ANYTLS_SERVICE, path)
-    with anytls_apply_lock:
-        # 配置文件不在、服务却在跑或状态不确定（无法排除仍在运行旧名单）：
-        # 只要确有人要收回就按故障关闭抛错，绝不返回 False 清空待撤销队列。
+    path = Path(root) / file_name
+    pending_key = _singbox_pending_restart_key(service, path)
+    with lock:
         if not path.exists():
-            is_active, indeterminate, st_name = _singbox_sync_service_state(ANYTLS_SERVICE, service_active)
-            if _revocation_needed(snapshot, force_ids) and (is_active or indeterminate):
-                if is_active:
-                    raise RuntimeError('AnyTLS configuration missing while service is active; '
-                                       'cannot confirm user sync')
-                raise RuntimeError('AnyTLS configuration missing while service state is indeterminate (%s); '
-                                   'cannot confirm user sync' % (st_name or 'unknown'))
-            if not is_active and not indeterminate:
+            active, unknown, state = _singbox_sync_service_state(service, service_active)
+            if _revocation_needed(snapshot, force_ids) and (active or unknown):
+                reason = 'is active' if active else 'state is indeterminate (%s)' % (state or 'unknown')
+                raise RuntimeError(f'{label} configuration missing while service {reason}; cannot confirm user sync')
+            if not active and not unknown:
                 with _singbox_pending_restart_lock:
                     _singbox_pending_restart.discard(pending_key)
             return False
-        # ⚠️ 2026-10-29 修：这里原来是裸 json.loads，anytls.json 被截断或手工
-        # 改坏时抛 JSONDecodeError，而本函数在 enforce_node_access 顶部调用 ——
-        # 一个坏文件就让开户/续费/停用/删除全部返回 503，报错还写成
-        # "Reality sync failed"，完全指不到真正的文件。
+
         try:
-            if path.is_symlink():
-                raise OSError('symlink not allowed')
-            if path.lstat().st_size > 4 * 1024 * 1024:
-                raise ValueError('AnyTLS 配置超过 4 MiB 上限')
-            config = json.loads(path.read_bytes().decode('utf-8', errors='replace'))
+            raw = _read_regular_file_bytes(path, max_bytes=4 * 1024 * 1024)
+            config = json.loads(raw.decode('utf-8', errors='replace'))
         except (OSError, ValueError) as exc:
-            raise RuntimeError('AnyTLS configuration unreadable; cannot confirm user sync') from exc
-        wanted = anytls_users(snapshot)
+            raise RuntimeError(f'{label} configuration unreadable; cannot confirm user sync') from exc
+        wanted = build_users(snapshot)
         inbounds = config.get('inbounds') if isinstance(config, dict) else None
         if not isinstance(inbounds, list) or any(not isinstance(item, dict) for item in inbounds):
-            raise ValueError('invalid AnyTLS inbounds; cannot confirm user sync')
-        matches = [item for item in inbounds if item.get('tag') == ANYTLS_INBOUND_TAG]
+            raise ValueError(f'invalid {label} inbounds; cannot confirm user sync')
+        matches = [item for item in inbounds if item.get('tag') == inbound_tag]
         if len(matches) != 1:
-            raise ValueError('missing or duplicate AnyTLS inbound; cannot confirm user sync')
+            raise ValueError(f'missing or duplicate {label} inbound; cannot confirm user sync')
         inbound = matches[0]
-        users_changed = (inbound.get('users') != wanted)
+        changed = inbound.get('users') != wanted
         with _singbox_pending_restart_lock:
-            has_pending_restart = pending_key in _singbox_pending_restart
-        has_force = bool(force_ids)
-        if not (users_changed or has_pending_restart or has_force):
+            pending = pending_key in _singbox_pending_restart
+        if not (changed or pending or force_ids):
             return False
-        is_active, indeterminate, st_name = _singbox_sync_service_state(ANYTLS_SERVICE, service_active)
-        if indeterminate:
-            if _revocation_needed(snapshot, force_ids) or has_pending_restart:
-                raise RuntimeError('AnyTLS service state is indeterminate (%s); '
-                                   'cannot confirm user sync' % (st_name or 'unknown'))
-            if not users_changed:
-                return False
-            inbound['users'] = wanted
-            apply(config, path, restart=False)
-            with _singbox_pending_restart_lock:
-                _singbox_pending_restart.add(pending_key)
-            return True
-        if is_active:
-            inbound['users'] = wanted
-            apply(config, path, restart=True)
-            with _singbox_pending_restart_lock:
-                _singbox_pending_restart.discard(pending_key)
-            return True
-        # 服务确定未运行（inactive/failed 或测试显式声明未活跃）：仅在名单变化时写盘并记录待重启，绝不拉起服务。
-        if not users_changed:
+
+        active, unknown, state = _singbox_sync_service_state(service, service_active)
+        if unknown and (_revocation_needed(snapshot, force_ids) or pending):
+            raise RuntimeError('%s service state is indeterminate (%s); cannot confirm user sync'
+                               % (label, state or 'unknown'))
+        # 未运行时只更新有变化的名单，不主动拉起服务。运行中有待撤权时即使名单
+        # 相同也须重启，成功后才清掉本服务的待重启记录。
+        if not active and not changed:
             return False
         inbound['users'] = wanted
-        apply(config, path, restart=False)
+        apply(config, path, restart=active)
         with _singbox_pending_restart_lock:
-            _singbox_pending_restart.add(pending_key)
+            if active:
+                _singbox_pending_restart.discard(pending_key)
+            else:
+                _singbox_pending_restart.add(pending_key)
         return True
+
+
+def sync_anytls_users(root, snapshot, apply=None, service_active=None, force_ids=()):
+    return _sync_singbox_users(
+        root, snapshot, apply or apply_anytls_config, service_active, force_ids,
+        label='AnyTLS', section_name='anytls_config', file_name=ANYTLS_CONFIG_NAME,
+        service=ANYTLS_SERVICE, inbound_tag=ANYTLS_INBOUND_TAG, lock=anytls_apply_lock,
+        build_users=anytls_users)
 
 
 # ---- TUIC v5（2026-10-31 加，由 sing-box 承载）----
@@ -8604,80 +8584,14 @@ def pick_tuic_port(preferred, blocked, listening=None, own_port_active=False, ho
 
 
 def sync_tuic_users(root, snapshot, apply=None, service_active=None, force_ids=()):
-    """把 tuic.json 的 users 对齐到当前准入名单；规则与瞬态/待重启追踪同 sync_anytls_users。"""
-    path = Path(root) / TUIC_CONFIG_NAME
-    if not isinstance(snapshot, dict):
-        return False
-    section = snapshot.get('tuic_config')
-    enabled = isinstance(section, dict) and section.get('enabled')
-    if not enabled:
-        return False
     if apply is None:
         def apply(cfg, cfg_path, restart=True):
             apply_anytls_config(cfg, cfg_path, restart=restart, service=TUIC_SERVICE)
-    pending_key = _singbox_pending_restart_key(TUIC_SERVICE, path)
-    with tuic_apply_lock:
-        if not enabled:
-            return False
-        if not path.exists():
-            # 同 AnyTLS：存在撤权需求且服务活跃或状态不确定时按故障关闭抛错。
-            is_active, indeterminate, st_name = _singbox_sync_service_state(TUIC_SERVICE, service_active)
-            if _revocation_needed(snapshot, force_ids) and (is_active or indeterminate):
-                if is_active:
-                    raise RuntimeError('TUIC configuration missing while service is active; cannot confirm user sync')
-                raise RuntimeError('TUIC configuration missing while service state is indeterminate (%s); '
-                                   'cannot confirm user sync' % (st_name or 'unknown'))
-            if not is_active and not indeterminate:
-                with _singbox_pending_restart_lock:
-                    _singbox_pending_restart.discard(pending_key)
-            return False
-        try:
-            if path.is_symlink():
-                raise OSError('symlink not allowed')
-            if path.lstat().st_size > 4 * 1024 * 1024:
-                raise ValueError('TUIC 配置超过 4 MiB 上限')
-            config = json.loads(path.read_bytes().decode('utf-8', errors='replace'))
-        except (OSError, ValueError) as exc:
-            raise RuntimeError('TUIC configuration unreadable; cannot confirm user sync') from exc
-        wanted = tuic_users(snapshot)
-        inbounds = config.get('inbounds') if isinstance(config, dict) else None
-        if not isinstance(inbounds, list) or any(not isinstance(item, dict) for item in inbounds):
-            raise ValueError('invalid TUIC inbounds; cannot confirm user sync')
-        matches = [item for item in inbounds if item.get('tag') == TUIC_INBOUND_TAG]
-        if len(matches) != 1:
-            raise ValueError('missing or duplicate TUIC inbound; cannot confirm user sync')
-        inbound = matches[0]
-        users_changed = (inbound.get('users') != wanted)
-        with _singbox_pending_restart_lock:
-            has_pending_restart = pending_key in _singbox_pending_restart
-        has_force = bool(force_ids)
-        if not (users_changed or has_pending_restart or has_force):
-            return False
-        is_active, indeterminate, st_name = _singbox_sync_service_state(TUIC_SERVICE, service_active)
-        if indeterminate:
-            if _revocation_needed(snapshot, force_ids) or has_pending_restart:
-                raise RuntimeError('TUIC service state is indeterminate (%s); '
-                                   'cannot confirm user sync' % (st_name or 'unknown'))
-            if not users_changed:
-                return False
-            inbound['users'] = wanted
-            apply(config, path, restart=False)
-            with _singbox_pending_restart_lock:
-                _singbox_pending_restart.add(pending_key)
-            return True
-        if is_active:
-            inbound['users'] = wanted
-            apply(config, path, restart=True)
-            with _singbox_pending_restart_lock:
-                _singbox_pending_restart.discard(pending_key)
-            return True
-        if not users_changed:
-            return False
-        inbound['users'] = wanted
-        apply(config, path, restart=False)
-        with _singbox_pending_restart_lock:
-            _singbox_pending_restart.add(pending_key)
-        return True
+    return _sync_singbox_users(
+        root, snapshot, apply, service_active, force_ids,
+        label='TUIC', section_name='tuic_config', file_name=TUIC_CONFIG_NAME,
+        service=TUIC_SERVICE, inbound_tag=TUIC_INBOUND_TAG, lock=tuic_apply_lock,
+        build_users=tuic_users)
 
 
 def _singbox_version(binary=ANYTLS_BINARY, run=subprocess.run):
@@ -18387,6 +18301,9 @@ if __name__ == '__main__':
                 action = form.get('action', ['toggle'])[0]
 
                 if action in ('toggle', 'enable', 'disable'):
+                    # 与另外四个协议保持同样的操作期限，覆盖配置落盘、重启和健康检查。
+                    if hasattr(self, '_extend_deadline'):
+                        self._extend_deadline(120)
                     # 🔴 只动 Reality 自己的入站（2026-10-24 修）。
                     # 旧实现用 `systemctl stop xray` 关闭 Reality —— 那会把
                     # 同一进程里的 VMess / VLESS Encryption 一起停掉；
@@ -19651,196 +19568,10 @@ if __name__ == '__main__':
             return new_cfg
 
         def _h_post_manage_anytls(self, prefix):
-            """POST /manage-anytls —— 独立启停 AnyTLS（sing-box），不影响 Xray 上的协议。"""
-            if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
-            try:
-                _cl_vals = self.headers.get_all('Content-Length') if hasattr(self.headers, 'get_all') else None
-                if _cl_vals is not None:
-                    if len(_cl_vals) > 1:
-                        return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                    _raw_cl = _cl_vals[0] if _cl_vals else '0'
-                else:
-                    _raw_cl = self.headers.get('Content-Length', '0')
-                if isinstance(_raw_cl, int) and not isinstance(_raw_cl, bool):
-                    _raw_cl = str(_raw_cl)
-                if not isinstance(_raw_cl, str):
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                _raw_cl_s = _raw_cl.strip()
-                if not _raw_cl_s or not _raw_cl_s.isascii() or not _raw_cl_s.isdigit():
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                if len(_raw_cl_s) > 10:
-                    return self.reply_json(413, {'ok': False, 'error': '请求体过大'})
-                length = int(_raw_cl_s)
-                if length > 65536:
-                    return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
-                body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
-                action = parse_qs(body).get('action', ['toggle'])[0]
-                enabled = _active_anytls_config() is not None
-                if action == 'toggle':
-                    action = 'disable' if enabled else 'enable'
-                if action not in ('enable', 'disable'):
-                    return self.reply_json(400, {'ok': False, 'error': '未知的 AnyTLS 操作类型，请刷新页面后重试'})
-                if hasattr(self, '_extend_deadline'):
-                    self._extend_deadline(120)
-                if action == 'disable' and not enabled:
-                    # anytls.json 丢了但 data 里仍是 enabled、或服务还在跑（2026-11-03 修）：
-                    # 旧实现回「本来就没有启用」，服务停不掉、enabled 也清不掉，
-                    # 而撤销同步正卡在「配置缺失、服务在跑」上。
-                    with data_lock:
-                        flagged = config_section(data, 'anytls_config').get('enabled') is True
-                    enabled = flagged or _systemd_state(ANYTLS_SERVICE) == 'active'
-                if action == 'enable':
-                    with data_lock:
-                        suspended = suspend_state(data).get('suspended') is True
-                    if suspended:
-                        return self.reply_json(409, {'ok': False, 'error':
-                            '节点因流量超额停用中，请在控制台恢复节点后再启用 AnyTLS'})
-                    with core_operation_lock, core_operation_file_lock():
-                        _sbf = globals().get('singbox_unit_foreign')
-                        if callable(_sbf) and _sbf():
-                            _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                            raise _fcls(globals().get('SINGBOX_FOREIGN_ERROR', '本机已有不归本工具管理的 sing-box 服务单元，已拒绝操作'))
-                        cfg = self._apply_anytls_enable()
-                    return self.reply_json(200, {'ok': True, 'active': True, 'port': cfg['port'],
-                                                 'uri': anytls_uri_for_user(cfg, MASTER_USER_ID,
-                                                                            label='AnyTLS-' + cfg['domain'])})
-                if not enabled:
-                    return self.reply_json(200, {'ok': True, 'active': False,
-                                                 'message': 'AnyTLS 本来就没有启用'})
-                with core_operation_lock, core_operation_file_lock(), anytls_apply_lock:
-                    _sbf = globals().get('singbox_unit_foreign')
-                    if callable(_sbf) and _sbf():
-                        _fcls = globals().get('_ForeignUnitError') or RuntimeError
-                        raise _fcls(globals().get('SINGBOX_FOREIGN_ERROR', '本机已有不归本工具管理的 sing-box 服务单元，已拒绝操作'))
-                    cfg_path = portal_path.parent / ANYTLS_CONFIG_NAME
-                    if cfg_path.is_symlink():
-                        return self.reply_json(500, {'ok': False, 'error': 'anytls.json 不允许为符号链接，未做任何修改'})
-                    if cfg_path.exists() and cfg_path.lstat().st_size > 4 * 1024 * 1024:
-                        return self.reply_json(500, {'ok': False, 'error': 'anytls.json 超过 4 MiB 上限，未做任何修改'})
-                    previous_file = cfg_path.read_bytes() if cfg_path.exists() else None
-                    service_state = _systemd_service_snapshot(ANYTLS_SERVICE)
-                    try:
-                        stop_result = subprocess.run(['systemctl', 'disable', '--now', ANYTLS_SERVICE],
-                                                      capture_output=True, timeout=30)
-                    except (OSError, subprocess.SubprocessError):
-                        stop_result = None
-                    # 命令失败、超时或状态查询无结果时无法证明旧进程退出；保留配置并恢复原服务状态，
-                    # 不能误报已关闭，否则撤销用户仍可能用内存中的旧名单连接。
-                    state = _systemd_state(ANYTLS_SERVICE)
-                    if stop_result is None or not _service_stop_confirmed(stop_result, state):
-                        if not _restore_systemd_service_state(ANYTLS_SERVICE, service_state):
-                            return self.reply_json(500, {'ok': False, 'error':
-                                'AnyTLS 停止失败且原服务状态未能恢复；配置已保留，请检查 systemctl status %s'
-                                % ANYTLS_SERVICE})
-                        return self.reply_json(500, {'ok': False, 'error':
-                            'AnyTLS 服务未能停止，配置已保留，请重试或查看 systemctl status %s'
-                            % ANYTLS_SERVICE})
-                    (portal_path.parent / ANYTLS_CONFIG_NAME).unlink(missing_ok=True)
-                    with data_lock:
-                        acfg = dict(config_section(data, 'anytls_config'))
-                        old_acfg = copy.deepcopy(acfg)
-                        closed_port = _valid_port(acfg.get('port')) or 0
-                        # secret 与端口保留：再次启用时沿用，已下发的订阅不失效。
-                        acfg['enabled'] = False
-                        data['anytls_config'] = acfg
-                    try:
-                        save_data()
-                    except AtomicWriteDurabilityError:
-                        raise
-                    except OSError:
-                        with data_lock:
-                            data['anytls_config'] = old_acfg
-                        rollback_failed = False
-                        try:
-                            if previous_file is None:
-                                cfg_path.unlink(missing_ok=True)
-                            else:
-                                _restore_config_atomically(cfg_path, previous_file)
-                        except OSError as rb_exc:
-                            rollback_failed = True
-                            _log_ignored('anytls_disable_rollback_cfg', rb_exc)
-                        if not _restore_systemd_service_state(ANYTLS_SERVICE, service_state) or rollback_failed:
-                            raise RuntimeError('AnyTLS 停用保存失败，且原服务状态未能完整恢复')
-                        raise
-                # 停用后同样重建连接页：否则订阅里仍带着已关闭的节点。
-                regenerate_page()
-                if closed_port and not close_protocol_port(closed_port, 'tcp', 'anytls_config'):
-                    return self.reply_json(500, {'ok': False, 'active': False,
-                        'error': 'AnyTLS 已停用，但端口防火墙规则未能回收'})
-                return self.reply_json(200, {'ok': True, 'active': False})
-            except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as exc:
-                return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
-            except AtomicWriteDurabilityError as exc:
-                return self.reply_json(503, {'ok': False, 'error': str(exc)})
-            except Exception as exc:
-                return self.reply_json(500, {'ok': False, 'error': str(exc)})
+            return self._route_manage_singbox('anytls')
 
         def _h_get_anytls_status(self, subpath):
-            """GET /anytls-status —— 以 sing-box 服务实际状态为准。"""
-            if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
-                if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                    self.record_failure()
-                return self.reply_json(401, {'ok': False, 'error': 'Unauthorized'})
-            self._extend_deadline(30)
-            _clean_text = lambda v: (
-                v.strip()
-                if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
-                else ''
-            )
-            acfg = _active_anytls_config() or {}
-            if not isinstance(acfg, dict):
-                acfg = {}
-            running = bool(acfg) and _systemd_state(ANYTLS_SERVICE) == 'active'
-            version = _singbox_version()
-            _adomain = _clean_text(acfg.get('domain'))
-            try:
-                uri = _clean_text(anytls_uri_for_user(
-                    acfg, MASTER_USER_ID, label='AnyTLS-' + _adomain
-                )) if acfg else ''
-            except Exception as exc:
-                _log_ignored('anytls_status_uri', exc)
-                uri = ''
-            qr_svg = ''
-            if running and uri:
-                _qr_helper = globals().get('_render_qr_svg_cached')
-                if _qr_helper is not None:
-                    qr_svg, _ = _qr_helper(uri, timeout=3, acquire_timeout=0.2, log_tag='anytls_qr', run_fn=subprocess.run)
-                else:
-                    try:
-                        qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode('utf-8'),
-                                            capture_output=True, timeout=3)
-                        if qr.returncode == 0:
-                            qr_svg = qr.stdout.decode('utf-8', errors='replace')
-                            _svg_ok = globals().get('_is_safe_svg_payload')
-                            if _svg_ok is None or not _svg_ok(qr_svg):
-                                qr_svg = ''
-                            if qr_svg:
-                                _norm_svg = globals().get('_normalize_qr_svg')
-                                if _norm_svg is not None:
-                                    qr_svg = _norm_svg(qr_svg)
-                    except Exception as exc:
-                        _log_ignored('anytls_qr', exc)
-            return self.reply_json(200, {
-                'ok': True,
-                'installed': bool(version),
-                'version': '.'.join(map(str, version)) if version else '',
-                'enabled': bool(acfg),
-                'active': running,
-                'config': {
-                    'uri': uri if running else '',
-                    'domain': _adomain,
-                    'sni': _clean_text(acfg.get('sni')),
-                    'port': (_valid_port(acfg.get('port')) or 0) if running else 0,
-                    'qr_svg': qr_svg,
-                },
-            })
+            return self._route_singbox_status('anytls')
 
         def _apply_tuic_enable(self):
             """启用 TUIC：锁内深拷贝旧配置、汇总保留端口与自定义跳跃区间选口 → 提前发布启用态 → 写配置并重启 → 落盘。"""
@@ -19992,7 +19723,13 @@ if __name__ == '__main__':
             return new_cfg
 
         def _h_post_manage_tuic(self, prefix):
-            """POST /manage-tuic —— 独立启停 TUIC（sing-box），不影响 AnyTLS 与 Xray。"""
+            return self._route_manage_singbox('tuic')
+
+        def _h_get_tuic_status(self, subpath):
+            return self._route_singbox_status('tuic')
+
+        def _route_manage_singbox(self, protocol):
+            """保留独立的协议启用事务，共用请求校验、停用回滚和响应。"""
             if not self.is_authenticated():
                 if getattr(self, '_auth_rate_limited', False):
                     return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
@@ -20021,81 +19758,90 @@ if __name__ == '__main__':
                     return self.reply_json(400, {'ok': False, 'error': '请求体长度不合法'})
                 body = self.rfile.read(length).decode('utf-8', errors='replace') if length > 0 else ''
                 action = parse_qs(body).get('action', ['toggle'])[0]
-                enabled = _active_tuic_config() is not None
+                is_tuic = protocol == 'tuic'
+                label = 'TUIC' if is_tuic else 'AnyTLS'
+                config_key = protocol + '_config'
+                active_config = _active_tuic_config if is_tuic else _active_anytls_config
+                enabled = active_config() is not None
                 if action == 'toggle':
                     action = 'disable' if enabled else 'enable'
                 if action not in ('enable', 'disable'):
-                    return self.reply_json(400, {'ok': False, 'error': '未知的 TUIC 操作类型，请刷新页面后重试'})
+                    return self.reply_json(400, {'ok': False, 'error': f'未知的 {label} 操作类型，请刷新页面后重试'})
                 if hasattr(self, '_extend_deadline'):
                     self._extend_deadline(120)
+                service = TUIC_SERVICE if is_tuic else ANYTLS_SERVICE
                 if action == 'disable' and not enabled:
-                    # tuic.json 丢了但 data 里仍是 enabled、或服务还在跑（2026-11-03 修）：
-                    # 旧实现回「本来就没有启用」，服务停不掉、enabled 也清不掉。
+                    # 配置文件丢了但 data 里仍是 enabled、或服务还在跑（2026-11-03 修）：
+                    # 旧实现回「本来就没有启用」，服务停不掉、enabled 也清不掉，
+                    # 而撤销同步正卡在「配置缺失、服务在跑」上。
                     with data_lock:
-                        flagged = config_section(data, 'tuic_config').get('enabled') is True
-                    enabled = flagged or _systemd_state(TUIC_SERVICE) == 'active'
+                        flagged = config_section(data, config_key).get('enabled') is True
+                    enabled = flagged or _systemd_state(service) == 'active'
                 if action == 'enable':
                     with data_lock:
                         suspended = suspend_state(data).get('suspended') is True
                     if suspended:
                         return self.reply_json(409, {'ok': False, 'error':
-                            '节点因流量超额停用中，请在控制台恢复节点后再启用 TUIC'})
+                            f'节点因流量超额停用中，请在控制台恢复节点后再启用 {label}'})
                     with core_operation_lock, core_operation_file_lock():
                         _sbf = globals().get('singbox_unit_foreign')
                         if callable(_sbf) and _sbf():
                             _fcls = globals().get('_ForeignUnitError') or RuntimeError
                             raise _fcls(globals().get('SINGBOX_FOREIGN_ERROR', '本机已有不归本工具管理的 sing-box 服务单元，已拒绝操作'))
-                        cfg = self._apply_tuic_enable()
+                        cfg = self._apply_tuic_enable() if is_tuic else self._apply_anytls_enable()
+                    make_uri = tuic_uri_for_user if is_tuic else anytls_uri_for_user
                     return self.reply_json(200, {'ok': True, 'active': True, 'port': cfg['port'],
-                                                 'uri': tuic_uri_for_user(cfg, MASTER_USER_ID,
-                                                                          label='TUIC-' + cfg['domain'])})
+                                                 'uri': make_uri(cfg, MASTER_USER_ID,
+                                                                            label=label + '-' + cfg['domain'])})
                 if not enabled:
                     return self.reply_json(200, {'ok': True, 'active': False,
-                                                 'message': 'TUIC 本来就没有启用'})
-                with core_operation_lock, core_operation_file_lock(), tuic_apply_lock:
+                                                 'message': f'{label} 本来就没有启用'})
+                protocol_lock = tuic_apply_lock if is_tuic else anytls_apply_lock
+                config_name = TUIC_CONFIG_NAME if is_tuic else ANYTLS_CONFIG_NAME
+                transport = 'udp' if is_tuic else 'tcp'
+                with core_operation_lock, core_operation_file_lock(), protocol_lock:
                     _sbf = globals().get('singbox_unit_foreign')
                     if callable(_sbf) and _sbf():
                         _fcls = globals().get('_ForeignUnitError') or RuntimeError
                         raise _fcls(globals().get('SINGBOX_FOREIGN_ERROR', '本机已有不归本工具管理的 sing-box 服务单元，已拒绝操作'))
-                    cfg_path = portal_path.parent / TUIC_CONFIG_NAME
+                    cfg_path = portal_path.parent / config_name
                     if cfg_path.is_symlink():
-                        return self.reply_json(500, {'ok': False, 'error': 'tuic.json 不允许为符号链接，未做任何修改'})
+                        return self.reply_json(500, {'ok': False, 'error': f'{config_name} 不允许为符号链接，未做任何修改'})
                     if cfg_path.exists() and cfg_path.lstat().st_size > 4 * 1024 * 1024:
-                        return self.reply_json(500, {'ok': False, 'error': 'tuic.json 超过 4 MiB 上限，未做任何修改'})
+                        return self.reply_json(500, {'ok': False, 'error': f'{config_name} 超过 4 MiB 上限，未做任何修改'})
                     previous_file = cfg_path.read_bytes() if cfg_path.exists() else None
-                    service_state = _systemd_service_snapshot(TUIC_SERVICE)
+                    service_state = _systemd_service_snapshot(service)
                     try:
-                        stop_result = subprocess.run(['systemctl', 'disable', '--now', TUIC_SERVICE],
+                        stop_result = subprocess.run(['systemctl', 'disable', '--now', service],
                                                       capture_output=True, timeout=30)
                     except (OSError, subprocess.SubprocessError):
                         stop_result = None
-                    # 只有明确确认服务停止后才能删配置与汇报成功；命令失败、超时或
-                    # systemd 状态无法确认时保留配置并恢复原服务状态，避免旧进程继续接受用户连接。
-                    state = _systemd_state(TUIC_SERVICE)
+                    # 命令失败、超时或状态查询无结果时无法证明旧进程退出；保留配置并恢复原服务状态，
+                    # 不能误报已关闭，否则撤销用户仍可能用内存中的旧名单连接。
+                    state = _systemd_state(service)
                     if stop_result is None or not _service_stop_confirmed(stop_result, state):
-                        if not _restore_systemd_service_state(TUIC_SERVICE, service_state):
+                        if not _restore_systemd_service_state(service, service_state):
                             return self.reply_json(500, {'ok': False, 'error':
-                                'TUIC 停止失败且原服务状态未能恢复；配置已保留，请检查 systemctl status %s'
-                                % TUIC_SERVICE})
+                                f'{label} 停止失败且原服务状态未能恢复；配置已保留，请检查 systemctl status %s'
+                                % service})
                         return self.reply_json(500, {'ok': False, 'error':
-                            'TUIC 服务未能停止，配置已保留，请重试或查看 systemctl status %s'
-                            % TUIC_SERVICE})
-                    (portal_path.parent / TUIC_CONFIG_NAME).unlink(missing_ok=True)
+                            f'{label} 服务未能停止，配置已保留，请重试或查看 systemctl status %s'
+                            % service})
+                    cfg_path.unlink(missing_ok=True)
                     with data_lock:
-                        tcfg = dict(config_section(data, 'tuic_config'))
-                        closed_port = _valid_port(tcfg.get('port')) or 0
-                        old_tcfg = copy.deepcopy(tcfg)
+                        section = dict(config_section(data, config_key))
+                        previous_section = copy.deepcopy(section)
+                        closed_port = _valid_port(section.get('port')) or 0
                         # secret 与端口保留：再次启用时沿用，已下发的订阅不失效。
-                        tcfg['enabled'] = False
-                        data['tuic_config'] = tcfg
+                        section['enabled'] = False
+                        data[config_key] = section
                     try:
                         save_data()
                     except AtomicWriteDurabilityError:
                         raise
                     except OSError:
                         with data_lock:
-                            data['tuic_config'] = old_tcfg
-                        cfg_path = portal_path.parent / TUIC_CONFIG_NAME
+                            data[config_key] = previous_section
                         rollback_failed = False
                         try:
                             if previous_file is None:
@@ -20104,14 +19850,15 @@ if __name__ == '__main__':
                                 _restore_config_atomically(cfg_path, previous_file)
                         except OSError as rb_exc:
                             rollback_failed = True
-                            _log_ignored('tuic_disable_rollback_cfg', rb_exc)
-                        if not _restore_systemd_service_state(TUIC_SERVICE, service_state) or rollback_failed:
-                            raise RuntimeError('TUIC 停用保存失败，且原服务状态未能完整恢复')
+                            _log_ignored(protocol + '_disable_rollback_cfg', rb_exc)
+                        if not _restore_systemd_service_state(service, service_state) or rollback_failed:
+                            raise RuntimeError(f'{label} 停用保存失败，且原服务状态未能完整恢复')
                         raise
+                # 停用后同样重建连接页：否则订阅里仍带着已关闭的节点。
                 regenerate_page()
-                if closed_port and not close_protocol_port(closed_port, 'udp', 'tuic_config'):
+                if closed_port and not close_protocol_port(closed_port, transport, config_key):
                     return self.reply_json(500, {'ok': False, 'active': False,
-                        'error': 'TUIC 已停用，但端口防火墙规则未能回收'})
+                        'error': f'{label} 已停用，但端口防火墙规则未能回收'})
                 return self.reply_json(200, {'ok': True, 'active': False})
             except tuple(c for c in (globals().get('_UnitSuspendedError'), globals().get('_ForeignUnitError')) if c) as exc:
                 return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
@@ -20120,8 +19867,8 @@ if __name__ == '__main__':
             except Exception as exc:
                 return self.reply_json(500, {'ok': False, 'error': str(exc)})
 
-        def _h_get_tuic_status(self, subpath):
-            """GET /tuic-status —— 以 hy2-tuic 服务实际状态为准。"""
+        def _route_singbox_status(self, protocol):
+            """已启用与正在运行分别上报，停用时隐藏连接材料。"""
             if not self.is_authenticated():
                 if getattr(self, '_auth_rate_limited', False):
                     return self.reply_json(429, {'ok': False, 'error': '尝试次数过多，请 10 分钟后再试'})
@@ -20134,24 +19881,28 @@ if __name__ == '__main__':
                 if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
                 else ''
             )
-            tcfg = _active_tuic_config() or {}
-            if not isinstance(tcfg, dict):
-                tcfg = {}
-            running = bool(tcfg) and _systemd_state(TUIC_SERVICE) == 'active'
+            is_tuic = protocol == 'tuic'
+            label = 'TUIC' if is_tuic else 'AnyTLS'
+            active_config = _active_tuic_config if is_tuic else _active_anytls_config
+            service = TUIC_SERVICE if is_tuic else ANYTLS_SERVICE
+            cfg = active_config() or {}
+            if not isinstance(cfg, dict):
+                cfg = {}
+            running = bool(cfg) and _systemd_state(service) == 'active'
             version = _singbox_version()
-            _tdomain = _clean_text(tcfg.get('domain'))
+            domain = _clean_text(cfg.get('domain'))
             try:
-                uri = _clean_text(tuic_uri_for_user(
-                    tcfg, MASTER_USER_ID, label='TUIC-' + _tdomain
-                )) if tcfg else ''
+                uri = _clean_text((tuic_uri_for_user if is_tuic else anytls_uri_for_user)(
+                    cfg, MASTER_USER_ID, label=label + '-' + domain
+                )) if cfg else ''
             except Exception as exc:
-                _log_ignored('tuic_status_uri', exc)
+                _log_ignored(protocol + '_status_uri', exc)
                 uri = ''
             qr_svg = ''
             if running and uri:
                 _qr_helper = globals().get('_render_qr_svg_cached')
                 if _qr_helper is not None:
-                    qr_svg, _ = _qr_helper(uri, timeout=3, acquire_timeout=0.2, log_tag='tuic_qr', run_fn=subprocess.run)
+                    qr_svg, _ = _qr_helper(uri, timeout=3, acquire_timeout=0.2, log_tag=protocol + '_qr', run_fn=subprocess.run)
                 else:
                     try:
                         qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode('utf-8'),
@@ -20166,18 +19917,18 @@ if __name__ == '__main__':
                                 if _norm_svg is not None:
                                     qr_svg = _norm_svg(qr_svg)
                     except Exception as exc:
-                        _log_ignored('tuic_qr', exc)
+                        _log_ignored(protocol + '_qr', exc)
             return self.reply_json(200, {
                 'ok': True,
                 'installed': bool(version),
                 'version': '.'.join(map(str, version)) if version else '',
-                'enabled': bool(tcfg),
+                'enabled': bool(cfg),
                 'active': running,
                 'config': {
                     'uri': uri if running else '',
-                    'domain': _tdomain,
-                    'sni': _clean_text(tcfg.get('sni')),
-                    'port': (_valid_port(tcfg.get('port')) or 0) if running else 0,
+                    'domain': domain,
+                    'sni': _clean_text(cfg.get('sni')),
+                    'port': (_valid_port(cfg.get('port')) or 0) if running else 0,
                     'qr_svg': qr_svg,
                 },
             })

@@ -15,8 +15,10 @@ from urllib.parse import parse_qs
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / 'tests'))
 
 import portal  # noqa: E402
+from portal_handler_fixture import with_routes  # noqa: E402
 
 TREE = ast.parse((REPO / 'portal.py').read_text(encoding='utf-8'))
 
@@ -35,7 +37,7 @@ def _extract_method(name, extra_env):
         compile(ast.fix_missing_locations(ast.Module(body=[copy.deepcopy(node)], type_ignores=[])), f'<{name}>', 'exec'),
         env,
     )
-    return env[name]
+    return with_routes(env[name], env)
 
 
 class _FakeHandler:

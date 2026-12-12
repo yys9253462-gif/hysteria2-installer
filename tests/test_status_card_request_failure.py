@@ -11,7 +11,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import portal  # noqa: E402
+from test_hash_routing import page_model, run_portal_page  # noqa: E402
 
 NODE = shutil.which('node')
 
@@ -76,8 +78,6 @@ CARDS = (
     ('checkRealityStatus', 'realityBadge', 'realityStatusSeq'),
     ('checkVmessStatus', 'vmessBadge', 'vmessStatusSeq'),
     ('checkVlessencStatus', 'vlessencBadge', 'vlessencStatusSeq'),
-    ('checkAnytlsStatus', 'anytlsBadge', 'anytlsStatusSeq'),
-    ('checkTuicStatus', 'tuicBadge', 'tuicStatusSeq'),
     ('checkBbrStatus', 'bbrBadge', None),
     ('loadProxyServices', 'gostBadge', None),
     ('loadAwgState', 'awgBadge', None),
@@ -126,6 +126,37 @@ def run_node(source):
 
 @unittest.skipUnless(NODE, 'requires node')
 class StatusCardRequestFailureTests(unittest.TestCase):
+    def test_singbox_cards_report_query_failures(self):
+        """通过完整脚本调用两个公开入口，验证独立闭包收到三类失败都不会卡在检测中。"""
+        report = run_portal_page(page_model(), after=r"""
+async ({els, sandbox, setRespond}) => {
+  const rows = {};
+  for (const key of ['anytls','tuic']) {
+    const badge = els[key + '-badge'];
+    const refresh = key === 'anytls' ? sandbox.checkAnytlsStatus : sandbox.checkTuicStatus;
+    for (const [mode, respond] of Object.entries({
+      http500: () => new Response('Internal Server Error', {status:500}),
+      okfalse: () => new Response(JSON.stringify({ok:false,error:'磁盘已满'})),
+      network: () => Promise.reject(new TypeError('Failed to fetch')),
+    })) {
+      badge.textContent = '检测中...';
+      badge.title = '';
+      setRespond(respond);
+      await refresh();
+      rows[key + '/' + mode] = [badge.textContent, badge.title];
+    }
+  }
+  return rows;
+}
+""")
+        self.assertEqual(report['errors'], [])
+        for protocol in ('anytls', 'tuic'):
+            for mode in ('http500', 'okfalse', 'network'):
+                with self.subTest(protocol=protocol, mode=mode):
+                    text, title = report['after'][protocol + '/' + mode]
+                    self.assertEqual(text, '● 状态未知（请求失败）')
+                    self.assertEqual(title, '磁盘已满' if mode == 'okfalse' else '')
+
     def test_every_status_card_reports_a_failed_query(self):
         for fname, badge, seq in CARDS:
             with self.subTest(card=fname):

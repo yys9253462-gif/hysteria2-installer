@@ -13,8 +13,10 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
 
 import portal
+from portal_handler_fixture import with_routes  # noqa: E402
 
 PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8')
 
@@ -39,7 +41,7 @@ def _extract_handler_method(name, extra_ns=None):
             if extra_ns:
                 ns.update(extra_ns)
             exec(compile(src, f'<{name}>', 'exec'), ns)
-            return ns[name]
+            return with_routes(ns[name], ns)
     raise AssertionError(f'portal.py 未找到方法 {name}')
 
 

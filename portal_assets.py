@@ -4392,220 +4392,141 @@ if (btnCopyVlessencUri) {
 
 checkVlessencStatus();
 
-// AnyTLS 卡片：由独立的 sing-box 承载，开关与 Xray 系协议互不影响。
-const anytlsBadge = document.getElementById('anytls-badge');
-const btnToggleAnytls = document.getElementById('btn-toggle-anytls');
-const anytlsContentBox = document.getElementById('anytls-content-box');
-const anytlsUriVal = document.getElementById('anytls-uri-val');
-const btnCopyAnytlsUri = document.getElementById('btn-copy-anytls-uri');
+// AnyTLS 与 TUIC 共用 sing-box 卡片行为。每张卡的 DOM 引用与请求序号只在各自闭包内使用。
+function createSingBoxCard({id, label, transport, statusPath, managePath}) {
+  const element = suffix => document.getElementById(id + '-' + suffix);
+  const badge = element('badge');
+  const content = element('content-box');
+  const uri = element('uri-val');
+  const toggle = document.getElementById('btn-toggle-' + id);
+  const copy = document.getElementById('btn-copy-' + id + '-uri');
+  let statusSeq = 0;
 
-function setAnytlsBadge(text, bg, color) {
-  anytlsBadge.textContent = text;
-  anytlsBadge.style.background = bg;
-  anytlsBadge.style.color = color;
-}
+  function setBadge(text, bg, color) {
+    if (!badge) return;
+    badge.textContent = text;
+    badge.style.background = bg;
+    badge.style.color = color;
+  }
 
-let anytlsStatusSeq = 0;
-async function checkAnytlsStatus() {
-  if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
-  if (!anytlsBadge) return;
-  const seq = ++anytlsStatusSeq;
-  try {
-    const res = await fetch(location.pathname + 'anytls-status', { credentials: 'same-origin' });
-    if (res.status === 401) { portalSessionExpired = true; if (seq === anytlsStatusSeq) markStatusUnknown(anytlsBadge, '登录已过期，请刷新页面重新登录'); return; }
-    if (!res.ok) { if (seq === anytlsStatusSeq) markStatusUnknown(anytlsBadge); return; }
-    const json = await res.json();
-    if (seq !== anytlsStatusSeq) return;
-    if (!json || !json.ok) { markStatusUnknown(anytlsBadge, json && json.error); return; }
-    const gotoAnytls = document.getElementById('anytls-goto-cores');
+  function renderStatus(json) {
+    const install = element('goto-cores');
+    if (install) install.style.display = json.installed ? 'none' : 'inline-flex';
+    if (toggle) toggle.style.display = json.installed ? 'inline-flex' : 'none';
+    if (content) content.style.display = json.installed && json.active ? 'block' : 'none';
     if (!json.installed) {
-      setAnytlsBadge('● 未安装 sing-box 核心', '#fff1f0', '#cf3c3c');
-      if (btnToggleAnytls) btnToggleAnytls.style.display = 'none';
-      if (gotoAnytls) gotoAnytls.style.display = 'inline-flex';
-      if (anytlsContentBox) anytlsContentBox.style.display = 'none';
+      setBadge('● 未安装 sing-box 核心', '#fff1f0', '#cf3c3c');
       return;
     }
-    if (gotoAnytls) gotoAnytls.style.display = 'none';
-    if (btnToggleAnytls) btnToggleAnytls.style.display = 'inline-flex';
-    const verEl = document.getElementById('anytls-ver-val');
-    if (verEl) verEl.textContent = json.version || '未安装';
-    const cfg = json.config || {};
-    if (json.active) {
-      setAnytlsBadge('● 运行中 (TCP ' + (cfg.port || '--') + ')', 'var(--good-bg)', 'var(--good)');
-      if (btnToggleAnytls) btnToggleAnytls.textContent = '已开启 (点击关闭)';
-      if (btnToggleAnytls) btnToggleAnytls.className = 'toggle-btn on';
-      if (anytlsContentBox) anytlsContentBox.style.display = 'block';
-      if (anytlsUriVal) anytlsUriVal.value = cfg.uri || '';
-      const qrBox = document.getElementById('anytls-qr-box');
-      if (qrBox) {
-        const _qrRaw = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
-        qrBox.innerHTML = (typeof renderSafeQrHtml === 'function')
-          ? renderSafeQrHtml(_qrRaw, '')
-          : ((_qrRaw && !/<\?(?!xml\s)/i.test(_qrRaw) && !/<\/svg>\s*\S/i.test(_qrRaw) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(_qrRaw) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(_qrRaw) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(_qrRaw)) ? _qrRaw : '');
-      }
-      const domainEl = document.getElementById('anytls-domain-val');
-      if (domainEl) domainEl.textContent = (cfg.domain || '-') + (cfg.sni && cfg.sni !== cfg.domain ? ' / ' + cfg.sni : '');
-      const tcpEl = document.getElementById('anytls-tcp-val');
-      if (tcpEl) tcpEl.textContent = 'TCP ' + (cfg.port || '--');
-      const portTag = document.getElementById('anytls-port-tag');
-      if (portTag) portTag.textContent = 'TCP ' + (cfg.port || '--');
-    } else {
-      if (json.enabled) setAnytlsBadge('● 已启用但服务未运行', '#fff1f0', '#cf3c3c');
-      else setAnytlsBadge('○ 已关闭', '#f1efe8', '#5f5e5a');
-      if (btnToggleAnytls) btnToggleAnytls.textContent = json.enabled ? '已启用 (点击关闭)' : '已关闭 (点击开启)';
-      if (btnToggleAnytls) btnToggleAnytls.className = json.enabled ? 'toggle-btn on' : 'toggle-btn off';
-      if (anytlsContentBox) anytlsContentBox.style.display = 'none';
-    }
-  } catch (_) { if (seq === anytlsStatusSeq) markStatusUnknown(anytlsBadge); }
-}
 
-if (btnToggleAnytls) {
-  btnToggleAnytls.addEventListener('click', async () => {
-    if (btnToggleAnytls.disabled) return;
-    const action = await protocolSwitchAction(btnToggleAnytls, 'AnyTLS');
-    if (!action || btnToggleAnytls.disabled) return;
-    const prevText = btnToggleAnytls.textContent;
-    btnToggleAnytls.disabled = true;
-    btnToggleAnytls.textContent = '切换中...';
+    const version = element('ver-val');
+    if (version) version.textContent = json.version || '未安装';
+    if (toggle) {
+      toggle.className = json.active || json.enabled ? 'toggle-btn on' : 'toggle-btn off';
+      toggle.textContent = json.active ? '已开启 (点击关闭)'
+        : json.enabled ? '已启用 (点击关闭)' : '已关闭 (点击开启)';
+    }
+    if (!json.active) {
+      if (json.enabled) setBadge('● 已启用但服务未运行', '#fff1f0', '#cf3c3c');
+      else setBadge('○ 已关闭', '#f1efe8', '#5f5e5a');
+      return;
+    }
+
+    const cfg = json.config || {};
+    const portLabel = transport + ' ' + (cfg.port || '--');
+    setBadge('● 运行中 (' + portLabel + ')', 'var(--good-bg)', 'var(--good)');
+    if (uri) uri.value = cfg.uri || '';
+    const qrBox = element('qr-box');
+    if (qrBox) {
+      const svg = cfg.qr_svg;
+      // 保留协议卡片的原始输入校验，再走公共 SVG 白名单和隔离渲染，无效时清掉旧二维码。
+      const valid = typeof svg === 'string'
+        && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(svg.trim())
+        && !/<script\b/i.test(svg) && !/<foreignObject\b/i.test(svg)
+        && !/javascript\s*:/i.test(svg) && !/\bon[a-z]+\s*=/i.test(svg);
+      qrBox.innerHTML = valid ? renderSafeQrHtml(svg, '') : '';
+    }
+    const domain = element('domain-val');
+    if (domain) domain.textContent = (cfg.domain || '-') + (cfg.sni && cfg.sni !== cfg.domain ? ' / ' + cfg.sni : '');
+    // 两份现有模板均使用 -tcp-val 作为端口字段 ID，展示时以协议实际传输层为准。
+    const port = element('tcp-val');
+    const tag = element('port-tag');
+    if (port) port.textContent = portLabel;
+    if (tag) tag.textContent = portLabel;
+  }
+
+  async function refresh() {
+    if (!badge || (typeof portalSessionExpired !== 'undefined' && portalSessionExpired)) return;
+    const seq = ++statusSeq;
     try {
-      const res = await fetch(location.pathname + 'manage-anytls', {
+      const res = await fetch(location.pathname + statusPath, { credentials: 'same-origin' });
+      if (res.status === 401) {
+        portalSessionExpired = true;
+        if (seq === statusSeq) markStatusUnknown(badge, '登录已过期，请刷新页面重新登录');
+        return;
+      }
+      if (seq !== statusSeq) return;
+      if (!res.ok) { markStatusUnknown(badge); return; }
+      const json = await res.json();
+      if (seq !== statusSeq) return;
+      if (!json || !json.ok) { markStatusUnknown(badge, json && json.error); return; }
+      renderStatus(json);
+    } catch (_) {
+      if (seq === statusSeq) markStatusUnknown(badge);
+    }
+  }
+
+  if (toggle) toggle.addEventListener('click', async () => {
+    if (toggle.disabled) return;
+    const action = await protocolSwitchAction(toggle, label);
+    if (!action || toggle.disabled) return;
+    const prevText = toggle.textContent;
+    toggle.disabled = true;
+    toggle.textContent = '切换中...';
+    try {
+      const res = await fetch(location.pathname + managePath, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'action=' + action
       });
-      if (res.status === 401) { portalSessionExpired = true; alert('登录已过期，请刷新页面重新登录'); return; }
+      if (res.status === 401) {
+        portalSessionExpired = true;
+        alert('登录已过期，请刷新页面重新登录');
+        return;
+      }
       let json = null;
       try { json = await res.json(); } catch (_) { json = null; }
       if (res.ok === false || !json || !json.ok) {
         alert((json && json.error) || ('切换失败（HTTP ' + res.status + '）'));
       }
-      await checkAnytlsStatus();
+      await refresh();
     } catch (e) {
       alert('请求异常: ' + e.message);
     } finally {
-      if (btnToggleAnytls.textContent === '切换中...') btnToggleAnytls.textContent = prevText;
-      btnToggleAnytls.disabled = false;
+      if (toggle.textContent === '切换中...') toggle.textContent = prevText;
+      toggle.disabled = false;
     }
   });
+
+  if (copy) copy.addEventListener('click', () => {
+    if (uri && uri.value) copyWithFeedback(uri.value, copy, '✓ 已复制直链');
+  });
+  return {refresh, setBadge};
 }
 
-if (btnCopyAnytlsUri) {
-  btnCopyAnytlsUri.addEventListener('click', () => {
-    if (anytlsUriVal && anytlsUriVal.value) {
-      copyWithFeedback(anytlsUriVal.value, btnCopyAnytlsUri, '✓ 已复制直链');
-    }
-  });
-}
+const anytlsCard = createSingBoxCard({
+  id: 'anytls', label: 'AnyTLS', transport: 'TCP', statusPath: 'anytls-status', managePath: 'manage-anytls'
+});
+const tuicCard = createSingBoxCard({
+  id: 'tuic', label: 'TUIC', transport: 'UDP', statusPath: 'tuic-status', managePath: 'manage-tuic'
+});
+function setAnytlsBadge(text, bg, color) { anytlsCard.setBadge(text, bg, color); }
+function setTuicBadge(text, bg, color) { tuicCard.setBadge(text, bg, color); }
+function checkAnytlsStatus() { return anytlsCard.refresh(); }
+function checkTuicStatus() { return tuicCard.refresh(); }
 
 checkAnytlsStatus();
-
-// TUIC 卡片：由独立的 sing-box（hy2-tuic）承载，开关与 AnyTLS / Xray 系协议互不影响。
-const tuicBadge = document.getElementById('tuic-badge');
-const btnToggleTuic = document.getElementById('btn-toggle-tuic');
-const tuicContentBox = document.getElementById('tuic-content-box');
-const tuicUriVal = document.getElementById('tuic-uri-val');
-const btnCopyTuicUri = document.getElementById('btn-copy-tuic-uri');
-
-function setTuicBadge(text, bg, color) {
-  tuicBadge.textContent = text;
-  tuicBadge.style.background = bg;
-  tuicBadge.style.color = color;
-}
-
-let tuicStatusSeq = 0;
-async function checkTuicStatus() {
-  if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
-  if (!tuicBadge) return;
-  const seq = ++tuicStatusSeq;
-  try {
-    const res = await fetch(location.pathname + 'tuic-status', { credentials: 'same-origin' });
-    if (res.status === 401) { portalSessionExpired = true; if (seq === tuicStatusSeq) markStatusUnknown(tuicBadge, '登录已过期，请刷新页面重新登录'); return; }
-    if (!res.ok) { if (seq === tuicStatusSeq) markStatusUnknown(tuicBadge); return; }
-    const json = await res.json();
-    if (seq !== tuicStatusSeq) return;
-    if (!json || !json.ok) { markStatusUnknown(tuicBadge, json && json.error); return; }
-    const gotoTuic = document.getElementById('tuic-goto-cores');
-    if (!json.installed) {
-      setTuicBadge('● 未安装 sing-box 核心', '#fff1f0', '#cf3c3c');
-      if (btnToggleTuic) btnToggleTuic.style.display = 'none';
-      if (gotoTuic) gotoTuic.style.display = 'inline-flex';
-      if (tuicContentBox) tuicContentBox.style.display = 'none';
-      return;
-    }
-    if (gotoTuic) gotoTuic.style.display = 'none';
-    if (btnToggleTuic) btnToggleTuic.style.display = 'inline-flex';
-    const verEl = document.getElementById('tuic-ver-val');
-    if (verEl) verEl.textContent = json.version || '未安装';
-    const cfg = json.config || {};
-    if (json.active) {
-      setTuicBadge('● 运行中 (UDP ' + (cfg.port || '--') + ')', 'var(--good-bg)', 'var(--good)');
-      if (btnToggleTuic) btnToggleTuic.textContent = '已开启 (点击关闭)';
-      if (btnToggleTuic) btnToggleTuic.className = 'toggle-btn on';
-      if (tuicContentBox) tuicContentBox.style.display = 'block';
-      if (tuicUriVal) tuicUriVal.value = cfg.uri || '';
-      const qrBox = document.getElementById('tuic-qr-box');
-      if (qrBox) {
-        const _qrRaw = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
-        qrBox.innerHTML = (typeof renderSafeQrHtml === 'function')
-          ? renderSafeQrHtml(_qrRaw, '')
-          : ((_qrRaw && !/<\?(?!xml\s)/i.test(_qrRaw) && !/<\/svg>\s*\S/i.test(_qrRaw) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(_qrRaw) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(_qrRaw) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(_qrRaw)) ? _qrRaw : '');
-      }
-      const domainEl = document.getElementById('tuic-domain-val');
-      if (domainEl) domainEl.textContent = (cfg.domain || '-') + (cfg.sni && cfg.sni !== cfg.domain ? ' / ' + cfg.sni : '');
-      const tcpEl = document.getElementById('tuic-tcp-val');
-      if (tcpEl) tcpEl.textContent = 'UDP ' + (cfg.port || '--');
-      const portTag = document.getElementById('tuic-port-tag');
-      if (portTag) portTag.textContent = 'UDP ' + (cfg.port || '--');
-    } else {
-      if (json.enabled) setTuicBadge('● 已启用但服务未运行', '#fff1f0', '#cf3c3c');
-      else setTuicBadge('○ 已关闭', '#f1efe8', '#5f5e5a');
-      if (btnToggleTuic) btnToggleTuic.textContent = json.enabled ? '已启用 (点击关闭)' : '已关闭 (点击开启)';
-      if (btnToggleTuic) btnToggleTuic.className = json.enabled ? 'toggle-btn on' : 'toggle-btn off';
-      if (tuicContentBox) tuicContentBox.style.display = 'none';
-    }
-  } catch (_) { if (seq === tuicStatusSeq) markStatusUnknown(tuicBadge); }
-}
-
-if (btnToggleTuic) {
-  btnToggleTuic.addEventListener('click', async () => {
-    if (btnToggleTuic.disabled) return;
-    const action = await protocolSwitchAction(btnToggleTuic, 'TUIC');
-    if (!action || btnToggleTuic.disabled) return;
-    const prevText = btnToggleTuic.textContent;
-    btnToggleTuic.disabled = true;
-    btnToggleTuic.textContent = '切换中...';
-    try {
-      const res = await fetch(location.pathname + 'manage-tuic', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: 'action=' + action
-      });
-      if (res.status === 401) { portalSessionExpired = true; alert('登录已过期，请刷新页面重新登录'); return; }
-      let json = null;
-      try { json = await res.json(); } catch (_) { json = null; }
-      if (res.ok === false || !json || !json.ok) {
-        alert((json && json.error) || ('切换失败（HTTP ' + res.status + '）'));
-      }
-      await checkTuicStatus();
-    } catch (e) {
-      alert('请求异常: ' + e.message);
-    } finally {
-      if (btnToggleTuic.textContent === '切换中...') btnToggleTuic.textContent = prevText;
-      btnToggleTuic.disabled = false;
-    }
-  });
-}
-
-if (btnCopyTuicUri) {
-  btnCopyTuicUri.addEventListener('click', () => {
-    if (tuicUriVal && tuicUriVal.value) {
-      copyWithFeedback(tuicUriVal.value, btnCopyTuicUri, '✓ 已复制直链');
-    }
-  });
-}
-
 checkTuicStatus();
 
 // BBR 状态获取与一键切换交互

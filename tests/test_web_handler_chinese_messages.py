@@ -13,7 +13,9 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import portal  # noqa: E402
+from portal_handler_fixture import with_routes  # noqa: E402
 
 SRC = Path(portal.__file__).read_text(encoding='utf-8')
 TREE = ast.parse(SRC)
@@ -27,7 +29,7 @@ def extract_handler(name, extra_ns=None):
         ns.update(extra_ns)
     mod = ast.Module(body=[fn], type_ignores=[])
     exec(compile(ast.fix_missing_locations(mod), f'<{name}>', 'exec'), ns)
-    return ns[name]
+    return with_routes(ns[name], ns)
 
 
 class FakeHandler:

@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import portal  # noqa: E402
+from test_hash_routing import page_model, run_portal_page  # noqa: E402
 from test_user_modal_singbox import PAYLOAD, modal_block  # noqa: E402
 
 INSTALL_SH = (ROOT / 'install.sh').read_text(encoding='utf-8').replace('\r\n', '\n')
@@ -417,9 +418,40 @@ const fetch = async () => ({status: 200, ok: true, json: async () => (Object.ass
         r1 = subprocess.run([NODE, '-e', js_user_modal], capture_output=True, text=True, encoding='utf-8', timeout=30)
         self.assertEqual(r1.returncode, 0, r1.stderr or r1.stdout)
 
-        # 同时核验前端脚本内全部 7 处正则均已升级，不残留旧版漏注释写法
+        # 实际执行其余六个入口。允许多个协议复用渲染器，检查有效二维码和后续无效内容。
         self.assertNotIn(r'/^(?:<\?xml[\s\S]*?\?>\s*)?<svg\b/i', portal.SCRIPT)
-        self.assertEqual(portal.SCRIPT.count(r'/^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i'), 7)
+        report = run_portal_page(page_model(), after=r"""
+async ({els, sandbox, setRespond}) => {
+  const rendered = {};
+  for (const [name, fn] of Object.entries({
+    reality: sandbox.checkRealityStatus, vmess: sandbox.checkVmessStatus,
+    vlessenc: sandbox.checkVlessencStatus, anytls: sandbox.checkAnytlsStatus,
+    tuic: sandbox.checkTuicStatus, proxy: null,
+  })) {
+    const box = els[fn ? name + '-qr-box' : 'res-pqr'];
+    rendered[name] = [];
+    for (const qr of [%s, '<!-- <svg></svg> --><div>fake</div>']) {
+      if (fn) {
+        setRespond(() => new Response(JSON.stringify({
+          ok:true, installed:true, active:true, config:{port:443, qr_svg:qr},
+        })));
+        await fn();
+      } else {
+        sandbox.showProxyResult({type:'http', host:'example.com', port:443, qr});
+      }
+      rendered[name].push(box.innerHTML);
+    }
+  }
+  return rendered;
+}
+""" % json.dumps(REAL_QRENCODE_SVG))
+        self.assertEqual(report['errors'], [])
+        for name in ('reality', 'vmess', 'vlessenc', 'anytls', 'tuic', 'proxy'):
+            with self.subTest(view=name):
+                good, bad = report['after'][name]
+                self.assertIn('viewBox="0 0 65 65"', good)
+                self.assertNotIn('<svg', bad)
+                self.assertNotIn('<div>fake</div>', bad)
 
 
 if __name__ == '__main__':

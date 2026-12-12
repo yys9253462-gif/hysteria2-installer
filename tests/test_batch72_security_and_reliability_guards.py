@@ -749,10 +749,10 @@ globalThis.fetch = async () => ({{
     def test_72_8_session_expired_guards_tab_storm_and_wait_portal_back_401_isolation(self):
         """#72-8：8 个状态加载与切页分发均受 portalSessionExpired 守卫；waitPortalBack 收 401 不污染全局过期态。"""
         s = portal_assets.SCRIPT
-        # 1) 源码确认 8 个状态加载函数与 3 处切页分发均含 portalSessionExpired 守卫
+        # 1) 确认状态加载入口有过期守卫。AnyTLS 与 TUIC 分别实例化同一套卡片逻辑。
         for fn_name in (
             'checkWarpStatus', 'loadOutbounds', 'checkRealityStatus', 'checkVmessStatus',
-            'checkVlessencStatus', 'checkAnytlsStatus', 'checkTuicStatus', 'loadCores',
+            'checkVlessencStatus', 'loadCores',
         ):
             idx = s.index(f'async function {fn_name}()')
             head = s[idx:idx + 220]
@@ -768,8 +768,7 @@ globalThis.fetch = async () => ({{
         real_fn = _extract_js_fn('async function checkRealityStatus()')
         vmess_fn = _extract_js_fn('async function checkVmessStatus()')
         vless_fn = _extract_js_fn('async function checkVlessencStatus()')
-        any_fn = _extract_js_fn('async function checkAnytlsStatus()')
-        tuic_fn = _extract_js_fn('async function checkTuicStatus()')
+        sing_cards = _slice_script('function createSingBoxCard(', '\ncheckAnytlsStatus();')
         cores_fn = _extract_js_fn('async function loadCores()')
 
         js = f"""
@@ -795,6 +794,7 @@ const mkBtn = (key, map, extra) => Object.assign({{
   closest() {{ return {{ id: 'pane-reality' }}; }},
 }}, extra);
 const document = {{
+  getElementById(id) {{ return id.endsWith('-badge') ? mkEl() : null; }},
   querySelectorAll(sel) {{
     if (sel === '[data-tab]') return [mkBtn('reality', tabClicks, {{ tab: 'reality' }}), mkBtn('cores', tabClicks, {{ tab: 'cores' }})];
     if (sel === '.subtab-btn') return [mkBtn('vmess', subClicks, {{ subtab: 'vmess' }}), mkBtn('warp', subClicks, {{ subtab: 'warp' }})];
@@ -809,16 +809,15 @@ function markWarpRulesFailed() {{}}
 function markLoadFailed() {{}}
 function pollTrafficSpeed() {{}}
 const mkEl = () => ({{ textContent: '', style: {{}}, innerHTML: '', value: '', className: '', replaceChildren() {{}} }});
-const warpBadge = mkEl(), realityBadge = mkEl(), vmessBadge = mkEl(), vlessencBadge = mkEl(), anytlsBadge = mkEl(), tuicBadge = mkEl(), coreGrid = mkEl();
+const warpBadge = mkEl(), realityBadge = mkEl(), vmessBadge = mkEl(), vlessencBadge = mkEl(), coreGrid = mkEl();
 const obEls = {{ list: mkEl(), modeNote: mkEl(), rulesList: mkEl() }};
-let warpStatusSeq = 0, realityStatusSeq = 0, vmessStatusSeq = 0, vlessencStatusSeq = 0, anytlsStatusSeq = 0, tuicStatusSeq = 0, coresSeq = 0;
+let warpStatusSeq = 0, realityStatusSeq = 0, vmessStatusSeq = 0, vlessencStatusSeq = 0, coresSeq = 0;
 {warp_fn}
 {ob_fn}
 {real_fn}
 {vmess_fn}
 {vless_fn}
-{any_fn}
-{tuic_fn}
+{sing_cards}
 {cores_fn}
 {tab_blk}
 {goto_fn}
@@ -856,7 +855,7 @@ let warpStatusSeq = 0, realityStatusSeq = 0, vmessStatusSeq = 0, vlessencStatusS
   console.log('SESSION_GUARD_OK');
 }})().catch(e => {{ console.error(e); process.exitCode = 1; }});
 """
-        r = subprocess.run([NODE, '-e', js], capture_output=True, text=True, encoding='utf-8', timeout=20)
+        r = subprocess.run([NODE, '-'], input=js, capture_output=True, text=True, encoding='utf-8', timeout=20)
         self.assertEqual(r.returncode, 0, r.stderr or r.stdout)
         self.assertIn('SESSION_GUARD_OK', r.stdout)
 

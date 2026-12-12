@@ -125,11 +125,38 @@ class Batch70SecurityAndReliabilityGuardsTests(unittest.TestCase):
 
     # ------------------------------------------------------------------ #70-1
     def test_70_1_basic_auth_bruteforce_lock_and_api_v1_failure_window(self):
-        """#70-1：41 处管理端点基础认证接入登录锁与失败计数，匿名不误锁且 /api/v1/ 具独立按来源失败滑窗。"""
+        """#70-1：管理端点基础认证接入登录锁与失败计数，匿名不误锁且 /api/v1/ 具独立按来源失败滑窗。"""
         # 1) 静态全量核查全部 is_authenticated() 调用点均带 429 锁定返回与失败计数
         lines = PORTAL_SRC.splitlines()
         call_lines = [i for i, ln in enumerate(lines, 1) if 'self.is_authenticated()' in ln]
-        self.assertGreaterEqual(len(call_lines), 42, f'鉴权调用点数量异常: {len(call_lines)}')
+        # 两个 sing-box 协议共享处理器，按受保护的入口逐一校验，不能只统计字符串次数。
+        handler = next(n for n in ast.walk(PORTAL_TREE) if isinstance(n, ast.ClassDef) and n.name == 'Handler')
+        methods = {m.name: m for m in handler.body if isinstance(m, ast.FunctionDef)}
+        protected = {
+            name for name, method in methods.items()
+            if any(isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                   and call.func.attr == 'is_authenticated' for call in ast.walk(method))
+        }
+        for protocol in ('anytls', 'tuic'):
+            for entry, target in (('_h_post_manage_' + protocol, '_route_manage_singbox'),
+                                  ('_h_get_' + protocol + '_status', '_route_singbox_status')):
+                self.assertIn(target, protected)
+                body = methods[entry].body
+                self.assertEqual(len(body), 1)
+                self.assertIsInstance(body[0], ast.Return)
+                self.assertEqual(ast.unparse(body[0].value), f"self.{target}('{protocol}')")
+                protected.add(entry)
+        self.assertTrue(set("""
+            _h_post_do_upgrade _h_post_do_upgrade_impl _h_post_manage_proxy _h_post_install_gost
+            _h_post_install_amneziawg _h_post_manage_amneziawg _h_post_manage_warp _h_post_install_xray
+            _h_post_manage_reality _h_post_manage_vmess _h_get_vmess_status _h_get_cores_status
+            _h_post_install_core _h_post_uninstall_core _h_post_manage_anytls _h_get_anytls_status
+            _h_post_manage_tuic _h_get_tuic_status _h_post_manage_vlessenc _h_get_vlessenc_status
+            _h_post_set_bbr _h_post_reboot_server _h_post_manage_user _h_post_install_warp do_GET
+            _route_share _route_user_config _route_awg_file _h_get_traffic_speed _h_get_node_traffic_quota
+            _h_post_node_traffic_quota _h_get_proxy_services _h_get_check_version _h_get_reality_status
+            _h_get_bbr_status _ob_list _ob_probe _ob_manage _h_get_warp_status _h_get_cert_status _h_get_awg_state
+        """.split()).issubset(protected))
         for lineno in call_lines:
             win = 42 if 'authed = self.is_authenticated()' in lines[lineno - 1] else 6
             snippet = '\n'.join(lines[lineno - 1:lineno + win])

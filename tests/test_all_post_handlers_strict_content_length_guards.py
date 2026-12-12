@@ -8,8 +8,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tests'))
+from portal_handler_fixture import handler_node, with_routes  # noqa: E402
+
 PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8')
-PORTAL_TREE = ast.parse(PORTAL_SRC)
 
 TARGET_HANDLERS = (
     '_h_post_do_upgrade_impl',
@@ -28,14 +30,10 @@ TARGET_HANDLERS = (
 
 
 def _extract_method(name):
-    for node in ast.walk(PORTAL_TREE):
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            src = ast.get_source_segment(PORTAL_SRC, node)
-            dedented = '\n'.join(line[8:] if line.startswith('        ') else line for line in src.splitlines())
-            ns = {}
-            exec(dedented, ns)
-            return ns[name]
-    raise AssertionError(f'未找到方法 {name}')
+    ns = {}
+    module = ast.Module(body=[handler_node(name)], type_ignores=[])
+    exec(compile(module, '<content-length>', 'exec'), ns)
+    return with_routes(ns[name], ns)
 
 
 class _SpyRfile:

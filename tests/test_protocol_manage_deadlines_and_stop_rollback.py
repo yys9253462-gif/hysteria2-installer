@@ -15,25 +15,37 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
+from portal_handler_fixture import handler_source  # noqa: E402
 from test_portal_web_workflows import extract_method  # noqa: E402
 
 
 class ProtocolManageDeadlinesAndStopRollbackTests(unittest.TestCase):
     def test_five_protocol_manage_handlers_extend_deadline(self):
         """Reality/VMess/VLESS Encryption/AnyTLS/TUIC 启停处理器均须延长连接死线避免 30 秒截断。"""
-        src = (ROOT / 'portal.py').read_text(encoding='utf-8')
-        pairs = (
-            ('def _h_post_manage_reality(self, prefix):', 'def _h_get_reality_status('),
-            ('def _h_post_manage_vmess(self, prefix):', 'def _h_get_vmess_status('),
-            ('def _h_post_manage_anytls(self, prefix):', 'def _h_get_anytls_status('),
-            ('def _h_post_manage_tuic(self, prefix):', 'def _h_get_tuic_status('),
-            ('def _h_post_manage_vlessenc(self, prefix):', 'def _h_get_vlessenc_status('),
-        )
-        for start_sig, end_sig in pairs:
-            with self.subTest(handler=start_sig):
-                s = src.index(start_sig)
-                e = src.index(end_sig, s)
-                self.assertIn('_extend_deadline(120)', src[s:e])
+        # 续期时即停止，不能触及配置文件或系统服务，也不能被业务层 except Exception 吞掉。
+        class DeadlineReached(BaseException):
+            pass
+
+        for protocol in ('reality', 'vmess', 'anytls', 'tuic', 'vlessenc'):
+            with self.subTest(protocol=protocol):
+                body = handler_source('_h_post_manage_' + protocol)
+                if protocol in ('anytls', 'tuic'):
+                    self.assertIn(f"self._route_manage_singbox('{protocol}')", body)
+                    body = handler_source('_route_manage_singbox')
+                self.assertIn('_extend_deadline(120)', body)
+                ns = dict(parse_qs=portal.parse_qs, AtomicWriteDurabilityError=portal.AtomicWriteDurabilityError,
+                          _active_tuic_config=lambda: None,
+                          _active_anytls_config=lambda: None)
+                invoke = extract_method('_h_post_manage_' + protocol, ns)
+                for action in ('enable', 'disable'):
+                    payload = ('action=' + action).encode()
+                    handler = SimpleNamespace(is_authenticated=lambda: True,
+                                              headers={'Content-Length': str(len(payload))},
+                                              rfile=io.BytesIO(payload),
+                                              _extend_deadline=mock.Mock(side_effect=DeadlineReached))
+                    with self.subTest(action=action), self.assertRaises(DeadlineReached):
+                        invoke(handler, '/tok/')
+                    handler._extend_deadline.assert_called_once_with(120)
 
     def test_anytls_and_tuic_disable_hold_core_lock_and_rollback_on_stop_timeout(self):
         """AnyTLS/TUIC 停用必须持核心锁并在 systemctl disable --now 超时时恢复原服务状态。"""
@@ -92,7 +104,7 @@ class ProtocolManageDeadlinesAndStopRollbackTests(unittest.TestCase):
                 extract_method(method_name, ns)(handler, '/tok/')
 
                 self.assertEqual(replies[-1][0], 500)
-                self.assertTrue(extended, f'{method_name} 未调用 _extend_deadline')
+                self.assertIn(120, extended, f'{method_name} 未续期 120 秒')
                 self.assertTrue(core_lock_entered, f'{method_name} 停用分支未持有 core_operation_lock')
                 restore_mock.assert_called_once_with(svc_name, {'active': 'active', 'enabled': 'enabled'})
                 self.assertTrue(cfg_path.exists(), '停服超时时不得删除配置文件')

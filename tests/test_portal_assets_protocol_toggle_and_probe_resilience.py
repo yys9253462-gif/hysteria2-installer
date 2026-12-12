@@ -78,8 +78,8 @@ class PortalAssetsProtocolToggleAndProbeResilienceTests(unittest.TestCase):
         block = m.group(0)
         self.assertIn('if (btnToggleReality.disabled) return;', block)
         self.assertIn("切换失败（HTTP ' + res.status", block)
-        # 五大开关全部记录 prevText 并在 finally 避免残留「切换中...」
-        for btn in ('btnToggleReality', 'btnToggleVmess', 'btnToggleVlessenc', 'btnToggleAnytls', 'btnToggleTuic'):
+        # 三个 Xray 独立处理器记录 prevText。下方运行时用例逐个验证五个开关的实际恢复结果。
+        for btn in ('btnToggleReality', 'btnToggleVmess', 'btnToggleVlessenc'):
             bm = re.search(rf"if \({btn}\) \{{[\s\S]*?\n\}}", ASSETS)
             self.assertIsNotNone(bm, f'未找到 {btn} 事件块')
             self.assertIn("=== '切换中...'", bm.group(0), f'{btn} 失败时未恢复切换中文案')
@@ -91,6 +91,8 @@ class PortalAssetsProtocolToggleAndProbeResilienceTests(unittest.TestCase):
         res = report['after']
         self.assertIn('运行中', res['vmessNullText'])
         self.assertIn('运行中', res['vlessNullText'])
+        self.assertEqual(set(res['afterReject']), {'reality', 'vmess', 'vlessenc', 'anytls', 'tuic'})
+        self.assertEqual(sum('network down' in a for a in res['alerts']), 5)
         for name, state in res['afterReject'].items():
             with self.subTest(protocol=name):
                 self.assertEqual(state['text'], '已关闭 (点击开启)')

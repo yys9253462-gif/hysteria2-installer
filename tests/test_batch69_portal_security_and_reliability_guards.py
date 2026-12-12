@@ -66,7 +66,7 @@ def _extract_func(name, extra_ns=None):
     mod = ast.Module(body=[copy.deepcopy(node)], type_ignores=[])
     ast.fix_missing_locations(mod)
     exec(compile(mod, f'<{name}>', 'exec'), ns)
-    if name in ('do_GET', 'do_POST'):
+    if name in ('do_GET', 'do_POST', '_h_post_manage_anytls', '_h_post_manage_tuic'):
         return with_routes(ns[name], ns)
     return ns[name]
 

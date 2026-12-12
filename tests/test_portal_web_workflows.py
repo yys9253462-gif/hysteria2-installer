@@ -32,7 +32,7 @@ def extract_method(name, namespace):
     node = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == name)
     module = ast.Module(body=[copy.deepcopy(node)], type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), '<isolated-web-handler>', 'exec'), namespace)
-    if name in ("do_GET", "do_POST"):
+    if any(isinstance(n, ast.Attribute) and n.attr.startswith('_route_') for n in ast.walk(node)):
         return with_routes(namespace[name], namespace)
     return namespace[name]
 
@@ -1309,6 +1309,10 @@ class WebWorkflowTests(unittest.TestCase):
                                ('_h_post_manage_tuic', '_apply_tuic_enable')):
             with self.subTest(handler=handler):
                 body = method_body(handler)
+                if handler in ('_h_post_manage_anytls', '_h_post_manage_tuic'):
+                    protocol = handler.rsplit('_', 1)[1]
+                    self.assertIn(f"self._route_manage_singbox('{protocol}')", body)
+                    body = method_body('_route_manage_singbox')
                 action_start = body.index("if action == 'enable':")
                 action_end = body.find("if not enabled:", action_start)
                 enable_body = body[action_start:action_end if action_end >= 0 else len(body)]

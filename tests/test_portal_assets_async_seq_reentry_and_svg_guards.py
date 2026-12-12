@@ -180,14 +180,12 @@ function showConfirm() {{ return new Promise(r => confirmResolvers.push(r)); }}
 
     def test_protocol_toggles_and_svg_filters_are_hardened(self):
         script = _load_script()
-        # 5 个协议开关 + 重置密钥在确认弹窗返回后均须二次检查 disabled
+        # Xray 系协议开关和重置密钥在确认后须检查 disabled。两张 sing-box 卡片另以实际点击验证。
         for token in (
             'if (!action || btnToggleReality.disabled) return;',
             'if (!confirmed || btnResetRealityKeys.disabled) return;',
             'if (!action || btnToggleVmess.disabled) return;',
             'if (!action || btnToggleVlessenc.disabled) return;',
-            'if (!action || btnToggleAnytls.disabled) return;',
-            'if (!action || btnToggleTuic.disabled) return;',
         ):
             self.assertIn(token, script, f'缺少确认后二次防重入保护: {token}')
         # 所有 qr_svg 注入点均须校验以 <svg 开头并拦截 on*= 事件属性与 foreignObject

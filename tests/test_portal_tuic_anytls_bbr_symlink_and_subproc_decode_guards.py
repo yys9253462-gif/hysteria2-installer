@@ -17,8 +17,10 @@ from urllib.parse import parse_qs
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / 'tests'))
 
 import portal  # noqa: E402
+from portal_handler_fixture import with_routes  # noqa: E402
 
 SOURCE = (REPO / 'portal.py').read_text(encoding='utf-8')
 TREE = ast.parse(SOURCE)
@@ -40,7 +42,7 @@ def _extract_func(name, extra_env):
         ),
         env,
     )
-    return env[name]
+    return with_routes(env[name], env)
 
 
 class _DummyHandler:

@@ -6,6 +6,7 @@ import io
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -14,26 +15,22 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
+from portal_handler_fixture import handler_node, with_routes  # noqa: E402
+
 SPEC = importlib.util.spec_from_file_location('portal_proto_rb_test', ROOT / 'portal.py')
 portal = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(portal)
-TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
-
-
-def _find_method(name):
-    for node in ast.walk(TREE):
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return node
-    raise AssertionError('找不到方法: ' + name)
 
 
 def _extract_method(name, ns):
-    node = _find_method(name)
+    node = handler_node(name)
     mod = ast.Module(body=[node], type_ignores=[])
     ast.fix_missing_locations(mod)
     code = compile(mod, str(ROOT / 'portal.py'), 'exec')
     exec(code, ns)
-    return ns[name]
+    return with_routes(ns[name], ns)
 
 
 class _TrackingLock:
@@ -59,8 +56,12 @@ class ProtocolRollbackSafetyTests(unittest.TestCase):
             '_apply_tuic_enable',
             '_h_post_manage_tuic',
         ):
-            fn = _find_method(name)
-            src = ast.unparse(fn)
+            src = ast.unparse(handler_node(name))
+            if name.startswith('_h_post_manage_'):
+                protocol = name.rsplit('_', 1)[1]
+                self.assertIn(f"self._route_manage_singbox('{protocol}')", src)
+                self.assertNotIn('cfg_path.write_bytes', src)
+                src = ast.unparse(handler_node('_route_manage_singbox'))
             self.assertIn('_restore_config_atomically', src, f'{name} 未使用原子私有恢复函数')
             self.assertNotIn('cfg_path.write_bytes', src, f'{name} 仍在使用裸 cfg_path.write_bytes')
 
