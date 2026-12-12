@@ -119,8 +119,8 @@ global.fetch = async () => nextResp;
         reboot_src = _extract_fn(portal_assets.SCRIPT, "if (btnRebootServer) {", "// 多用户表")
         js = f"""
 const assert = require('assert');
-let reloaded = false;
-let btnDisabledAtReload = null;
+let notifyReload;
+const reloaded = new Promise(resolve => {{ notifyReload = resolve; }});
 let clickHandler = null;
 const btnRebootServer = {{
   disabled: false,
@@ -129,7 +129,7 @@ const btnRebootServer = {{
 }};
 global.location = {{
   pathname: '/p/',
-  reload() {{ reloaded = true; btnDisabledAtReload = btnRebootServer.disabled; }},
+  reload() {{ notifyReload(btnRebootServer.disabled); }},
 }};
 global.showConfirm = async () => true;
 global.alert = () => {{}};
@@ -155,8 +155,13 @@ global.setInterval = (fn, _ms) => origSetInterval(fn, 1);
 
   // 2) 重启恢复触发 reload 时按钮必须保持禁用
   await clickHandler();
-  await new Promise(r => setTimeout(r, 200));
-  assert.strictEqual(reloaded, true, '恢复后应调用 location.reload()');
+  // Windows 定时器可能需要超过 200ms 才能触发 25 次。直接等刷新事件，并限制最长等待时间。
+  const deadline = setTimeout(() => {{
+    console.error('恢复后应调用 location.reload()');
+    process.exit(1);
+  }}, 3000);
+  const btnDisabledAtReload = await reloaded;
+  clearTimeout(deadline);
   assert.strictEqual(btnDisabledAtReload, true, '触发 reload 时重启按钮必须保持 disabled 防止重复重启');
   global.AbortController = origAC;
 }})().catch(e => {{ console.error(e); process.exit(1); }});
