@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +13,18 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / 'install.sh'
 BASH = shutil.which('bash')
 FLOCK = shutil.which('flock')
+
+# Bash 的命令替换会临时打开管道，而子进程里的 $$ 仍指向父进程。
+# 直接在持锁进程里计数并赋值，避免把采样本身的描述符算进去。
+COUNT_FDS = r"""
+count_fds() {
+    local c=0 p
+    for p in /proc/$$/fd/*; do
+        [[ -e "$p" ]] && c=$((c+1))
+    done
+    printf -v "$1" "%d" "$c"
+}
+"""
 
 
 def _extract_fn(source: str, name: str) -> str:
@@ -48,18 +61,18 @@ class InstallerCoreLockReleaseTests(unittest.TestCase):
                 'set -uo pipefail',
                 f'HY2_DIR="{td_posix}"',
                 'log_err() { :; }; log_warn() { :; }; log_info() { :; }',
-                'count_fds() { local c=0 p; for p in /proc/$$/fd/*; do [[ -e "$p" ]] && c=$((c+1)); done; echo "$c"; }',
+                COUNT_FDS,
                 acq,
                 rel,
-                'base="$(count_fds)"',
+                'count_fds base',
                 'flock() { return 1; }',
                 'for i in 1 2 3 4 5; do acquire_installer_core_lock && exit 91; done',
-                'after_fail="$(count_fds)"',
+                'count_fds after_fail',
                 'flock() { return 0; }',
                 'acquire_installer_core_lock || exit 92',
-                'during_lock="$(count_fds)"',
+                'count_fds during_lock',
                 'release_installer_core_lock',
-                'after_rel="$(count_fds)"',
+                'count_fds after_rel',
                 'echo "BASE=$base FAIL=$after_fail LOCK=$during_lock REL=$after_rel"',
             ])
             res = self._run_bash(script)
@@ -67,6 +80,8 @@ class InstallerCoreLockReleaseTests(unittest.TestCase):
             vals = dict(item.split('=', 1) for item in res.stdout.strip().splitlines()[-1].split())
             self.assertEqual(vals['FAIL'], vals['BASE'], f'拿锁失败泄漏了文件描述符: {vals}')
             self.assertEqual(vals['REL'], vals['BASE'], f'释放锁后仍残留打开的描述符: {vals}')
+            if sys.platform.startswith('linux'):
+                self.assertEqual(int(vals['LOCK']), int(vals['BASE']) + 1, f'未测到持锁描述符: {vals}')
 
     def test_flow_update_core_closes_lock_fd_on_all_exit_paths(self):
         """flow_update_core 无论拒更、失败还是成功退出，都必须关闭核心锁描述符。"""
@@ -89,22 +104,22 @@ class InstallerCoreLockReleaseTests(unittest.TestCase):
                 'traffic_suspended() { return 1; }',
                 'install_binary() { return 0; }',
                 'restart_service() { return 0; }',
-                'count_fds() { local c=0 p; for p in /proc/$$/fd/*; do [[ -e "$p" ]] && c=$((c+1)); done; echo "$c"; }',
+                COUNT_FDS,
                 upd,
-                'base="$(count_fds)"',
+                'count_fds base',
                 # 场景 1：flock 被占用失败
                 'flock() { return 1; }',
                 'flow_update_core && exit 81',
-                'fd_busy="$(count_fds)"',
+                'count_fds fd_busy',
                 # 场景 2：定制核心被拒绝更新
                 'flock() { return 0; }',
                 f'printf "#!/usr/bin/env bash\\necho \\"Version: v2.6.0+teyir\\"\\n" > "{bin_posix}"; chmod +x "{bin_posix}"',
                 'flow_update_core && exit 82',
-                'fd_custom="$(count_fds)"',
+                'count_fds fd_custom',
                 # 场景 3：正常完成更新
                 f'printf "#!/usr/bin/env bash\\necho \\"Version: v2.6.0\\"\\n" > "{bin_posix}"; chmod +x "{bin_posix}"',
                 'flow_update_core || exit 83',
-                'fd_ok="$(count_fds)"',
+                'count_fds fd_ok',
                 'echo "BASE=$base BUSY=$fd_busy CUSTOM=$fd_custom OK=$fd_ok"',
             ])
             res = self._run_bash(script)
