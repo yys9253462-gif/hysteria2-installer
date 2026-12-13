@@ -12788,17 +12788,11 @@ def _refresh_user_page(regenerate_page):
         return False
 
 
-def _make_user_routes(
-    *, accounts, data, data_lock, save_data, portal_path, meta_path, regenerate_page, apply_access,
-    VALID_USER_ID_RE, _active_anytls_config, _active_reality_config, _active_tuic_config,
-    _active_vlessenc_config, _active_vmess_config, _served_singbox_config, global_ip_deny, ip_tracker,
-    live_online_ips, speed_tracker, usage_list_summaries,
+def _make_user_access_routes(
+    *, data_lock, portal_path, apply_access, global_ip_deny, ip_tracker, live_online_ips,
 ):
-    """账户创建、修改、续期、撤销与跨节点设备限制。"""
-    # 每个门户实例的账户写请求串行完成内存变更、落盘和失败复原。
-    # 保存之前释放 data_lock。协议同步和网络响应在写锁外执行，鉴权不需要写锁。
-
-    class UserRoutes:
+    """跨协议同步、旧会话断开与跨节点设备限制。"""
+    class UserAccessRoutes:
         def _kick_old_password_sessions(self, user_id):
             """改密码后断开该用户的 Hy2 会话（2026-11-03 修）。
 
@@ -12818,7 +12812,53 @@ def _make_user_routes(
             # Reality 与 VMess 的 clients 都由 enforce_node_access 一并收回。
             return apply_access(core_lock_fd=core_lock_fd)
 
-        # 账号管理及节点停用。入口已统一完成鉴权、速率与请求参数检查。
+        def _route_users_ip_deny(self, params):
+            # 跨节点统一设备上限（2026-10-30）：整份替换该用户的拦截 IP（空列表 = 解除）。
+            try:
+                user_id, entries = parse_ip_deny(params, time.time())
+            except ValueError as exc:
+                return self.reply_json(400, {'ok': False, 'error': str(exc)})
+            with data_lock:
+                now_ts = time.time()
+                before = active_ip_deny(global_ip_deny, user_id, now_ts)
+                if entries:
+                    global_ip_deny[user_id] = dict(entries)
+                else:
+                    global_ip_deny.pop(user_id, None)
+                if len(global_ip_deny) > 4096:
+                    for _stale_uid in list(global_ip_deny):
+                        active_ip_deny(global_ip_deny, _stale_uid, now_ts)
+                    while len(global_ip_deny) > 4096:
+                        oldest_uid = min(
+                            global_ip_deny,
+                            key=lambda u: max(global_ip_deny[u].values(), default=0.0)
+                            if isinstance(global_ip_deny.get(u), dict) else 0.0,
+                        )
+                        global_ip_deny.pop(oldest_uid, None)
+                recent = set(recent_ip_entries(ip_tracker.get(user_id), now_ts, IP_TIMEOUT_SECONDS))
+            # 只对「新加入拦截、且此刻在线」的 IP 踢一次：控制台每轮续期不会反复踢人。
+            fresh = set(entries) - before
+            online = recent | live_online_ips(user_id)
+            kicked = False
+            if fresh & online:
+                try:
+                    kicked = kick_hy2_users(portal_path.parent, [user_id])
+                except Exception as exc:
+                    _log_ignored('ip_deny_kick', exc)
+            return self.reply_json(200, {'ok': True, 'user_id': user_id,
+                                         'denied': sorted(entries), 'kicked': kicked})
+
+    return UserAccessRoutes
+
+
+def _make_user_create_routes(
+    *, accounts, data, data_lock, save_data, meta_path, regenerate_page, VALID_USER_ID_RE,
+    _active_anytls_config, _active_reality_config, _active_tuic_config, _active_vlessenc_config,
+    _active_vmess_config, _served_singbox_config,
+):
+    """账户创建与已有账户合并，构造各协议的接入信息。"""
+    class UserCreateRoutes:
+        # API 入口已统一完成鉴权、速率与请求参数检查。
         def _route_users_create(self, params, now_ts):
             user_id = ('' if params.get('user_id') is not None and not isinstance(params.get('user_id'), str)
                        else ((params.get('user_id') or '') or ('hy2_' + secrets.token_hex(6)))).strip()
@@ -13128,6 +13168,14 @@ def _make_user_routes(
                 'sing_box': sing_json
             })
 
+    return UserCreateRoutes
+
+
+def _make_user_change_routes(
+    *, accounts, data, data_lock, save_data, regenerate_page, VALID_USER_ID_RE,
+):
+    """账户修改、续期与启停，共用已提交的账户视图。"""
+    class UserChangeRoutes:
         def _route_users_update(self, params):
             # 安全属性更新：不接收用量/创建时间/流量额度，不覆盖用户对象。
             user_id = str(params.get('user_id', '')).strip()
@@ -13375,92 +13423,6 @@ def _make_user_routes(
                                          'traffic_gb': round(lim_b / (1024**3), 3),
                                          'status': status_now})
 
-        def _route_users_ip_deny(self, params):
-            # 跨节点统一设备上限（2026-10-30）：整份替换该用户的拦截 IP（空列表 = 解除）。
-            try:
-                user_id, entries = parse_ip_deny(params, time.time())
-            except ValueError as exc:
-                return self.reply_json(400, {'ok': False, 'error': str(exc)})
-            with data_lock:
-                now_ts = time.time()
-                before = active_ip_deny(global_ip_deny, user_id, now_ts)
-                if entries:
-                    global_ip_deny[user_id] = dict(entries)
-                else:
-                    global_ip_deny.pop(user_id, None)
-                if len(global_ip_deny) > 4096:
-                    for _stale_uid in list(global_ip_deny):
-                        active_ip_deny(global_ip_deny, _stale_uid, now_ts)
-                    while len(global_ip_deny) > 4096:
-                        oldest_uid = min(
-                            global_ip_deny,
-                            key=lambda u: max(global_ip_deny[u].values(), default=0.0)
-                            if isinstance(global_ip_deny.get(u), dict) else 0.0,
-                        )
-                        global_ip_deny.pop(oldest_uid, None)
-                recent = set(recent_ip_entries(ip_tracker.get(user_id), now_ts, IP_TIMEOUT_SECONDS))
-            # 只对「新加入拦截、且此刻在线」的 IP 踢一次：控制台每轮续期不会反复踢人。
-            fresh = set(entries) - before
-            online = recent | live_online_ips(user_id)
-            kicked = False
-            if fresh & online:
-                try:
-                    kicked = kick_hy2_users(portal_path.parent, [user_id])
-                except Exception as exc:
-                    _log_ignored('ip_deny_kick', exc)
-            return self.reply_json(200, {'ok': True, 'user_id': user_id,
-                                         'denied': sorted(entries), 'kicked': kicked})
-
-        def _route_users_delete(self, params):
-            user_id = str(params.get('user_id', '')).strip()
-            if not VALID_USER_ID_RE.match(user_id):
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid user_id format'})
-            # 与 Web 表单同一条保护：机主账号注销 = 主密码在 /auth 里失效。
-            if user_id == MASTER_USER_ID:
-                return self.reply_json(400, {'ok': False, 'error': 'Cannot delete the master account'})
-            conflict = None
-            with accounts.changing(user_id) as clear_on_commit:
-                with data_lock:
-                    _raw_users = data.get('users')
-                    users_map = _raw_users if isinstance(_raw_users, dict) else {}
-                    previous_had_user = user_id in users_map
-                    data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
-                    if previous_had_user:
-                        data['users'].pop(user_id, None)
-                        # 已删用户的累计用量不再有人读，留着只会让 portal.json 越写越大。
-                        # 计数器游标不能删：服务没重启时同名用户再出现会被重复计数；
-                        # 服务重启换 epoch 时 usage-meter-core 会自然丢弃它们。
-                        drop_meter_totals(data, user_id)
-                        reality_registry(data)
-                durability_uncertain = False
-                try:
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    # 文件已替换但目录 fsync 失败：仍须立即执行 apply_access 踢人撤权，并返回可重试 503。
-                    durability_uncertain = True
-                except Exception:
-                    with data_lock:
-                        accounts.rollback(user_id)
-                    conflict = (503, 'User deletion was not saved; no access changes were applied')
-                if conflict is None:
-                    # 幂等删除也要清掉同名账号残留的 IP 封禁和速率记录。
-                    clear_on_commit.extend((ip_tracker, speed_tracker, global_ip_deny))
-            if conflict is not None:
-                return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
-            deleted = previous_had_user
-            # 销户已落盘（含目录同步不确定分支）：先立即踢断主协议在线会话，再刷新页面与同步备用协议。
-            if hasattr(self, '_kick_old_password_sessions'):
-                self._kick_old_password_sessions(user_id)
-            page_ok = durability_uncertain or _refresh_user_page(regenerate_page)
-            if not apply_access([user_id]):
-                return self.reply_json(503, {'ok': False, 'error': 'Access revocation pending; retry required'})
-            if durability_uncertain:
-                return self.reply_json(503, {'ok': False,
-                    'error': 'User deletion saved but durability uncertain; verify and retry'})
-            if not page_ok:
-                return self.reply_json(503, {'ok': False, 'error': 'User change saved but page refresh failed; verify current state'})
-            return self.reply_json(200, {'ok': True, 'access_revoked': True, 'message': 'User deleted' if deleted else 'User already absent; revocation confirmed'})
-
         def _route_users_set_status(self, params):
             # 可恢复的停用/启用：只改 status，不动密码/到期/已用流量。
             # 鉴权回调会检查 status（见 handle_auth），所以置为 disabled
@@ -13565,6 +13527,73 @@ def _make_user_routes(
                 'changed': before != want,
             })
 
+    return UserChangeRoutes
+
+
+def _make_user_delete_routes(
+    *, accounts, data, data_lock, save_data, regenerate_page, apply_access, VALID_USER_ID_RE,
+    global_ip_deny, ip_tracker, speed_tracker,
+):
+    """幂等删除与撤权，随账户删除计量记录，提交后清理设备与速率记录。"""
+    class UserDeleteRoutes:
+        def _route_users_delete(self, params):
+            user_id = str(params.get('user_id', '')).strip()
+            if not VALID_USER_ID_RE.match(user_id):
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid user_id format'})
+            # 与 Web 表单同一条保护：机主账号注销 = 主密码在 /auth 里失效。
+            if user_id == MASTER_USER_ID:
+                return self.reply_json(400, {'ok': False, 'error': 'Cannot delete the master account'})
+            conflict = None
+            with accounts.changing(user_id) as clear_on_commit:
+                with data_lock:
+                    _raw_users = data.get('users')
+                    users_map = _raw_users if isinstance(_raw_users, dict) else {}
+                    previous_had_user = user_id in users_map
+                    data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
+                    if previous_had_user:
+                        data['users'].pop(user_id, None)
+                        # 已删用户的累计用量不再有人读，留着只会让 portal.json 越写越大。
+                        # 计数器游标不能删：服务没重启时同名用户再出现会被重复计数；
+                        # 服务重启换 epoch 时 usage-meter-core 会自然丢弃它们。
+                        drop_meter_totals(data, user_id)
+                        reality_registry(data)
+                durability_uncertain = False
+                try:
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    # 文件已替换但目录 fsync 失败：仍须立即执行 apply_access 踢人撤权，并返回可重试 503。
+                    durability_uncertain = True
+                except Exception:
+                    with data_lock:
+                        accounts.rollback(user_id)
+                    conflict = (503, 'User deletion was not saved; no access changes were applied')
+                if conflict is None:
+                    # 幂等删除也要清掉同名账号残留的 IP 封禁和速率记录。
+                    clear_on_commit.extend((ip_tracker, speed_tracker, global_ip_deny))
+            if conflict is not None:
+                return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
+            deleted = previous_had_user
+            # 销户已落盘（含目录同步不确定分支）：先立即踢断主协议在线会话，再刷新页面与同步备用协议。
+            if hasattr(self, '_kick_old_password_sessions'):
+                self._kick_old_password_sessions(user_id)
+            page_ok = durability_uncertain or _refresh_user_page(regenerate_page)
+            if not apply_access([user_id]):
+                return self.reply_json(503, {'ok': False, 'error': 'Access revocation pending; retry required'})
+            if durability_uncertain:
+                return self.reply_json(503, {'ok': False,
+                    'error': 'User deletion saved but durability uncertain; verify and retry'})
+            if not page_ok:
+                return self.reply_json(503, {'ok': False, 'error': 'User change saved but page refresh failed; verify current state'})
+            return self.reply_json(200, {'ok': True, 'access_revoked': True, 'message': 'User deleted' if deleted else 'User already absent; revocation confirmed'})
+
+    return UserDeleteRoutes
+
+
+def _make_user_query_routes(
+    *, accounts, data_lock, VALID_USER_ID_RE, ip_tracker, usage_list_summaries,
+):
+    """只读账户快照和批量用量，不持有账户保存与协议变更回调。"""
+    class UserQueryRoutes:
         def _route_users_list(self):
             # BUGFIX #10: 商城节点对账用, 列出所有动态用户 (脱敏不返回 password)
             users_out = []
@@ -13584,6 +13613,34 @@ def _make_user_routes(
                                          'measurement_gaps': node_gaps,
                                          'measurement_sources': node_sources})
 
+        def _route_user_get(self, sub):
+            user_id = sub[len('users/get/'):]
+            if not VALID_USER_ID_RE.match(user_id):
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid user_id format'})
+            with data_lock:
+                u = accounts.users().get(user_id)
+                # 条目不是对象时按不存在返回 404（2026-11-06 修），旧实现 u.items() 抛异常
+                missing_user = not isinstance(u, dict)
+                result = None
+                if not missing_user:
+                    result = {k: copy.deepcopy(v) for k, v in u.items() if k not in ('password', 'view_nonce')}
+                    # 与 users/list 对齐：同时给 traffic_* 与原始名，任一套都能读到。
+                    result.setdefault('traffic_limit_bytes', result.get('limit_bytes', 0))
+                    result.setdefault('traffic_used_bytes', result.get('used_bytes', 0))
+            if missing_user:
+                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                return self.reply_json(404, {'ok': False, 'error': 'User not found'})
+            return self.reply_json(200, {'ok': True, 'user_id': user_id, 'user': result})
+
+    return UserQueryRoutes
+
+
+def _make_user_form_routes(
+    *, accounts, data, data_lock, save_data, regenerate_page, VALID_USER_ID_RE, global_ip_deny,
+    ip_tracker, speed_tracker,
+):
+    """管理面板表单处理，保留网页响应与同步失败时的补偿流程。"""
+    class UserFormRoutes:
         def _h_post_manage_user(self, prefix):
             """POST /manage-user 的处理逻辑（从 do_POST 机械搬移而来）。
 
@@ -13818,24 +13875,53 @@ def _make_user_routes(
                 return self.reply(500, ('用户操作未能完成（%s），请检查服务器磁盘与日志后刷新页面确认'
                                         % type(exc).__name__).encode('utf-8'))
 
-        def _route_user_get(self, sub):
-            user_id = sub[len('users/get/'):]
-            if not VALID_USER_ID_RE.match(user_id):
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid user_id format'})
-            with data_lock:
-                u = accounts.users().get(user_id)
-                # 条目不是对象时按不存在返回 404（2026-11-06 修），旧实现 u.items() 抛异常
-                missing_user = not isinstance(u, dict)
-                result = None
-                if not missing_user:
-                    result = {k: copy.deepcopy(v) for k, v in u.items() if k not in ('password', 'view_nonce')}
-                    # 与 users/list 对齐：同时给 traffic_* 与原始名，任一套都能读到。
-                    result.setdefault('traffic_limit_bytes', result.get('limit_bytes', 0))
-                    result.setdefault('traffic_used_bytes', result.get('used_bytes', 0))
-            if missing_user:
-                # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                return self.reply_json(404, {'ok': False, 'error': 'User not found'})
-            return self.reply_json(200, {'ok': True, 'user_id': user_id, 'user': result})
+    return UserFormRoutes
+
+
+def _make_user_routes(
+    *, accounts, data, data_lock, save_data, portal_path, meta_path, regenerate_page, apply_access,
+    VALID_USER_ID_RE, _active_anytls_config, _active_reality_config, _active_tuic_config,
+    _active_vlessenc_config, _active_vmess_config, _served_singbox_config, global_ip_deny, ip_tracker,
+    live_online_ips, speed_tracker, usage_list_summaries,
+):
+    """账户创建、修改、续期、撤销与跨节点设备限制。"""
+    # 每个门户实例的账户写请求串行完成内存变更、落盘和失败复原。
+    # 保存之前释放 data_lock。协议同步和网络响应在写锁外执行，鉴权不需要写锁。
+    UserAccessRoutes = _make_user_access_routes(
+        data_lock=data_lock, portal_path=portal_path, apply_access=apply_access,
+        global_ip_deny=global_ip_deny, ip_tracker=ip_tracker, live_online_ips=live_online_ips,
+    )
+    UserCreateRoutes = _make_user_create_routes(
+        accounts=accounts, data=data, data_lock=data_lock, save_data=save_data, meta_path=meta_path,
+        regenerate_page=regenerate_page, VALID_USER_ID_RE=VALID_USER_ID_RE,
+        _active_anytls_config=_active_anytls_config, _active_reality_config=_active_reality_config,
+        _active_tuic_config=_active_tuic_config, _active_vlessenc_config=_active_vlessenc_config,
+        _active_vmess_config=_active_vmess_config, _served_singbox_config=_served_singbox_config,
+    )
+    UserChangeRoutes = _make_user_change_routes(
+        accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
+        regenerate_page=regenerate_page, VALID_USER_ID_RE=VALID_USER_ID_RE,
+    )
+    UserDeleteRoutes = _make_user_delete_routes(
+        accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
+        regenerate_page=regenerate_page, apply_access=apply_access, VALID_USER_ID_RE=VALID_USER_ID_RE,
+        global_ip_deny=global_ip_deny, ip_tracker=ip_tracker, speed_tracker=speed_tracker,
+    )
+    UserQueryRoutes = _make_user_query_routes(
+        accounts=accounts, data_lock=data_lock, VALID_USER_ID_RE=VALID_USER_ID_RE,
+        ip_tracker=ip_tracker, usage_list_summaries=usage_list_summaries,
+    )
+    UserFormRoutes = _make_user_form_routes(
+        accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
+        regenerate_page=regenerate_page, VALID_USER_ID_RE=VALID_USER_ID_RE,
+        global_ip_deny=global_ip_deny, ip_tracker=ip_tracker, speed_tracker=speed_tracker,
+    )
+
+    class UserRoutes(
+        UserAccessRoutes, UserCreateRoutes, UserChangeRoutes, UserDeleteRoutes, UserQueryRoutes,
+        UserFormRoutes,
+    ):
+        pass
 
     return UserRoutes
 
