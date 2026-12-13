@@ -211,7 +211,7 @@ class Batch80SecurityAndReliabilityGuardsTests(unittest.TestCase):
             'data': data,
             'data_lock': data_lock,
             'node_quota_lock': node_quota_lock,
-            '_node_quota_last_save': [None],
+            'quota_saves': portal.QuotaSaveSchedule(),
             'node_traffic_counters': tracked_counters,
             'set_traffic_suspension': fake_set_suspend,
             'save_data': lambda: None,

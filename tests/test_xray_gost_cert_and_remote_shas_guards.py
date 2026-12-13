@@ -159,7 +159,8 @@ class XrayGostCertAndRemoteShasGuardTests(unittest.TestCase):
             self.assertEqual(parsed['last_pin'], 'new')
 
     def test_remote_root_shas_filters_non_str_name_and_sha(self):
-        src = _extract_serve_defs(['_remote_root_shas'])
+        from unittest import mock
+        portal = _load_portal_module()
         payload = json.dumps([
             {'name': ['unhashable'], 'sha': '1111111'},
             {'name': 'portal.py', 'sha': 1234567},
@@ -176,22 +177,8 @@ class XrayGostCertAndRemoteShasGuardTests(unittest.TestCase):
             def read(self, _limit=-1):
                 return payload
 
-        ns = {
-            'time': type('T', (), {'time': staticmethod(lambda: 1000.0)})(),
-            '_ver_cache_lock': threading.Lock(),
-            '_ver_cache': {'t': 0.0, 'data': None},
-            'AWG_REPO': 'example/repo',
-            'urllib': type('U', (), {
-                'request': type('R', (), {
-                    'Request': staticmethod(lambda url, headers=None: url),
-                    'urlopen': staticmethod(lambda req, timeout=8: FakeResp()),
-                })(),
-            })(),
-            'json': json,
-            '_log_ignored': lambda *args: None,
-        }
-        exec(compile(src, str(PORTAL_PATH), 'exec'), ns)
-        shas = ns['_remote_root_shas']()
+        with mock.patch.object(portal.urllib.request, 'urlopen', return_value=FakeResp()):
+            shas = portal._remote_root_shas()
         self.assertIsInstance(shas, dict)
         self.assertEqual(shas.get('install.sh'), 'abcdef1234567')
         self.assertEqual(shas.get('portal.py'), '')

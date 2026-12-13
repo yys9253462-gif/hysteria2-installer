@@ -15,14 +15,8 @@ import portal  # noqa: E402
 
 
 class InstallWarpHardeningTests(unittest.TestCase):
-    def _block(self):
-        src = PORTAL.read_text(encoding='utf-8')
-        start = src.index('def _h_post_install_warp(self, prefix):')
-        end = src.index('def do_HEAD(self):', start)
-        return src[start:end]
-
     def test_script_avoids_raw_cat_to_systemd_and_protects_wgcf_private_files(self):
-        block = self._block()
+        block = portal._WARP_INSTALL_SCRIPT
         self.assertNotIn('cat > /etc/systemd/system/wireproxy.service', block)
         self.assertNotIn('cat > /usr/local/bin/hy2-warp-watchdog.sh', block)
         self.assertNotIn('cat > /etc/systemd/system/hy2-warp-watchdog.service', block)

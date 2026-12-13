@@ -274,9 +274,7 @@ class Batch79SecurityAndReliabilityGuardsTests(unittest.TestCase):
             self.assertIn(['systemctl', 'stop', 'hy2-warp-watchdog.timer'], cmds)
 
         # 3) 内嵌安装脚本静态与真 Bash 行为核查
-        s0 = PORTAL_SRC.index("install_warp_sh = r'''") + len("install_warp_sh = r'''")
-        s1 = PORTAL_SRC.index("\n'''", s0)
-        warp_sh = PORTAL_SRC[s0:s1]
+        warp_sh = portal._WARP_INSTALL_SCRIPT
 
         self.assertIn('WGCF_OWNED_MARKER="/etc/hysteria/.hy2-wgcf-owned"', warp_sh)
         self.assertIn('[ -L "$WGCF_OWNED_MARKER" ]', warp_sh)

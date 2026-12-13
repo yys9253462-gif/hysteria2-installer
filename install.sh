@@ -4594,7 +4594,7 @@ for it in items if isinstance(items, list) else []:
         log_warn() { printf '%s\n' "$1" >&2; }
         log_err()  { printf '%s\n' "$1" >&2; }
 EOUG
-    declare -f traffic_stats_secret config_tls_cert sync_cert_meta \
+    declare -f traffic_stats_secret portal_write_meter_config config_tls_cert sync_cert_meta \
         _publish_selfheal_file _write_selfheal_files _enable_cert_selfheal || return 1
     cat <<'EOUGTAIL'
         # 计量配置自愈（2026-10-08）：老装机 / 手工改过的 config.yaml 可能没有
@@ -4606,105 +4606,8 @@ EOUG
                 echo "配置目录或目标文件不允许为符号链接，拒绝计量配置自愈" >&2
                 exit 1
             fi
-            _upd_secret="$(traffic_stats_secret "$HY2_CONFIG")" || _upd_secret=""
-            if [[ -z "$_upd_secret" ]]; then
-                _upd_secret="$(openssl rand -hex 16)"
-                python3 -I - "$HY2_DIR/config.yaml" "$_upd_secret" <<'PYEOF2'
-import os, re, stat, sys, tempfile
-path, secret = sys.argv[1], sys.argv[2]
-parent = os.path.dirname(os.path.abspath(path))
-if os.path.islink(parent) or os.path.islink(path):
-    sys.exit('配置目录或 config.yaml 不允许为符号链接')
-if not re.fullmatch(r'[A-Za-z0-9._~+/=-]{8,128}', secret):
-    sys.exit('计量密钥格式非法')
-rflags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-rfd = os.open(path, rflags)
-try:
-    st = os.fstat(rfd)
-    if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
-        sys.exit('config.yaml 非常规文件或超过 4 MiB 上限')
-    with os.fdopen(rfd, 'rb') as rf:
-        rfd = -1
-        raw = rf.read(4 * 1024 * 1024 + 1)
-finally:
-    if rfd >= 0:
-        os.close(rfd)
-if len(raw) > 4 * 1024 * 1024:
-    sys.exit('config.yaml 超过 4 MiB 上限')
-s = raw.decode('utf-8').replace('\r\n', '\n')
-block = ("\n# 真实计量：/traffic 只读端点，供 usage-meter 采集。必须回环监听，\n"
-         "# 且 secret 与 usage-meter-config.json 的 hysteria.secret 逐字符一致。\n"
-         "trafficStats:\n  listen: 127.0.0.1:19996\n  secret: %s\n" % secret)
-if not re.search(r'^trafficStats:\s*(?:#.*)?$', s, re.M):
-    m = re.search(r'(?m)^masquerade:[ \t]*(?:#.*)?$', s)
-    if m:
-        s = s[:m.start()] + block.lstrip('\n') + '\n' + s[m.start():]
-    else:
-        s = s.rstrip('\n') + '\n' + block
-else:
-    # 同步 portal_write_meter_config()：已有顶层 trafficStats 段但缺失或损坏了 secret 时原段补写/修正，保留既有 listen。
-    lines = s.splitlines(True)
-    out_lines = []
-    in_ts = False
-    replaced_secret = False
-    inserted = False
-    for line in lines:
-        if not in_ts and re.match(r'^trafficStats:\s*(?:#.*)?$', line):
-            in_ts = True
-            out_lines.append(line)
-            continue
-        if in_ts:
-            if line.strip() and not line[:1].isspace() and not line.lstrip().startswith('#'):
-                if not replaced_secret:
-                    out_lines.append('  secret: %s\n' % secret)
-                    inserted = True
-                in_ts = False
-                out_lines.append(line)
-                continue
-            if re.match(r'^\s+secret\s*:', line):
-                if not replaced_secret:
-                    out_lines.append('  secret: %s\n' % secret)
-                    replaced_secret = True
-                continue
-        out_lines.append(line)
-    if in_ts and not replaced_secret and not inserted:
-        if out_lines and not out_lines[-1].endswith('\n'):
-            out_lines[-1] += '\n'
-        out_lines.append('  secret: %s\n' % secret)
-    s = ''.join(out_lines)
-fd, tmp_path = tempfile.mkstemp(prefix='.config.yaml.repair.', dir=parent)
-try:
-    try:
-        os.chmod(tmp_path, 0o600)
-    except OSError:
-        pass
-    with os.fdopen(fd, 'wb') as wf:
-        fd = -1
-        wf.write(s.encode('utf-8'))
-        wf.flush()
-        os.fsync(wf.fileno())
-    os.replace(tmp_path, path)
-except BaseException:
-    if fd >= 0:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    try:
-        os.unlink(tmp_path)
-    except OSError:
-        pass
-    raise
-PYEOF2
-                chmod 600 "$HY2_DIR/config.yaml"
-                _verified_secret="$(traffic_stats_secret "$HY2_CONFIG")" || _verified_secret=""
-                if [[ -z "$_verified_secret" || "$_verified_secret" != "$_upd_secret" ]]; then
-                    echo "回读 config.yaml 的 trafficStats.secret 与预期不一致，拒绝写入失配的 usage-meter-config.json" >&2
-                    exit 1
-                fi
-                unset _verified_secret
+            _restart_after_meter_repair() {
                 # 停用节点只补配置；恢复节点时由正常启动流程加载。
-                # 与 _core_portal_unsuspended() 严格对齐：仅当顶层对象且 traffic_suspend 缺省/为空或 suspended 缺省/严格为布尔 false 才允许重启。
                 if python3 -I - "$HY2_DIR/portal.json" 2>/dev/null <<'PYSUSPEND'
 import json, os, stat, sys
 p = sys.argv[1]
@@ -4742,19 +4645,8 @@ PYSUSPEND
                 else
                     echo "已补写 trafficStats 段；节点停用或状态不可读，暂不重启 hysteria-server"
                 fi
-            fi
-            _meter_tmp="$(umask 077 && mktemp "$HY2_DIR/.usage-meter-config.json.XXXXXX")" || exit 1
-            if cat > "$_meter_tmp" <<METEREOF2
-{"hysteria": {"url": "http://127.0.0.1:19996", "secret": "${_upd_secret}"}, "reality": {"binary": "/usr/local/bin/xray", "address": "127.0.0.1:19997"}}
-METEREOF2
-            then
-                chmod 600 "$_meter_tmp" && mv -f "$_meter_tmp" "$HY2_DIR/usage-meter-config.json" || { rm -f "$_meter_tmp"; exit 1; }
-            else
-                rm -f "$_meter_tmp"
-                exit 1
-            fi
-            unset _upd_secret _meter_tmp
-            echo "计量配置已生成（真实计量启用）"
+            }
+            portal_write_meter_config "$HY2_DIR" upgrade
         fi
         # 文件写入失败中止整包升级。监控单元无法启用时保留已修复的配置并提示手工检查。
         sync_cert_meta upgrade
@@ -5524,8 +5416,13 @@ portal_ensure_py() {
 }
 
 # 计量配置 usage-meter-config.json：secret 取自本机 config.yaml 的 trafficStats。
+# 终端升级自愈用 declare -f 嵌入同一函数，只在缺少计量文件时调用。
 portal_write_meter_config() {
-    local dest_dir="${1:-$HY2_DIR}"
+    local dest_dir="${1:-$HY2_DIR}" mode="${2:-install}" _meter_secret=""
+    # 安装可以复用先前生成的密钥。独立升级工具不能继承调用者指定的密钥。
+    if [[ "$mode" == upgrade ]]; then
+        local METER_SECRET=""
+    fi
     # 计量配置：secret 取自本机 config.yaml 的 trafficStats，
     # 绝不写死进仓库 —— 仓库里只放 usage-meter-config.json.example。
     #
@@ -5535,12 +5432,12 @@ portal_write_meter_config() {
     # /traffic-speed 恒 0、users/list 的 measurement_ok 恒 false，
     # 而安装**看起来完全成功**。这是本项目最忌的静默降级。
     # 现在改为：先尝试幂等补写 trafficStats 段；补不上就硬失败返回 1。
-    _meter_secret="$(traffic_stats_secret "$HY2_CONFIG")"
+    _meter_secret="$(traffic_stats_secret "$HY2_CONFIG")" || return 1
     if [[ -z "$_meter_secret" ]]; then
         log_warn "config.yaml 缺 trafficStats 段，正在幂等补写以满足真实计量..."
         local _meter_secret_cand="${METER_SECRET:-}"
         if [[ -z "$_meter_secret_cand" ]]; then
-            _meter_secret_cand="$(openssl rand -hex 16)"
+            _meter_secret_cand="$(openssl rand -hex 16)" || return 1
         fi
         if [[ ! "$_meter_secret_cand" =~ ^[A-Za-z0-9._-]{8,128}$ ]]; then
             log_err "METER_SECRET 包含非法字符或长度不合法，已中止写入 config.yaml。"
@@ -5549,79 +5446,96 @@ portal_write_meter_config() {
         METER_SECRET="$_meter_secret_cand"
         # 不追加到文件末尾：其他段的位置不影响 hysteria 解析，但保持可读性插入到
         # masquerade 之前；若找不到锚点则追加到末尾（hysteria 对顶层键顺序不敏感）。
-        python3 -I - "$HY2_CONFIG" "$METER_SECRET" <<'PYEOF'
-import io, os, re, secrets, stat, sys
+        # 独立工具通过 declare -f 生成，避免把含 heredoc 的命令直接写在 if 条件里。
+        {
+            HY2_METER_MODE="$mode" python3 -I - "$HY2_CONFIG" "$METER_SECRET" <<'PYEOF'
+import os, re, stat, sys, tempfile
 path, secret = sys.argv[1], sys.argv[2]
+parent = os.path.dirname(os.path.abspath(path))
+if os.path.islink(parent) or os.path.islink(path):
+    sys.exit('配置目录或 config.yaml 不允许为符号链接')
+upgrade = os.environ.get('HY2_METER_MODE') == 'upgrade'
 if not re.fullmatch(r'[A-Za-z0-9._-]{8,128}', secret):
-    sys.exit('invalid trafficStats secret')
-if os.path.islink(path):
-    sys.exit('refusing to write symlink config.yaml')
-st_info = os.lstat(path)
-if not stat.S_ISREG(st_info.st_mode):
-    sys.exit('config.yaml is not a regular file')
-if st_info.st_size > 4 * 1024 * 1024:
-    sys.exit('config.yaml exceeds 4 MiB limit')
-st_mode = stat.S_IMODE(st_info.st_mode)
-s = io.open(path, encoding='utf-8', errors='replace').read()
+    sys.exit('计量密钥格式非法')
+rflags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+rfd = os.open(path, rflags)
+try:
+    st = os.fstat(rfd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
+        sys.exit('config.yaml 非常规文件或超过 4 MiB 上限')
+    with os.fdopen(rfd, 'rb') as rf:
+        rfd = -1
+        raw = rf.read(4 * 1024 * 1024 + 1)
+finally:
+    if rfd >= 0:
+        os.close(rfd)
+if len(raw) > 4 * 1024 * 1024:
+    sys.exit('config.yaml 超过 4 MiB 上限')
+s = raw.decode('utf-8', errors='strict' if upgrade else 'replace').replace('\r\n', '\n')
 block = ("\n# 真实计量：/traffic 只读端点，供 usage-meter 采集。必须回环监听，\n"
          "# 且 secret 与 usage-meter-config.json 的 hysteria.secret 逐字符一致。\n"
          "trafficStats:\n  listen: 127.0.0.1:19996\n  secret: %s\n" % secret)
 if not re.search(r'^trafficStats:\s*(?:#.*)?$', s, re.M):
-    m = re.search(r'^masquerade:\s*(?:#.*)?$', s, re.M)
+    m = re.search(r'(?m)^masquerade:[ \t]*(?:#.*)?$', s)
     if m:
         s = s[:m.start()] + block.lstrip('\n') + '\n' + s[m.start():]
     else:
         s = s.rstrip('\n') + '\n' + block
 else:
-    # 已有顶层 trafficStats 段但缺失或损坏了 secret：原段内补写/修正 secret，保留既有 listen。
+    # 只改原段内的密钥。沿用同级字段缩进，顶格注释不结束配置段。
     lines = s.splitlines(True)
-    out_lines = []
-    in_ts = False
-    replaced_secret = False
-    inserted = False
-    for line in lines:
-        if not in_ts and re.match(r'^trafficStats:\s*(?:#.*)?$', line):
-            in_ts = True
-            out_lines.append(line)
-            continue
-        if in_ts:
-            if line.strip() and not line[:1].isspace() and not line.lstrip().startswith('#'):
-                if not replaced_secret:
-                    out_lines.append('  secret: %s\n' % secret)
-                    inserted = True
-                in_ts = False
-                out_lines.append(line)
-                continue
-            if re.match(r'^\s+secret\s*:', line):
-                out_lines.append('  secret: %s\n' % secret)
-                replaced_secret = True
-                continue
-        out_lines.append(line)
-    if in_ts and not replaced_secret and not inserted:
-        if out_lines and not out_lines[-1].endswith('\n'):
-            out_lines[-1] += '\n'
-        out_lines.append('  secret: %s\n' % secret)
-    s = ''.join(out_lines)
-tmp = path + '.tmp.' + secrets.token_hex(4)
-flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-if hasattr(os, 'O_NOFOLLOW'):
-    flags |= os.O_NOFOLLOW
-fd = os.open(tmp, flags, 0o600)
+    starts = [i for i, line in enumerate(lines) if re.match(r'^trafficStats:\s*(?:#.*)?$', line)]
+    if len(starts) != 1:
+        sys.exit('无法唯一定位 trafficStats 配置段')
+    begin = starts[0] + 1
+    end = next((i for i in range(begin, len(lines)) if re.match(r'^[^\s#]', lines[i])), len(lines))
+    section = lines[begin:end]
+    indent = next((line[:len(line) - len(line.lstrip())] for line in section
+                   if line.strip() and not line.lstrip().startswith('#')), '  ')
+    entry = indent + 'secret: %s\n' % secret
+    keys = [i for i in range(begin, end) if re.match(r'^\s+secret\s*:', lines[i])]
+    if keys:
+        lines[keys[0]] = entry
+        for i in reversed(keys[1:]):
+            del lines[i]
+    else:
+        if not lines[end - 1].endswith('\n'):
+            lines[end - 1] += '\n'
+        lines.insert(end, entry)
+    s = ''.join(lines)
+fd, tmp_path = tempfile.mkstemp(prefix='.config.yaml.repair.', dir=parent)
 try:
-    with os.fdopen(fd, 'wb') as fh:
-        fh.write(s.encode('utf-8'))
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.chmod(tmp, st_mode)
-    os.replace(tmp, path)
+    with os.fdopen(fd, 'wb') as wf:
+        fd = -1
+        wf.write(s.encode('utf-8'))
+        wf.flush()
+        os.fsync(wf.fileno())
+    # 安装保留已有模式，升级自愈沿用私有配置权限。
+    os.chmod(tmp_path, 0o600 if upgrade else stat.S_IMODE(st.st_mode))
+    os.replace(tmp_path, path)
 except BaseException:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     try:
-        os.unlink(tmp)
+        os.unlink(tmp_path)
     except OSError:
         pass
     raise
 PYEOF
-        _meter_secret="$(traffic_stats_secret "$HY2_CONFIG")"
+        } || return 1
+        local _verified_secret
+        _verified_secret="$(traffic_stats_secret "$HY2_CONFIG")" || return 1
+        if [[ "$_verified_secret" != "$_meter_secret_cand" ]]; then
+            log_err "回读 config.yaml 的 trafficStats.secret 与预期不一致，拒绝写入失配的 usage-meter-config.json"
+            return 1
+        fi
+        _meter_secret="$_verified_secret"
+        if [[ "$mode" == upgrade ]]; then
+            _restart_after_meter_repair || return 1
+        fi
     fi
     if [[ -z "$_meter_secret" ]]; then
         log_err "无法在 ${HY2_CONFIG} 中建立 trafficStats.secret —— 真实计量无法启用。"
@@ -5649,7 +5563,11 @@ with open(sys.argv[1], "wb") as fh:
         return 1
     fi
     unset _meter_secret
-    log_info "门户程序已就位: ${dest_dir}/portal.py + portal_assets.py + 计量模块"
+    if [[ "$mode" == upgrade ]]; then
+        log_info "计量配置已生成（真实计量启用）"
+    else
+        log_info "门户程序已就位: ${dest_dir}/portal.py + portal_assets.py + 计量模块"
+    fi
 }
 
 # config.yaml 里 trafficStats.secret 的原值（2026-11-04 修）。
@@ -5682,17 +5600,15 @@ for line in raw.decode('utf-8', errors='replace').splitlines():
     if re.match(r'^trafficStats:\s*(#.*)?$', line):
         in_block = True
         continue
-    if in_block and line.strip() and not line[:1].isspace():
+    if not in_block or not line.strip() or line.lstrip().startswith('#'):
+        continue
+    if not line[:1].isspace():
         break
-    m = re.match(r'^\s+secret:\s*(.*?)\s*$', line) if in_block else None
-    if m:
-        v = m.group(1)
-        if v[:1] in ('"', "'") and v[-1:] == v[:1] and len(v) >= 2:
-            v = v[1:-1]
-        else:
-            v = re.sub(r'\s+#.*$', '', v)
-        if re.fullmatch(r'[A-Za-z0-9._~+/=-]{8,128}', v):
-            print(v)
+    if re.match(r'^\s+secret\s*:', line):
+        # 只接受无引号或成对引号包裹的值，行尾注释须以空白分隔。
+        m = re.fullmatch(r"""\s+secret\s*:\s*(["']?)([A-Za-z0-9._~+/=-]{8,128})\1(?:\s+#.*)?\s*""", line)
+        if m:
+            print(m.group(2))
         break
 PYSECRET
 }

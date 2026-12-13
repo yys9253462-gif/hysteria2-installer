@@ -29,12 +29,15 @@ class UpgradeWorkerSaveFailureTests(unittest.TestCase):
 
         def save():
             raise OSError('disk full')
+        versions = portal._VersionCache(lambda: data['core_upgrade']['state'], 30)
+        self.assertEqual(versions.get(), 'running')
         env = {'data': data, 'data_lock': threading.RLock(), 'time': time, 'sys': sys,
-               '_core_ver_cache': {'t': 1.0}, 'allow_custom': False, 'save_data': save,
+               'core_versions': versions, 'allow_custom': False, 'save_data': save,
                'AtomicWriteDurabilityError': portal.AtomicWriteDurabilityError,
                'upgrade_core_binary': lambda allow_custom=False: {'version': 'v2.9'}}
         worker_fn(env)()   # 旧实现在这里抛 OSError
         self.assertEqual(data['core_upgrade']['state'], 'completed')
+        self.assertEqual(versions.get(), 'completed')
 
 
 if __name__ == '__main__':

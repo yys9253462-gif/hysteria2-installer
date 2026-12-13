@@ -568,15 +568,11 @@ class PortalVersionFetchIssue76Tests(unittest.TestCase):
         env = dict(portal.__dict__)
         env.update({
             'parse_qs': parse_qs,
-            '_ver_cache_lock': threading.Lock(),
-            '_ver_cache': {'t': 1e12, 'shas': {}},
-            '_core_ver_cache': {'t': 0.0, 'tag': ''},
+            'core_versions': portal._VersionCache(portal._latest_core_version, 30),
+            'repo_versions': portal._VersionCache(lambda: {}, 60),
             'subprocess': SimpleNamespace(run=lambda *a, **k: SimpleNamespace(stdout='Version: v2.13.0\n')),
-            'urllib': SimpleNamespace(request=SimpleNamespace(Request=fake_request, urlopen=fake_urlopen)),
             'PORTAL_SELF': PORTAL_PY,
             '_local_blob_sha': lambda p: 'a' * 40,
-            '_remote_root_shas': lambda: {},
-            '_version_triple': lambda *a: ('', '', False),
             'usage_meter': None,
             'usage_summary': lambda u: {},
             'MASTER_USER_ID': '__master__',
@@ -591,7 +587,9 @@ class PortalVersionFetchIssue76Tests(unittest.TestCase):
             def reply_json(self, status, payload):
                 return status, payload
 
-        st, body = env['_h_get_check_version'](_Handler(), 'check-version')
+        with mock.patch.object(portal.urllib.request, 'Request', fake_request), \
+             mock.patch.object(portal.urllib.request, 'urlopen', fake_urlopen):
+            st, body = env['_h_get_check_version'](_Handler(), 'check-version')
         self.assertEqual(st, 200)
         self.assertEqual(body['core_latest'], '2.14.0')
         self.assertTrue(body['core_has_update'])

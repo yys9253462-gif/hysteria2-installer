@@ -6,21 +6,17 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import sys
 import unittest
 from pathlib import Path
 
 from installer_script_fixture import generated_tool
 
 ROOT = Path(__file__).resolve().parents[1]
-PORTAL_TEXT = (ROOT / 'portal.py').read_text(encoding='utf-8')
+sys.path.insert(0, str(ROOT))
+import portal  # noqa: E402
 INSTALL_TEXT = (ROOT / 'install.sh').read_text(encoding='utf-8')
 BASH = shutil.which('bash') or 'bash'
-
-
-def _extract_portal_warp_script():
-    m = re.search(r"install_warp_sh = r'''(.*?)'''", PORTAL_TEXT, re.S)
-    assert m, '未在 portal.py 中找到 WARP 安装内嵌脚本'
-    return m.group(1)
 
 
 def _extract_toggle_warp_script():
@@ -29,7 +25,7 @@ def _extract_toggle_warp_script():
 
 class WarpScriptHardeningTests(unittest.TestCase):
     def test_portal_warp_tar_member_rejects_corrupt_truncated_archive(self):
-        script = _extract_portal_warp_script()
+        script = portal._WARP_INSTALL_SCRIPT
         m = re.search(r'(tar_member\(\) \{.*?\n\})', script, re.S)
         self.assertIsNotNone(m, '未找到 tar_member 函数定义')
         fn_body = m.group(1)
@@ -84,7 +80,7 @@ class WarpScriptHardeningTests(unittest.TestCase):
             self.assertEqual(leftovers, [], f'残留临时文件: {leftovers}')
 
     def test_wp_conf_written_atomically_under_umask_077(self):
-        portal_script = _extract_portal_warp_script()
+        portal_script = portal._WARP_INSTALL_SCRIPT
         self.assertNotIn('cat > "$WP_CFG" <<WPEOF', portal_script, 'portal.py 仍在默认 umask 下直接覆写 wp.conf')
         self.assertIn('umask 077', portal_script)
         self.assertNotIn('cat > "$WP_CFG" <<EOF', INSTALL_TEXT, 'install.sh 仍在默认 umask 下直接覆写 wp.conf')
@@ -97,7 +93,7 @@ class WarpScriptHardeningTests(unittest.TestCase):
         self.assertIn('systemctl reset-failed wireproxy', script)
 
     def test_warp_restarts_and_watchdogs_reset_failed_before_restart(self):
-        portal_script = _extract_portal_warp_script()
+        portal_script = portal._WARP_INSTALL_SCRIPT
         self.assertGreaterEqual(portal_script.count('systemctl reset-failed wireproxy'), 2)
         m = re.search(r'cat > (?:/usr/local/bin/hy2-warp-watchdog\.sh|"\$_wd_sh_tmp") <<EOWD\n(.*?)\nEOWD', INSTALL_TEXT, re.S)
         self.assertIsNotNone(m)

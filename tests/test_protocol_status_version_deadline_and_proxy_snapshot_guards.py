@@ -191,18 +191,15 @@ class ProtocolStatusVersionDeadlineAndProxySnapshotGuardsTests(unittest.TestCase
     def test_check_version_extends_deadline(self):
         """_h_get_check_version 联网前须续期连接死线（>=45 秒）。"""
         fn = _extract_method('_h_get_check_version', {
-            '_ver_cache_lock': threading.Lock(),
-            '_ver_cache': {'t': 1e12, 'shas': {}},
-            '_core_ver_cache': {'t': 1e12, 'tag': '2.6.0'},
+            'core_versions': portal._VersionCache(lambda: '2.6.0', 30),
+            'repo_versions': portal._VersionCache(lambda: {}, 60),
             'subprocess': SimpleNamespace(run=lambda *a, **k: SimpleNamespace(stdout='Version: v2.6.0\n')),
             'PORTAL_SELF': Path('/tmp/portal.py'),
             '_local_blob_sha': lambda p: 'a' * 40,
-            '_remote_root_shas': lambda: {},
             'portal_bundle_version': lambda lb, rs: {
                 'current': 'aaaaaaa', 'latest': '', 'has_update': False,
                 'status': 'unknown', 'changed_files': [], 'unknown_files': [],
             },
-            '_version_triple': lambda p, n: ('', '', False),
             '_usage_runtime': None,
             'usage_meter': None,
             'usage_summary': lambda uid: {},

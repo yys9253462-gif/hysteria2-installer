@@ -5,6 +5,7 @@ import json
 import sys
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs
@@ -85,8 +86,7 @@ class TestDoUpgradeDeadlineThreadAndVersionGuards(unittest.TestCase):
             'data': data,
             'save_data': lambda: saved.append(copy.deepcopy(data.get('core_upgrade'))),
             'upgrade_core_binary': lambda allow_custom=False: {'message': 'ok'},
-            '_ver_cache_lock': threading.Lock(),
-            '_core_ver_cache': {'t': 1.0, 'tag': '1.0'},
+            'core_versions': portal._VersionCache(lambda: '1.0', 30),
             'threading': SimpleNamespace(Thread=_BoomThread),
         })
         fn(_FakeHandler(b'target=core'), '/tok/')
@@ -103,28 +103,19 @@ class TestDoUpgradeDeadlineThreadAndVersionGuards(unittest.TestCase):
             def read(self, n=-1):
                 return json.dumps({'tag_name': ['v2.6.0']}).encode('utf-8')
 
-        fake_urllib = SimpleNamespace(
-            request=SimpleNamespace(
-                Request=lambda *a, **k: object(),
-                urlopen=lambda *a, **k: _FakeResp(),
-            )
-        )
         fn_ver = _extract_method('_h_get_check_version', {
-            '_ver_cache_lock': threading.Lock(),
-            '_ver_cache': {'t': 0.0, 'shas': {}},
-            '_core_ver_cache': {'t': 0.0, 'tag': ''},
+            'core_versions': portal._VersionCache(portal._latest_core_version, 30),
+            'repo_versions': portal._VersionCache(lambda: {}, 60),
             'subprocess': SimpleNamespace(run=lambda *a, **k: SimpleNamespace(stdout='Version: v2.6.0\n')),
-            'urllib': fake_urllib,
             'PORTAL_SELF': Path('/tmp/portal.py'),
             '_local_blob_sha': lambda p: 'a' * 40,
-            '_remote_root_shas': lambda: {},
-            '_version_triple': lambda *a: ('', '', False),
             'usage_meter': None,
             'usage_summary': lambda u: {},
             'MASTER_USER_ID': '__master__',
             'AWG_CTL': '/tmp/nonexistent-awgctl',
         })
-        st, body = fn_ver(_FakeHandler(path='/tok/check-version'), 'check-version')
+        with mock.patch.object(portal.urllib.request, 'urlopen', return_value=_FakeResp()):
+            st, body = fn_ver(_FakeHandler(path='/tok/check-version'), 'check-version')
         self.assertEqual(st, 200)
         self.assertEqual(body['core_latest'], '')
 

@@ -495,7 +495,7 @@ class Batch69PortalSecurityAndReliabilityGuardsTests(unittest.TestCase):
             'node_traffic_counters': lambda: {'interfaces': [], 'tx_bytes': 0, 'rx_bytes': 0, 'boot_id': 'boot-1'},
             'set_traffic_suspension': mock.Mock(return_value=({'suspended': False}, {})),
             'save_data': mock.Mock(),
-            '_node_quota_last_save': [0.0],
+            'quota_saves': portal.QuotaSaveSchedule(0.0),
         })
         for payload in (
             {'action': 'save', 'enabled': True, 'mode': 'iface_tx', 'limit_gb': 200, 'reset_mode': 'cumulative'},

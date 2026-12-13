@@ -12,18 +12,19 @@ import re
 import shutil
 import subprocess
 import tempfile
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = (ROOT / 'portal.py').read_text(encoding='utf-8')
+sys.path.insert(0, str(ROOT))
+import portal  # noqa: E402
 HEADER = '# wireproxy config (managed by hysteria2-installer, do not edit)\n'
 UNIT = 'ExecStart=/usr/local/bin/wireproxy -c /etc/wireguard/wp.conf\n'
 
 
 def guard_section(root):
-    script = SOURCE[SOURCE.index("install_warp_sh = r'''") + len("install_warp_sh = r'''"):]
-    script = script[:script.index("\n'''")]
+    script = portal._WARP_INSTALL_SCRIPT
     # 守卫段到 claim_warp_assets 定义结束为止；最后补一次调用，代表「真正开始写资产」。
     end = script.index('claim_warp_assets() {')
     end = script.index('\n}\n', end) + 3
@@ -62,8 +63,7 @@ class WebWarpOwnershipTests(unittest.TestCase):
         旧实现在下载前就落标记：失败后机主自己装的 wireproxy 会被下次网页安装覆盖、
         被卸载当成本项目的删掉。这里只跑到守卫结束（不调用 claim_warp_assets）就退出。
         """
-        script = SOURCE[SOURCE.index("install_warp_sh = r'''") + len("install_warp_sh = r'''"):]
-        script = script[:script.index("\n'''")]
+        script = portal._WARP_INSTALL_SCRIPT
         guard_only = script[:script.index('claim_warp_assets() {')]
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -93,7 +93,7 @@ class WebWarpOwnershipTests(unittest.TestCase):
 
     def test_uninstall_recognises_what_the_web_install_writes(self):
         """网页脚本写出的 unit 与 wp.conf 必须带卸载认的那两行。"""
-        script = SOURCE[SOURCE.index("install_warp_sh = r'''"):]
+        script = portal._WARP_INSTALL_SCRIPT
         self.assertIn(HEADER.strip(), script)
         self.assertIn(UNIT.strip(), script)
         install = (ROOT / 'install.sh').read_text(encoding='utf-8')

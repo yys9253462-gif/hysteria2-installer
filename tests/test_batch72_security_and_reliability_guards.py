@@ -44,6 +44,8 @@ def _extract_portal_func(name: str, extra_ns=None):
         ns.update(extra_ns)
     mod = ast.Module(body=[copy.deepcopy(node)], type_ignores=[])
     ast.fix_missing_locations(mod)
+    if name == '_set_traffic_suspension':
+        ns.setdefault('state_write_lock', threading.RLock())
     exec(compile(mod, f'<portal:{name}>', 'exec'), ns)
     return ns[name]
 
@@ -471,7 +473,7 @@ class Batch72SecurityAndReliabilityGuardsTests(unittest.TestCase):
         upg_fn2 = _extract_portal_func('_h_post_do_upgrade_impl', {
             'data': data2, 'data_lock': lock, 'save_data': lambda: None,
             'upgrade_core_binary': lambda allow_custom=False: {'version': 'v2'},
-            '_ver_cache_lock': threading.Lock(), '_core_ver_cache': {'t': 1.0},
+            'core_versions': portal._VersionCache(lambda: '2.0', 30),
         })
         st_full, body_full = upg_fn2(_H(b'target=core', heavy_slots=sem_full), '/tok/')
         self.assertEqual(st_full, 409, body_full)
@@ -490,7 +492,7 @@ class Batch72SecurityAndReliabilityGuardsTests(unittest.TestCase):
         upg_boom = _extract_portal_func('_h_post_do_upgrade_impl', {
             'data': data2, 'data_lock': lock, 'save_data': lambda: None,
             'upgrade_core_binary': lambda allow_custom=False: {'version': 'v2'},
-            '_ver_cache_lock': threading.Lock(), '_core_ver_cache': {'t': 1.0},
+            'core_versions': portal._VersionCache(lambda: '2.0', 30),
             'threading': SimpleNamespace(Thread=_BoomThread),
         })
         st_b, body_b = upg_boom(_H(b'target=core', heavy_slots=sem_boom), '/tok/')
@@ -518,7 +520,7 @@ class Batch72SecurityAndReliabilityGuardsTests(unittest.TestCase):
         upg_ok = _extract_portal_func('_h_post_do_upgrade_impl', {
             'data': data3, 'data_lock': lock, 'save_data': track_save,
             'upgrade_core_binary': slow_upgrade,
-            '_ver_cache_lock': threading.Lock(), '_core_ver_cache': {'t': 1.0},
+            'core_versions': portal._VersionCache(lambda: '2.0', 30),
         })
         h_ok = _H(b'target=core', heavy_slots=sem_ok)
         upg_ok(h_ok, '/tok/')

@@ -522,7 +522,7 @@ class HardTripAntiReviveAndReasonsCoexistenceTests(unittest.TestCase):
                 'traffic_suspend_lock': threading.Lock(),
                 'Path': empty_service_path,
                 'node_quota_lock': threading.Lock(),
-                '_node_quota_last_save': [time.monotonic()],  # 故意设成刚刚落盘，验证超额瞬间能绕过 60 秒节流！
+                'quota_saves': portal.QuotaSaveSchedule(time.monotonic()),  # 故意设成刚刚落盘，验证超额瞬间能绕过 60 秒节流！
                 'TRAFFIC_SUSPEND_UNITS': ('hysteria-server', 'xray', 'gost', 'amneziawg-server',
                                           portal.ANYTLS_SERVICE, portal.TUIC_SERVICE),
                 '_unit_active': lambda u: u in active_units,
@@ -686,7 +686,7 @@ class RouteHandlerAndCliMergeTests(unittest.TestCase):
             'data': data,
             'data_lock': susp_ns['data_lock'],
             'node_quota_lock': threading.Lock(),
-            '_node_quota_last_save': [None],
+            'quota_saves': portal.QuotaSaveSchedule(),
             'node_traffic_counters': lambda: dict(counters or {'tx_bytes': 0, 'rx_bytes': 0, 'interfaces': ['eth0'], 'boot_id': 'b1'}),
             'set_traffic_suspension': susp_ns['set_traffic_suspension'],
             'save_data': fake_save,
@@ -1004,7 +1004,7 @@ class RouteHandlerAndCliMergeTests(unittest.TestCase):
             {
                 'data': data_a, 'data_lock': threading.RLock(), 'traffic_suspend_lock': threading.Lock(),
                 'Path': empty_service_path, 'node_quota_lock': threading.Lock(),
-                '_node_quota_last_save': [time.monotonic()],
+                'quota_saves': portal.QuotaSaveSchedule(time.monotonic()),
                 'TRAFFIC_SUSPEND_UNITS': ('hysteria-server',),
                 '_unit_active': lambda u: True,
                 'node_traffic_counters': lambda: dict(counters),
