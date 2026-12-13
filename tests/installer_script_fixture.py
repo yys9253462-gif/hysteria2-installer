@@ -9,11 +9,20 @@ from pathlib import Path
 
 
 SELFHEAL_FUNCTIONS = ('_publish_selfheal_file', '_write_selfheal_files', '_enable_cert_selfheal')
-UPGRADE_FUNCTIONS = ('traffic_stats_secret', 'portal_write_meter_config', 'config_tls_cert', 'sync_cert_meta',
+PORTAL_METADATA = ('portal_resolve_main', 'portal_remote_blob_shas', 'hy2_git_blob_sha', 'portal_files_ok')
+UPGRADE_FUNCTIONS = (*PORTAL_METADATA,
+                     'traffic_stats_secret', 'portal_write_meter_config', 'config_tls_cert', 'sync_cert_meta',
                      *SELFHEAL_FUNCTIONS,
                      '_portal_bundle_program', '_render_portal_upgrade', '_write_portal_upgrade_script')
 BASH = next((s for s in (r'C:\Program Files\Git\bin\bash.exe', shutil.which('bash'))
              if s and Path(s).is_file()), None)
+
+
+def installer_manifest(source):
+    """Read the same fixed repository and two file lists as the real generator."""
+    lines = [re.search('^' + name + '="[^"]+"$', source, re.M).group()
+             for name in ('AWG_REPO', 'PORTAL_FILES', 'METER_FILES')]
+    return '\n'.join(lines) + '\n'
 
 
 def installer_functions(source, *names):
@@ -32,6 +41,7 @@ def generated_tool(source, filename):
     if not BASH:
         raise unittest.SkipTest('需要 Bash 生成独立工具')
     script = ('set -eo pipefail\nHY2_DIR="$PWD"\n'
+              + (installer_manifest(source) if filename == 'do_upgrade.sh' else '')
               + installer_functions(source, '_publish_portal_helper', *names)
               + names[-1] + '\n')
     with tempfile.TemporaryDirectory() as directory:

@@ -115,10 +115,18 @@ class IpDenyAuthLimiterKickIplimitAndServeStartupGuardTests(unittest.TestCase):
             self.assertEqual(parsed['core_upgrade']['state'], 'interrupted')
             self.assertIsNone(parsed['bad_num'])
 
-        src = PORTAL_PATH.read_text(encoding='utf-8')
-        serve_head = src[src.index('def serve(path):'):src.index('meta_path = portal_path.parent')]
-        self.assertIn("startswith('0')", serve_head)
-        self.assertIn('ord(ch) <= 32', serve_head)
+            config = {'port': '0443', 'users': {}, 'auth_hash': 'a', 'token': 't', 'api_key': 'bad key'}
+            p.write_text(json.dumps(config), encoding='utf-8')
+            with self.assertRaisesRegex(SystemExit, 'port 无效'):
+                mod._load_portal_state(p)
+            self.assertEqual(json.loads(p.read_bytes()), config)
+
+            config['port'] = 443
+            p.write_text(json.dumps(config), encoding='utf-8')
+            state, _ = mod._load_portal_state(p)
+            self.assertTrue(state['api_key'])
+            self.assertNotIn(' ', state['api_key'])
+            self.assertEqual(json.loads(p.read_bytes())['api_key'], state['api_key'])
 
 
 if __name__ == '__main__':

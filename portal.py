@@ -12069,8 +12069,14 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         self._deadline_stop = threading.Event()
         self._watchdog = None
         super().__init__(*args, **kwargs)
-        self._watchdog = threading.Thread(target=self.watch_deadlines, name='portal-deadlines', daemon=True)
-        self._watchdog.start()
+        try:
+            self._watchdog = threading.Thread(target=self.watch_deadlines, name='portal-deadlines', daemon=True)
+            self._watchdog.start()
+        except BaseException:
+            # HTTPServer 已经绑定端口。清理错误不能掩盖最初的启动错误。
+            with contextlib.suppress(Exception):
+                self.server_close()
+            raise
 
     def server_close(self):
         # HTTPServer 在绑定端口失败时也会调用此方法，此时线程尚未创建。
@@ -14237,37 +14243,11 @@ def _make_subscription_routes(
     return SubscriptionRoutes
 
 
-def _make_node_routes(
-    *, accounts, data, data_lock, save_data, meta_path, SPEED_WINDOW_SECONDS, _active_anytls_config,
-    _active_tuic_config, quota_saves, node_quota_lock, state_write_lock, set_traffic_suspension,
-    speed_tracker, usage_hot_summary, usage_meter,
+def _make_node_info_routes(
+    *, accounts, data, data_lock, meta_path, _active_anytls_config, _active_tuic_config,
 ):
-    """节点能力、累计流量、配额和停用。"""
-    class NodeRoutes:
-        def _route_node_suspend(self, params):
-            # 主控制台的节点流量限额：超额时停代理服务，新周期恢复。
-            if not isinstance(params.get('suspended'), bool):
-                return self.reply_json(400, {'ok': False, 'error': 'suspended must be a boolean'})
-            # 停用或恢复涉及多个 systemd 单元启停，续期死线避免撞上默认 30 秒超时。
-            self._extend_deadline(120)
-            try:
-                state, results = set_traffic_suspension(params['suspended'], reason='controller')
-            except AtomicWriteDurabilityError:
-                return self.reply_json(503, {'ok': False,
-                    'error': 'Traffic suspension state written but durability uncertain; verify and retry'})
-            except OSError as exc:
-                return self.reply_json(503, {'ok': False,
-                    'error': 'Traffic suspension save failed; changes rolled back: ' + api_error_text(exc)})
-            except Exception as exc:
-                return self.reply_json(500, {'ok': False,
-                    'error': 'Traffic suspension failed: ' + api_error_text(exc)})
-            failed = [u for u, ok in results.items() if not ok]
-            return self.reply_json(200 if not failed else 500, {
-                'ok': not failed, 'suspended': state.get('suspended', False),
-                'reasons': suspend_reasons(state),
-                'units': results, 'failed': failed})
-
-        # 只读节点接口、用户订阅与下载。保留各路由原有的认证与响应顺序。
+    """节点能力与公开元数据，供控制台只读查询。"""
+    class NodeInfoRoutes:
         def _route_capabilities(self):
             # 节点能力总览（2026-10-04 加）。
             # 续期连接死线，避免多个 systemctl/sysctl/sing-box 子进程串行探测触顶超时。
@@ -14537,11 +14517,14 @@ def _make_node_routes(
             public_meta = {k: m[k] for k in _public_keys if k in m}
             return self.reply_json(200, {'ok': True, 'meta': public_meta, 'users_count': users_count, 'time': int(time.time())})
 
-        # ==========================================================================
-        # do_GET 各端点的处理逻辑（同样是纯代码搬移，逻辑未改）
-        # 参数按每个分支实际用到的上下文变量自动生成 —— 用到才传，不用不传。
-        # ==========================================================================
+    return NodeInfoRoutes
 
+
+def _make_traffic_query_routes(
+    *, accounts, data, data_lock, SPEED_WINDOW_SECONDS, speed_tracker, usage_hot_summary, usage_meter,
+):
+    """读取用量、速率和本地配额，独立于停用与写盘操作。"""
+    class TrafficQueryRoutes:
         def _h_get_traffic_speed(self, subpath):
             """GET /traffic-speed 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
@@ -14657,6 +14640,38 @@ def _make_node_routes(
                 raw_q, raw_susp, now_ts=int(time.time()),
                 live_counters=counters, users_map=users_map)
             return self.reply_json(200, {'ok': True, 'quota': summary})
+
+    return TrafficQueryRoutes
+
+
+def _make_quota_control_routes(
+    *, accounts, data, data_lock, save_data, quota_saves, node_quota_lock, state_write_lock,
+    set_traffic_suspension,
+):
+    """控制台停用与面板配额变更共享同一套停用原因。"""
+    class QuotaControlRoutes:
+        def _route_node_suspend(self, params):
+            # 主控制台的节点流量限额：超额时停代理服务，新周期恢复。
+            if not isinstance(params.get('suspended'), bool):
+                return self.reply_json(400, {'ok': False, 'error': 'suspended must be a boolean'})
+            # 停用或恢复涉及多个 systemd 单元启停，续期死线避免撞上默认 30 秒超时。
+            self._extend_deadline(120)
+            try:
+                state, results = set_traffic_suspension(params['suspended'], reason='controller')
+            except AtomicWriteDurabilityError:
+                return self.reply_json(503, {'ok': False,
+                    'error': 'Traffic suspension state written but durability uncertain; verify and retry'})
+            except OSError as exc:
+                return self.reply_json(503, {'ok': False,
+                    'error': 'Traffic suspension save failed; changes rolled back: ' + api_error_text(exc)})
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False,
+                    'error': 'Traffic suspension failed: ' + api_error_text(exc)})
+            failed = [u for u, ok in results.items() if not ok]
+            return self.reply_json(200 if not failed else 500, {
+                'ok': not failed, 'suspended': state.get('suspended', False),
+                'reasons': suspend_reasons(state),
+                'units': results, 'failed': failed})
 
         def _h_post_node_traffic_quota(self, prefix):
             """POST <prefix>node-traffic-quota：保存节点总流量限额配置或手动清零本周期已用（仅网页会话可访问）。"""
@@ -14979,20 +14994,41 @@ def _make_node_routes(
                     'failed': failed_units,
                 })
 
+    return QuotaControlRoutes
+
+
+def _make_node_routes(
+    *, accounts, data, data_lock, save_data, meta_path, SPEED_WINDOW_SECONDS, _active_anytls_config,
+    _active_tuic_config, quota_saves, node_quota_lock, state_write_lock, set_traffic_suspension,
+    speed_tracker, usage_hot_summary, usage_meter,
+):
+    """节点能力、累计流量、配额和停用。"""
+    NodeInfoRoutes = _make_node_info_routes(
+        accounts=accounts, data=data, data_lock=data_lock, meta_path=meta_path,
+        _active_anytls_config=_active_anytls_config, _active_tuic_config=_active_tuic_config,
+    )
+    TrafficQueryRoutes = _make_traffic_query_routes(
+        accounts=accounts, data=data, data_lock=data_lock, SPEED_WINDOW_SECONDS=SPEED_WINDOW_SECONDS,
+        speed_tracker=speed_tracker, usage_hot_summary=usage_hot_summary, usage_meter=usage_meter,
+    )
+    QuotaControlRoutes = _make_quota_control_routes(
+        accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
+        quota_saves=quota_saves, node_quota_lock=node_quota_lock, state_write_lock=state_write_lock,
+        set_traffic_suspension=set_traffic_suspension,
+    )
+
+    class NodeRoutes(NodeInfoRoutes, TrafficQueryRoutes, QuotaControlRoutes):
+        pass
+
     return NodeRoutes
 
 
-def _make_maintenance_routes(
-    *, data, data_lock, save_data, portal_path, meta_path, unit_suspended, PORTAL_SELF,
-    _active_anytls_config, _active_tuic_config, _usage_runtime,
-    awg_run, portal_upgrade_lock, reality_apply_lock, usage_meter,
-    usage_summary,
+def _make_upgrade_routes(
+    *, data, data_lock, save_data, portal_path, unit_suspended, PORTAL_SELF, awg_run,
+    portal_upgrade_lock, reality_apply_lock, core_versions,
 ):
-    """版本检查、门户升级和核心生命周期。"""
-    core_versions = _VersionCache(_latest_core_version, failure_ttl=30)
-    repo_versions = _VersionCache(_remote_root_shas, failure_ttl=60)
-
-    class MaintenanceRoutes:
+    """面板与各引擎的升级任务，核心操作完成后使本实例的版本缓存失效。"""
+    class UpgradeRoutes:
         def _h_post_do_upgrade(self, prefix):
             if not self.is_authenticated():
                 return _reject_admin_request(self)
@@ -15243,6 +15279,14 @@ def _make_maintenance_routes(
                     except OSError:
                         pass
 
+    return UpgradeRoutes
+
+
+def _make_core_admin_routes(
+    *, data, data_lock, portal_path, _active_anytls_config, _active_tuic_config,
+):
+    """核心安装、使用情况检查、卸载与重启互斥。"""
+    class CoreAdminRoutes:
         def _h_get_cores_status(self, subpath):
             """GET /cores-status —— 核心管理页：各核心装没装、版本、服务状态、被谁依赖。"""
             if not self.is_authenticated():
@@ -15572,6 +15616,15 @@ def _make_maintenance_routes(
             except Exception as e:
                 return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
 
+    return CoreAdminRoutes
+
+
+def _make_version_routes(
+    *, meta_path, PORTAL_SELF, _usage_runtime, usage_meter, usage_summary, core_versions,
+    repo_versions,
+):
+    """版本、计量运行时与证书状态查询。"""
+    class VersionRoutes:
         def _h_get_check_version(self, subpath):
             """GET /check-version 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
@@ -15680,15 +15733,45 @@ def _make_maintenance_routes(
             info['critical_days'] = CERT_EXPIRY_CRITICAL_DAYS
             return self.reply_json(200, info)
 
+    return VersionRoutes
+
+
+def _make_maintenance_routes(
+    *, data, data_lock, save_data, portal_path, meta_path, unit_suspended, PORTAL_SELF,
+    _active_anytls_config, _active_tuic_config, _usage_runtime,
+    awg_run, portal_upgrade_lock, reality_apply_lock, usage_meter,
+    usage_summary,
+):
+    """版本检查、门户升级和核心生命周期。"""
+    core_versions = _VersionCache(_latest_core_version, failure_ttl=30)
+    repo_versions = _VersionCache(_remote_root_shas, failure_ttl=60)
+    UpgradeRoutes = _make_upgrade_routes(
+        data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
+        unit_suspended=unit_suspended, PORTAL_SELF=PORTAL_SELF, awg_run=awg_run,
+        portal_upgrade_lock=portal_upgrade_lock, reality_apply_lock=reality_apply_lock,
+        core_versions=core_versions,
+    )
+    CoreAdminRoutes = _make_core_admin_routes(
+        data=data, data_lock=data_lock, portal_path=portal_path,
+        _active_anytls_config=_active_anytls_config, _active_tuic_config=_active_tuic_config,
+    )
+    VersionRoutes = _make_version_routes(
+        meta_path=meta_path, PORTAL_SELF=PORTAL_SELF, _usage_runtime=_usage_runtime,
+        usage_meter=usage_meter, usage_summary=usage_summary, core_versions=core_versions,
+        repo_versions=repo_versions,
+    )
+
+    class MaintenanceRoutes(UpgradeRoutes, CoreAdminRoutes, VersionRoutes):
+        pass
+
     return MaintenanceRoutes
 
 
-def _make_proxy_routes(
-    *, data, data_lock, save_data, portal_path, meta_path, unit_suspended, close_protocol_port,
-    gost_operation_lock, reload_gost,
+def _make_proxy_query_routes(
+    *, data, data_lock, meta_path,
 ):
-    """代理服务的读取、配置与安装。"""
-    class ProxyRoutes:
+    """读取代理快照，分别保留 API 与面板的地址和响应格式。"""
+    class ProxyQueryRoutes:
         def _route_proxy_list(self):
             with data_lock:
                 items = [dict(s) for s in proxy_services(data) if isinstance(s, dict)]
@@ -15704,6 +15787,33 @@ def _make_proxy_routes(
                 'services': items,
             })
 
+        def _h_get_proxy_services(self, subpath):
+            """GET /proxy-services 的处理逻辑（从 do_GET 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            with data_lock:
+                services = [dict(s) for s in proxy_services(data) if isinstance(s, dict)]
+            m = read_meta_file(meta_path)
+            host = meta_display_host(m)
+            return self.reply_json(200, {
+                'ok': True,
+                'gost_installed': Path('/usr/local/bin/gost').exists(),
+                'gost_active': gost_status(),
+                # 前端把它直接拼进 socks5:// / http:// 链接：IPv6 要带方括号（2026-11-04 修），
+                # 与新增代理时返回的 url 同一写法。
+                'host': _host_for_url(host),
+                'services': services
+            })
+
+    return ProxyQueryRoutes
+
+
+def _make_proxy_config_routes(
+    *, data, data_lock, save_data, portal_path, meta_path, close_protocol_port, gost_operation_lock,
+    reload_gost,
+):
+    """代理配置变更与回滚。"""
+    class ProxyConfigRoutes:
         def _manage_proxy_operation(self, action, params):
             # 报错在页面上原样弹给管理员（控制台也原样转给操作者），一律中文并说明怎么办（2026-11-13 修）。
             if action not in ('create', 'delete'):
@@ -15954,6 +16064,14 @@ def _make_proxy_routes(
             except Exception as exc:
                 return self.reply_json(500, {'ok': False, 'error': str(exc)})
 
+    return ProxyConfigRoutes
+
+
+def _make_gost_install_routes(
+    *, data, data_lock, unit_suspended, gost_operation_lock, reload_gost,
+):
+    """GOST 安装与资产恢复，和配置变更共用操作锁。"""
+    class GostInstallRoutes:
         def _h_post_install_gost(self, prefix):
             """POST /install-gost 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
@@ -16358,23 +16476,29 @@ def _make_proxy_routes(
                 if gost_lock_held:
                     gost_operation_lock.release()
 
-        def _h_get_proxy_services(self, subpath):
-            """GET /proxy-services 的处理逻辑（从 do_GET 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            with data_lock:
-                services = [dict(s) for s in proxy_services(data) if isinstance(s, dict)]
-            m = read_meta_file(meta_path)
-            host = meta_display_host(m)
-            return self.reply_json(200, {
-                'ok': True,
-                'gost_installed': Path('/usr/local/bin/gost').exists(),
-                'gost_active': gost_status(),
-                # 前端把它直接拼进 socks5:// / http:// 链接：IPv6 要带方括号（2026-11-04 修），
-                # 与新增代理时返回的 url 同一写法。
-                'host': _host_for_url(host),
-                'services': services
-            })
+    return GostInstallRoutes
+
+
+def _make_proxy_routes(
+    *, data, data_lock, save_data, portal_path, meta_path, unit_suspended, close_protocol_port,
+    gost_operation_lock, reload_gost,
+):
+    """代理服务的读取、配置与安装。"""
+    ProxyQueryRoutes = _make_proxy_query_routes(
+        data=data, data_lock=data_lock, meta_path=meta_path,
+    )
+    ProxyConfigRoutes = _make_proxy_config_routes(
+        data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
+        meta_path=meta_path, close_protocol_port=close_protocol_port,
+        gost_operation_lock=gost_operation_lock, reload_gost=reload_gost,
+    )
+    GostInstallRoutes = _make_gost_install_routes(
+        data=data, data_lock=data_lock, unit_suspended=unit_suspended,
+        gost_operation_lock=gost_operation_lock, reload_gost=reload_gost,
+    )
+
+    class ProxyRoutes(ProxyQueryRoutes, ProxyConfigRoutes, GostInstallRoutes):
+        pass
 
     return ProxyRoutes
 
@@ -20743,25 +20867,30 @@ def _make_http_dispatch(
 def _bind_portal_server(port, handler):
     """每个监听实例独立保存管理、API 和核心鉴权限流状态。"""
     server = ThreadingHTTPServer(('127.0.0.1', port), handler)
-    server.requests, server.failures, server.api_requests = [], [], []
-    server.api_anon_requests = []
-    server.web_anon_requests = []
-    # 集群接口按来源鉴权失败滑窗限流（每来源 60 秒 30 次失败锁定返回 429，不影响其他合法来源）
-    server.api_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
-                                             failure_window=60, global_rate=10**6)
-    server.api_anon_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
-                                                  failure_window=60, global_rate=10**6)
-    # 每来源 60 秒 60 次失败；全局速率由 requests 桶管，这里不再设兜底。
-    server.web_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=60,
-                                             failure_window=60, global_rate=10**6)
-    # /auth 专用限流桶（2026-10-09）：见 auth_rate_limited() 的说明 ——
-    # /auth 经 masquerade 对公网可达，必须有独立的速率+失败计数。
-    # auth_requests 仍供 check_rate_limit('auth') 使用；/auth 本身走按来源分桶的 auth_limiter（H4）。
-    server.auth_requests = []
-    server.auth_limiter = AuthLimiter()
-    # Web 登录专用失败桶（2026-10-25）：见 login_rate_limited() 的说明。
-    server.login_failures = []
-    server.login_source_failures = collections.OrderedDict()
+    try:
+        server.requests, server.failures, server.api_requests = [], [], []
+        server.api_anon_requests = []
+        server.web_anon_requests = []
+        # 集群接口按来源鉴权失败滑窗限流（每来源 60 秒 30 次失败锁定返回 429，不影响其他合法来源）
+        server.api_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
+                                                 failure_window=60, global_rate=10**6)
+        server.api_anon_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
+                                                      failure_window=60, global_rate=10**6)
+        # 每来源 60 秒 60 次失败；全局速率由 requests 桶管，这里不再设兜底。
+        server.web_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=60,
+                                                 failure_window=60, global_rate=10**6)
+        # /auth 专用限流桶（2026-10-09）：见 auth_rate_limited() 的说明 ——
+        # /auth 经 masquerade 对公网可达，必须有独立的速率+失败计数。
+        # auth_requests 仍供 check_rate_limit('auth') 使用；/auth 本身走按来源分桶的 auth_limiter（H4）。
+        server.auth_requests = []
+        server.auth_limiter = AuthLimiter()
+        # Web 登录专用失败桶（2026-10-25）：见 login_rate_limited() 的说明。
+        server.login_failures = []
+        server.login_source_failures = collections.OrderedDict()
+    except BaseException:
+        with contextlib.suppress(Exception):
+            server.server_close()
+        raise
     return server
 
 
@@ -20842,18 +20971,8 @@ def _replay_suspension(data, data_lock):
         print('[portal] 重新应用超额停用失败: ' + str(exc)[:120], file=sys.stderr)
 
 
-def serve(path):
-    # 以本次服务启动时的程序位置为准，配置目录可能由调用方另行指定。
-    PORTAL_SELF = Path(__file__).resolve()
-    portal_path = Path(path)
-    if portal_path.is_symlink():
-        raise OSError('portal.json 不允许为符号链接')
-    if portal_path.lstat().st_size > 8 * 1024 * 1024:
-        raise ValueError('portal.json 体积超过 8 MiB 上限')
-    _loaded_bytes = _read_regular_file_bytes(portal_path, max_bytes=8 * 1024 * 1024)
-    data = json.loads(_loaded_bytes.decode('utf-8', errors='replace'))
-    # 本进程最后一次读到 / 写出的 portal.json 摘要，save_data 用它识别 CLI 带外写入。
-    disk_state = {'digest': hashlib.sha256(_loaded_bytes).digest()}
+def _validate_portal_state(data):
+    """在任何启动修复前校验必需字段，并把历史配置规范为服务使用的类型。"""
     # 必需字段缺失时给出明确中文错误再退出。旧行为是在后面的 data['port']
     # 处抛 KeyError，日志里只有一段 traceback —— 而门户是 Hysteria 的鉴权后端，
     # 它起不来等于全部用户连不上（2026-10-29 加）。
@@ -20867,19 +20986,7 @@ def serve(path):
                          '请从备份恢复 portal.json 或重新执行安装。'
                          % ', '.join(_missing))
     _raw_port = data.get('port')
-    _bind_port = 0
-    if not isinstance(_raw_port, bool):
-        if isinstance(_raw_port, int):
-            _bind_port = _raw_port if 1 <= _raw_port <= 65535 else 0
-        elif isinstance(_raw_port, float):
-            if _raw_port == _raw_port and _raw_port != float('inf') and _raw_port != float('-inf') and _raw_port.is_integer():
-                _cand_p = int(_raw_port)
-                _bind_port = _cand_p if 1 <= _cand_p <= 65535 else 0
-        elif isinstance(_raw_port, str):
-            _ps = _raw_port.strip()
-            if _ps.isascii() and _ps.isdigit() and not (len(_ps) > 1 and _ps.startswith('0')):
-                _cand_p = int(_ps)
-                _bind_port = _cand_p if 1 <= _cand_p <= 65535 else 0
+    _bind_port = _strict_port(_raw_port)
     if not _bind_port:
         raise SystemExit('[portal] portal.json 的 port 无效: %r。'
                          '请从备份恢复 portal.json 或重新执行安装。' % (_raw_port,))
@@ -20905,21 +21012,48 @@ def serve(path):
         # 缺失或损坏时回落到鉴权哈希并写回内存状态；后续一律经 current_session_secret() 动态读取，
         # 不再以静态闭包冻结，确保带外刷新替换会话密钥后运行态立即生效。
         data['session_secret'] = data['auth_hash']
-    # api_key 与 session_secret 同理：空串会让 Bearer 校验退化成常量比较。
-    # 重新生成后要**落盘**（portal.json 与 portal-access.json 两处），
-    # 否则每次重启都换一个新 key，控制台永远对不上。
-    _stored_api_key = data.get('api_key')
-    if (not isinstance(_stored_api_key, str) or not _stored_api_key
-            or not _stored_api_key.isascii()
-            or any(ord(ch) <= 32 or ord(ch) == 127 for ch in _stored_api_key)):
+
+
+def _load_portal_state(portal_path):
+    """完成启动修复后再向运行时交付状态和磁盘摘要。"""
+    if portal_path.is_symlink():
+        raise OSError('portal.json 不允许为符号链接')
+    if portal_path.lstat().st_size > 8 * 1024 * 1024:
+        raise ValueError('portal.json 体积超过 8 MiB 上限')
+    _loaded_bytes = _read_regular_file_bytes(portal_path, max_bytes=8 * 1024 * 1024)
+    data = json.loads(_loaded_bytes.decode('utf-8', errors='replace'))
+    # 本进程最后一次读到 / 写出的 portal.json 摘要，save_data 用它识别 CLI 带外写入。
+    disk_state = {'digest': hashlib.sha256(_loaded_bytes).digest()}
+    _validate_portal_state(data)
+    # 无效的接口密钥须同时修复门户与凭据文件。
+    key = data.get('api_key')
+    repaired = (not isinstance(key, str) or not key or not key.isascii()
+                or any(ord(ch) <= 32 or ord(ch) == 127 for ch in key))
+    if repaired:
         repair_missing_api_key(portal_path, data)
-        # 启动修复落盘后立即刷新磁盘摘要，避免首次 save_data 误判为带外写入
+    for key in ('warp_applying', 'egress_applying', '_egress_pending'):
+        data.pop(key, None)  # 上个进程中的出站工作线程已不存在。
+    try:
+        interrupted = persist_interrupted_core_job(portal_path, data)
+    except OSError as exc:
+        raise SystemExit('[portal] 无法保存核心更新恢复状态: %s' % exc)
+    # 两种修复都可能重写 portal.json。只对最后一次修复后的文件计算摘要。
+    if repaired or interrupted:
         try:
             disk_state['digest'] = hashlib.sha256(
                 _read_regular_file_bytes(portal_path, max_bytes=8 * 1024 * 1024)
             ).digest()
         except (OSError, ValueError):
             pass
+    return data, disk_state
+
+
+def serve(path):
+    # 以本次服务启动时的程序位置为准，配置目录可能由调用方另行指定。
+    PORTAL_SELF = Path(__file__).resolve()
+    portal_path = Path(path)
+    data, disk_state = _load_portal_state(portal_path)
+    _bind_port = data['port']
     meta_path = portal_path.parent / 'client_meta.json'
     _meta_insecure_cache = {'sig': None, 'val': False}
 
@@ -20950,21 +21084,6 @@ def serve(path):
     egress_mutate_lock = threading.Lock()
     reality_apply_lock = threading.Lock()
     gost_operation_lock = threading.RLock()
-    for key in ('warp_applying', 'egress_applying', '_egress_pending'):
-        data.pop(key, None)  # pending worker threads cannot survive a process restart
-    # core_upgrade 损坏或门户重启打断任务时立即落盘，否则下一次重启仍会
-    # 读到 state=running，更新页面无法知道上次核心替换已中断。
-    try:
-        if persist_interrupted_core_job(portal_path, data):
-            # 启动恢复落盘后同步刷新磁盘摘要，防止首次保存误触发带外合并
-            try:
-                disk_state['digest'] = hashlib.sha256(
-                    _read_regular_file_bytes(portal_path, max_bytes=8 * 1024 * 1024)
-                ).digest()
-            except (OSError, ValueError):
-                pass
-    except OSError as exc:
-        raise SystemExit('[portal] 无法保存核心更新恢复状态: %s' % exc)
     ip_tracker = {}
     # 跨节点统一设备上限：控制台下发的 {uid: {ip: 过期时间}}，只在内存里（见 parse_ip_deny）。
     global_ip_deny = {}
@@ -22250,13 +22369,19 @@ def serve(path):
         pass
 
     server = _bind_portal_server(_bind_port, Handler)
-    _sync_startup_protocols(data, data_lock, portal_path, apply_access, unit_suspended)
-    _replay_suspension(data, data_lock)
-    if usage_meter is not None:
-        usage_meter.start()
-    threading.Thread(target=expiry_access_worker,name="portal-expiry-enforcer",daemon=True).start()
-    threading.Thread(target=reality_iplimit_worker,name="portal-reality-iplimit",daemon=True).start()
-    threading.Thread(target=node_traffic_quota_worker,name="portal-node-quota-enforcer",daemon=True).start()
+    try:
+        _sync_startup_protocols(data, data_lock, portal_path, apply_access, unit_suspended)
+        _replay_suspension(data, data_lock)
+        if usage_meter is not None:
+            usage_meter.start()
+        threading.Thread(target=expiry_access_worker, name="portal-expiry-enforcer", daemon=True).start()
+        threading.Thread(target=reality_iplimit_worker, name="portal-reality-iplimit", daemon=True).start()
+        threading.Thread(target=node_traffic_quota_worker, name="portal-node-quota-enforcer", daemon=True).start()
+    except BaseException:
+        # 尚未交给运行循环，启动失败时由这里负责关闭监听器与超时巡检。
+        with contextlib.suppress(Exception):
+            server.server_close()
+        raise
     _run_portal_server(server, save_data)
 
 
@@ -22297,54 +22422,58 @@ def _run_portal_server(server, save_data):
             except Exception:
                 pass
 
-    _shutdown_thread = None
-    # 只有主线程能装信号处理器；测试里在线程中跑 serve() 时跳过，不能让门户因此起不来。
-    if threading.current_thread() is threading.main_thread():
-        try:
-            _rfd, _wfd = os.pipe()
+    def close_wakeup(index):
+        fd = _wakeup_fds[index]
+        _wakeup_fds[index] = None
+        if fd is not None:
             try:
-                os.set_blocking(_wfd, False)
-            except (AttributeError, OSError):
+                os.close(fd)
+            except OSError:
                 pass
-            _wakeup_fds[:] = [_rfd, _wfd]
-        except OSError:
-            pass
-        _shutdown_thread = threading.Thread(target=_shutdown_watcher, name='portal-shutdown-watcher', daemon=True)
-        _shutdown_thread.start()
-        signal.signal(signal.SIGTERM, _flush_and_exit)
-        signal.signal(signal.SIGINT, _flush_and_exit)
+
+    previous_handlers = []
+    _shutdown_thread = None
     try:
+        if threading.current_thread() is threading.main_thread():
+            try:
+                _wakeup_fds[:] = os.pipe()
+                os.set_blocking(_wakeup_fds[1], False)
+            except (AttributeError, OSError):
+                # 无法保证写端非阻塞时，关闭管道并改用状态轮询。
+                close_wakeup(1)
+                close_wakeup(0)
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous_handlers.append((sig, signal.signal(sig, _flush_and_exit)))
+            _shutdown_thread = threading.Thread(
+                target=_shutdown_watcher, name='portal-shutdown-watcher', daemon=True)
+            _shutdown_thread.start()
         server.serve_forever(poll_interval=0.2)
     finally:
         _watcher_stop['flag'] = True
-        _wfd_close = _wakeup_fds[1]
-        if _wfd_close is not None:
-            try:
-                os.write(_wfd_close, b'0')
-            except OSError:
-                pass
+        # 写端关闭后，等待中的 read 会收到 EOF。先清空引用，避免信号误写复用的 FD。
+        close_wakeup(1)
         if _shutdown_thread is not None and _shutdown_thread.is_alive():
             try:
                 _shutdown_thread.join(timeout=0.5)
             except Exception:
                 pass
+        close_wakeup(0)
         try:
             server.server_close()
         except Exception:
             pass
-        if _exiting['flag']:
-            try:
+        try:
+            if _exiting['flag']:
                 save_data()
-            except Exception as exc:
-                print('[portal] 退出前保存失败: %s' % type(exc).__name__, file=sys.stderr)
-        for _idx in (0, 1):
-            _fd_close = _wakeup_fds[_idx]
-            _wakeup_fds[_idx] = None
-            if _fd_close is not None:
-                try:
-                    os.close(_fd_close)
-                except OSError:
-                    pass
+        except Exception as exc:
+            print('[portal] 退出前保存失败: %s' % type(exc).__name__, file=sys.stderr)
+        finally:
+            for sig, handler in reversed(previous_handlers):
+                if handler is not None:
+                    try:
+                        signal.signal(sig, handler)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        print('[portal] 恢复信号处理器失败: %s' % type(exc).__name__, file=sys.stderr)
 
 
 if __name__ == '__main__':
