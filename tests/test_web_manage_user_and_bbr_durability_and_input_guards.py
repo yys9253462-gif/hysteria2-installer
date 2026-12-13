@@ -14,7 +14,7 @@ import time
 import unittest
 from pathlib import Path
 
-from portal_handler_fixture import handler_source
+from portal_handler_fixture import bind_account_views, handler_source
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlencode
 
@@ -60,6 +60,7 @@ def _extract_method(name, extra_ns):
                 '_log_ignored': lambda *a, **kw: None,
             }
             ns.update(extra_ns)
+            bind_account_views(ns)
             exec(dedented, ns)
             return ns[name]
     raise AssertionError(f'未找到方法 {name}')

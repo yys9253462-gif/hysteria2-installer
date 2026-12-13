@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import local_source_helpers
+
 ROOT = Path(__file__).resolve().parents[1]
 BASH = shutil.which('bash')
 SRC = (ROOT / 'install.sh').read_text(encoding='utf-8').replace('\r\n', '\n')
@@ -47,7 +49,7 @@ class UninstallAcmeRenewalTests(unittest.TestCase):
             acme.chmod(0o755)
             for name in ('acme-node.example.com.crt', 'server.crt', 'acme-bad;name.crt'):
                 (certs / name).write_text('x', encoding='utf-8')
-            script = '\n'.join([is_valid_domain(), 'HOME="%s"' % bash_path(home),
+            script = '\n'.join([local_source_helpers(SRC), is_valid_domain(), 'HOME="%s"' % bash_path(home),
                                 'HY2_CERT_DIR="%s"' % bash_path(certs), 'f() {', snippet(), '}', 'f'])
             subprocess.run([BASH, '-c', script], capture_output=True, text=True, timeout=20)
             calls = log.read_text(encoding='utf-8').splitlines() if log.exists() else []

@@ -8,12 +8,13 @@ import time
 import unittest
 from pathlib import Path
 
-from portal_handler_fixture import handler_node
 from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
+from portal_handler_fixture import bind_account_views, handler_node  # noqa: E402
 import portal  # noqa: E402
 
 SOURCE = (ROOT / 'portal.py').read_text(encoding='utf-8')
@@ -37,6 +38,7 @@ class AuthEndToEndHarness:
                         IP_TIMEOUT_SECONDS=180,
                         ip_tracker={}, global_ip_deny={}, live_online_ips=lambda uid: set(),
                         reality_live_ips=lambda uid: set())
+        bind_account_views(self.env)
         exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])),
                      '<auth-per-ip>', 'exec'), self.env)
         self.server = SimpleNamespace(auth_limiter=portal.AuthLimiter())

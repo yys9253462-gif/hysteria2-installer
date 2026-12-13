@@ -79,7 +79,6 @@ class PortalTuicAnytlsBbrSymlinkAndSubprocDecodeGuardsTests(unittest.TestCase):
             cfg_path = root / portal.TUIC_CONFIG_NAME
 
             unit_is_sym = True
-            unit_size = 16
             applied = []
 
             class _FakeUnitPath:
@@ -93,7 +92,7 @@ class PortalTuicAnytlsBbrSymlinkAndSubprocDecodeGuardsTests(unittest.TestCase):
                     return self._p.exists()
 
                 def lstat(self):
-                    return SimpleNamespace(st_size=unit_size)
+                    return self._p.lstat()
 
                 def stat(self):
                     return self._p.stat()

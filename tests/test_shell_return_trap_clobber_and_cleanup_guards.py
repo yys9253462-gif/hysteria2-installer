@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from installer_script_fixture import local_source_helpers
+
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SRC = (ROOT / 'install.sh').read_text(encoding='utf-8').replace('\r\n', '\n')
 AWG_SRC = (ROOT / 'awgctl.sh').read_text(encoding='utf-8').replace('\r\n', '\n')
@@ -56,6 +58,8 @@ portal_fetch_py() {{
 }}
 portal_files_ok() {{ return 0; }}
 python3() {{ return 1; }}
+{local_source_helpers(INSTALL_SRC)}
+{_extract_fn(INSTALL_SRC, '_portal_bundle_program')}
 {fn_body}
 portal_ensure_py || true
 '''

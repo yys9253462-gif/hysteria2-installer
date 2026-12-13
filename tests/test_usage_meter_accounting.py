@@ -3,6 +3,7 @@ import ast
 import copy
 import importlib.util
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -11,21 +12,12 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import portal  # noqa: E402
+sys.path.insert(0, str(ROOT / 'tests'))
+from portal_handler_fixture import bind_account_views  # noqa: E402
 
 
-def _real_safe_int():
-    """从 portal.py 里取出真实的 _safe_int。
-
-    🔴 不要在测试里另写一份等价实现：语义一旦漂移，测试就不再证明生产行为。
-    """
-    tree = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
-    node = next(n for n in ast.walk(tree)
-                if isinstance(n, ast.FunctionDef) and n.name == '_safe_int')
-    mod = ast.Module(body=[node], type_ignores=[])
-    ast.fix_missing_locations(mod)
-    env = {}
-    exec(compile(mod, '<safe_int>', 'exec'), env)
-    return env['_safe_int']
 spec = importlib.util.spec_from_file_location('meter_runtime_test', ROOT / 'usage-meter-runtime-20261007-v1.py')
 runtime = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runtime)
@@ -477,17 +469,14 @@ class MeterAccountingTest(unittest.TestCase):
         # fixture 同步提供两个入口，行为与 meter.hot_summary / meter.summary 对齐。
         env = {'time': time, 'data_lock': threading.RLock(), 'speed_tracker': {},
                'SPEED_WINDOW_SECONDS': 15, 'data': self.data,
-               # 2026-10-31：_h_get_traffic_speed 现在用 _safe_int 兜住
-               # used_bytes 的 "12.5"/null/列表（否则 total_used_bytes 的
-               # sum() 直接 TypeError，前端每 2 秒的主轮询整块 500）。
-               # 取真实实现，别在测试里另写一份。
-               '_safe_int': _real_safe_int(),
-               'user_table': lambda data: (data.get('users')
-                   if isinstance(data.get('users'), dict) else {}),
-               'users_list_rows': lambda users: list(users.items())
-                   if isinstance(users, dict) else [],
+               '_safe_int': portal._safe_int,
+               'user_table': portal.user_table,
+               'users_list_rows': portal.users_list_rows,
+               'normalize_node_traffic_quota': portal.normalize_node_traffic_quota,
+               'node_traffic_quota_summary': portal.node_traffic_quota_summary,
                'usage_summary': lambda uid: self.meter.summary(uid),
                'usage_meter': None, 'usage_hot_summary': lambda uid: self.meter.hot_summary(uid)}
+        bind_account_views(env)
         exec(compile(ast.Module(body=functions, type_ignores=[]), 'portal-speed', 'exec'), env)
         class Handler:
             path = '/fixture/check-version'
@@ -523,6 +512,7 @@ class MeterAccountingTest(unittest.TestCase):
                'user_ip_limit': portal.user_ip_limit,
                'auth_rate_key': portal.auth_rate_key}
         env['_parse_request_body_length'] = portal._parse_request_body_length
+        bind_account_views(env)
         exec(compile(ast.Module(body=[fn], type_ignores=[]), 'auth-quota', 'exec'), env)
         body = json.dumps({'auth': 'unchanged', 'addr': '127.0.0.1:1234'}).encode()
         class Handler:

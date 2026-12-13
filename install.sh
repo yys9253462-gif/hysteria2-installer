@@ -5378,86 +5378,79 @@ EOF
     return 1
 }
 
-# 确保 $HY2_DIR 下门户的两个文件都就位。
+# 本地代码共用同一套属主与写权限检查。前两个参数是目录和入口文件；
+# 后两个参数分别是同目录的普通文件清单、必须非空的文件清单（均由安装器定义）。
+_hy2_local_files_safe() {
+    python3 -I -c '
+import os, stat, sys
+from functools import lru_cache
+try:
+    import grp, pwd
+except ImportError:
+    grp = pwd = None
+
+directory, entry, names, nonempty = sys.argv[1:]
+euid = os.geteuid() if hasattr(os, "geteuid") else None
+egid = os.getegid() if hasattr(os, "getegid") else None
+
+
+@lru_cache(maxsize=1)
+def private_group():
+    # 同一批文件仅查询一次当前主组。除显式组成员外，还要排除将该组设为主组的其他账户。
+    if grp is None or pwd is None or egid is None:
+        return False
+    try:
+        me = pwd.getpwuid(euid).pw_name
+        group = grp.getgrgid(egid)
+        return (all(name == me for name in group.gr_mem)
+                and all(user.pw_gid != egid or user.pw_uid == euid for user in pwd.getpwall()))
+    except (KeyError, OSError):
+        return False
+
+
+def check(path, expected_type, required=False):
+    info = os.lstat(path)
+    if not expected_type(info.st_mode) or (required and info.st_size <= 0):
+        sys.exit(1)
+    if euid is None:
+        return
+    if info.st_uid not in (0, euid) or info.st_mode & 0o002:
+        sys.exit(1)
+    if info.st_mode & 0o020 and (euid == 0 or info.st_gid != egid or not private_group()):
+        sys.exit(1)
+
+
+check(directory, stat.S_ISDIR)
+check(entry, stat.S_ISREG)
+for name in names.split():
+    check(os.path.join(directory, name), stat.S_ISREG)
+for name in nonempty.split():
+    check(os.path.join(directory, name), stat.S_ISREG, required=True)
+' "$1" "$2" "${3:-}" "${4:-}" 2>/dev/null
+}
+
+# 仅信任真实脚本所在的物理目录。禁止 CDPATH 将相对路径引向另一份代码。
+_hy2_local_source_dir() {
+    local entry="$1" directory
+    [[ -n "$entry" && ! -L "$entry" && -f "$entry" ]] || return 1
+    directory="$(CDPATH= cd -P -- "$(dirname -- "$entry")" 2>/dev/null && pwd -P)" || return 1
+    [[ -n "$directory" && ! -L "$directory" && -d "$directory" ]] || return 1
+    _hy2_local_files_safe "$directory" "$entry" "$2" "${3:-}" || return 1
+    printf '%s\n' "$directory"
+}
+
+# 确保 $HY2_DIR 下门户和四个计量模块整组就位。
 # 优先用与 install.sh 同目录的本地文件（本地克隆 / 开发调试场景），否则从仓库拉取。
 # 注意本脚本常以 `bash <(curl ...)` 运行，此时 BASH_SOURCE 指向 /dev/fd/NN
 # 而非真实文件，所以必须做存在性判断。
 portal_ensure_py() {
     local dest_dir="$HY2_DIR"
-    local srcdir="" dir="" tmpdir="" stage="" m
+    local srcdir="" tmpdir="" stage="" m
     local _ensure_trap='trap - RETURN; [[ -n "${stage:-}" ]] && rm -rf "$stage"; [[ -n "${tmpdir:-}" ]] && rm -rf "$tmpdir"'
     trap "$_ensure_trap" RETURN
 
-    # 本地快路径：门户两个文件 + 计量模块都在脚本同目录才用，且须核验源目录与全部候选文件均非符号链接、
-    # 源目录无他人可写位（防 /tmp 等公共目录本地提权投毒）且属主均为 0 或当前有效用户。
-    # 少任何一个或目录不可信 —— 宁可走网络校验拉取完整的，也绝不信任公共可写目录。
-    if [[ -n "${BASH_SOURCE[0]:-}" && ! -L "${BASH_SOURCE[0]}" && -f "${BASH_SOURCE[0]}" ]]; then
-        dir="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)" || dir=""
-        if [[ -n "$dir" && ! -L "$dir" && -d "$dir" ]]; then
-            if python3 -I -c '
-import os, stat, sys
-try:
-    import grp, pwd
-except ImportError:
-    grp = pwd = None
-src_dir, self_path = sys.argv[1], sys.argv[2]
-portal_files = sys.argv[3].split()
-meter_files = sys.argv[4].split()
-st_dir = os.lstat(src_dir)
-if not stat.S_ISDIR(st_dir.st_mode):
-    sys.exit(1)
-euid = os.geteuid() if hasattr(os, "geteuid") else None
-egid = os.getegid() if hasattr(os, "getegid") else None
-def _group_has_others(gid):
-    if grp is None or pwd is None or euid is None:
-        return True
-    try:
-        me = pwd.getpwuid(euid).pw_name
-    except KeyError:
-        return True
-    try:
-        g = grp.getgrgid(gid)
-    except KeyError:
-        return True
-    if any(m != me for m in g.gr_mem):
-        return True
-    try:
-        for ent in pwd.getpwall():
-            if ent.pw_gid == gid and ent.pw_uid != euid:
-                return True
-    except Exception:
-        return True
-    return False
-def _check_safe(st):
-    if euid is None:
-        return
-    if (st.st_mode & 0o002) != 0:
-        sys.exit(1)
-    if euid == 0:
-        if st.st_uid != 0 or (st.st_mode & 0o020) != 0:
-            sys.exit(1)
-    else:
-        if st.st_uid not in (0, euid):
-            sys.exit(1)
-        if (st.st_mode & 0o020) != 0:
-            if egid is None or st.st_gid != egid or _group_has_others(st.st_gid):
-                sys.exit(1)
-_check_safe(st_dir)
-candidates = [self_path] + [os.path.join(src_dir, name) for name in portal_files + meter_files]
-meter_set = {os.path.join(src_dir, name) for name in meter_files}
-for p in candidates:
-    st = os.lstat(p)
-    if not stat.S_ISREG(st.st_mode):
-        sys.exit(1)
-    if p in meter_set and st.st_size <= 0:
-        sys.exit(1)
-    _check_safe(st)
-' "$dir" "${BASH_SOURCE[0]}" "$PORTAL_FILES" "$METER_FILES" 2>/dev/null; then
-                srcdir="$dir"
-            fi
-        fi
-    fi
-
+    # 任一文件缺失或不可用都回退到完整的固定版本下载。
+    srcdir="$(_hy2_local_source_dir "${BASH_SOURCE[0]:-}" "$PORTAL_FILES" "$METER_FILES")" || srcdir=""
     if [[ -z "$srcdir" ]]; then
         tmpdir="$(umask 077; mktemp -d)"
         local _fetch_rc=0
@@ -7238,65 +7231,8 @@ awg_ensure_ctl() {
     local src="" dir="" tmp="" staged=""
     local _awg_trap='trap - RETURN; [[ -n "${tmp:-}" ]] && rm -f -- "$tmp"; [[ -n "${staged:-}" ]] && rm -f -- "$staged"'
     trap "$_awg_trap" RETURN
-    if [[ -n "${BASH_SOURCE[0]:-}" && ! -L "${BASH_SOURCE[0]}" && -f "${BASH_SOURCE[0]}" ]]; then
-        dir="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)" || dir=""
-        if [[ -n "$dir" && ! -L "$dir" && -d "$dir" ]]; then
-            if python3 -I -c '
-import os, stat, sys
-try:
-    import grp, pwd
-except ImportError:
-    grp = pwd = None
-src_dir, self_path, ctl_path = sys.argv[1], sys.argv[2], sys.argv[3]
-st_dir = os.lstat(src_dir)
-if not stat.S_ISDIR(st_dir.st_mode):
-    sys.exit(1)
-euid = os.geteuid() if hasattr(os, "geteuid") else None
-egid = os.getegid() if hasattr(os, "getegid") else None
-def _group_has_others(gid):
-    if grp is None or pwd is None or euid is None:
-        return True
-    try:
-        me = pwd.getpwuid(euid).pw_name
-    except KeyError:
-        return True
-    try:
-        g = grp.getgrgid(gid)
-    except KeyError:
-        return True
-    if any(m != me for m in g.gr_mem):
-        return True
-    try:
-        for ent in pwd.getpwall():
-            if ent.pw_gid == gid and ent.pw_uid != euid:
-                return True
-    except Exception:
-        return True
-    return False
-def _check_safe(st):
-    if euid is None:
-        return
-    if (st.st_mode & 0o002) != 0:
-        sys.exit(1)
-    if euid == 0:
-        if st.st_uid != 0 or (st.st_mode & 0o020) != 0:
-            sys.exit(1)
-    else:
-        if st.st_uid not in (0, euid):
-            sys.exit(1)
-        if (st.st_mode & 0o020) != 0:
-            if egid is None or st.st_gid != egid or _group_has_others(st.st_gid):
-                sys.exit(1)
-_check_safe(st_dir)
-for p in (self_path, ctl_path):
-    st = os.lstat(p)
-    if not stat.S_ISREG(st.st_mode):
-        sys.exit(1)
-    _check_safe(st)
-' "$dir" "${BASH_SOURCE[0]}" "${dir}/awgctl.sh" 2>/dev/null; then
-                src="${dir}/awgctl.sh"
-            fi
-        fi
+    if dir="$(_hy2_local_source_dir "${BASH_SOURCE[0]:-}" awgctl.sh)"; then
+        src="$dir/awgctl.sh"
     fi
 
     if [[ -z "$src" ]]; then
@@ -8180,53 +8116,7 @@ uninstall_all() {
                 local _acme_safe=1
                 # 闸门一：离线属主与写位硬核验（拒绝非属主、全局可写 0o002 及超级用户同组可写 0o020）。
                 if command -v python3 >/dev/null 2>&1 && python3 -I -c 'import os, stat' >/dev/null 2>&1; then
-                    if ! python3 -I -c '
-import os, stat, sys
-try:
-    import grp, pwd
-except ImportError:
-    grp = pwd = None
-acme_home, acme_bin = sys.argv[1], sys.argv[2]
-euid = os.geteuid() if hasattr(os, "geteuid") else None
-egid = os.getegid() if hasattr(os, "getegid") else None
-def _group_has_others(gid):
-    if grp is None or pwd is None or euid is None:
-        return True
-    try:
-        me = pwd.getpwuid(euid).pw_name
-    except KeyError:
-        return True
-    try:
-        g = grp.getgrgid(gid)
-    except KeyError:
-        return True
-    if any(m != me for m in g.gr_mem):
-        return True
-    try:
-        for ent in pwd.getpwall():
-            if ent.pw_gid == gid and ent.pw_uid != euid:
-                return True
-    except Exception:
-        return True
-    return False
-st_h = os.lstat(acme_home)
-st_b = os.lstat(acme_bin)
-if not stat.S_ISDIR(st_h.st_mode) or not stat.S_ISREG(st_b.st_mode):
-    sys.exit(1)
-if euid is not None:
-    for st in (st_h, st_b):
-        if (st.st_mode & 0o002) != 0:
-            sys.exit(1)
-        if euid == 0:
-            if st.st_uid != 0 or (st.st_mode & 0o020) != 0:
-                sys.exit(1)
-        else:
-            if st.st_uid not in (0, euid):
-                sys.exit(1)
-            if (st.st_mode & 0o020) != 0:
-                if egid is None or st.st_gid != egid or _group_has_others(st.st_gid):
-                    sys.exit(1)
-' "$acme_home" "$acme_bin" 2>/dev/null; then
+                    if ! _hy2_local_files_safe "$acme_home" "$acme_bin"; then
                         _acme_safe=0
                         if declare -F log_warn >/dev/null 2>&1; then
                             log_warn "检测到 ${acme_bin} 或其目录属主/权限不安全，已跳过 acme.sh 续期注销以防提权执行。"

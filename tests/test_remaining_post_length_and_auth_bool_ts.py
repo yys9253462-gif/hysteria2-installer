@@ -4,7 +4,6 @@ import ast
 import copy
 import io
 import sys
-import threading
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -15,16 +14,18 @@ PORTAL = ROOT / 'portal.py'
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import portal  # noqa: E402
+from portal_handler_fixture import bind_account_views  # noqa: E402
 from test_auth_per_ip_limit import AuthEndToEndHarness  # noqa: E402
 
 
 def _extract(name, extra=None):
     tree = ast.parse(PORTAL.read_text(encoding='utf-8'))
     node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name)
-    env = dict(portal.__dict__)
+    env = dict(portal.__dict__, data={'users': {}})
     env['parse_qs'] = parse_qs
     if extra:
         env.update(extra)
+    bind_account_views(env)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[copy.deepcopy(node)], type_ignores=[])), f'<{name}>', 'exec'), env)
     return env[name]
 

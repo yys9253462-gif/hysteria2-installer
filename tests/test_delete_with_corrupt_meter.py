@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from portal_handler_fixture import handler_node  # noqa: E402
+from portal_handler_fixture import bind_account_views, handler_node  # noqa: E402
 
 SOURCE = (ROOT / 'portal.py').read_text(encoding='utf-8')
 TREE = ast.parse(SOURCE)
@@ -45,6 +45,7 @@ def run_api_delete(usage_meter, user='probe', present=True):
                apply_access=lambda ids: calls.append(('revoke', ids)) or True,
                copy=copy, save_data=lambda: calls.append('save'),
                AtomicWriteDurabilityError=portal.AtomicWriteDurabilityError)
+    bind_account_views(env)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])),
                  '<delete>', 'exec'), env)
 
@@ -74,6 +75,7 @@ def run_web_delete(usage_meter):
               VALID_USER_ID_RE=re.compile(r'^[a-z_]+$'))
     node = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef)
                 and n.name == '_h_post_manage_user')
+    bind_account_views(ns)
     exec(compile(ast.Module(body=[copy.deepcopy(node)], type_ignores=[]),
                  '<web-delete>', 'exec'), ns)
 
@@ -100,13 +102,16 @@ def run_web_delete(usage_meter):
         def send_header(self, *args):
             pass
 
-        def end_headers(self):
+        def _send_transport_security_headers(self):
             pass
+
+        def end_headers(self):
+            calls.append('end_headers')
 
     handler = Handler()
     result = ns['_h_post_manage_user'](handler, '/test-token/')
     # 成功分支走 302 重定向（send_response），不返回状态码。
-    return handler.status if handler.status is not None else result, state, calls, global_denies
+    return handler.status if result is None else result, state, calls, global_denies
 
 
 class DeleteWithCorruptMeterTests(unittest.TestCase):
@@ -165,6 +170,7 @@ class DeleteWithCorruptMeterTests(unittest.TestCase):
                 self.assertNotIn('probe', state['users'])
                 self.assertNotIn('probe', global_denies)
                 self.assertIn('sync', calls)
+                self.assertIn('end_headers', calls)
                 self.assertEqual(state['usage_meter'], bad)
 
 

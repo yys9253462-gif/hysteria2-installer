@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from installer_script_fixture import bundle_files, bundle_program, generated_repair, generated_tool
+from installer_script_fixture import bundle_files, bundle_program, generated_repair, generated_tool, local_source_helpers
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -216,8 +216,6 @@ class Batch67SecurityAndReliabilityGuardsTests(unittest.TestCase):
         self.assertIn('python3 -E -s "$HY2_DIR/portal.py" adopt', fn_setup)
         self.assertIn('python3 -E -s "$HY2_DIR/portal.py" prepare', fn_setup)
         self.assertIn('python3 -E -s "$HY2_DIR/portal.py" selfheal', fn_selfheal)
-        self.assertIn('0o002', fn_ensure)
-        self.assertIn('0o002', fn_awg)
 
         py_exe = _to_posix_path(Path(sys.executable))
         portal_files = re.search(r'^PORTAL_FILES="([^"]+)"', src, re.M).group(1)
@@ -283,7 +281,7 @@ class Batch67SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     'log_info() { :; }; log_warn() { :; }; log_err() { printf "ERR:%s\\n" "$*" >&2; }\n'
                     'portal_fetch_py() { echo "PORTAL_FELL_BACK_TO_NET"; return 1; }\n'
                     'awg_fetch_ctl() { echo "AWG_FELL_BACK_TO_NET"; return 1; }\n'
-                    + fn_ok + fn_ensure + fn_awg
+                    + local_source_helpers(src) + fn_ok + fn_ensure + fn_awg
                     + 'portal_ensure_py || true\n'
                     + 'awg_ensure_ctl || true\n',
                     encoding='utf-8',
@@ -291,6 +289,7 @@ class Batch67SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 )
                 res2 = subprocess.run([BASH_BIN, str(probe)], capture_output=True, text=True,
                                       encoding='utf-8', errors='replace', timeout=30)
+                self.assertNotIn('command not found', res2.stderr)
                 self.assertIn('PORTAL_FELL_BACK_TO_NET', res2.stdout,
                               f'01777 目录未拒绝门户本地快路径: {res2.stdout}\n{res2.stderr}')
                 self.assertIn('AWG_FELL_BACK_TO_NET', res2.stdout,
@@ -320,7 +319,7 @@ class Batch67SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     'log_info() { :; }; log_warn() { :; }; log_err() { printf "ERR:%s\\n" "$*" >&2; }\n'
                     'portal_fetch_py() { echo "PORTAL_SYM_BLOCKED"; return 1; }\n'
                     'awg_fetch_ctl() { echo "AWG_SYM_BLOCKED"; return 1; }\n'
-                    + fn_ok + fn_ensure + fn_awg
+                    + local_source_helpers(src) + fn_ok + fn_ensure + fn_awg
                     + 'portal_ensure_py || true\n'
                     + 'awg_ensure_ctl || true\n',
                     encoding='utf-8',
@@ -328,6 +327,7 @@ class Batch67SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 )
                 res3 = subprocess.run([BASH_BIN, str(probe2)], capture_output=True, text=True,
                                       encoding='utf-8', errors='replace', timeout=30)
+                self.assertNotIn('command not found', res3.stderr)
                 self.assertIn('PORTAL_SYM_BLOCKED', res3.stdout, res3.stdout + res3.stderr)
                 self.assertIn('AWG_SYM_BLOCKED', res3.stdout, res3.stdout + res3.stderr)
 

@@ -22,7 +22,6 @@ import http.client
 import io
 import json
 import re
-import shutil
 import socket
 import subprocess
 import sys
@@ -40,7 +39,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 
 import portal  # noqa: E402
-from portal_handler_fixture import empty_service_path  # noqa: E402
+from portal_handler_fixture import bind_account_views, empty_service_path  # noqa: E402
 from test_hash_routing import NODE, page_model, run_portal_page  # noqa: E402
 
 PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8')
@@ -65,6 +64,7 @@ def _extract_serve_closure(names, extra_ns):
     ast.fix_missing_locations(mod)
     ns = dict(portal.__dict__)
     ns.update(extra_ns)
+    bind_account_views(ns)
     exec(compile(mod, '<serve-node-quota-test>', 'exec'), ns)
     return ns
 
@@ -77,6 +77,7 @@ def _extract_handler_method(name, extra_ns):
             dedented = '\n'.join(line[8:] if line.startswith('        ') else line for line in src.splitlines())
             ns = dict(portal.__dict__)
             ns.update(extra_ns)
+            bind_account_views(ns)
             exec(compile(dedented, f'<{name}>', 'exec'), ns)
             return ns[name]
     raise AssertionError(f'portal.py 未找到 Handler 方法 {name}')

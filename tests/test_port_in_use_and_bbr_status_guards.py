@@ -64,6 +64,7 @@ class PortInUseAndBbrStatusGuardsTests(unittest.TestCase):
                 'subprocess': SimpleNamespace(run=fake_run, SubprocessError=Exception),
                 'Path': lambda p: bad_conf if str(p) == '/etc/sysctl.d/99-bbr.conf' else Path(p),
                 'sysctl_conf_overrides': lambda mapping: [],
+                'stat': portal.stat,
                 'data_lock': threading.RLock(),
                 'data': {'bbr_target_version': ''},
             }

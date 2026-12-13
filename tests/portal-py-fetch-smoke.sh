@@ -26,7 +26,8 @@ echo
 # 同时抽取网络请求鉴权包装函数，使工作流注入的只读令牌生效，避免共享出口触发匿名限流。
 # 计量配置 2026-11-03 拆成 portal_write_meter_config（portal_ensure_py 末尾调用）。
 for fn in curl hy2_git_blob_sha portal_remote_blob_shas portal_verify_blobs \
-          portal_files_ok portal_fetch_files portal_fetch_py _portal_bundle_program portal_ensure_py \
+          _hy2_local_files_safe _hy2_local_source_dir _portal_bundle_program \
+          portal_files_ok portal_fetch_files portal_fetch_py portal_ensure_py \
           portal_write_meter_config traffic_stats_secret; do
     eval "$(sed -n "/^${fn}() {/,/^}/p" install.sh)"
 done

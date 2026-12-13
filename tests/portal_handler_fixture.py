@@ -84,11 +84,22 @@ def request_helpers():
              '_user_meter_rollback', '_restore_user_fields', '_refresh_user_page')}
 
 
+def bind_account_views(namespace):
+    """给独立编译的读写处理器绑定当前夹具的数据和锁。"""
+    import portal
+
+    if 'data' in namespace and 'accounts' not in namespace:
+        lock = namespace.setdefault('data_lock', threading.RLock())
+        writer = namespace.setdefault('state_write_lock', threading.RLock())
+        namespace['accounts'] = portal.AccountViews(namespace['data'], lock, writer)
+    return namespace
+
+
 def with_routes(fn, namespace):
     """将分发器调用的路由方法绑定到请求桩，共享原测试的可变状态和替身。"""
     for key, helper in request_helpers().items():
         namespace.setdefault(key, helper)
-    namespace.setdefault('state_write_lock', threading.RLock())
+    bind_account_views(namespace)
     routes = {}
     exec(_route_code(), namespace, routes)
 

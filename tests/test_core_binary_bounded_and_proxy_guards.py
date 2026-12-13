@@ -1,8 +1,6 @@
 import ast
 import io
-import os
 import sys
-import tempfile
 import threading
 import unittest
 import zipfile
@@ -114,6 +112,8 @@ class TestCoreBinaryBoundedAndProxyGuards(unittest.TestCase):
             'meta_path': Path('/tmp/meta.json'),
             'json': __import__('json'),
             'managed_reserved_ports': lambda *a, **k: set(),
+            '_read_xray_json': lambda _: None,
+            '_port_in_hop_range': portal._port_in_hop_range,
             '_listening_ports': lambda: set(),
             'random': __import__('random'),
             'secrets': __import__('secrets'),

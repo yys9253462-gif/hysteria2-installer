@@ -30,6 +30,7 @@ class HandlerGroupTests(unittest.TestCase):
                 return [{'measured_bytes': amount}], [], {}
 
             routes = self.bind(portal._make_user_routes, data=data, data_lock=lock,
+                               accounts=portal.AccountViews(data, lock, threading.RLock()),
                                usage_list_summaries=summary, ip_tracker={})
             view = routes()
 

@@ -106,47 +106,27 @@ class ServeStartupSuspendDeadlineAndSignalGuardsTests(unittest.TestCase):
 
     def test_startup_suspend_replay_isolates_unit_timeout_and_filters_bad_units(self):
         """启动重放超额停用时，单个单元超时或非法单元名不得阻断后续单元停止。"""
-        start = PORTAL_SRC.index('    # 超额停用要扛住重启：')
-        end = PORTAL_SRC.index('    if usage_meter is not None:', start)
-        block = PORTAL_SRC[start:end]
-
-        # 从源码块构造成可执行函数，真跑一遍单单元超时 + 非法单元名场景
-        dedented_lines = [line[4:] if line.startswith('    ') else line for line in block.splitlines()]
-        fn_src = 'def _replay_suspend(data, data_lock, suspend_state, subprocess, sys):\n' + '\n'.join(
-            ('    ' + ln) if ln else '' for ln in dedented_lines
-        )
-        stopped = []
-
-        class FakeSubprocess:
-            TimeoutExpired = subprocess.TimeoutExpired
-
-            @staticmethod
-            def run(cmd, **kwargs):
-                unit = cmd[-1]
-                stopped.append(unit)
-                if unit == 'hysteria-server.service':
-                    raise subprocess.TimeoutExpired(cmd, 20)
-                return mock.Mock(returncode=0)
-
-        ns = {}
-        exec(fn_src, ns)
         import io
-        fake_sys = mock.Mock(stderr=io.StringIO())
-        ns['_replay_suspend'](
-            {},
-            __import__('threading').Lock(),
-            lambda d: {
-                'suspended': True,
-                'units': [None, 123, '--all', 'bad unit', 'hysteria-server.service', 'xray.service', 'sing-box-anytls.service'],
-            },
-            FakeSubprocess,
-            fake_sys,
-        )
-        self.assertEqual(
-            stopped,
-            ['hysteria-server.service', 'xray.service', 'sing-box-anytls.service'],
-            '首单元超时后必须继续停止其余合法单元，同时跳过非字符串与以 - 开头或含空白的脏单元名',
-        )
+        import threading
+        lock = threading.Lock()
+        stopped = []
+        def stop(cmd, **kwargs):
+            self.assertFalse(lock.locked())
+            stopped.append(cmd[-1])
+            if cmd[-1] == 'hysteria-server.service':
+                raise subprocess.TimeoutExpired(cmd, 20)
+            return mock.Mock(returncode=int(cmd[-1] == 'xray.service'))
+
+        stderr = io.StringIO()
+        state = {'traffic_suspend': {'suspended': True, 'units': [
+            None, 123, '--all', 'bad unit', 'hysteria-server.service', 'xray.service', 'sing-box-anytls.service']}}
+        with mock.patch.object(portal, '_unit_owned_for_suspend', return_value=True), \
+             mock.patch.object(portal, '_unit_active', return_value=False), \
+             mock.patch.object(portal.subprocess, 'run', side_effect=stop), mock.patch.object(sys, 'stderr', stderr):
+            portal._replay_suspension(state, lock)
+        self.assertEqual(stopped, ['hysteria-server.service', 'xray.service', 'sing-box-anytls.service'])
+        self.assertIn('已重新停止: sing-box-anytls.service', stderr.getvalue())
+        self.assertIn('部分服务停止失败: hysteria-server.service,xray.service', stderr.getvalue())
 
     def test_flush_and_exit_guards_reentry_and_registers_sigint(self):
         """退出信号处理器必须异步信号安全、防重入、仅通过关闭信号在主线程退出后落盘，并同时注册 SIGTERM 与 SIGINT。"""

@@ -19,7 +19,7 @@ import threading
 import unittest
 from pathlib import Path
 
-from portal_handler_fixture import service_node
+from portal_handler_fixture import bind_account_views, service_node
 from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlencode
@@ -123,6 +123,7 @@ def _load_serve_nested(name: str, extra_ns: dict, base_ns: dict = None):
     ns.update(extra_ns)
     mod = ast.Module(body=[fn_copy], type_ignores=[])
     ast.fix_missing_locations(mod)
+    bind_account_views(ns)
     exec(compile(mod, f'<portal:{name}>', 'exec'), ns)
     return ns[name], ns
 
@@ -716,28 +717,18 @@ class Batch78SecurityAndReliabilityGuardsTests(unittest.TestCase):
             (rv / 'etc/systemd/system').mkdir(parents=True)
             (rv / 'etc/systemd/system/xray.service').write_text('[Service]\nExecStart=/usr/local/bin/xray run -c /opt/third.json\n', encoding='utf-8')
             (rv / 'etc/systemd/system/gost.service').write_text('[Service]\nExecStart=/usr/local/bin/gost -L :1080\n', encoding='utf-8')
-            r_start = PORTAL_SRC.index('    # 超额停用要扛住重启：')
-            r_end = PORTAL_SRC.index('    if usage_meter is not None:', r_start)
-            r_lines = [ln[4:] if ln.startswith('    ') else ln for ln in PORTAL_SRC[r_start:r_end].splitlines()]
-            r_fn = (
-                'def _replay(data, data_lock, suspend_state, subprocess, sys, TRAFFIC_SUSPEND_UNITS, _unit_active):\n'
-                + '\n'.join(('    ' + ln) if ln else '' for ln in r_lines)
-            )
-            r_ns = {
-                'Path': lambda p: (rv / str(p).lstrip('/')) if str(p).startswith(('/etc/', '/usr/')) else Path(p),
-                '_unit_owned_for_suspend': portal._unit_owned_for_suspend,
-            }
-            exec(r_fn, r_ns)
             stopped_replay = []
-            r_ns['_replay'](
-                {},
-                threading.RLock(),
-                lambda _: {'suspended': True, 'units': ['hysteria-server', 'xray', 'gost'], 'reasons': ['controller']},
-                SimpleNamespace(run=lambda cmd, **kw: (stopped_replay.append(cmd[-1]) or SimpleNamespace(returncode=0))),
-                SimpleNamespace(stderr=io.StringIO()),
-                ('hysteria-server', 'xray', 'gost', 'amneziawg-server', portal.ANYTLS_SERVICE, portal.TUIC_SERVICE),
-                lambda u: u in ('hysteria-server', 'xray', 'gost'),
-            )
+            state = {'traffic_suspend': {'suspended': True, 'reasons': ['controller'],
+                                         'units': ['hysteria-server', 'xray', 'gost', 'gost.service']}}
+            def rooted(p):
+                return rv / str(p).lstrip('/') if str(p).startswith(('/etc/', '/usr/')) else Path(p)
+            def run(cmd, **kw):
+                stopped_replay.append(cmd[-1])
+                return SimpleNamespace(returncode=0)
+            with mock.patch.object(portal, 'Path', rooted), \
+                 mock.patch.object(portal, '_unit_active', side_effect=lambda u: u in ('hysteria-server', 'xray', 'gost')), \
+                 mock.patch.object(portal.subprocess, 'run', side_effect=run):
+                portal._replay_suspension(state, threading.RLock())
             self.assertEqual(stopped_replay, ['hysteria-server'], '启动重放绝不得停掉宿主机第三方 xray/gost')
 
     # ------------------------------------------------------------------ #78-5

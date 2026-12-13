@@ -13,6 +13,16 @@ from test_auth_per_ip_limit import AuthEndToEndHarness  # noqa: E402
 
 
 class IpTrackerBoundedTests(unittest.TestCase):
+    def test_pending_delete_preserves_new_ip_when_user_is_restored(self):
+        users = {'u1': {'password': 'fixture-only', 'status': 'active', 'ip_limit': 1}}
+        h = AuthEndToEndHarness(users)
+        with h.env['accounts'].changing('u1'):
+            previous = users.pop('u1')
+            self.assertTrue(h.auth('fixture-only', '203.0.113.1:1000')['ok'])
+            users['u1'] = previous
+        self.assertIn('203.0.113.1', h.env['ip_tracker']['u1'])
+        self.assertFalse(h.auth('fixture-only', '203.0.113.2:1000')['ok'])
+
     def test_unlimited_user_tracker_drops_expired_ips(self):
         h = AuthEndToEndHarness({'u1': {'password': 'goodpw', 'status': 'active', 'ip_limit': 0}})
         stale = {'198.51.100.%d' % i: 1.0 for i in range(200)}

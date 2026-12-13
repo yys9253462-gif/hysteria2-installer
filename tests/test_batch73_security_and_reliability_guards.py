@@ -19,7 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from installer_script_fixture import bundle_files, bundle_program, generated_repair, generated_tool
+from installer_script_fixture import bundle_files, bundle_program, generated_repair, generated_tool, local_source_helpers
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -313,23 +313,19 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
         fn_awg = _extract_fn(src, 'awg_ensure_ctl')
         pybundle = bundle_program(src)
 
-        for label, fn_body in (('portal_ensure_py', fn_ensure), ('awg_ensure_ctl', fn_awg)):
-            self.assertIn('cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")"', fn_body, label)
-            self.assertIn('pwd -P', fn_body, label)
-            self.assertIn('0o002', fn_body, f'{label} 必须保留 0o002 字面量兼容既有静态断言')
-            self.assertIn('0o020', fn_body, f'{label} 必须检查同组写位 0o020')
-            self.assertIn('_check_safe(st)', fn_body, f'{label} 必须对每个候选脚本文件统一核验权限与属主')
-
         self.assertIn('O_NONBLOCK', pybundle)
         self.assertIn('dest.is_symlink()', pybundle)
 
-        # 1) 跨平台精确单测：提取两处本地快路径的 python 核验逻辑，矩阵验证 root 与普通用户（含 umask 002 私有组）
-        m_portal_py = re.search(r"if python3 -I -c '\n(.*?)\n' \"\$dir\"", fn_ensure, re.S)
-        m_awg_py = re.search(r"if python3 -I -c '\n(.*?)\n' \"\$dir\"", fn_awg, re.S)
-        self.assertIsNotNone(m_portal_py)
-        self.assertIsNotNone(m_awg_py)
+        # 从真实 Bash 调用取得隔离的 Python 检查器，模拟不同系统的属主和用户组。
+        capture = local_source_helpers(src) + r'''
+python3() { [[ "$1" == -I && "$2" == -c ]] || return 1; printf '%s' "$3"; }
+_hy2_local_files_safe /root /root/entry
+'''
+        result = subprocess.run([BASH_BIN, '-s'], input=capture, check=True,
+                                capture_output=True, text=True, encoding='utf-8', timeout=10)
+        code = compile(result.stdout, '<local-source-check>', 'exec')
 
-        def eval_fastpath(code, argv, lstat_map, euid, egid, passwd_entries, group_entries):
+        def eval_fastpath(argv, lstat_map, euid, egid, passwd_entries, group_entries):
             def _getpwuid(u):
                 for e in passwd_entries:
                     if e.pw_uid == u:
@@ -368,7 +364,7 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     ns['__builtins__'] = dict(__builtins__ if isinstance(__builtins__, dict) else __builtins__.__dict__)
                     ns['__builtins__']['__import__'] = custom_import
                     try:
-                        exec(compile(code, '<fastpath>', 'exec'), ns)
+                        exec(code, ns)
                         return 0
                     except SystemExit as exc:
                         return exc.code if isinstance(exc.code, int) else 1
@@ -387,42 +383,37 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
             SimpleNamespace(gr_name='shared', gr_gid=2000, gr_mem=['ciuser', 'other']),
         ]
         d = '/opt/hy2'
-        self_p = '/opt/hy2/install.sh'
-        p_files = 'portal.py portal_assets.py'
-        m_files = 'usage-meter-core-20261007-v1.py'
-        all_p = [self_p] + [os.path.join(d, n) for n in (p_files.split() + m_files.split())]
-        awg_p = [self_p, os.path.join(d, 'awgctl.sh')]
-
-        # 1a) root 运行：0775 目录或 0664/0666 候选脚本必拒；0755 目录 + 0644 root 文件放行
-        base_root = {d: mk_st(stat.S_IFDIR | 0o755, 0, 0)}
-        for p in all_p + awg_p:
-            base_root[p] = mk_st(stat.S_IFREG | 0o644, 0, 0)
-        self.assertEqual(eval_fastpath(m_portal_py.group(1), [d, self_p, p_files, m_files], base_root, 0, 0, pw_list, gr_list), 0)
-        self.assertEqual(eval_fastpath(m_awg_py.group(1), [d, self_p, os.path.join(d, 'awgctl.sh')], base_root, 0, 0, pw_list, gr_list), 0)
-
-        # root + 0775 目录必拒
-        bad_dir = dict(base_root, **{d: mk_st(stat.S_IFDIR | 0o775, 0, 0)})
-        self.assertEqual(eval_fastpath(m_portal_py.group(1), [d, self_p, p_files, m_files], bad_dir, 0, 0, pw_list, gr_list), 1)
-        self.assertEqual(eval_fastpath(m_awg_py.group(1), [d, self_p, os.path.join(d, 'awgctl.sh')], bad_dir, 0, 0, pw_list, gr_list), 1)
-
-        # root + 单个脚本 0664（同组可写）与 0666（全局可写）必拒
-        for bad_mode in (0o664, 0o666):
-            bad_p = dict(base_root, **{os.path.join(d, 'portal.py'): mk_st(stat.S_IFREG | bad_mode, 0, 0)})
-            self.assertEqual(eval_fastpath(m_portal_py.group(1), [d, self_p, p_files, m_files], bad_p, 0, 0, pw_list, gr_list), 1)
-            bad_a = dict(base_root, **{os.path.join(d, 'awgctl.sh'): mk_st(stat.S_IFREG | bad_mode, 0, 0)})
-            self.assertEqual(eval_fastpath(m_awg_py.group(1), [d, self_p, os.path.join(d, 'awgctl.sh')], bad_a, 0, 0, pw_list, gr_list), 1)
-
-        # 1b) 非 root 用户私有组（umask 002 -> 0775 / 0664）放行；共享组 0664 与全局 0666 必拒
-        priv_user = {d: mk_st(stat.S_IFDIR | 0o775, 1000, 1000)}
-        for p in all_p + awg_p:
-            priv_user[p] = mk_st(stat.S_IFREG | 0o664, 1000, 1000)
-        self.assertEqual(eval_fastpath(m_portal_py.group(1), [d, self_p, p_files, m_files], priv_user, 1000, 1000, pw_list, gr_list), 0)
-        self.assertEqual(eval_fastpath(m_awg_py.group(1), [d, self_p, os.path.join(d, 'awgctl.sh')], priv_user, 1000, 1000, pw_list, gr_list), 0)
-
-        shared_grp_file = dict(priv_user, **{os.path.join(d, 'portal.py'): mk_st(stat.S_IFREG | 0o664, 1000, 2000)})
-        self.assertEqual(eval_fastpath(m_portal_py.group(1), [d, self_p, p_files, m_files], shared_grp_file, 1000, 1000, pw_list, gr_list), 1)
-        world_file = dict(priv_user, **{os.path.join(d, 'awgctl.sh'): mk_st(stat.S_IFREG | 0o666, 1000, 1000)})
-        self.assertEqual(eval_fastpath(m_awg_py.group(1), [d, self_p, os.path.join(d, 'awgctl.sh')], world_file, 1000, 1000, pw_list, gr_list), 1)
+        script = os.path.join(d, 'install.sh')
+        for label, entry, names, nonempty in (
+                ('portal', script, 'portal.py portal_assets.py', 'meter.py'),
+                ('awg', script, 'awgctl.sh', ''),
+                ('acme', os.path.join(d, 'acme.sh'), '', '')):
+            argv = [d, entry, names, nonempty]
+            paths = [entry] + [os.path.join(d, n) for n in (names + ' ' + nonempty).split()]
+            for uid, dir_mode, file_mode in ((0, 0o755, 0o644), (1000, 0o775, 0o664)):
+                base = {d: mk_st(stat.S_IFDIR | dir_mode, uid, uid)}
+                base.update({p: mk_st(stat.S_IFREG | file_mode, uid, uid) for p in paths})
+                with self.subTest(label=label, uid=uid):
+                    self.assertEqual(eval_fastpath(argv, base, uid, uid, pw_list, gr_list), 0)
+                    for path, info in base.items():
+                        kind = stat.S_IFMT(info.st_mode)
+                        for owner, group, mode in ((uid, uid, 0o777), (1001, uid, 0o755), (uid, 2000, 0o775)):
+                            changed = {**base, path: mk_st(kind | mode, owner, group)}
+                            self.assertEqual(eval_fastpath(argv, changed, uid, uid, pw_list, gr_list), 1, path)
+                        linked = {**base, path: mk_st(stat.S_IFLNK | 0o755, uid, uid)}
+                        self.assertEqual(eval_fastpath(argv, linked, uid, uid, pw_list, gr_list), 1, path)
+                        if uid == 0:
+                            same_group = {**base, path: mk_st(kind | 0o775, uid, uid)}
+                            self.assertEqual(eval_fastpath(argv, same_group, uid, uid, pw_list, gr_list), 1, path)
+                    if uid == 1000:
+                        secondary = [*gr_list[:1], SimpleNamespace(gr_gid=1000, gr_mem=['other'])]
+                        primary = [*pw_list, SimpleNamespace(pw_name='peer', pw_uid=1234, pw_gid=1000)]
+                        self.assertEqual(eval_fastpath(argv, base, uid, uid, pw_list, secondary), 1)
+                        self.assertEqual(eval_fastpath(argv, base, uid, uid, primary, gr_list), 1)
+                        self.assertEqual(eval_fastpath(argv, base, uid, uid, pw_list, []), 1)
+                    if nonempty:
+                        empty = {**base, paths[-1]: mk_st(stat.S_IFREG | file_mode, uid, uid, size=0)}
+                        self.assertEqual(eval_fastpath(argv, empty, uid, uid, pw_list, gr_list), 1)
 
         # 2) PYINSTALLBUNDLE 运行时验证：FIFO 锁文件必拒且不阻塞，目标文件为软链必拒
         if os.name != 'nt':
@@ -491,7 +482,7 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     'log_info() { :; }; log_warn() { :; }; log_err() { :; }\n'
                     'portal_fetch_py() { echo "PORTAL_NET_FALLBACK"; return 1; }\n'
                     'awg_fetch_ctl() { echo "AWG_NET_FALLBACK"; return 1; }\n'
-                    + fn_ok + fn_ensure + fn_awg
+                    + local_source_helpers(src) + fn_ok + fn_ensure + fn_awg
                     + 'portal_ensure_py || true\n'
                     + 'awg_ensure_ctl || true\n',
                     encoding='utf-8',
@@ -499,6 +490,7 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 )
                 r_perm = subprocess.run([BASH_BIN, str(probe)], capture_output=True, text=True,
                                         encoding='utf-8', errors='replace', timeout=30)
+                self.assertNotIn('command not found', r_perm.stderr)
                 self.assertIn('PORTAL_NET_FALLBACK', r_perm.stdout)
                 self.assertIn('AWG_NET_FALLBACK', r_perm.stdout)
 
@@ -508,13 +500,11 @@ class Batch73SecurityAndReliabilityGuardsTests(unittest.TestCase):
         """#73-3：uninstall_all 保留既有条件并在内层加属主/写位离线核验与 hy2_acme_verify_existing 固定哈希核验，失败跳过且不阻断后续卸载。"""
         src = self._read_repo('install.sh')
         snippet = _extract_uninstall_acme_snippet(src)
-        is_valid = _extract_fn(src, 'is_valid_domain')
+        is_valid = local_source_helpers(src) + _extract_fn(src, 'is_valid_domain')
 
         self.assertIn('! -L "$acme_home" && -d "$acme_home" && ! -L "$acme_bin" && -f "$acme_bin" && -x "$acme_bin"', snippet)
         self.assertIn('declare -F hy2_acme_verify_existing', snippet)
         self.assertIn('( hy2_acme_verify_existing "$acme_home" )', snippet)
-        self.assertIn('0o002', snippet)
-        self.assertIn('0o020', snippet)
 
         py_exe = _to_posix_path(Path(sys.executable))
         with tempfile.TemporaryDirectory() as td:

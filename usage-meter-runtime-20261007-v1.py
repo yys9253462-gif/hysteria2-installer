@@ -552,18 +552,22 @@ class PortalMeter:
         with self.lock:
             return self._live_snapshot_locked()
 
+    # 由门户绑定到当前实例的账户视图。独立运行时直接使用原数据。
+    read_state = None
+
     def _node_snapshot(self):
         # 每个请求只判断一次来源与采样健康，调用方在整个请求中持有计量锁。
-        meter = self.data.get('usage_meter') if isinstance(self.data, dict) else None
+        data = self.read_state() if self.read_state is not None else self.data
+        meter = data.get('usage_meter') if isinstance(data, dict) else None
         meter = meter if isinstance(meter, dict) else {}
         health = meter.get('health')
         health = health if isinstance(health, dict) else {}
         enabled = self.enabled_sources()
         current = self._sources_fresh(enabled, health)
-        return meter, enabled, health, current, current and not _has_recent_gaps(meter)
+        return data, meter, enabled, health, current, current and not _has_recent_gaps(meter)
 
     def _summary_rows_locked(self, uids, *, compact):
-        meter, enabled, health, current, healthy = self._node_snapshot()
+        data, meter, enabled, health, current, healthy = self._node_snapshot()
         gaps = meter.get('gaps', [])
         if not isinstance(gaps, list):
             gaps = [{'reason': 'invalid_gaps_container'}]
@@ -575,7 +579,7 @@ class PortalMeter:
         if not (isinstance(counts, dict) and isinstance(at, (int, float))
                 and _sample_fresh(counts, at, getattr(self, '_online_clock', None), 30)):
             counts = None
-        users = _users_view(self.data)
+        users = _users_view(data)
         rows = []
         for uid in uids:
             measured = _measurement_total(meter, enabled, uid)
@@ -627,7 +631,7 @@ class PortalMeter:
             return self._summary_rows_locked(uids, compact=True)
 
     def _hot_snapshot(self):
-        meter, enabled, _, _, healthy = self._node_snapshot()
+        _, meter, enabled, _, _, healthy = self._node_snapshot()
         return meter, enabled, healthy
 
     @staticmethod
