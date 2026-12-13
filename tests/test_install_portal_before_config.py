@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from installer_script_fixture import UPGRADE_FUNCTIONS, installer_functions
+from installer_script_fixture import UPGRADE_FUNCTIONS, installer_functions, installer_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / 'install.sh').read_text(encoding='utf-8')
@@ -52,12 +52,15 @@ class InstallOrderTests(unittest.TestCase):
                 function('require_systemd_247'),
                 function('_publish_portal_helper'),
                 function('_write_toggle_warp_script'),
+                installer_manifest(SOURCE),
                 installer_functions(SOURCE, *UPGRADE_FUNCTIONS),
                 function('generate_server_config'),
                 'generate_server_config',
                 'echo "after PLACED=${PORTAL_BUNDLE_PLACED:-unset}" >> %s' % calls,
             ])
             result = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=60)
+            if fetch_ok and result.returncode == 0:
+                self.assertTrue((root / 'do_upgrade.sh').is_file())
             return (result, config.read_text(encoding='utf-8'), meta.read_text(encoding='utf-8'),
                     calls.read_text(encoding='utf-8') if calls.exists() else '')
 
