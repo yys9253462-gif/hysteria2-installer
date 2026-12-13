@@ -9,7 +9,8 @@ from pathlib import Path
 
 
 SELFHEAL_FUNCTIONS = ('_publish_selfheal_file', '_write_selfheal_files', '_enable_cert_selfheal')
-UPGRADE_FUNCTIONS = ('traffic_stats_secret', 'config_tls_cert', 'sync_cert_meta', *SELFHEAL_FUNCTIONS,
+UPGRADE_FUNCTIONS = ('traffic_stats_secret', 'portal_write_meter_config', 'config_tls_cert', 'sync_cert_meta',
+                     *SELFHEAL_FUNCTIONS,
                      '_portal_bundle_program', '_render_portal_upgrade', '_write_portal_upgrade_script')
 BASH = next((s for s in (r'C:\Program Files\Git\bin\bash.exe', shutil.which('bash'))
              if s and Path(s).is_file()), None)
