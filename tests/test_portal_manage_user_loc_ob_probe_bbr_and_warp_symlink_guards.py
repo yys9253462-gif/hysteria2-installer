@@ -36,7 +36,8 @@ class PortalManageUserLocObProbeBbrAndWarpSymlinkGuardsTests(unittest.TestCase):
 
     def test_install_warp_script_rejects_symlinks_before_ownership_probe(self):
         """_h_post_install_warp 内嵌脚本须在归属检查 grep 前先拒绝符号链接资产，防止跟随链接读盘或覆写。"""
-        block = handler_source('_h_post_install_warp')
+        import portal
+        block = portal._WARP_INSTALL_SCRIPT
 
         guard = '[ -L "$WARP_OWNED_MARKER" ] || [ -L "$WP_BIN" ] || [ -L /etc/systemd/system/wireproxy.service ] || [ -L "$WP_CFG" ]'
         self.assertIn(guard, block)

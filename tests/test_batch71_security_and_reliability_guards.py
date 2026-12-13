@@ -732,9 +732,7 @@ echo "ROLLBACK_FAILED_AS_EXPECTED"
     # ------------------------------------------------------------------ #71-5
     def test_71_5_warp_embedded_script_6_downloads_and_2_probes_force_https(self):
         """#71-5：WARP 内嵌脚本 6 处 curl -fsSL 下载强制 HTTPS+限 5 跳，2 处探活强制 HTTPS，全脚本零等号 --max-filesize=。"""
-        m = re.search(r"install_warp_sh = r'''(.*?)'''", PORTAL_SRC, re.S)
-        self.assertIsNotNone(m, '未找到 install_warp_sh')
-        script = m.group(1)
+        script = portal._WARP_INSTALL_SCRIPT
         self.assertNotIn('--max-filesize=', script, '严禁使用 curl 7 不兼容的 --max-filesize= 等号写法')
 
         # 合并续行后逐条检查所有 curl 调用

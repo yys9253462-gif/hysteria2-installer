@@ -26,17 +26,22 @@ def handler_methods(tree):
     serve = next(f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name == 'serve')
     cls = next(c for c in serve.body if isinstance(c, ast.ClassDef) and c.name == 'Handler')
     factories = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
-    bindings = {n.targets[0].id: n.value.func.id for n in serve.body
-                if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
-                and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Name)}
-    groups = [cls]
-    for base in cls.bases:
-        if base.id == 'BaseHTTPRequestHandler':
-            continue
-        factory = factories[bindings[base.id]]
-        groups.append(next(c for c in factory.body if isinstance(c, ast.ClassDef) and c.name == base.id))
+
+    def composed_groups(scope, group):
+        """沿实际的局部工厂绑定递归遍历，避免收集未挂入 Handler 的同名实现。"""
+        yield group
+        bindings = {n.targets[0].id: n.value.func.id for n in scope.body
+                    if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+                    and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Name)}
+        for base in group.bases:
+            if base.id == 'BaseHTTPRequestHandler':
+                continue
+            factory = factories[bindings[base.id]]
+            child = next(c for c in factory.body if isinstance(c, ast.ClassDef) and c.name == base.id)
+            yield from composed_groups(factory, child)
+
     methods = {}
-    for group in groups:
+    for group in composed_groups(serve, cls):
         for method in group.body:
             if isinstance(method, ast.FunctionDef):
                 if method.name in methods:

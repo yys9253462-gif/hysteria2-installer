@@ -760,12 +760,7 @@ class EmbeddedCopySyncTests(unittest.TestCase):
     """嵌入副本：portal.py 里的 WARP 安装脚本必须与 install.sh 同一套校验。"""
 
     def warp_body(self):
-        src = PORTAL.read_text(encoding='utf-8')
-        m = re.search(r"install_warp_sh = r?'''", src)
-        self.assertIsNotNone(m, 'portal.py 里找不到内嵌的 WARP 安装脚本')
-        start = m.end()
-        j = src.index("\n'''", start)
-        return src[start:j]
+        return load_portal()._WARP_INSTALL_SCRIPT
 
     def test_embedded_warp_verifies_checksums(self):
         body = self.warp_body()

@@ -16623,238 +16623,8 @@ def _make_amnezia_routes(
     return AmneziaRoutes
 
 
-def _make_egress_routes(
-    *, data, data_lock, save_data, unit_suspended, _ob_probe_sem, egress_mutate_lock, warp_apply_lock,
-):
-    """出站配置、探测和 WARP 管理。"""
-    class EgressRoutes:
-        def _reply_with_egress_apply(self, payload, kind='outbound'):
-            with data_lock:
-                data['egress_applying'] = True
-                data['_egress_pending'] = _egress_pending_count(data.get('_egress_pending')) + 1
-            try:
-                save_data()
-            except AtomicWriteDurabilityError as exc:
-                # 配置变更已由调用方持久化，队列标记耐久性不确定时保持内存引用计数并继续异步应用
-                print('[portal] egress queue durability uncertain: %s' % exc,
-                      file=sys.stderr, flush=True)
-            except OSError as exc:
-                # 队列标记写盘失败时绝不回滚内存中的 _egress_pending 与 egress_applying，
-                # 避免并发请求回滚破坏引用计数，交由工作线程退出时精确递减 1
-                print('[portal] egress queue marker not saved; applying anyway: %s' % exc,
-                      file=sys.stderr, flush=True)
-            def worker():
-                with warp_apply_lock:
-                    try:
-                        applied, error = apply_egress_config(data, data_lock)
-                    except Exception as exc:
-                        applied, error = False, '应用出站失败: %s' % type(exc).__name__
-                    with data_lock:
-                        # 不再整份快照、保存失败时整份回滚（2026-11-04 修）：旧实现
-                        # data.clear(); data.update(旧快照)，把这期间别的线程的改动
-                        # （删用户、待撤销名单）一起抹掉，应用结果也被撤回、界面卡在「应用中」。
-                        pending = max(0, _egress_pending_count(data.get('_egress_pending')) - 1)
-                        if pending:
-                            data['_egress_pending'] = pending
-                        else:
-                            data.pop('_egress_pending', None)
-                            data.pop('egress_applying', None)
-                            data.pop('warp_applying', None)
-                        key = 'warp_apply_error' if kind == 'warp' else 'outbound_apply_error'
-                        if error:
-                            data[key] = error
-                            data['egress_apply_error'] = error
-                        else:
-                            data.pop(key, None)
-                            data.pop('egress_apply_error', None)
-                    try:
-                        save_data()
-                    except AtomicWriteDurabilityError as exc:
-                        print('[portal] egress result durability uncertain: %s' % exc,
-                              file=sys.stderr, flush=True)
-                    except OSError as exc:
-                        # 内存里保留应用结果：配置已经生效，界面不该一直停在「应用中」。
-                        # 只记日志、不 re-raise，worker 线程不必带着 traceback 死掉。
-                        print('[portal] egress result not saved: %s' % exc, file=sys.stderr, flush=True)
-                    if not applied:
-                        print('[portal] egress apply failed: %s' % error, file=sys.stderr, flush=True)
-            try:
-                threading.Thread(target=worker, daemon=True).start()
-            except (RuntimeError, OSError) as thr_exc:
-                err_msg = ('启动出站应用线程失败: %s: %s' % (type(thr_exc).__name__, str(thr_exc)))[:160]
-                with data_lock:
-                    pending = max(0, _egress_pending_count(data.get('_egress_pending')) - 1)
-                    if pending:
-                        data['_egress_pending'] = pending
-                    else:
-                        data.pop('_egress_pending', None)
-                        data.pop('egress_applying', None)
-                        data.pop('warp_applying', None)
-                    key = 'warp_apply_error' if kind == 'warp' else 'outbound_apply_error'
-                    data[key] = err_msg
-                    data['egress_apply_error'] = err_msg
-                try:
-                    save_data()
-                except (OSError, AtomicWriteDurabilityError) as save_exc:
-                    print('[portal] egress thread start failure not saved: %s' % type(save_exc).__name__,
-                          file=sys.stderr, flush=True)
-                return self.reply_json(503, {'ok': False, 'error': err_msg})
-            return self.reply_json(200, dict(payload, ok=True, applying=True, applied=False))
-
-        def _reply_with_warp_apply(self, payload):
-            return self._reply_with_egress_apply(payload, kind='warp')
-
-        def _h_post_manage_warp(self, prefix):
-            """POST /manage-warp 的处理逻辑（从 do_POST 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            try:
-                body, code, message = _read_admin_body(self, over_limit_msg='请求体过大')
-                if code is not None:
-                    self.close_connection = True
-                    return self.reply_json(code, {'ok': False, 'error': message})
-                form = parse_qs(body)
-                action = form.get('action', ['toggle'])[0]
-                if action not in ('toggle', 'enable', 'disable', 'apply',
-                                  'add_rule', 'del_rule', 'reset_rules'):
-                    return self.reply_json(400, {'ok': False, 'error': '未知 WARP 操作'})
-
-                bad_domain = False
-                too_many_rules = False
-                warp_not_installed = False
-                # 文件系统探测放在互斥锁与 data_lock 外执行，避免磁盘抖动阻塞其他请求或 /auth 鉴权。
-                warp_installed = warp_backend_installed() if action in ('toggle', 'enable') else True
-                try:
-                    _mutate_lock = egress_mutate_lock
-                except NameError:
-                    _mutate_lock = globals().get('egress_mutate_lock')
-                _lock_acquired = False
-                if _mutate_lock is not None:
-                    if not _mutate_lock.acquire(blocking=False):
-                        return self.reply_json(409, {'ok': False, 'error': '另一项出站或 WARP 配置修改正在保存中，请稍后重试'})
-                    _lock_acquired = True
-                _durability_err = False
-                try:
-                    with data_lock:
-                        previous_warp_state_exists = 'warp_enabled' in data
-                        previous_warp_rules_exists = 'warp_rules' in data
-                        previous_warp_state = copy.deepcopy(data.get('warp_enabled', False))
-                        previous_warp_rules = copy.deepcopy(data.get('warp_rules', DEFAULT_WARP_DOMAINS))
-                        if action == 'toggle':
-                            data['warp_enabled'] = not bool(data.get('warp_enabled'))
-                        elif action in ('enable', 'disable'):
-                            data['warp_enabled'] = action == 'enable'
-                        # 没装 WARP 就不能开（2026-11-04 修）：旧实现照样置 True，渲染出指向
-                        # 127.0.0.1:19898 的 warp_socks 出站，AI 等默认分流域名全部发往一个没人
-                        # 监听的端口，用户只看到这些网站打不开。关闭始终允许。
-                        warp_not_installed = (data.get('warp_enabled') and not previous_warp_state
-                                              and not warp_installed)
-                        if warp_not_installed:
-                            if previous_warp_state_exists:
-                                data['warp_enabled'] = previous_warp_state
-                            else:
-                                data.pop('warp_enabled', None)
-                        # 没保存过名单时与页面显示同一口径（routing_state）：WARP 开着、或这次被打开 /
-                        # 关掉，才落成默认名单。旧实现无条件从默认名单起步 —— WARP 关着时页面显示
-                        # 「0 个已配置」，点「+ Netflix」后却冒出整套默认域名（2026-11-12 修）。
-                        defaults_apply = bool(previous_warp_state) or bool(data.get('warp_enabled'))
-                        rules = normalize_route_rules(
-                            routing_state(dict(data, warp_enabled=defaults_apply))['warp_rules'])
-                        if action == 'add_rule':
-                            domain = _clean_route_domain(form.get('domain', [''])[0])
-                            if not _valid_route_domain(domain):
-                                bad_domain = True
-                            elif not any(r['domain'] == domain for r in rules) and len(rules) >= 500:
-                                too_many_rules = True
-                            else:
-                                rules = [r for r in rules if r['domain'] != domain]
-                                rules.append({'domain': domain, 'outbound': 'warp_socks'})
-                        elif action == 'del_rule':
-                            raw = form.get('domain', [''])[0].strip().lower()
-                            domain = _clean_route_domain(raw) or raw
-                            rules = [r for r in rules if not (r['domain'] in (domain, raw) and r['outbound'] in ('warp', 'warp_socks'))]
-                        elif action == 'reset_rules':
-                            rules = [r for r in rules if r['outbound'] not in ('warp', 'warp_socks')]
-                            keep = {r['domain'] for r in rules}
-                            rules.extend({'domain': d, 'outbound': 'warp_socks'} for d in DEFAULT_WARP_DOMAINS if d not in keep)
-                        # 域名不合法、规则超上限或未安装 WARP 时直接拒绝、不落盘，锁内也不能先写脏规则。
-                        if not bad_domain and not too_many_rules and not warp_not_installed and (rules or previous_warp_rules_exists):
-                            data['warp_rules'] = rules
-                        new_state = bool(data.get('warp_enabled'))
-                        current_rules = [r['domain'] for r in rules if r['outbound'] in ('warp', 'warp_socks')]
-
-                    if not bad_domain and not too_many_rules and not warp_not_installed:
-                        try:
-                            save_data()
-                        except AtomicWriteDurabilityError:
-                            _durability_err = True
-                        except OSError:
-                            with data_lock:
-                                if previous_warp_state_exists:
-                                    data['warp_enabled'] = previous_warp_state
-                                else:
-                                    data.pop('warp_enabled', None)
-                                if previous_warp_rules_exists:
-                                    data['warp_rules'] = previous_warp_rules
-                                else:
-                                    data.pop('warp_rules', None)
-                            raise
-                finally:
-                    if _lock_acquired:
-                        _mutate_lock.release()
-
-                if bad_domain:
-                    # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
-                    return self.reply_json(400, {'ok': False, 'error': '域名格式不正确'})
-                if too_many_rules:
-                    return self.reply_json(400, {'ok': False, 'error': '分流规则数量已达上限（最多 500 条），请先删除不需要的规则'})
-                if warp_not_installed:
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '本机尚未安装 WARP（wireproxy），请先在「出站分流」里安装 WARP 再开启'})
-                if _durability_err:
-                    return self.reply_json(503, {'ok': False,
-                        'error': 'WARP 设置已落盘，但目录持久化同步不确定，请刷新页面核对后重试'})
-
-                return self._reply_with_warp_apply({
-                    'enabled': new_state,
-                    'rules': current_rules,
-                })
-            except Exception as e:
-                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
-
-        def _h_post_install_warp(self, prefix):
-            """POST /install-warp 的处理逻辑（从 do_POST 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            if not _warp_install_lock.acquire(blocking=False):
-                return self.reply_json(409, {'ok': False, 'error': 'WARP 正在安装中，请等待当前任务完成'})
-            try:
-                def _warp_install_suspended():
-                    try:
-                        if unit_suspended('wireproxy'):
-                            return True
-                    except NameError:
-                        _g_us = globals().get('_unit_suspended')
-                        if callable(_g_us) and _g_us('wireproxy'):
-                            return True
-                    _g_tsa = globals().get('traffic_suspension_active')
-                    if callable(_g_tsa) and _g_tsa():
-                        return True
-                    _g_ss = globals().get('suspend_state')
-                    with data_lock:
-                        if callable(_g_ss):
-                            return _g_ss(data).get('suspended') is True
-                        _ts = data.get('traffic_suspend')
-                        return isinstance(_ts, dict) and _ts.get('suspended') is True
-
-                if _warp_install_suspended():
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '节点因流量超额停用中，请在控制台恢复节点后再安装 WARP'})
-                # 安装脚本 subprocess 超时 180 秒，必须同步抬连接死线。
-                if not self._extend_deadline(240, heavy=True):
-                    return self.reply_json(409, {'ok': False, 'error':
-                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
-                install_warp_sh = r'''
+# Web 端使用固定的安装脚本，请求处理器只负责校验、执行和提交结果。
+_WARP_INSTALL_SCRIPT = r'''
 set -eo pipefail
 export DEBIAN_FRONTEND=noninteractive
 WARP_SOCKS_ADDR="127.0.0.1:19898"
@@ -17239,7 +17009,315 @@ if ! systemctl enable --now hy2-warp-watchdog.timer >/dev/null 2>&1; then
 fi
 log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
 '''
-                res = subprocess.run(['bash', '-c', install_warp_sh], capture_output=True, text=True, errors='replace', timeout=180)
+
+
+def _make_egress_apply_routes(
+    *, data, data_lock, save_data, warp_apply_lock,
+):
+    """串行应用出站配置并维护共享的任务计数。"""
+    class EgressApplyRoutes:
+        def _reply_with_egress_apply(self, payload, kind='outbound'):
+            with data_lock:
+                data['egress_applying'] = True
+                data['_egress_pending'] = _egress_pending_count(data.get('_egress_pending')) + 1
+            try:
+                save_data()
+            except AtomicWriteDurabilityError as exc:
+                # 配置变更已由调用方持久化，队列标记耐久性不确定时保持内存引用计数并继续异步应用
+                print('[portal] egress queue durability uncertain: %s' % exc,
+                      file=sys.stderr, flush=True)
+            except OSError as exc:
+                # 队列标记写盘失败时绝不回滚内存中的 _egress_pending 与 egress_applying，
+                # 避免并发请求回滚破坏引用计数，交由工作线程退出时精确递减 1
+                print('[portal] egress queue marker not saved; applying anyway: %s' % exc,
+                      file=sys.stderr, flush=True)
+
+            def finish(error):
+                """每个任务只减一次计数，启动失败与执行完成共用同一条清理路径。"""
+                with data_lock:
+                    pending = max(0, _egress_pending_count(data.get('_egress_pending')) - 1)
+                    if pending:
+                        data['_egress_pending'] = pending
+                    else:
+                        data.pop('_egress_pending', None)
+                        data.pop('egress_applying', None)
+                        data.pop('warp_applying', None)
+                    key = 'warp_apply_error' if kind == 'warp' else 'outbound_apply_error'
+                    if error:
+                        data[key] = error
+                        data['egress_apply_error'] = error
+                    else:
+                        data.pop(key, None)
+                        data.pop('egress_apply_error', None)
+
+            def worker():
+                with warp_apply_lock:
+                    try:
+                        applied, error = apply_egress_config(data, data_lock)
+                    except Exception as exc:
+                        applied, error = False, '应用出站失败: %s' % type(exc).__name__
+                    finish(error)
+                    try:
+                        save_data()
+                    except AtomicWriteDurabilityError as exc:
+                        print('[portal] egress result durability uncertain: %s' % exc,
+                              file=sys.stderr, flush=True)
+                    except OSError as exc:
+                        # 内存里保留应用结果：配置已经生效，界面不该一直停在「应用中」。
+                        # 只记日志、不 re-raise，worker 线程不必带着 traceback 死掉。
+                        print('[portal] egress result not saved: %s' % exc, file=sys.stderr, flush=True)
+                    if not applied:
+                        print('[portal] egress apply failed: %s' % error, file=sys.stderr, flush=True)
+            try:
+                threading.Thread(target=worker, daemon=True).start()
+            except (RuntimeError, OSError) as thr_exc:
+                err_msg = ('启动出站应用线程失败: %s: %s' % (type(thr_exc).__name__, str(thr_exc)))[:160]
+                finish(err_msg)
+                try:
+                    save_data()
+                except (OSError, AtomicWriteDurabilityError) as save_exc:
+                    print('[portal] egress thread start failure not saved: %s' % type(save_exc).__name__,
+                          file=sys.stderr, flush=True)
+                return self.reply_json(503, {'ok': False, 'error': err_msg})
+            return self.reply_json(200, dict(payload, ok=True, applying=True, applied=False))
+
+        def _reply_with_warp_apply(self, payload):
+            return self._reply_with_egress_apply(payload, kind='warp')
+
+    return EgressApplyRoutes
+
+
+def _make_warp_routes(
+    *, data, data_lock, save_data, egress_mutate_lock,
+):
+    """WARP 开关、域名规则及状态。"""
+    class WarpRoutes:
+        def _h_post_manage_warp(self, prefix):
+            """POST /manage-warp 的处理逻辑（从 do_POST 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                body, code, message = _read_admin_body(self, over_limit_msg='请求体过大')
+                if code is not None:
+                    self.close_connection = True
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                form = parse_qs(body)
+                action = form.get('action', ['toggle'])[0]
+                if action not in ('toggle', 'enable', 'disable', 'apply',
+                                  'add_rule', 'del_rule', 'reset_rules'):
+                    return self.reply_json(400, {'ok': False, 'error': '未知 WARP 操作'})
+
+                bad_domain = False
+                too_many_rules = False
+                warp_not_installed = False
+                # 文件系统探测放在互斥锁与 data_lock 外执行，避免磁盘抖动阻塞其他请求或 /auth 鉴权。
+                warp_installed = warp_backend_installed() if action in ('toggle', 'enable') else True
+                try:
+                    _mutate_lock = egress_mutate_lock
+                except NameError:
+                    _mutate_lock = globals().get('egress_mutate_lock')
+                _lock_acquired = False
+                if _mutate_lock is not None:
+                    if not _mutate_lock.acquire(blocking=False):
+                        return self.reply_json(409, {'ok': False, 'error': '另一项出站或 WARP 配置修改正在保存中，请稍后重试'})
+                    _lock_acquired = True
+                _durability_err = False
+                try:
+                    with data_lock:
+                        previous_warp_state_exists = 'warp_enabled' in data
+                        previous_warp_rules_exists = 'warp_rules' in data
+                        previous_warp_state = copy.deepcopy(data.get('warp_enabled', False))
+                        previous_warp_rules = copy.deepcopy(data.get('warp_rules', DEFAULT_WARP_DOMAINS))
+                        if action == 'toggle':
+                            data['warp_enabled'] = not bool(data.get('warp_enabled'))
+                        elif action in ('enable', 'disable'):
+                            data['warp_enabled'] = action == 'enable'
+                        # 没装 WARP 就不能开（2026-11-04 修）：旧实现照样置 True，渲染出指向
+                        # 127.0.0.1:19898 的 warp_socks 出站，AI 等默认分流域名全部发往一个没人
+                        # 监听的端口，用户只看到这些网站打不开。关闭始终允许。
+                        warp_not_installed = (data.get('warp_enabled') and not previous_warp_state
+                                              and not warp_installed)
+                        if warp_not_installed:
+                            if previous_warp_state_exists:
+                                data['warp_enabled'] = previous_warp_state
+                            else:
+                                data.pop('warp_enabled', None)
+                        # 没保存过名单时与页面显示同一口径（routing_state）：WARP 开着、或这次被打开 /
+                        # 关掉，才落成默认名单。旧实现无条件从默认名单起步 —— WARP 关着时页面显示
+                        # 「0 个已配置」，点「+ Netflix」后却冒出整套默认域名（2026-11-12 修）。
+                        defaults_apply = bool(previous_warp_state) or bool(data.get('warp_enabled'))
+                        rules = normalize_route_rules(
+                            routing_state(dict(data, warp_enabled=defaults_apply))['warp_rules'])
+                        if action == 'add_rule':
+                            domain = _clean_route_domain(form.get('domain', [''])[0])
+                            if not _valid_route_domain(domain):
+                                bad_domain = True
+                            elif not any(r['domain'] == domain for r in rules) and len(rules) >= 500:
+                                too_many_rules = True
+                            else:
+                                rules = [r for r in rules if r['domain'] != domain]
+                                rules.append({'domain': domain, 'outbound': 'warp_socks'})
+                        elif action == 'del_rule':
+                            raw = form.get('domain', [''])[0].strip().lower()
+                            domain = _clean_route_domain(raw) or raw
+                            rules = [r for r in rules if not (r['domain'] in (domain, raw) and r['outbound'] in ('warp', 'warp_socks'))]
+                        elif action == 'reset_rules':
+                            rules = [r for r in rules if r['outbound'] not in ('warp', 'warp_socks')]
+                            keep = {r['domain'] for r in rules}
+                            rules.extend({'domain': d, 'outbound': 'warp_socks'} for d in DEFAULT_WARP_DOMAINS if d not in keep)
+                        # 域名不合法、规则超上限或未安装 WARP 时直接拒绝、不落盘，锁内也不能先写脏规则。
+                        if not bad_domain and not too_many_rules and not warp_not_installed and (rules or previous_warp_rules_exists):
+                            data['warp_rules'] = rules
+                        new_state = bool(data.get('warp_enabled'))
+                        current_rules = [r['domain'] for r in rules if r['outbound'] in ('warp', 'warp_socks')]
+
+                    if not bad_domain and not too_many_rules and not warp_not_installed:
+                        try:
+                            save_data()
+                        except AtomicWriteDurabilityError:
+                            _durability_err = True
+                        except OSError:
+                            with data_lock:
+                                if previous_warp_state_exists:
+                                    data['warp_enabled'] = previous_warp_state
+                                else:
+                                    data.pop('warp_enabled', None)
+                                if previous_warp_rules_exists:
+                                    data['warp_rules'] = previous_warp_rules
+                                else:
+                                    data.pop('warp_rules', None)
+                            raise
+                finally:
+                    if _lock_acquired:
+                        _mutate_lock.release()
+
+                if bad_domain:
+                    # 锁内只判定；回包放在锁外，避免慢客户端阻塞 /auth。
+                    return self.reply_json(400, {'ok': False, 'error': '域名格式不正确'})
+                if too_many_rules:
+                    return self.reply_json(400, {'ok': False, 'error': '分流规则数量已达上限（最多 500 条），请先删除不需要的规则'})
+                if warp_not_installed:
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '本机尚未安装 WARP（wireproxy），请先在「出站分流」里安装 WARP 再开启'})
+                if _durability_err:
+                    return self.reply_json(503, {'ok': False,
+                        'error': 'WARP 设置已落盘，但目录持久化同步不确定，请刷新页面核对后重试'})
+
+                return self._reply_with_warp_apply({
+                    'enabled': new_state,
+                    'rules': current_rules,
+                })
+            except Exception as e:
+                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
+
+        def _h_get_warp_status(self, subpath):
+            """GET /warp-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            if hasattr(self, '_extend_deadline'):
+                self._extend_deadline(30)
+            with data_lock:
+                state = routing_state(data)
+                enabled = state['warp_enabled']
+                rules = [r['domain'] for r in normalize_route_rules(state['warp_rules']) if r['outbound'] in ('warp', 'warp_socks')]
+                overridden = state['outbound_mode'] == 'global' and bool(_renderable_outbounds(clean_outbounds(state['custom_outbounds'])))
+            # 统一到 wgcf + wireproxy(127.0.0.1:19898)；同时兼容尚未升级、
+            # 仍跑官方 cloudflare-warp(127.0.0.1:40000) 的旧节点，避免误报「未安装」
+            is_installed = warp_backend_installed()
+            connected = False
+            outbound_ip = ''
+            if is_installed and enabled:
+                # 出口 IP 探测要真的走一次外网（实测 150-300 ms），而前端每 10 秒
+                # 轮询一次状态。加 30 秒缓存：状态变化本来也不是秒级的，
+                # 且每次探测都占一个并发槽，会拖慢真正需要响应的请求。
+                with _warp_probe_lock:
+                    cached = _warp_probe_cache.get('value')
+                    cached_at = _warp_probe_cache.get('at', 0)
+                now_mono = time.monotonic()
+                if cached and 0 <= now_mono - cached_at < 30:
+                    outbound_ip, connected = cached
+                else:
+                    for warp_addr in ('127.0.0.1:19898', '127.0.0.1:40000'):
+                        outbound_ip = detect_outbound_ip('socks5', warp_addr, timeout=3)
+                        if outbound_ip:
+                            connected = True
+                            break
+                    with _warp_probe_lock:
+                        _warp_probe_cache['value'] = (outbound_ip, connected)
+                        _warp_probe_cache['at'] = time.monotonic()
+            try:
+                _wcfg_p = Path('/etc/hysteria/config.yaml')
+                _wcfg_st = _wcfg_p.lstat()
+                _wcfg_is_reg = stat.S_ISREG(_wcfg_st.st_mode)
+                if not _wcfg_is_reg or _wcfg_st.st_size > 4 * 1024 * 1024:
+                    raise ValueError('config.yaml 非法或过大')
+                cfg_text = _wcfg_p.read_bytes().decode('utf-8', errors='replace')
+                applied = cfg_text == render_egress_config(cfg_text, state)
+                applied = applied and _hy2_config_loaded('/etc/hysteria/config.yaml')
+            except Exception:
+                applied = False
+            with data_lock:
+                _raw_err = data.get('egress_apply_error') or data.get('warp_apply_error', '')
+                apply_error = (
+                    _raw_err.strip()
+                    if isinstance(_raw_err, str) and not any(ord(c) < 32 or ord(c) == 127 for c in _raw_err)
+                    else ''
+                )
+                applying = bool(data.get('egress_applying') or data.get('warp_applying'))
+            return self.reply_json(200, {
+                'ok': True,
+                'installed': is_installed,
+                'enabled': enabled,
+                'connected': connected,
+                'applied': applied and not applying,
+                'applying': applying,
+                'apply_error': apply_error,
+                'overridden': overridden,
+                'ip': outbound_ip,
+                'rules': rules
+            })
+
+    return WarpRoutes
+
+
+def _make_warp_install_routes(
+    *, data, data_lock, save_data, unit_suspended, warp_apply_lock,
+):
+    """WARP 安装、停用复核及配置迁移。"""
+    class WarpInstallRoutes:
+        def _h_post_install_warp(self, prefix):
+            """POST /install-warp 的处理逻辑（从 do_POST 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            if not _warp_install_lock.acquire(blocking=False):
+                return self.reply_json(409, {'ok': False, 'error': 'WARP 正在安装中，请等待当前任务完成'})
+            try:
+                def _warp_install_suspended():
+                    try:
+                        if unit_suspended('wireproxy'):
+                            return True
+                    except NameError:
+                        _g_us = globals().get('_unit_suspended')
+                        if callable(_g_us) and _g_us('wireproxy'):
+                            return True
+                    _g_tsa = globals().get('traffic_suspension_active')
+                    if callable(_g_tsa) and _g_tsa():
+                        return True
+                    _g_ss = globals().get('suspend_state')
+                    with data_lock:
+                        if callable(_g_ss):
+                            return _g_ss(data).get('suspended') is True
+                        _ts = data.get('traffic_suspend')
+                        return isinstance(_ts, dict) and _ts.get('suspended') is True
+
+                if _warp_install_suspended():
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '节点因流量超额停用中，请在控制台恢复节点后再安装 WARP'})
+                # 安装脚本 subprocess 超时 180 秒，必须同步抬连接死线。
+                if not self._extend_deadline(240, heavy=True):
+                    return self.reply_json(409, {'ok': False, 'error':
+                        '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
+                res = subprocess.run(['bash', '-c', _WARP_INSTALL_SCRIPT], capture_output=True, text=True, errors='replace', timeout=180)
                 if res.returncode != 0:
                     err_detail = (res.stderr or res.stdout or '').strip()
                     # 🔴 2026-10-28 修：裸 bash -c 脚本失败时 stderr 常为空
@@ -17320,6 +17398,14 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
             finally:
                 _warp_install_lock.release()
 
+    return WarpInstallRoutes
+
+
+def _make_outbound_query_routes(
+    *, data, data_lock, _ob_probe_sem,
+):
+    """出站列表和受并发限制的探测，不写配置。"""
+    class OutboundQueryRoutes:
         def _ob_list(self):
             """GET <prefix>outbounds/list —— 出站列表 + 模式 + 内建出站。"""
             if not self.is_authenticated():
@@ -17469,6 +17555,14 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                     _probe_sem.release()
             return self.reply_json(200, {'ok': True, 'ip': ip, 'kind': kind})
 
+    return OutboundQueryRoutes
+
+
+def _make_outbound_mutation_routes(
+    *, data, data_lock, save_data, egress_mutate_lock,
+):
+    """出站、模式与分流规则的写操作。"""
+    class OutboundMutationRoutes:
         def _ob_manage(self):
             """POST <prefix>manage-outbounds —— 出站增删改 / 模式切换 / 规则增删。"""
             if not self.is_authenticated():
@@ -17686,72 +17780,34 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                 return self.reply_json(_early_resp[0], _early_resp[1])
             return self._reply_with_egress_apply({'message': msg}, kind='outbound')
 
-        def _h_get_warp_status(self, subpath):
-            """GET /warp-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            if hasattr(self, '_extend_deadline'):
-                self._extend_deadline(30)
-            with data_lock:
-                state = routing_state(data)
-                enabled = state['warp_enabled']
-                rules = [r['domain'] for r in normalize_route_rules(state['warp_rules']) if r['outbound'] in ('warp', 'warp_socks')]
-                overridden = state['outbound_mode'] == 'global' and bool(_renderable_outbounds(clean_outbounds(state['custom_outbounds'])))
-            # 统一到 wgcf + wireproxy(127.0.0.1:19898)；同时兼容尚未升级、
-            # 仍跑官方 cloudflare-warp(127.0.0.1:40000) 的旧节点，避免误报「未安装」
-            is_installed = warp_backend_installed()
-            connected = False
-            outbound_ip = ''
-            if is_installed and enabled:
-                # 出口 IP 探测要真的走一次外网（实测 150-300 ms），而前端每 10 秒
-                # 轮询一次状态。加 30 秒缓存：状态变化本来也不是秒级的，
-                # 且每次探测都占一个并发槽，会拖慢真正需要响应的请求。
-                with _warp_probe_lock:
-                    cached = _warp_probe_cache.get('value')
-                    cached_at = _warp_probe_cache.get('at', 0)
-                now_mono = time.monotonic()
-                if cached and 0 <= now_mono - cached_at < 30:
-                    outbound_ip, connected = cached
-                else:
-                    for warp_addr in ('127.0.0.1:19898', '127.0.0.1:40000'):
-                        outbound_ip = detect_outbound_ip('socks5', warp_addr, timeout=3)
-                        if outbound_ip:
-                            connected = True
-                            break
-                    with _warp_probe_lock:
-                        _warp_probe_cache['value'] = (outbound_ip, connected)
-                        _warp_probe_cache['at'] = time.monotonic()
-            try:
-                _wcfg_p = Path('/etc/hysteria/config.yaml')
-                _wcfg_st = _wcfg_p.lstat()
-                _wcfg_is_reg = stat.S_ISREG(_wcfg_st.st_mode)
-                if not _wcfg_is_reg or _wcfg_st.st_size > 4 * 1024 * 1024:
-                    raise ValueError('config.yaml 非法或过大')
-                cfg_text = _wcfg_p.read_bytes().decode('utf-8', errors='replace')
-                applied = cfg_text == render_egress_config(cfg_text, state)
-                applied = applied and _hy2_config_loaded('/etc/hysteria/config.yaml')
-            except Exception:
-                applied = False
-            with data_lock:
-                _raw_err = data.get('egress_apply_error') or data.get('warp_apply_error', '')
-                apply_error = (
-                    _raw_err.strip()
-                    if isinstance(_raw_err, str) and not any(ord(c) < 32 or ord(c) == 127 for c in _raw_err)
-                    else ''
-                )
-                applying = bool(data.get('egress_applying') or data.get('warp_applying'))
-            return self.reply_json(200, {
-                'ok': True,
-                'installed': is_installed,
-                'enabled': enabled,
-                'connected': connected,
-                'applied': applied and not applying,
-                'applying': applying,
-                'apply_error': apply_error,
-                'overridden': overridden,
-                'ip': outbound_ip,
-                'rules': rules
-            })
+    return OutboundMutationRoutes
+
+
+def _make_egress_routes(
+    *, data, data_lock, save_data, unit_suspended, _ob_probe_sem, egress_mutate_lock, warp_apply_lock,
+):
+    """出站配置、探测和 WARP 管理。"""
+    EgressApplyRoutes = _make_egress_apply_routes(
+        data=data, data_lock=data_lock, save_data=save_data, warp_apply_lock=warp_apply_lock,
+    )
+    WarpRoutes = _make_warp_routes(
+        data=data, data_lock=data_lock, save_data=save_data, egress_mutate_lock=egress_mutate_lock,
+    )
+    WarpInstallRoutes = _make_warp_install_routes(
+        data=data, data_lock=data_lock, save_data=save_data, unit_suspended=unit_suspended,
+        warp_apply_lock=warp_apply_lock,
+    )
+    OutboundQueryRoutes = _make_outbound_query_routes(
+        data=data, data_lock=data_lock, _ob_probe_sem=_ob_probe_sem,
+    )
+    OutboundMutationRoutes = _make_outbound_mutation_routes(
+        data=data, data_lock=data_lock, save_data=save_data, egress_mutate_lock=egress_mutate_lock,
+    )
+
+    class EgressRoutes(
+        EgressApplyRoutes, WarpRoutes, WarpInstallRoutes, OutboundQueryRoutes, OutboundMutationRoutes,
+    ):
+        pass
 
     return EgressRoutes
 

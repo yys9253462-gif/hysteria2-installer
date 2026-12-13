@@ -29,16 +29,10 @@ def _find_bash():
     raise RuntimeError('未找到可用 bash')
 
 
-def _warp_block():
-    start = SOURCE.index('def _h_post_install_warp(self, prefix):')
-    end = SOURCE.index('def do_HEAD(self):', start)
-    return SOURCE[start:end]
-
-
 class PortalInstallWarpBoundsSymlinkAndInjectionGuardsTests(unittest.TestCase):
     def test_embedded_warp_script_has_filesize_bounds_umask_symlink_and_field_guards(self):
         """内嵌 WARP 安装脚本须对所有 curl 限大小、统一 umask 077、拒符号链接并拦截控制字符字段。"""
-        body = _warp_block()
+        body = portal._WARP_INSTALL_SCRIPT
         self.assertIn('[ -L "$WARP_OWNED_MARKER" ]', body)
         self.assertIn('[ -L "$dst" ]', body)
         self.assertIn("trap 'trap - RETURN; rm -f -- \"${tmp:-}\"' RETURN", body)
@@ -53,7 +47,7 @@ class PortalInstallWarpBoundsSymlinkAndInjectionGuardsTests(unittest.TestCase):
 
     def test_embedded_manifest_sha256_requires_two_fields_and_strips_nested_dot_slash(self):
         """manifest_sha256 须忽略注释行、要求严格双列 NF==2 并剥离多层 ./。"""
-        body = _warp_block()
+        body = portal._WARP_INSTALL_SCRIPT
         m_start = body.index('manifest_sha256() {')
         m_end = body.index('\nverify_sha() {', m_start)
         fn_manifest = body[m_start:m_end] + '\n'

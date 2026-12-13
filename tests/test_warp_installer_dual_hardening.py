@@ -1,19 +1,19 @@
 """回归测试：门户与安装脚本双端 WARP 安装的版本格式校验、tar 链接/反斜杠拦截、随机暂存、密钥非空校验与看门狗原子落盘。"""
 
 import re
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8').replace('\r\n', '\n')
+sys.path.insert(0, str(ROOT))
+import portal  # noqa: E402
 INSTALL_SRC = (ROOT / 'install.sh').read_text(encoding='utf-8').replace('\r\n', '\n')
 
 
 class WarpInstallerDualHardeningTests(unittest.TestCase):
     def test_portal_install_warp_hardens_atomic_write_tar_tags_and_staging(self):
-        start = PORTAL_SRC.index('def _h_post_install_warp(self, prefix):')
-        end = PORTAL_SRC.index('def do_HEAD(self):', start)
-        body = PORTAL_SRC[start:end]
+        body = portal._WARP_INSTALL_SCRIPT
         self.assertIn('tmp=$(umask 077; mktemp "${dst}.XXXXXX")', body)
         self.assertIn('tar -tvzf - <"$2"', body)
         self.assertIn(r'*\\*', body)
