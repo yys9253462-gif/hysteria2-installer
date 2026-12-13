@@ -122,6 +122,7 @@ def load_suspension(*, subprocess, **overrides):
     import portal
 
     namespace = {**vars(portal), 'Path': empty_service_path, 'subprocess': subprocess, **overrides}
+    namespace.setdefault('state_write_lock', threading.RLock())
     names = ('_set_traffic_suspension', 'set_traffic_suspension', 'unit_suspended')
     functions = [n for n in _serve()[1].body if isinstance(n, ast.FunctionDef) and n.name in names]
     exec(compile(ast.Module(body=functions, type_ignores=[]), '<traffic-suspension>', 'exec'), namespace)

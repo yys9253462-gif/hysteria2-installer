@@ -628,7 +628,7 @@ class Batch78SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 'data': data_q,
                 'data_lock': threading.RLock(),
                 'node_quota_lock': threading.Lock(),
-                '_node_quota_last_save': [0.0],
+                'quota_saves': portal.QuotaSaveSchedule(0.0),
                 'NODE_QUOTA_SAVE_INTERVAL': 60,
                 'save_data': lambda: None,
                 'node_traffic_counters': lambda: {'rx_bytes': 1000, 'tx_bytes': 1000, 'interfaces': ['eth0'], 'boot_id': 'b1'},

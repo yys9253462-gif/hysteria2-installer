@@ -1131,7 +1131,7 @@ echo "ROLLBACK_FAILED_AS_EXPECTED"
                 'data': data,
                 'data_lock': threading.RLock(),
                 'node_quota_lock': threading.Lock(),
-                '_node_quota_last_save': [0.0],
+                'quota_saves': portal.QuotaSaveSchedule(0.0),
                 'node_traffic_counters': lambda: dict(counters),
                 'save_data': lambda: None,
                 'set_traffic_suspension': lambda suspend, reason='local_quota': ({'suspended': suspend}, {}),

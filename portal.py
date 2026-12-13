@@ -6080,6 +6080,56 @@ def suspend_reasons(state):
     return cleaned or ['controller']
 
 
+class QuotaSaveSchedule:
+    """限额采样的写盘节流，在 node_quota_lock 内使用，不写入用户文件。"""
+
+    def __init__(self, last_saved=None):
+        self.last_saved = last_saved
+        self.pending = False
+
+    def due(self, changed, force):
+        # 增量可能只出现在节流窗口中间。即使下次读数相同，仍要保存这次增量。
+        self.pending = self.pending or changed or force
+        if force:
+            self.last_saved = None
+        return self.pending and (self.last_saved is None or
+                                 not 0 <= time.monotonic() - self.last_saved < NODE_QUOTA_SAVE_INTERVAL)
+
+    def saved(self):
+        self.last_saved = time.monotonic()
+        self.pending = False
+
+
+def _commit_traffic_state(data, data_lock, state_write_lock, save_data, *, quota=None, suspension=None):
+    """配额和停用原因一起提交，服务操作不占用文件写锁。
+
+    调用方分别持有 node_quota_lock 和/或 traffic_suspend_lock，按键整体替换，
+    保留旧对象即可回滚。计量或账户保存不得在写入失败和回滚之间夹带临时值。
+    """
+    changes = {}
+    if quota is not None:
+        changes['node_traffic_quota'] = quota
+    if suspension is not None:
+        changes['traffic_suspend'] = suspension
+    with state_write_lock:
+        with data_lock:
+            previous = {key: data[key] for key in changes if key in data}
+            data.update(changes)
+        try:
+            save_data()
+        except AtomicWriteDurabilityError:
+            # 替换已经完成，保留新状态和服务现状。
+            raise
+        except Exception:
+            with data_lock:
+                for key in changes:
+                    if key in previous:
+                        data[key] = previous[key]
+                    else:
+                        data.pop(key, None)
+            raise
+
+
 def default_node_traffic_quota():
     """返回节点总流量限额的默认配置与状态结构（默认关闭、物理网卡出站、北京时间每月 1 日 00:00 重置）。"""
     return {
@@ -14103,7 +14153,7 @@ def _make_subscription_routes(
 
 def _make_node_routes(
     *, accounts, data, data_lock, save_data, meta_path, SPEED_WINDOW_SECONDS, _active_anytls_config,
-    _active_tuic_config, _node_quota_last_save, node_quota_lock, set_traffic_suspension,
+    _active_tuic_config, quota_saves, node_quota_lock, state_write_lock, set_traffic_suspension,
     speed_tracker, usage_hot_summary, usage_meter,
 ):
     """节点能力、累计流量、配额和停用。"""
@@ -14573,9 +14623,7 @@ def _make_node_routes(
                 has_iface_sample = bool(ifaces) or tx_raw > 0 or rx_raw > 0
 
                 with data_lock:
-                    prev_exists = 'node_traffic_quota' in data
-                    prev_quota = copy.deepcopy(data.get('node_traffic_quota'))
-                    old_q = normalize_node_traffic_quota(prev_quota)
+                    old_q = normalize_node_traffic_quota(data.get('node_traffic_quota'))
                     old_susp = suspend_state(data)
                     old_reasons = suspend_reasons(old_susp)
                     users_map = _quota_users_byte_map(accounts.users())
@@ -14790,36 +14838,22 @@ def _make_node_routes(
                     over_limit = False
                     was_local = bool(old_q['tripped'] or ('local_quota' in old_reasons))
 
-                with data_lock:
-                    data['node_traffic_quota'] = new_q
-
-                # 严格在 data_lock 锁外执行停服 / 恢复与原子落盘
+                # 启停期间保持旧配额可见；服务结果与新配额只提交一次。
                 suspend_results = {}
                 try:
-                    if over_limit:
-                        susp_state_out, suspend_results = set_traffic_suspension(True, reason='local_quota')
-                    elif was_local:
-                        susp_state_out, suspend_results = set_traffic_suspension(False, reason='local_quota')
+                    if over_limit or was_local:
+                        susp_state_out, suspend_results = set_traffic_suspension(
+                            over_limit, reason='local_quota', quota=new_q)
                     else:
-                        save_data()
+                        _commit_traffic_state(data, data_lock, state_write_lock, save_data, quota=new_q)
                         with data_lock:
                             susp_state_out = suspend_state(data)
-                    _node_quota_last_save[0] = time.monotonic()
+                    quota_saves.saved()
                 except AtomicWriteDurabilityError:
                     return self.reply_json(503, {'ok': False, 'error': '配置已写入但落盘持久性未确认，请刷新核对'})
                 except OSError as exc:
-                    with data_lock:
-                        if prev_exists:
-                            data['node_traffic_quota'] = prev_quota
-                        else:
-                            data.pop('node_traffic_quota', None)
                     return self.reply_json(503, {'ok': False, 'error': '保存失败已回滚：' + api_error_text(exc)})
                 except Exception as exc:
-                    with data_lock:
-                        if prev_exists:
-                            data['node_traffic_quota'] = prev_quota
-                        else:
-                            data.pop('node_traffic_quota', None)
                     return self.reply_json(500, {'ok': False, 'error': '执行节点总流量限额操作失败：' + api_error_text(exc)})
 
                 summary = node_traffic_quota_summary(
@@ -20996,11 +21030,11 @@ def serve(path):
     global _unit_suspended
     _unit_suspended = unit_suspended
 
-    def set_traffic_suspension(suspend, reason='controller'):
+    def set_traffic_suspension(suspend, reason='controller', *, quota=None):
         with traffic_suspend_lock:
-            return _set_traffic_suspension(suspend, reason)
+            return _set_traffic_suspension(suspend, reason, quota=quota)
 
-    def _set_traffic_suspension(suspend, reason='controller'):
+    def _set_traffic_suspension(suspend, reason='controller', *, quota=None):
         if reason not in TRAFFIC_SUSPEND_REASONS:
             reason = 'controller'
         with data_lock:
@@ -21066,20 +21100,12 @@ def serve(path):
                         new_state['reasons'] = [reason]
                 else:
                     new_state = {'suspended': False}
-        with data_lock:
-            previous_suspend_exists = 'traffic_suspend' in data
-            previous_suspend = copy.deepcopy(data.get('traffic_suspend'))
-            data['traffic_suspend'] = new_state
         try:
-            save_data()
+            _commit_traffic_state(data, data_lock, state_write_lock, save_data,
+                                  quota=quota, suspension=new_state)
         except AtomicWriteDurabilityError:
             raise
-        except OSError:
-            with data_lock:
-                if previous_suspend_exists:
-                    data['traffic_suspend'] = previous_suspend
-                else:
-                    data.pop('traffic_suspend', None)
+        except Exception:
             for unit, succeeded in results.items():
                 if not succeeded or (not suspend and unit in retired):
                     continue
@@ -21119,7 +21145,7 @@ def serve(path):
 
     # ---- 节点总流量限额独立 5 秒守护线程（硬熔断 + 防复活 + 月度自动重置）----
     node_quota_lock = threading.Lock()
-    _node_quota_last_save = [None]
+    quota_saves = QuotaSaveSchedule()
 
     def step_node_traffic_quota(now_ts=None):
         """执行单轮节点总流量限额采样、周期重置、超额硬熔断与熔断期防复活复核。
@@ -21184,63 +21210,40 @@ def serve(path):
                                 force_save = True
                     data['node_traffic_quota'] = new_q
 
-            # 以下全部位于 data_lock 锁外执行
-            if need_suspend:
+            # 防复活复核与周期保存独立；未发现复活的服务时仍需检查待写增量。
+            if need_recheck_units:
+                revived = [u for u in TRAFFIC_SUSPEND_UNITS
+                           if _unit_owned_for_suspend(u, Path) and _unit_active(u)]
+                if revived:
+                    print('[quota] 本机超量熔断防复活检测发现仍在运行的服务: %s，立即再次强行关停'
+                          % ','.join(revived), file=sys.stderr)
+                    need_suspend = True
+            elif need_suspend:
                 print('[quota] 节点总流量已达限额（%d / %d 字节，口径 %s），立即触发硬熔断关停全部对外代理服务'
                       % (new_q['used_bytes'], new_q['limit_bytes'], new_q['mode']), file=sys.stderr)
-                try:
-                    set_traffic_suspension(True, reason='local_quota')
-                    _node_quota_last_save[0] = time.monotonic()
-                except Exception as exc:
-                    print('[quota] 触发超额停服失败，下轮重试: %s' % type(exc).__name__, file=sys.stderr)
-                    try:
-                        save_data()
-                        _node_quota_last_save[0] = time.monotonic()
-                    except Exception:
-                        pass
-            elif need_recheck_units:
-                _recheck_path_cls = globals().get('Path')
-                _recheck_owned_fn = globals().get('_unit_owned_for_suspend')
-                revived = [
-                    u for u in TRAFFIC_SUSPEND_UNITS
-                    if (not callable(_recheck_owned_fn) or _recheck_owned_fn(u, _recheck_path_cls))
-                    and _unit_active(u)
-                ]
-                if revived or not was_suspended:
-                    print('[quota] 本机超量熔断防复活检测发现仍在运行的服务: %s，立即再次强行关停'
-                          % (','.join(revived) or '停用状态修复'), file=sys.stderr)
-                    try:
-                        set_traffic_suspension(True, reason='local_quota')
-                        _node_quota_last_save[0] = time.monotonic()
-                    except Exception as exc:
-                        print('[quota] 熔断防复活强停失败: %s' % type(exc).__name__, file=sys.stderr)
             elif need_resume:
                 print('[quota] 节点总流量恢复到限额以内或已跨周期归零，解除本机熔断标记', file=sys.stderr)
+
+            if need_suspend or need_resume:
                 try:
-                    set_traffic_suspension(False, reason='local_quota')
-                    _node_quota_last_save[0] = time.monotonic()
+                    set_traffic_suspension(need_suspend, reason='local_quota')
                 except Exception as exc:
-                    print('[quota] 解除本机熔断失败，下轮重试: %s' % type(exc).__name__, file=sys.stderr)
-                    try:
-                        save_data()
-                        _node_quota_last_save[0] = time.monotonic()
-                    except Exception:
-                        pass
-            elif force_save:
+                    operation = '触发超额停服' if need_suspend else '解除本机熔断'
+                    print('[quota] %s失败，下轮重试: %s' % (operation, type(exc).__name__), file=sys.stderr)
+                    # 保留本轮已累计的流量和周期变化，下一轮再核对服务状态。
+                    force_save = True
+                else:
+                    quota_saves.saved()
+                    return
+
+            if quota_saves.due(changed, force_save):
                 try:
                     save_data()
-                    _node_quota_last_save[0] = time.monotonic()
                 except Exception as exc:
-                    print('[quota] 强制保存限额状态失败: %s' % type(exc).__name__, file=sys.stderr)
-            elif changed:
-                mono_now = time.monotonic()
-                if (_node_quota_last_save[0] is None
-                        or not (0 <= mono_now - _node_quota_last_save[0] < NODE_QUOTA_SAVE_INTERVAL)):
-                    try:
-                        save_data()
-                        _node_quota_last_save[0] = mono_now
-                    except Exception as exc:
-                        print('[quota] 周期保存限额状态失败: %s' % type(exc).__name__, file=sys.stderr)
+                    action = '强制' if force_save else '周期'
+                    print('[quota] %s保存限额状态失败: %s' % (action, type(exc).__name__), file=sys.stderr)
+                else:
+                    quota_saves.saved()
 
     def node_traffic_quota_worker():
         """独立 5 秒后台守护线程：持续监测节点总流量、执行硬熔断、防复活与月度自动重置。"""
@@ -21972,7 +21975,7 @@ def serve(path):
         accounts=accounts,
         data=data, data_lock=data_lock, save_data=save_data, meta_path=meta_path,
         SPEED_WINDOW_SECONDS=SPEED_WINDOW_SECONDS, _active_anytls_config=_active_anytls_config,
-        _active_tuic_config=_active_tuic_config, _node_quota_last_save=_node_quota_last_save,
+        _active_tuic_config=_active_tuic_config, quota_saves=quota_saves, state_write_lock=state_write_lock,
         node_quota_lock=node_quota_lock, set_traffic_suspension=set_traffic_suspension,
         speed_tracker=speed_tracker, usage_hot_summary=usage_hot_summary, usage_meter=usage_meter,
     )

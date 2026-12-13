@@ -93,12 +93,13 @@ class RouteModuleDependencyTests(unittest.TestCase):
 
     def test_speed_includes_quota_and_reads_interfaces_outside_data_lock(self):
         lock = threading.Lock()
+        writer = threading.RLock()
         data = {'users': {'demo': {'used_bytes': 25}},
                 'node_traffic_quota': {'mode': 'users_total', 'enabled': False}}
         h = portal._make_node_routes(
-            accounts=portal.AccountViews(data, lock, threading.RLock()),
+            accounts=portal.AccountViews(data, lock, writer), state_write_lock=writer,
             data=data, data_lock=lock, save_data=Mock(), meta_path=None, SPEED_WINDOW_SECONDS=15,
-            _active_anytls_config=lambda: None, _active_tuic_config=lambda: None, _node_quota_last_save=[None],
+            _active_anytls_config=lambda: None, _active_tuic_config=lambda: None, quota_saves=portal.QuotaSaveSchedule(),
             node_quota_lock=threading.Lock(), set_traffic_suspension=Mock(), speed_tracker={},
             usage_hot_summary=lambda _: {}, usage_meter=None)()
         h.is_authenticated = lambda: True

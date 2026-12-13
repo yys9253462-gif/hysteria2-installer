@@ -44,6 +44,8 @@ def _extract_portal_func(name: str, extra_ns=None):
         ns.update(extra_ns)
     mod = ast.Module(body=[copy.deepcopy(node)], type_ignores=[])
     ast.fix_missing_locations(mod)
+    if name == '_set_traffic_suspension':
+        ns.setdefault('state_write_lock', threading.RLock())
     exec(compile(mod, f'<portal:{name}>', 'exec'), ns)
     return ns[name]
 
