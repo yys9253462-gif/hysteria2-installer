@@ -12069,8 +12069,14 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         self._deadline_stop = threading.Event()
         self._watchdog = None
         super().__init__(*args, **kwargs)
-        self._watchdog = threading.Thread(target=self.watch_deadlines, name='portal-deadlines', daemon=True)
-        self._watchdog.start()
+        try:
+            self._watchdog = threading.Thread(target=self.watch_deadlines, name='portal-deadlines', daemon=True)
+            self._watchdog.start()
+        except BaseException:
+            # HTTPServer 已经绑定端口。清理错误不能掩盖最初的启动错误。
+            with contextlib.suppress(Exception):
+                self.server_close()
+            raise
 
     def server_close(self):
         # HTTPServer 在绑定端口失败时也会调用此方法，此时线程尚未创建。
@@ -20861,25 +20867,30 @@ def _make_http_dispatch(
 def _bind_portal_server(port, handler):
     """每个监听实例独立保存管理、API 和核心鉴权限流状态。"""
     server = ThreadingHTTPServer(('127.0.0.1', port), handler)
-    server.requests, server.failures, server.api_requests = [], [], []
-    server.api_anon_requests = []
-    server.web_anon_requests = []
-    # 集群接口按来源鉴权失败滑窗限流（每来源 60 秒 30 次失败锁定返回 429，不影响其他合法来源）
-    server.api_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
-                                             failure_window=60, global_rate=10**6)
-    server.api_anon_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
-                                                  failure_window=60, global_rate=10**6)
-    # 每来源 60 秒 60 次失败；全局速率由 requests 桶管，这里不再设兜底。
-    server.web_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=60,
-                                             failure_window=60, global_rate=10**6)
-    # /auth 专用限流桶（2026-10-09）：见 auth_rate_limited() 的说明 ——
-    # /auth 经 masquerade 对公网可达，必须有独立的速率+失败计数。
-    # auth_requests 仍供 check_rate_limit('auth') 使用；/auth 本身走按来源分桶的 auth_limiter（H4）。
-    server.auth_requests = []
-    server.auth_limiter = AuthLimiter()
-    # Web 登录专用失败桶（2026-10-25）：见 login_rate_limited() 的说明。
-    server.login_failures = []
-    server.login_source_failures = collections.OrderedDict()
+    try:
+        server.requests, server.failures, server.api_requests = [], [], []
+        server.api_anon_requests = []
+        server.web_anon_requests = []
+        # 集群接口按来源鉴权失败滑窗限流（每来源 60 秒 30 次失败锁定返回 429，不影响其他合法来源）
+        server.api_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
+                                                 failure_window=60, global_rate=10**6)
+        server.api_anon_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
+                                                      failure_window=60, global_rate=10**6)
+        # 每来源 60 秒 60 次失败；全局速率由 requests 桶管，这里不再设兜底。
+        server.web_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=60,
+                                                 failure_window=60, global_rate=10**6)
+        # /auth 专用限流桶（2026-10-09）：见 auth_rate_limited() 的说明 ——
+        # /auth 经 masquerade 对公网可达，必须有独立的速率+失败计数。
+        # auth_requests 仍供 check_rate_limit('auth') 使用；/auth 本身走按来源分桶的 auth_limiter（H4）。
+        server.auth_requests = []
+        server.auth_limiter = AuthLimiter()
+        # Web 登录专用失败桶（2026-10-25）：见 login_rate_limited() 的说明。
+        server.login_failures = []
+        server.login_source_failures = collections.OrderedDict()
+    except BaseException:
+        with contextlib.suppress(Exception):
+            server.server_close()
+        raise
     return server
 
 
@@ -20960,18 +20971,8 @@ def _replay_suspension(data, data_lock):
         print('[portal] 重新应用超额停用失败: ' + str(exc)[:120], file=sys.stderr)
 
 
-def serve(path):
-    # 以本次服务启动时的程序位置为准，配置目录可能由调用方另行指定。
-    PORTAL_SELF = Path(__file__).resolve()
-    portal_path = Path(path)
-    if portal_path.is_symlink():
-        raise OSError('portal.json 不允许为符号链接')
-    if portal_path.lstat().st_size > 8 * 1024 * 1024:
-        raise ValueError('portal.json 体积超过 8 MiB 上限')
-    _loaded_bytes = _read_regular_file_bytes(portal_path, max_bytes=8 * 1024 * 1024)
-    data = json.loads(_loaded_bytes.decode('utf-8', errors='replace'))
-    # 本进程最后一次读到 / 写出的 portal.json 摘要，save_data 用它识别 CLI 带外写入。
-    disk_state = {'digest': hashlib.sha256(_loaded_bytes).digest()}
+def _validate_portal_state(data):
+    """在任何启动修复前校验必需字段，并把历史配置规范为服务使用的类型。"""
     # 必需字段缺失时给出明确中文错误再退出。旧行为是在后面的 data['port']
     # 处抛 KeyError，日志里只有一段 traceback —— 而门户是 Hysteria 的鉴权后端，
     # 它起不来等于全部用户连不上（2026-10-29 加）。
@@ -20985,19 +20986,7 @@ def serve(path):
                          '请从备份恢复 portal.json 或重新执行安装。'
                          % ', '.join(_missing))
     _raw_port = data.get('port')
-    _bind_port = 0
-    if not isinstance(_raw_port, bool):
-        if isinstance(_raw_port, int):
-            _bind_port = _raw_port if 1 <= _raw_port <= 65535 else 0
-        elif isinstance(_raw_port, float):
-            if _raw_port == _raw_port and _raw_port != float('inf') and _raw_port != float('-inf') and _raw_port.is_integer():
-                _cand_p = int(_raw_port)
-                _bind_port = _cand_p if 1 <= _cand_p <= 65535 else 0
-        elif isinstance(_raw_port, str):
-            _ps = _raw_port.strip()
-            if _ps.isascii() and _ps.isdigit() and not (len(_ps) > 1 and _ps.startswith('0')):
-                _cand_p = int(_ps)
-                _bind_port = _cand_p if 1 <= _cand_p <= 65535 else 0
+    _bind_port = _strict_port(_raw_port)
     if not _bind_port:
         raise SystemExit('[portal] portal.json 的 port 无效: %r。'
                          '请从备份恢复 portal.json 或重新执行安装。' % (_raw_port,))
@@ -21023,21 +21012,48 @@ def serve(path):
         # 缺失或损坏时回落到鉴权哈希并写回内存状态；后续一律经 current_session_secret() 动态读取，
         # 不再以静态闭包冻结，确保带外刷新替换会话密钥后运行态立即生效。
         data['session_secret'] = data['auth_hash']
-    # api_key 与 session_secret 同理：空串会让 Bearer 校验退化成常量比较。
-    # 重新生成后要**落盘**（portal.json 与 portal-access.json 两处），
-    # 否则每次重启都换一个新 key，控制台永远对不上。
-    _stored_api_key = data.get('api_key')
-    if (not isinstance(_stored_api_key, str) or not _stored_api_key
-            or not _stored_api_key.isascii()
-            or any(ord(ch) <= 32 or ord(ch) == 127 for ch in _stored_api_key)):
+
+
+def _load_portal_state(portal_path):
+    """完成启动修复后再向运行时交付状态和磁盘摘要。"""
+    if portal_path.is_symlink():
+        raise OSError('portal.json 不允许为符号链接')
+    if portal_path.lstat().st_size > 8 * 1024 * 1024:
+        raise ValueError('portal.json 体积超过 8 MiB 上限')
+    _loaded_bytes = _read_regular_file_bytes(portal_path, max_bytes=8 * 1024 * 1024)
+    data = json.loads(_loaded_bytes.decode('utf-8', errors='replace'))
+    # 本进程最后一次读到 / 写出的 portal.json 摘要，save_data 用它识别 CLI 带外写入。
+    disk_state = {'digest': hashlib.sha256(_loaded_bytes).digest()}
+    _validate_portal_state(data)
+    # 无效的接口密钥须同时修复门户与凭据文件。
+    key = data.get('api_key')
+    repaired = (not isinstance(key, str) or not key or not key.isascii()
+                or any(ord(ch) <= 32 or ord(ch) == 127 for ch in key))
+    if repaired:
         repair_missing_api_key(portal_path, data)
-        # 启动修复落盘后立即刷新磁盘摘要，避免首次 save_data 误判为带外写入
+    for key in ('warp_applying', 'egress_applying', '_egress_pending'):
+        data.pop(key, None)  # 上个进程中的出站工作线程已不存在。
+    try:
+        interrupted = persist_interrupted_core_job(portal_path, data)
+    except OSError as exc:
+        raise SystemExit('[portal] 无法保存核心更新恢复状态: %s' % exc)
+    # 两种修复都可能重写 portal.json。只对最后一次修复后的文件计算摘要。
+    if repaired or interrupted:
         try:
             disk_state['digest'] = hashlib.sha256(
                 _read_regular_file_bytes(portal_path, max_bytes=8 * 1024 * 1024)
             ).digest()
         except (OSError, ValueError):
             pass
+    return data, disk_state
+
+
+def serve(path):
+    # 以本次服务启动时的程序位置为准，配置目录可能由调用方另行指定。
+    PORTAL_SELF = Path(__file__).resolve()
+    portal_path = Path(path)
+    data, disk_state = _load_portal_state(portal_path)
+    _bind_port = data['port']
     meta_path = portal_path.parent / 'client_meta.json'
     _meta_insecure_cache = {'sig': None, 'val': False}
 
@@ -21068,21 +21084,6 @@ def serve(path):
     egress_mutate_lock = threading.Lock()
     reality_apply_lock = threading.Lock()
     gost_operation_lock = threading.RLock()
-    for key in ('warp_applying', 'egress_applying', '_egress_pending'):
-        data.pop(key, None)  # pending worker threads cannot survive a process restart
-    # core_upgrade 损坏或门户重启打断任务时立即落盘，否则下一次重启仍会
-    # 读到 state=running，更新页面无法知道上次核心替换已中断。
-    try:
-        if persist_interrupted_core_job(portal_path, data):
-            # 启动恢复落盘后同步刷新磁盘摘要，防止首次保存误触发带外合并
-            try:
-                disk_state['digest'] = hashlib.sha256(
-                    _read_regular_file_bytes(portal_path, max_bytes=8 * 1024 * 1024)
-                ).digest()
-            except (OSError, ValueError):
-                pass
-    except OSError as exc:
-        raise SystemExit('[portal] 无法保存核心更新恢复状态: %s' % exc)
     ip_tracker = {}
     # 跨节点统一设备上限：控制台下发的 {uid: {ip: 过期时间}}，只在内存里（见 parse_ip_deny）。
     global_ip_deny = {}
@@ -22368,13 +22369,19 @@ def serve(path):
         pass
 
     server = _bind_portal_server(_bind_port, Handler)
-    _sync_startup_protocols(data, data_lock, portal_path, apply_access, unit_suspended)
-    _replay_suspension(data, data_lock)
-    if usage_meter is not None:
-        usage_meter.start()
-    threading.Thread(target=expiry_access_worker,name="portal-expiry-enforcer",daemon=True).start()
-    threading.Thread(target=reality_iplimit_worker,name="portal-reality-iplimit",daemon=True).start()
-    threading.Thread(target=node_traffic_quota_worker,name="portal-node-quota-enforcer",daemon=True).start()
+    try:
+        _sync_startup_protocols(data, data_lock, portal_path, apply_access, unit_suspended)
+        _replay_suspension(data, data_lock)
+        if usage_meter is not None:
+            usage_meter.start()
+        threading.Thread(target=expiry_access_worker, name="portal-expiry-enforcer", daemon=True).start()
+        threading.Thread(target=reality_iplimit_worker, name="portal-reality-iplimit", daemon=True).start()
+        threading.Thread(target=node_traffic_quota_worker, name="portal-node-quota-enforcer", daemon=True).start()
+    except BaseException:
+        # 尚未交给运行循环，启动失败时由这里负责关闭监听器与超时巡检。
+        with contextlib.suppress(Exception):
+            server.server_close()
+        raise
     _run_portal_server(server, save_data)
 
 
@@ -22415,54 +22422,58 @@ def _run_portal_server(server, save_data):
             except Exception:
                 pass
 
-    _shutdown_thread = None
-    # 只有主线程能装信号处理器；测试里在线程中跑 serve() 时跳过，不能让门户因此起不来。
-    if threading.current_thread() is threading.main_thread():
-        try:
-            _rfd, _wfd = os.pipe()
+    def close_wakeup(index):
+        fd = _wakeup_fds[index]
+        _wakeup_fds[index] = None
+        if fd is not None:
             try:
-                os.set_blocking(_wfd, False)
-            except (AttributeError, OSError):
+                os.close(fd)
+            except OSError:
                 pass
-            _wakeup_fds[:] = [_rfd, _wfd]
-        except OSError:
-            pass
-        _shutdown_thread = threading.Thread(target=_shutdown_watcher, name='portal-shutdown-watcher', daemon=True)
-        _shutdown_thread.start()
-        signal.signal(signal.SIGTERM, _flush_and_exit)
-        signal.signal(signal.SIGINT, _flush_and_exit)
+
+    previous_handlers = []
+    _shutdown_thread = None
     try:
+        if threading.current_thread() is threading.main_thread():
+            try:
+                _wakeup_fds[:] = os.pipe()
+                os.set_blocking(_wakeup_fds[1], False)
+            except (AttributeError, OSError):
+                # 无法保证写端非阻塞时，关闭管道并改用状态轮询。
+                close_wakeup(1)
+                close_wakeup(0)
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous_handlers.append((sig, signal.signal(sig, _flush_and_exit)))
+            _shutdown_thread = threading.Thread(
+                target=_shutdown_watcher, name='portal-shutdown-watcher', daemon=True)
+            _shutdown_thread.start()
         server.serve_forever(poll_interval=0.2)
     finally:
         _watcher_stop['flag'] = True
-        _wfd_close = _wakeup_fds[1]
-        if _wfd_close is not None:
-            try:
-                os.write(_wfd_close, b'0')
-            except OSError:
-                pass
+        # 写端关闭后，等待中的 read 会收到 EOF。先清空引用，避免信号误写复用的 FD。
+        close_wakeup(1)
         if _shutdown_thread is not None and _shutdown_thread.is_alive():
             try:
                 _shutdown_thread.join(timeout=0.5)
             except Exception:
                 pass
+        close_wakeup(0)
         try:
             server.server_close()
         except Exception:
             pass
-        if _exiting['flag']:
-            try:
+        try:
+            if _exiting['flag']:
                 save_data()
-            except Exception as exc:
-                print('[portal] 退出前保存失败: %s' % type(exc).__name__, file=sys.stderr)
-        for _idx in (0, 1):
-            _fd_close = _wakeup_fds[_idx]
-            _wakeup_fds[_idx] = None
-            if _fd_close is not None:
-                try:
-                    os.close(_fd_close)
-                except OSError:
-                    pass
+        except Exception as exc:
+            print('[portal] 退出前保存失败: %s' % type(exc).__name__, file=sys.stderr)
+        finally:
+            for sig, handler in reversed(previous_handlers):
+                if handler is not None:
+                    try:
+                        signal.signal(sig, handler)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        print('[portal] 恢复信号处理器失败: %s' % type(exc).__name__, file=sys.stderr)
 
 
 if __name__ == '__main__':

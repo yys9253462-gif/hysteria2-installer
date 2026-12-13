@@ -415,15 +415,22 @@ class Batch72SecurityAndReliabilityGuardsTests(unittest.TestCase):
             self.assertIsNone(saved_p['inf_metric'])
             self.assertIsNone(saved_a['bad'])
 
-        # 4) serve() 启动修复写盘后必须刷新 disk_state['digest']，防止首次 save_data 误判带外变更
-        serve_node = next(n for n in PORTAL_TREE.body if isinstance(n, ast.FunctionDef) and n.name == 'serve')
-        serve_src = ast.get_source_segment(PORTAL_SRC, serve_node)
-        i_repair = serve_src.index('repair_missing_api_key(portal_path, data)')
-        i_persist = serve_src.index('persist_interrupted_core_job(portal_path, data)')
-        self.assertIn("disk_state['digest'] = hashlib.sha256", serve_src[i_repair:i_persist],
-                      'repair_missing_api_key 写盘后必须同步刷新 disk_state["digest"]')
-        self.assertIn("disk_state['digest'] = hashlib.sha256", serve_src[i_persist:i_persist + 500],
-                      'persist_interrupted_core_job 写盘后必须同步刷新 disk_state["digest"]')
+            # 4) 通过真实加载入口核验两条恢复路径写回后的摘要。
+            for repair, interrupted in ((True, False), (False, True), (True, True)):
+                with self.subTest(repair=repair, interrupted=interrupted):
+                    original = dict(port=443, token='t', auth_hash='h', users={},
+                                    api_key='' if repair else 'known-healthy-key',
+                                    warp_applying=True, egress_applying=True, _egress_pending=1)
+                    if interrupted:
+                        original['core_upgrade'] = {'state': 'running'}
+                    pjson.write_text(json.dumps(original), encoding='utf-8')
+                    state, disk_state = portal._load_portal_state(pjson)
+                    self.assertEqual(disk_state['digest'], hashlib.sha256(pjson.read_bytes()).digest())
+                    self.assertTrue(state['api_key'])
+                    if interrupted:
+                        self.assertEqual(state['core_upgrade']['state'], 'interrupted')
+                    for name in ('warp_applying', 'egress_applying', '_egress_pending'):
+                        self.assertNotIn(name, state)
 
     # ------------------------------------------------------------------ #72-4
     def test_72_4_core_upgrade_claims_heavy_slot_and_blocks_concurrent_reboot_or_hot_upgrade(self):
