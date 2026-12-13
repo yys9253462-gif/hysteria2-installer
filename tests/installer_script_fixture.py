@@ -74,3 +74,7 @@ def bundle_program(source):
     if not end or not body or (body + '\n').encode() != result.stdout:
         raise AssertionError('终端与安装器整包事务不一致')
     return body + '\n'
+
+
+def local_source_helpers(source):
+    return installer_functions(source, '_hy2_local_files_safe', '_hy2_local_source_dir')
