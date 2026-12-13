@@ -17812,12 +17812,12 @@ def _make_egress_routes(
     return EgressRoutes
 
 
-def _make_xray_routes(
-    *, accounts, data, data_lock, save_data, portal_path, meta_path, regenerate_page, unit_suspended,
+def _make_reality_config_routes(
+    *, accounts, data, data_lock, save_data, portal_path, meta_path, unit_suspended,
     close_protocol_port, reality_apply_lock,
 ):
-    """共享 Xray 进程的托管入站和协议状态。"""
-    class XrayRoutes:
+    """生成与应用 Reality 配置，沿用本节点的 Xray 写锁。"""
+    class RealityConfigRoutes:
         def _generate_and_apply_reality(self, restart=True, force=False, refuse_if_suspended=False):
             """生成（或刷新）Reality 的服务端配置。
 
@@ -18052,6 +18052,15 @@ def _make_xray_routes(
                 close_protocol_port(old_port, 'tcp', 'reality_config')
             return desired_inbound['settings']['clients']
 
+    return RealityConfigRoutes
+
+
+def _make_reality_routes(
+    *, accounts, data, data_lock, save_data, regenerate_page, unit_suspended, close_protocol_port,
+    reality_apply_lock,
+):
+    """Xray 安装与 Reality 启停、重置。"""
+    class RealityRoutes:
         def _h_post_install_xray(self, prefix):
             """POST /install-xray 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
@@ -18296,6 +18305,15 @@ def _make_xray_routes(
             except Exception as e:
                 return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
 
+    return RealityRoutes
+
+
+def _make_xray_tls_config_routes(
+    *, accounts, data, data_lock, save_data, portal_path, meta_path, regenerate_page, unit_suspended,
+    close_protocol_port, reality_apply_lock,
+):
+    """证书复用与 VMess、VLESS Encryption 入站配置。"""
+    class XrayTLSConfigRoutes:
         def _vmess_certificate(self, domain, protocol='VMess'):
             """挑一张**能对外出示**的证书给 TLS 协议用，返回 (cert, key, sni)。
 
@@ -18684,45 +18702,17 @@ def _make_xray_routes(
                 close_protocol_port(_old_port, 'tcp', 'vlessenc_config')
             return new_cfg
 
+    return XrayTLSConfigRoutes
+
+
+def _make_xray_tls_routes(
+    *, accounts, data, data_lock, save_data, regenerate_page, unit_suspended, close_protocol_port,
+    reality_apply_lock,
+):
+    """VMess 与 VLESS Encryption 请求分发和按标签停用。"""
+    class XrayTLSRoutes:
         def _h_post_manage_vmess(self, prefix):
             return self._route_manage_xray_tls('vmess')
-
-        def _h_get_vmess_status(self, subpath):
-            """GET /vmess-status —— 状态以**实际入站**为准，不看 data 里的残留配置。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            self._extend_deadline(30)
-            installed = Path('/usr/local/bin/xray').exists()
-            xray_path = Path('/etc/hysteria/xray.json')
-            cfg = _read_xray_json(xray_path)
-            active = cfg is not None and managed_inbound_active(cfg, VMESS_INBOUND_TAG)
-            with data_lock:
-                # 配置可能被改成数字/字符串：dict(7) 抛 TypeError，
-                # 整个 /vmess-status 500，协议卡片整块空白。
-                _v = data.get('vmess_config')
-                vcfg = dict(_v) if isinstance(_v, dict) else {}
-            _clean_text = lambda v: (
-                v.strip()
-                if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
-                else ''
-            )
-            qr_svg = ''
-            _uri = _clean_text(vcfg.get('uri'))
-            if active and _uri:
-                qr_svg, _ = _render_qr_svg_cached(
-                    _uri, timeout=3, acquire_timeout=0.2, log_tag='vmess_qr', run_fn=subprocess.run)
-            return self.reply_json(200, {
-                'ok': True, 'installed': installed, 'active': active,
-                'config': {
-                    'uri': _uri if active else '',
-                    'uuid': _clean_text(vcfg.get('uuid')) if active else '',
-                    'domain': _clean_text(vcfg.get('domain')),
-                    'sni': _clean_text(vcfg.get('sni')),
-                    'ws_path': _clean_text(vcfg.get('ws_path')),
-                    'port': (_valid_port(vcfg.get('port')) or 0) if active else 0,
-                    'qr_svg': qr_svg,
-                },
-            })
 
         def _h_post_manage_vlessenc(self, prefix):
             return self._route_manage_xray_tls('vlessenc')
@@ -18827,6 +18817,51 @@ def _make_xray_routes(
                     raise
             return closed_port
 
+    return XrayTLSRoutes
+
+
+def _make_xray_status_routes(
+    *, data, data_lock,
+):
+    """读取三种托管协议的状态，不持有账户或配置写入接口。"""
+    class XrayStatusRoutes:
+        def _h_get_vmess_status(self, subpath):
+            """GET /vmess-status —— 状态以**实际入站**为准，不看 data 里的残留配置。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            self._extend_deadline(30)
+            installed = Path('/usr/local/bin/xray').exists()
+            xray_path = Path('/etc/hysteria/xray.json')
+            cfg = _read_xray_json(xray_path)
+            active = cfg is not None and managed_inbound_active(cfg, VMESS_INBOUND_TAG)
+            with data_lock:
+                # 配置可能被改成数字/字符串：dict(7) 抛 TypeError，
+                # 整个 /vmess-status 500，协议卡片整块空白。
+                _v = data.get('vmess_config')
+                vcfg = dict(_v) if isinstance(_v, dict) else {}
+            _clean_text = lambda v: (
+                v.strip()
+                if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
+                else ''
+            )
+            qr_svg = ''
+            _uri = _clean_text(vcfg.get('uri'))
+            if active and _uri:
+                qr_svg, _ = _render_qr_svg_cached(
+                    _uri, timeout=3, acquire_timeout=0.2, log_tag='vmess_qr', run_fn=subprocess.run)
+            return self.reply_json(200, {
+                'ok': True, 'installed': installed, 'active': active,
+                'config': {
+                    'uri': _uri if active else '',
+                    'uuid': _clean_text(vcfg.get('uuid')) if active else '',
+                    'domain': _clean_text(vcfg.get('domain')),
+                    'sni': _clean_text(vcfg.get('sni')),
+                    'ws_path': _clean_text(vcfg.get('ws_path')),
+                    'port': (_valid_port(vcfg.get('port')) or 0) if active else 0,
+                    'qr_svg': qr_svg,
+                },
+            })
+
         def _h_get_vlessenc_status(self, subpath):
             """GET /vlessenc-status —— 与 VMess 一致，以实际入站为准。"""
             if not self.is_authenticated():
@@ -18913,6 +18948,44 @@ def _make_xray_routes(
                     'qr_svg': qr_svg if is_active else ''
                 }
             })
+
+    return XrayStatusRoutes
+
+
+def _make_xray_routes(
+    *, accounts, data, data_lock, save_data, portal_path, meta_path, regenerate_page, unit_suspended,
+    close_protocol_port, reality_apply_lock,
+):
+    """共享 Xray 进程的托管入站和协议状态。"""
+    RealityConfigRoutes = _make_reality_config_routes(
+        accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
+        portal_path=portal_path, meta_path=meta_path, unit_suspended=unit_suspended,
+        close_protocol_port=close_protocol_port, reality_apply_lock=reality_apply_lock,
+    )
+    RealityRoutes = _make_reality_routes(
+        accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
+        regenerate_page=regenerate_page, unit_suspended=unit_suspended,
+        close_protocol_port=close_protocol_port, reality_apply_lock=reality_apply_lock,
+    )
+    XrayTLSConfigRoutes = _make_xray_tls_config_routes(
+        accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
+        portal_path=portal_path, meta_path=meta_path, regenerate_page=regenerate_page,
+        unit_suspended=unit_suspended, close_protocol_port=close_protocol_port,
+        reality_apply_lock=reality_apply_lock,
+    )
+    XrayTLSRoutes = _make_xray_tls_routes(
+        accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
+        regenerate_page=regenerate_page, unit_suspended=unit_suspended,
+        close_protocol_port=close_protocol_port, reality_apply_lock=reality_apply_lock,
+    )
+    XrayStatusRoutes = _make_xray_status_routes(
+        data=data, data_lock=data_lock,
+    )
+
+    class XrayRoutes(
+        RealityConfigRoutes, RealityRoutes, XrayTLSConfigRoutes, XrayTLSRoutes, XrayStatusRoutes,
+    ):
+        pass
 
     return XrayRoutes
 
