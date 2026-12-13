@@ -116,13 +116,13 @@ def _run_shell(exe: str, script: str, cwd=None, env=None, timeout=30):
         )
 
 
-def _extract_portal_func(name: str, extra_ns=None, base_ns=None):
+def _extract_portal_func(name: str, extra_ns=None):
     """从 portal.py 语法树抽取指定函数并在给定命名空间编译执行。"""
     node = next(
         n for n in ast.walk(PORTAL_TREE)
         if isinstance(n, ast.FunctionDef) and n.name == name
     )
-    ns = dict(portal.__dict__) if base_ns is None else dict(base_ns)
+    ns = dict(portal.__dict__)
     if extra_ns:
         ns.update(extra_ns)
     mod = ast.Module(body=[copy.deepcopy(node)], type_ignores=[])
@@ -322,11 +322,11 @@ class Batch76SecurityAndReliabilityGuardsTests(unittest.TestCase):
             self.assertNotIn('anytls_config', data_empty, '原无配置失败回滚后必须弹出 anytls_config 脏键')
 
     # ------------------------------------------------------------------ #76-2
-    def test_76_02_users_update_kicks_on_immediate_expiry_and_over_quota_with_sandbox_fallback(self):
-        """#76-2：/api/v1/users/update 立即到期或超额停权须前置踢断并失败入队，正常续期不误踢，兼容极简沙箱。"""
+    def test_76_02_users_update_kicks_on_zero_or_past_expiry_and_over_quota(self):
+        """#76-2：/api/v1/users/update 立即到期或超额停权须前置踢断并失败入队，正常续期不误踢，零时间戳同样算到期。"""
         now_ts = int(time.time())
-        for use_minimal_sandbox in (False, True):
-            with self.subTest(minimal_sandbox=use_minimal_sandbox):
+        for expires_at in (0, now_ts - 5):
+            with self.subTest(expires_at=expires_at):
                 data = {
                     'users': {
                         'alice': {
@@ -356,14 +356,7 @@ class Batch76SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     'json': json,
                     'time': time,
                 }
-                base = None
-                if use_minimal_sandbox:
-                    # 极简沙箱故意移除 user_access_allowed，验证同源内联判定生效
-                    base = dict(portal.__dict__)
-                    base.pop('user_access_allowed', None)
-                    base.update(extra)
-                    extra = None
-                fn_post = _extract_portal_func('do_POST', extra_ns=extra, base_ns=base)
+                fn_post = _extract_portal_func('do_POST', extra_ns=extra)
 
                 # 1) 正常续期（仍有效未超额）绝不误踢
                 h_ok = _FakeApiHandler('/api/v1/users/update', {'user_id': 'alice', 'expires_at': now_ts + 86400})
@@ -374,7 +367,7 @@ class Batch76SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 # 2) 下调 expires_at 至立即到期：即便同步返 503 也须先踢人，且踢断失败入队 _pending_revocations
                 h_exp = _FakeApiHandler(
                     '/api/v1/users/update',
-                    {'user_id': 'alice', 'expires_at': now_ts - 5},
+                    {'user_id': 'alice', 'expires_at': expires_at},
                     kick_return=False,
                     sync_return=False,
                 )

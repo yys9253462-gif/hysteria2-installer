@@ -9410,8 +9410,7 @@ def managed_reserved_ports(meta, data, config=None, exclude_key=None, keep_disab
         if isinstance(item, dict):
             _add_port(item.get('port'))
     # AmneziaWG 服务端端口（仅在元信息文件真实存在、非符号链接且可读时纳入避让）。
-    _awg_p = awg_meta_path if awg_meta_path is not None else globals().get(
-        'AWG_META_PATH', Path('/etc/amnezia/amneziawg/awg_meta.json'))
+    _awg_p = awg_meta_path if awg_meta_path is not None else AWG_META_PATH
     if _awg_p is not None and exclude_key != 'awg_config':
         try:
             _awg_path = Path(_awg_p)
@@ -12737,23 +12736,7 @@ def _make_user_routes(
                             pwd, expires = record['password'], record['expires_at']
                             ip_limit, limit_bytes = record['ip_limit'], record['limit_bytes']
                             status_after = record.get('status', 'active')
-                            _uaa = globals().get('user_access_allowed')
-                            if callable(_uaa):
-                                _access_ok = _uaa(record, now=now_ts)
-                            else:
-                                _exp_val = record.get('expires_at')
-                                _lim_val = record.get('limit_bytes')
-                                _used_val = record.get('used_bytes')
-                                _exp_over = (
-                                    isinstance(_exp_val, (int, float)) and not isinstance(_exp_val, bool)
-                                    and _exp_val > 0 and _exp_val <= now_ts
-                                )
-                                _quota_over = (
-                                    isinstance(_lim_val, (int, float)) and not isinstance(_lim_val, bool)
-                                    and isinstance(_used_val, (int, float)) and not isinstance(_used_val, bool)
-                                    and _lim_val > 0 and _used_val >= _lim_val
-                                )
-                                _access_ok = (status_after == 'active') and not _exp_over and not _quota_over
+                            _access_ok = user_access_allowed(record, now=now_ts)
                             existing_revoked = (existing is not None) and (
                                 status_after != 'active' or not _access_ok
                             )
@@ -12793,14 +12776,13 @@ def _make_user_routes(
                 if self._kick_old_password_sessions(user_id) is False:
                     try:
                         _need_pending_kick = False
-                        _pk_fn = globals().get('pending_password_kicks')
                         with data_lock:
                             _cur_pending = pending_revocations(data)
                             if user_id not in _cur_pending:
                                 data['_pending_revocations'] = sorted(_cur_pending | {user_id})
                                 _need_pending_kick = True
                             if password_changed:
-                                _cur_pk = _pk_fn(data) if callable(_pk_fn) else set()
+                                _cur_pk = pending_password_kicks(data)
                                 if user_id not in _cur_pk:
                                     data['_pending_password_kicks'] = sorted(_cur_pk | {user_id})
                                     _need_pending_kick = True
@@ -12830,24 +12812,7 @@ def _make_user_routes(
                 m, auth_override=pwd, name_override=f"Teyir-Hy2-{user_id}",
                 reality=rcfg, user_id=user_id, vmess=vcfg_active,
                 vlessenc=ecfg_active, anytls=acfg_active, tuic=tcfg_active)
-            _resolve_host = globals().get('_resolve_node_public_host')
-            if callable(_resolve_host):
-                public_ip = _resolve_host(m)
-            else:
-                _cni = globals().get('clean_node_identity')
-                _chs = globals().get('_clean_host_scalar')
-                _has_ident = bool(
-                    (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
-                    or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
-                ) if isinstance(m, dict) else False
-                if _has_ident and callable(_cni):
-                    public_ip = _cni(m)[2]
-                elif isinstance(m, dict):
-                    _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
-                    _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
-                    public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
-                else:
-                    public_ip = '127.0.0.1'
+            public_ip = _resolve_node_public_host(m)
             reality_uri = reality_uri_for_user(
                 rcfg, user_id, public_ip, label=f"Teyir-Reality-{user_id}")
             vmess_uri = vmess_uri_for_user(
@@ -12954,39 +12919,7 @@ def _make_user_routes(
                         password_changed = previous.get('password') != u.get('password')
                         status_disabled = u.get('status') == 'disabled'
                         now_ts = int(time.time())
-                        _uaa = globals().get('user_access_allowed')
-                        if callable(_uaa):
-                            access_revoked = not _uaa(u, now=now_ts)
-                        else:
-                            _st_val = u.get('status', 'active')
-                            _exp_val = u.get('expires_at')
-                            _lim_val = u.get('limit_bytes', 0)
-                            _used_val = u.get('used_bytes', 0)
-                            _exp_bad = False
-                            if _exp_val is not None:
-                                if isinstance(_exp_val, bool):
-                                    _exp_bad = True
-                                else:
-                                    try:
-                                        _exp_f = float(_exp_val)
-                                        _exp_bad = (not (float('-inf') < _exp_f < float('inf'))) or (_exp_f <= now_ts)
-                                    except (TypeError, ValueError, OverflowError):
-                                        _exp_bad = True
-                            _quota_bad = False
-                            if isinstance(_lim_val, bool) or isinstance(_used_val, bool):
-                                _quota_bad = True
-                            else:
-                                try:
-                                    if ((isinstance(_lim_val, float) and (not (float('-inf') < _lim_val < float('inf')) or not _lim_val.is_integer()))
-                                            or (isinstance(_used_val, float) and (not (float('-inf') < _used_val < float('inf')) or not _used_val.is_integer()))):
-                                        _quota_bad = True
-                                    else:
-                                        _lim_i = int(_lim_val)
-                                        _used_i = int(_used_val)
-                                        _quota_bad = (_lim_i < 0 or _used_i < 0 or (_lim_i > 0 and _used_i >= _lim_i))
-                                except (TypeError, ValueError, OverflowError):
-                                    _quota_bad = True
-                            access_revoked = (_st_val != 'active') or _exp_bad or _quota_bad
+                        access_revoked = not user_access_allowed(u, now=now_ts)
                         rotate_user_view_key_on_change(previous, u)
                         result = {k: copy.deepcopy(v) for k, v in u.items() if k not in ('password', 'view_nonce')}
                         # 与 users/list 对齐：同时给 traffic_* 与原始名，任一套都能读到。
@@ -13010,14 +12943,13 @@ def _make_user_routes(
                 if self._kick_old_password_sessions(user_id) is False:
                     try:
                         _need_pending_kick = False
-                        _pk_fn = globals().get('pending_password_kicks')
                         with data_lock:
                             _cur_pending = pending_revocations(data)
                             if user_id not in _cur_pending:
                                 data['_pending_revocations'] = sorted(_cur_pending | {user_id})
                                 _need_pending_kick = True
                             if password_changed:
-                                _cur_pk = _pk_fn(data) if callable(_pk_fn) else set()
+                                _cur_pk = pending_password_kicks(data)
                                 if user_id not in _cur_pk:
                                     data['_pending_password_kicks'] = sorted(_cur_pk | {user_id})
                                     _need_pending_kick = True
@@ -13027,11 +12959,8 @@ def _make_user_routes(
                         _log_ignored('update_kick_queue', _kerr)
             elif not password_changed:
                 # 未改密且恢复准入时（且不在改密待踢集合中），先清理残留待撤权并锁外落盘，防止误踢合法用户或误返 503。
-                _clear_fn = globals().get('_clear_restored_pending_revocation_in_lock')
-                _need_clear_save = False
                 with data_lock:
-                    if callable(_clear_fn):
-                        _need_clear_save = _clear_fn(data, user_id)
+                    _need_clear_save = _clear_restored_pending_revocation_in_lock(data, user_id)
                 if _need_clear_save:
                     try:
                         save_data()
@@ -13142,11 +13071,8 @@ def _make_user_routes(
             if conflict is not None:
                 return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
             # 续费落盘后若锁内重判用户已恢复准入且无未完成改密踢断，则清理残留待撤销记录并持久化。
-            _clear_fn = globals().get('_clear_restored_pending_revocation_in_lock')
-            _need_clear_save = False
             with data_lock:
-                if callable(_clear_fn):
-                    _need_clear_save = _clear_fn(data, user_id)
+                _need_clear_save = _clear_restored_pending_revocation_in_lock(data, user_id)
             if _need_clear_save:
                 try:
                     save_data()
@@ -13391,11 +13317,8 @@ def _make_user_routes(
                         _log_ignored('set_status_kick_queue', _kerr)
             elif want == 'active':
                 # 恢复启用后若锁内重判用户已恢复准入且无未完成改密踢断，则安全移出待撤销队列并落盘。
-                _clear_fn = globals().get('_clear_restored_pending_revocation_in_lock')
-                _need_clear_save = False
                 with data_lock:
-                    if callable(_clear_fn):
-                        _need_clear_save = _clear_fn(data, user_id)
+                    _need_clear_save = _clear_restored_pending_revocation_in_lock(data, user_id)
                 if _need_clear_save:
                     try:
                         save_data()
@@ -14479,9 +14402,8 @@ def _make_node_routes(
                     # 整个 /traffic-speed 变 500 —— 而它是每 2 秒一次的前端
                     # 主轮询，后果是「面板流量整块空白、所有用户都看不到」。
                     entry['used_bytes'] = _safe_int(user.get('used_bytes'))
-                _norm_quota = globals().get('normalize_node_traffic_quota')
                 _q_raw = data.get('node_traffic_quota') if isinstance(data, dict) else None
-                _q_norm = _norm_quota(_q_raw) if callable(_norm_quota) else None
+                _q_norm = normalize_node_traffic_quota(_q_raw)
                 _susp_raw = data.get('traffic_suspend') if isinstance(data, dict) else None
                 _susp_snap = dict(_susp_raw) if isinstance(_susp_raw, dict) else None
                 if isinstance(_susp_snap, dict):
@@ -14499,17 +14421,15 @@ def _make_node_routes(
                 'total_used_bytes': sum(_safe_int(u.get('used_bytes'))
                                         for u in user_speeds.values()),
             }
-            _quota_sum_fn = globals().get('node_traffic_quota_summary')
-            if _q_norm is not None and callable(_quota_sum_fn):
-                _live_counters = None
-                if _q_norm['enabled'] and _q_norm['mode'] in ('iface_tx', 'iface_both'):
-                    try:
-                        _live_counters = node_traffic_counters()
-                    except Exception:
-                        _live_counters = None
-                _resp_payload['node_traffic_quota'] = _quota_sum_fn(
-                    _q_norm, _susp_snap, now_ts=int(time.time()),
-                    live_counters=_live_counters, users_map=_users_map)
+            _live_counters = None
+            if _q_norm['enabled'] and _q_norm['mode'] in ('iface_tx', 'iface_both'):
+                try:
+                    _live_counters = node_traffic_counters()
+                except Exception:
+                    _live_counters = None
+            _resp_payload['node_traffic_quota'] = node_traffic_quota_summary(
+                _q_norm, _susp_snap, now_ts=int(time.time()),
+                live_counters=_live_counters, users_map=_users_map)
 
             return self.reply_json(200, _resp_payload)
 
@@ -15258,7 +15178,6 @@ def _make_maintenance_routes(
                     anytls_enabled = isinstance(_raw_anytls, dict) and _raw_anytls.get('enabled') is True
                     tuic_enabled = isinstance(_raw_tuic, dict) and _raw_tuic.get('enabled') is True
                 _cfg_root = portal_path.parent
-                _st_mod = globals().get('stat')
                 for label, active_fn, enabled_flag, svc_name, cfg_name in (
                     ('AnyTLS', _active_anytls_config, anytls_enabled, ANYTLS_SERVICE, ANYTLS_CONFIG_NAME),
                     ('TUIC', _active_tuic_config, tuic_enabled, TUIC_SERVICE, TUIC_CONFIG_NAME),
@@ -15272,7 +15191,7 @@ def _make_maintenance_routes(
                         cst = cfg_path.lstat()
                         raw_mode = getattr(cst, 'st_mode', 0)
                         if (cfg_path.is_symlink()
-                                or (raw_mode and _st_mod is not None and _st_mod.S_IFMT(raw_mode) and not _st_mod.S_ISREG(raw_mode))
+                                or (raw_mode and stat.S_IFMT(raw_mode) and not stat.S_ISREG(raw_mode))
                                 or not cfg_path.is_file()
                                 or cst.st_size > 4 * 1024 * 1024):
                             raise ValueError('%s 非法或过大' % cfg_name)
@@ -15709,33 +15628,19 @@ def _make_proxy_routes(
                     # 旧实现只在 12000-58000 里随机，撞上订阅端口就会
                     # 「保存成功但 gost 起不来」，然后回滚（2026-10-30 修）。
                     _meta_now = read_meta_file(meta_path)
-                    _rx = globals().get('_read_xray_json')
-                    if _rx is not None:
-                        _cfg_now = _rx('/etc/hysteria/xray.json')
-                    else:
-                        _xp = Path('/etc/hysteria/xray.json')
-                        try:
-                            _cfg_now = (json.loads(_xp.read_bytes().decode('utf-8', errors='replace'))
-                                        if _xp.exists() and not _xp.is_symlink() and _xp.lstat().st_size <= 4 * 1024 * 1024
-                                        else None)
-                        except (OSError, ValueError):
-                            _cfg_now = None
-                        if not isinstance(_cfg_now, dict):
-                            _cfg_now = None
+                    _cfg_now = _read_xray_json('/etc/hysteria/xray.json')
                     _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
                                        'anytls_config', 'tuic_config', 'warp_config', 'port')
                     with data_lock:
                         _data_now = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
                     _avoid = managed_reserved_ports(_meta_now, _data_now, _cfg_now, keep_disabled=True)
                     _avoid |= _listening_ports()
-                    _in_hop = globals().get('_port_in_hop_range')
-                    _hop_blocked = (lambda _p: _in_hop(_p, _meta_now)) if callable(_in_hop) else (lambda _p: False)
                     if port and port in _avoid:
                         # 显式端口也要检查：否则 gost 起不来 → 回滚 →
                         # 用户只看到「应用失败」（2026-10-30 修）。
                         return 400, {'ok': False, 'error':
                             '端口 %d 已被本机占用（Hy2 / 订阅 / 其它服务），请换一个' % port}
-                    if port and _hop_blocked(port):
+                    if port and _port_in_hop_range(port, _meta_now):
                         return 400, {'ok': False, 'error':
                             '端口 %d 落在 Hysteria2 端口跳跃区间内，请换一个端口' % port}
                     candidates = [port] if port else [random.randint(12000, 58000) for _ in range(100)]
@@ -15745,7 +15650,7 @@ def _make_proxy_routes(
                         # 「bind 探测在某些环境会卡住」。_avoid 已经包含 `ss`
                         # 读到的监听端口，判断它即可（2026-10-30 修）。
                         if (candidate in existing or candidate in _avoid
-                                or (not port and (20000 <= candidate <= 40000 or _hop_blocked(candidate)))):
+                                or (not port and (20000 <= candidate <= 40000 or _port_in_hop_range(candidate, _meta_now)))):
                             continue
                         selected = candidate
                         break
@@ -15866,8 +15771,7 @@ def _make_proxy_routes(
                             _xray_del_path = portal_path.parent / 'xray.json'
                         except NameError:
                             _xray_del_path = Path('/etc/hysteria/xray.json')
-                        _rx_del = globals().get('_read_xray_json')
-                        _xray_del_cfg = _rx_del(_xray_del_path) if callable(_rx_del) else None
+                        _xray_del_cfg = _read_xray_json(_xray_del_path)
                         for item in working:
                             if item.get('id') != proxy_id:
                                 continue
@@ -16022,7 +15926,6 @@ def _make_proxy_routes(
                 old_gost_enabled = False
                 had_proxy_services = False
                 previous_proxy_services = None
-                _stat = globals().get('stat')
                 old_assets = {}
 
                 def _snapshot_gost_assets():
@@ -16047,7 +15950,7 @@ def _make_proxy_routes(
                             old_assets[asset_path] = None
                             continue
                         _max_asset_bytes = 128 * 1024 * 1024 if asset_path == gost_binary else 4 * 1024 * 1024
-                        _ast_is_reg = _stat.S_ISREG(_ast.st_mode) if _stat is not None else ((_ast.st_mode & 0o170000) == 0o100000)
+                        _ast_is_reg = stat.S_ISREG(_ast.st_mode)
                         if not _ast_is_reg or _ast.st_size > _max_asset_bytes:
                             return (409, '检测到 GOST 资产路径不是常规文件或体积异常，已拒绝安装：%s' % asset_path)
                         old_assets[asset_path] = (asset_path.read_bytes(), _ast.st_mode & 0o777)
@@ -17773,10 +17676,9 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
                         _warp_probe_cache['value'] = (outbound_ip, connected)
                         _warp_probe_cache['at'] = time.monotonic()
             try:
-                _stat = globals().get('stat')
                 _wcfg_p = Path('/etc/hysteria/config.yaml')
                 _wcfg_st = _wcfg_p.lstat()
-                _wcfg_is_reg = _stat.S_ISREG(_wcfg_st.st_mode) if _stat is not None else ((_wcfg_st.st_mode & 0o170000) == 0o100000)
+                _wcfg_is_reg = stat.S_ISREG(_wcfg_st.st_mode)
                 if not _wcfg_is_reg or _wcfg_st.st_size > 4 * 1024 * 1024:
                     raise ValueError('config.yaml 非法或过大')
                 cfg_text = _wcfg_p.read_bytes().decode('utf-8', errors='replace')
@@ -17923,24 +17825,7 @@ def _make_xray_routes(
                     print('[portal] Reality 端口变更: %s' % port_reason,
                           file=sys.stderr)
 
-                _resolve_host = globals().get('_resolve_node_public_host')
-                if callable(_resolve_host):
-                    public_ip = _resolve_host(m)
-                else:
-                    _cni = globals().get('clean_node_identity')
-                    _chs = globals().get('_clean_host_scalar')
-                    _has_ident = bool(
-                        (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
-                        or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
-                    ) if isinstance(m, dict) else False
-                    if _has_ident and callable(_cni):
-                        public_ip = _cni(m)[2]
-                    elif isinstance(m, dict):
-                        _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
-                        _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
-                        public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
-                    else:
-                        public_ip = '127.0.0.1'
+                public_ip = _resolve_node_public_host(m)
 
                 new_rcfg = {
                     'private_key': priv_key, 'public_key': pub_key, 'short_id': short_id,
@@ -18368,11 +18253,7 @@ def _make_xray_routes(
             try:
                 _cf_fd = os.open(cert_path_str, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0))
                 _cf_st = os.fstat(_cf_fd)
-                _stat_mod = globals().get('stat')
-                _cf_is_reg = (
-                    _stat_mod.S_ISREG(_cf_st.st_mode)
-                    if _stat_mod is not None else ((_cf_st.st_mode & 0o170000) == 0o100000)
-                )
+                _cf_is_reg = stat.S_ISREG(_cf_st.st_mode)
                 if not _cf_is_reg:
                     raise RuntimeError('证书 %s 不是常规文件，%s 不能启用' % (cert_file, protocol))
                 if _cf_st.st_size > _cert_max_bytes:
@@ -18419,24 +18300,7 @@ def _make_xray_routes(
             data 里就留下一个「显示已启用、实际没有」的状态。
             """
             m = read_meta_file(meta_path)
-            _resolve_host = globals().get('_resolve_node_public_host')
-            if callable(_resolve_host):
-                public_ip = _resolve_host(m)
-            else:
-                _cni = globals().get('clean_node_identity')
-                _chs = globals().get('_clean_host_scalar')
-                _has_ident = bool(
-                    (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
-                    or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
-                ) if isinstance(m, dict) else False
-                if _has_ident and callable(_cni):
-                    public_ip = _cni(m)[2]
-                elif isinstance(m, dict):
-                    _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
-                    _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
-                    public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
-                else:
-                    public_ip = '127.0.0.1'
+            public_ip = _resolve_node_public_host(m)
             raw_sn = m.get('server_name')
             domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
             if not domain or not _is_dns_name(domain):
@@ -18579,24 +18443,7 @@ def _make_xray_routes(
             encryption 立刻失效，等于把在用的用户全部踢下线。
             """
             m = read_meta_file(meta_path)
-            _resolve_host = globals().get('_resolve_node_public_host')
-            if callable(_resolve_host):
-                public_ip = _resolve_host(m)
-            else:
-                _cni = globals().get('clean_node_identity')
-                _chs = globals().get('_clean_host_scalar')
-                _has_ident = bool(
-                    (_chs(m.get('public_ip')) if callable(_chs) else (m.get('public_ip') or '').strip())
-                    or (_chs(m.get('server_name')) if callable(_chs) else (m.get('server_name') or '').strip())
-                ) if isinstance(m, dict) else False
-                if _has_ident and callable(_cni):
-                    public_ip = _cni(m)[2]
-                elif isinstance(m, dict):
-                    _ip_fb = m.get('public_ip') if isinstance(m.get('public_ip'), str) else ''
-                    _sn_fb = m.get('server_name') if isinstance(m.get('server_name'), str) else ''
-                    public_ip = _ip_fb.strip() or _sn_fb.strip() or '127.0.0.1'
-                else:
-                    public_ip = '127.0.0.1'
+            public_ip = _resolve_node_public_host(m)
             raw_sn = m.get('server_name')
             domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
             if not domain or not _is_dns_name(domain):
@@ -19035,14 +18882,13 @@ def _make_singbox_routes(
                     data['anytls_config'] = new_cfg
                     users = anytls_users(data)
                 try:
-                    _stat = globals().get('stat')
                     if unit_path.is_symlink():
                         raise RuntimeError('AnyTLS 服务单元不允许为符号链接')
                     previous_unit = None
                     unit_mode = 0o644
                     if unit_path.exists():
                         _au_st = unit_path.lstat()
-                        _au_is_reg = _stat.S_ISREG(_au_st.st_mode) if _stat is not None else ((_au_st.st_mode & 0o170000) == 0o100000)
+                        _au_is_reg = stat.S_ISREG(_au_st.st_mode)
                         if not _au_is_reg or _au_st.st_size > 1024 * 1024:
                             raise RuntimeError('AnyTLS 服务单元不是常规文件或超过 1 MiB 上限')
                         previous_unit = unit_path.read_bytes()
@@ -19054,7 +18900,7 @@ def _make_singbox_routes(
                     previous_file = None
                     if cfg_path.exists():
                         _ac_st = cfg_path.lstat()
-                        _ac_is_reg = _stat.S_ISREG(_ac_st.st_mode) if _stat is not None else ((_ac_st.st_mode & 0o170000) == 0o100000)
+                        _ac_is_reg = stat.S_ISREG(_ac_st.st_mode)
                         if not _ac_is_reg or _ac_st.st_size > 4 * 1024 * 1024:
                             raise RuntimeError('anytls.json 不是常规文件或超过 4 MiB 上限')
                         previous_file = cfg_path.read_bytes()
@@ -19147,16 +18993,8 @@ def _make_singbox_routes(
                     previous_cfg = copy.deepcopy(config_section(data, 'tuic_config'))
                     old = previous_cfg
                     _data_now = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
-                _mrp = globals().get('managed_reserved_ports')
-                if callable(_mrp):
-                    blocked = _mrp(m, _data_now, exclude_key='tuic_config', keep_disabled=True)
-                else:
-                    blocked = set()
-                    _vp = _valid_port(m.get('listen_port'))
-                    if _vp:
-                        blocked.add(_vp)
-                _chr = globals().get('clean_hop_range')
-                _hop_range = _chr(m.get('hop_port_range')) if callable(_chr) else None
+                blocked = managed_reserved_ports(m, _data_now, exclude_key='tuic_config', keep_disabled=True)
+                _hop_range = clean_hop_range(m.get('hop_port_range'))
                 # 在服务锁内选口、发布启用状态并读取最新用户表：并发撤销线程要么已反映于此快照，
                 # 要么看到 enabled=True 并在 tuic_apply_lock 上排队补同步。
                 if _hop_range is not None:
@@ -19180,7 +19018,6 @@ def _make_singbox_routes(
                     data['tuic_config'] = new_cfg
                     users = tuic_users(data)
                 try:
-                    _stat = globals().get('stat')
                     unit_path = Path('/etc/systemd/system/%s.service' % TUIC_SERVICE)
                     _u_sym = getattr(unit_path, 'is_symlink', None)
                     if callable(_u_sym) and _u_sym():
@@ -19188,10 +19025,7 @@ def _make_singbox_routes(
                     _u_lstat = getattr(unit_path, 'lstat', None)
                     if unit_path.exists() and callable(_u_lstat):
                         _tu_st = _u_lstat()
-                        _tu_is_reg = (
-                            (_stat.S_ISREG(_tu_st.st_mode) if _stat is not None else ((_tu_st.st_mode & 0o170000) == 0o100000))
-                            if hasattr(_tu_st, 'st_mode') else True
-                        )
+                        _tu_is_reg = stat.S_ISREG(_tu_st.st_mode)
                         if not _tu_is_reg or _tu_st.st_size > 1024 * 1024:
                             raise RuntimeError('TUIC 服务单元不是常规文件或超过 1 MiB 上限')
                     previous_unit = unit_path.read_bytes() if unit_path.exists() else None
@@ -19204,10 +19038,7 @@ def _make_singbox_routes(
                     _c_lstat = getattr(cfg_path, 'lstat', None)
                     if cfg_path.exists() and callable(_c_lstat):
                         _tc_st = _c_lstat()
-                        _tc_is_reg = (
-                            (_stat.S_ISREG(_tc_st.st_mode) if _stat is not None else ((_tc_st.st_mode & 0o170000) == 0o100000))
-                            if hasattr(_tc_st, 'st_mode') else True
-                        )
+                        _tc_is_reg = stat.S_ISREG(_tc_st.st_mode)
                         if not _tc_is_reg or _tc_st.st_size > 4 * 1024 * 1024:
                             raise RuntimeError('tuic.json 不是常规文件或超过 4 MiB 上限')
                     previous_file = cfg_path.read_bytes() if cfg_path.exists() else None
@@ -19774,9 +19605,8 @@ def _make_network_routes(
                 configured_bbr = ''
                 if conf_path.exists():
                     try:
-                        _stat = globals().get('stat')
                         c_st = conf_path.lstat()
-                        _c_is_reg = _stat.S_ISREG(c_st.st_mode) if _stat is not None else ((c_st.st_mode & 0o170000) == 0o100000)
+                        _c_is_reg = stat.S_ISREG(c_st.st_mode)
                         if _c_is_reg and c_st.st_size <= 1024 * 1024:
                             c_text = conf_path.read_bytes().decode('utf-8', errors='replace')
                         else:
