@@ -212,27 +212,13 @@ class TestPortalAccessGostTrafficCacheAndSelfcheckGuards(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-        fetch_count = [0]
-
-        def fake_urlopen(_req, timeout=8):
-            fetch_count[0] += 1
-            return _Resp()
-
-        env = {
-            'time': SimpleNamespace(time=lambda: 100.0),
-            '_ver_cache_lock': threading.Lock(),
-            '_ver_cache': {'t': 9999.0, 'data': {'portal.py': '0' * 40}},
-            'AWG_REPO': 'example/repo',
-            'urllib': SimpleNamespace(request=SimpleNamespace(
-                Request=lambda url, headers=None: url,
-                urlopen=fake_urlopen,
-            )),
-            'json': json,
-            '_log_ignored': lambda *a, **kw: None,
-        }
-        fn = _load_nested('_remote_root_shas', env)
-        res = fn()
-        self.assertEqual(fetch_count[0], 1, '系统时钟回拨时必须失效陈旧缓存并重新拉取')
+        cache = portal._VersionCache(portal._remote_root_shas, 60)
+        with mock.patch.object(portal.urllib.request, 'urlopen', return_value=_Resp()) as fetch, \
+             mock.patch.object(portal.time, 'time', side_effect=[9999.0, 100.0]), \
+             mock.patch.object(portal.time, 'monotonic', side_effect=[100.0, 100.0, 401.0, 401.0]):
+            cache.get()
+            res = cache.get()
+        self.assertEqual(fetch.call_count, 2, '系统时钟回拨也不应阻碍过期刷新')
         self.assertEqual(res['portal.py'], 'a' * 40)
         self.assertEqual(res['bad_short.py'], '')
         self.assertEqual(res['bad_long.py'], '')

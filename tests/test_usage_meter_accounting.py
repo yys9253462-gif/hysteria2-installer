@@ -558,14 +558,14 @@ class MeterAccountingTest(unittest.TestCase):
         import portal
         env = {'PORTAL_BUNDLE_FILES': portal.PORTAL_BUNDLE_FILES,
                'portal_bundle_version': portal.portal_bundle_version,
-               '_remote_root_shas': lambda: None,
+               'repo_versions': portal._VersionCache(lambda: None, 60),
                'Path': Path, 'PORTAL_SELF': ROOT / 'portal.py', 'AWG_CTL': ROOT / 'awgctl.sh',
-               '_local_blob_sha': blob, '_version_triple': lambda path, name: ('current', 'latest', True),
+               '_local_blob_sha': blob, '_version_triple': lambda path, name, shas: ('current', 'latest', True),
                '_usage_runtime': runtime, 'usage_meter': self.meter,
                'usage_summary': self.meter.summary, 'MASTER_USER_ID': 'admin_master',
                'subprocess': subprocess, 'urllib': urllib, 'json': json,
                'parse_qs': urllib.parse.parse_qs, 'time': __import__('time'),
-               '_ver_cache': {'t':0}, '_core_ver_cache': {'t':0, 'tag':''}, 'core_version_key': lambda value: (), '_log_ignored': lambda where, exc: None}
+               'core_versions': portal._VersionCache(portal._latest_core_version, 30), 'core_version_key': lambda value: (), '_log_ignored': lambda where, exc: None}
         exec(compile(ast.Module(body=[fn], type_ignores=[]), 'version-bundle', 'exec'), env)
         class Handler:
             path = '/fixture/check-version'

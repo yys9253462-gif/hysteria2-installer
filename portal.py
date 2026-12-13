@@ -40,7 +40,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
 from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
@@ -8143,7 +8143,6 @@ def vlessenc_uri_for_user(vcfg, user_id, public_ip, label=None):
 _warp_probe_cache = {}
 _warp_probe_lock = threading.Lock()
 _warp_install_lock = threading.Lock()
-_ver_cache_lock = threading.Lock()
 
 
 _ACCESS_APPLIED = {}
@@ -11335,6 +11334,111 @@ def _local_blob_sha(path):
         return git_blob_sha(p.read_bytes())
     except Exception:
         return None
+
+
+class _VersionCache:
+    """每个数据源独立缓存。过期时只发起一次查询，等待者不占用锁。"""
+
+    def __init__(self, fetch, failure_ttl):
+        self._fetch = fetch
+        self._failure_ttl = failure_ttl
+        self._lock = threading.Lock()
+        self._pending = None
+        self._value = None
+        self._expires = 0.0
+
+    def invalidate(self):
+        # 核心更新完成时可能仍有旧查询在途。旧结果只能交给原来的等待者。
+        with self._lock:
+            self._pending = None
+            self._expires = 0.0
+            self._value = None
+
+    def get(self, force=False):
+        with self._lock:
+            pending = self._pending
+            if pending is None:
+                if not force and time.monotonic() < self._expires:
+                    return copy.copy(self._value)
+                self._pending = Future()
+                current = self._pending
+
+        if pending is not None:
+            try:
+                # 两次核心探测各 5 秒，目录请求 8 秒。保留 HTTP 请求的返回时间。
+                return copy.copy(pending.result(timeout=12))
+            except FutureTimeout:
+                return None
+
+        value = None
+        try:
+            value = self._fetch()
+        except Exception as exc:
+            _log_ignored('version_check', exc)
+        finally:
+            with self._lock:
+                if self._pending is current:
+                    self._value = value
+                    self._expires = time.monotonic() + (300 if value else self._failure_ttl)
+                    self._pending = None
+            current.set_result(value)
+        return copy.copy(value)
+
+
+def _remote_root_shas():
+    """目录只读取一次，面板整包与 AWG 使用同一份 Git blob 清单。"""
+    req = urllib.request.Request(
+        'https://api.github.com/repos/' + AWG_REPO + '/contents/?ref=main',
+        headers={'User-Agent': 'Mozilla/5.0', 'Accept': 'application/vnd.github+json'})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        raw = _read_bounded_bytes(resp, 2 * 1024 * 1024)
+    items = json.loads(raw.decode('utf-8', errors='replace'))
+    if not isinstance(items, list):
+        return None
+    shas = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name, sha = item.get('name'), item.get('sha')
+        if isinstance(name, str) and name:
+            valid = isinstance(sha, str) and re.fullmatch(r'[0-9a-fA-F]{7,64}', sha)
+            shas[name] = sha.lower() if valid else ''
+    return shas or None
+
+
+def _latest_core_version():
+    """匿名 API 限流或异常时，只读取官方发布页的重定向地址。"""
+    headers = {'User-Agent': 'hysteria2-installer'}
+    try:
+        req = urllib.request.Request('https://api.github.com/repos/HyNetworks/hysteria/releases/latest',
+                                     headers=headers)
+        with urllib.request.urlopen(req, timeout=5) as response:
+            release = json.loads(_read_bounded_bytes(response).decode('utf-8', errors='replace'))
+        tag = release.get('tag_name') if isinstance(release, dict) else None
+        if isinstance(tag, str):
+            version = tag.strip().removeprefix('app/').removeprefix('v')
+            if version:
+                return version
+    except Exception:
+        pass
+    req = urllib.request.Request('https://github.com/HyNetworks/hysteria/releases/latest',
+                                 headers=headers, method='HEAD')
+    with urllib.request.urlopen(req, timeout=5) as response:
+        url = response.geturl()
+    if not isinstance(url, str) or not url.startswith(('https://', 'http://')):
+        return ''
+    tail = url.partition('/releases/tag/')[2].split('?', 1)[0].split('#', 1)[0]
+    version = tail.replace('%2F', '/').replace('%2f', '/').strip('/').removeprefix('app/').removeprefix('v')
+    return version if '/' not in version and '..' not in version and len(version) <= 64 else ''
+
+
+def _version_triple(local_path, remote_name, shas):
+    """返回本地短 SHA、远端短 SHA 和更新标记。清单不可用时不误报更新。"""
+    local = _local_blob_sha(local_path)
+    if not local:
+        return ('未安装', '', False)
+    remote = (shas or {}).get(remote_name, '')
+    return (local[:7], remote[:7], bool(remote and local != remote))
 
 
 def _remote_blob_sha(filename, marker=None, ref="main"):
@@ -14760,11 +14864,14 @@ def _make_node_routes(
 
 def _make_maintenance_routes(
     *, data, data_lock, save_data, portal_path, meta_path, unit_suspended, PORTAL_SELF,
-    _active_anytls_config, _active_tuic_config, _core_ver_cache, _remote_root_shas, _usage_runtime,
-    _ver_cache, _version_triple, awg_run, portal_upgrade_lock, reality_apply_lock, usage_meter,
+    _active_anytls_config, _active_tuic_config, _usage_runtime,
+    awg_run, portal_upgrade_lock, reality_apply_lock, usage_meter,
     usage_summary,
 ):
     """版本检查、门户升级和核心生命周期。"""
+    core_versions = _VersionCache(_latest_core_version, failure_ttl=30)
+    repo_versions = _VersionCache(_remote_root_shas, failure_ttl=60)
+
     class MaintenanceRoutes:
         def _h_post_do_upgrade(self, prefix):
             if not self.is_authenticated():
@@ -14964,11 +15071,7 @@ def _make_maintenance_routes(
                             job = {'state': 'failed', 'error': str(exc)[:300]}
                         with data_lock:
                             data['core_upgrade'] = dict(job, finished_at=int(time.time()))
-                        try:
-                            with _ver_cache_lock:
-                                _core_ver_cache['t'] = 0.0
-                        except NameError:
-                            _core_ver_cache['t'] = 0.0
+                        core_versions.invalidate()
                         # 结果已在内存，界面能读到；落盘失败只记日志（2026-11-04 修）：旧实现让
                         # 线程带着 traceback 死掉，磁盘上的任务一直是 running，重启后被当成中断任务。
                         try:
@@ -15356,15 +15459,8 @@ def _make_maintenance_routes(
             if hasattr(self, '_extend_deadline'):
                 self._extend_deadline(45)
             query = parse_qs(self.path.split('?', 1)[1]) if '?' in self.path else {}
-            if query.get('force', ['0'])[0] == '1':
-                try:
-                    with _ver_cache_lock:
-                        _ver_cache['t'] = 0.0
-                        _core_ver_cache['t'] = 0.0
-                except NameError:
-                    _ver_cache['t'] = 0.0
-                    _core_ver_cache['t'] = 0.0
-            core_curr, core_latest, core_has_update = '未知', '', False
+            force = query.get('force', ['0'])[0] == '1'
+            core_curr, core_has_update = '未知', False
             try:
                 out = subprocess.run(['/usr/local/bin/hysteria', 'version'], capture_output=True, text=True, errors='replace', timeout=3).stdout
                 for line in out.splitlines():
@@ -15373,58 +15469,7 @@ def _make_maintenance_routes(
                         break
             except Exception as exc:
                 _log_ignored('core_version', exc)
-            now = time.time()
-            try:
-                with _ver_cache_lock:
-                    core_cached_t = _core_ver_cache['t']
-                    core_cached_tag = _core_ver_cache['tag']
-            except NameError:
-                core_cached_t = _core_ver_cache['t']
-                core_cached_tag = _core_ver_cache['tag']
-            if now - core_cached_t >= (300 if core_cached_tag else 30):
-                try:
-                    req = urllib.request.Request('https://api.github.com/repos/HyNetworks/hysteria/releases/latest',
-                                                 headers={'User-Agent': 'hysteria2-installer'})
-                    with urllib.request.urlopen(req, timeout=5) as response:
-                        release = json.loads(_read_bounded_bytes(response).decode('utf-8', errors='replace'))
-                    raw_tag = release.get('tag_name') if isinstance(release, dict) else None
-                    new_tag = (
-                        raw_tag.strip().removeprefix('app/').removeprefix('v')
-                        if isinstance(raw_tag, str) else ''
-                    )
-                except Exception:
-                    new_tag = ''
-                if not new_tag:
-                    # 接口匿名限流或临时异常时，回退至官方发布页重定向仅头探测（不下载正文）。
-                    try:
-                        req_web = urllib.request.Request(
-                            'https://github.com/HyNetworks/hysteria/releases/latest',
-                            headers={'User-Agent': 'hysteria2-installer'},
-                            method='HEAD')
-                        with urllib.request.urlopen(req_web, timeout=5) as response:
-                            final_url = response.geturl() if hasattr(response, 'geturl') else ''
-                        if isinstance(final_url, str) and (
-                                final_url.startswith('https://') or final_url.startswith('http://')):
-                            marker = '/releases/tag/'
-                            idx = final_url.find(marker)
-                            if idx != -1:
-                                tail = final_url[idx + len(marker):].split('?', 1)[0].split('#', 1)[0]
-                                tail = tail.replace('%2F', '/').replace('%2f', '/').strip('/')
-                                tail = tail.removeprefix('app/').removeprefix('v')
-                                if tail and '/' not in tail and '..' not in tail and len(tail) <= 64:
-                                    new_tag = tail
-                    except Exception:
-                        new_tag = ''
-                try:
-                    with _ver_cache_lock:
-                        _core_ver_cache['tag'] = new_tag
-                        _core_ver_cache['t'] = now
-                except NameError:
-                    _core_ver_cache['tag'] = new_tag
-                    _core_ver_cache['t'] = now
-                core_latest = new_tag
-            else:
-                core_latest = core_cached_tag
+            core_latest = core_versions.get(force=force) or ''
             if core_version_key(core_curr) and core_version_key(core_latest):
                 core_has_update = core_version_key(core_latest) > core_version_key(core_curr)
 
@@ -15433,12 +15478,13 @@ def _make_maintenance_routes(
             # 导致 portal_has_update 恒为 False、「更新面板」按钮永远不显示。
             local_bundle = {name: _local_blob_sha(PORTAL_SELF.parent / name)
                             for name in PORTAL_BUNDLE_FILES}
-            bundle_version = portal_bundle_version(local_bundle, _remote_root_shas())
+            remote_files = repo_versions.get(force=force)
+            bundle_version = portal_bundle_version(local_bundle, remote_files)
             portal_curr = bundle_version['current']
             portal_latest = bundle_version['latest']
             portal_has_update = bundle_version['has_update']
             awg_curr, awg_latest, awg_has_update = _version_triple(
-                AWG_CTL, 'awgctl.sh')
+                AWG_CTL, 'awgctl.sh', remote_files)
 
             return self.reply_json(200, {
                 'ok': True,
@@ -21642,88 +21688,6 @@ def serve(path):
         return False
 
 
-    # 远端根目录文件 sha 的短缓存。
-    # 必要性：版本检查会在每次页面加载时触发，而 GitHub 未认证 API 限 60 次/小时/IP。
-    # 用「目录列表」接口一次拿回所有文件的 sha（而不是逐文件取），再叠 5 分钟缓存，
-    # 把每次检查的 API 调用压到 1 次。
-    _ver_cache = {'t': 0.0, 'data': None}
-    _core_ver_cache = {'t': 0.0, 'tag': ''}
-
-    def _remote_root_shas():
-        now = time.time()
-        # 失败也缓存 60 秒（2026-11-06 修）：旧实现失败不记缓存，每次打开页面都再请求两次
-        # GitHub（各 8 秒超时）；限流后一直被限流，GitHub 不通时页面多等 16 秒。
-        try:
-            with _ver_cache_lock:
-                cached_t = _ver_cache['t']
-                cached_data = _ver_cache['data']
-        except NameError:
-            cached_t = _ver_cache['t']
-            cached_data = _ver_cache['data']
-        ttl = 300 if cached_data is not None else 60
-        if cached_t and 0 <= now - cached_t < ttl:
-            return dict(cached_data) if isinstance(cached_data, dict) else cached_data
-        try:
-            req = urllib.request.Request(
-                'https://api.github.com/repos/' + AWG_REPO + '/contents/?ref=main',
-                headers={'User-Agent': 'Mozilla/5.0',
-                         'Accept': 'application/vnd.github+json'})
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                try:
-                    raw = resp.read(2 * 1024 * 1024 + 1)
-                except TypeError:
-                    raw = resp.read()
-                if len(raw) > 2 * 1024 * 1024:
-                    raise ValueError('远端目录清单响应过大')
-                items = json.loads(raw.decode('utf-8', errors='replace'))
-            # GitHub 在限流/出错时返回的是对象（{"message": ...}），不是列表；
-            # 旧写法 `for it in items` 直接抛 TypeError，虽然被下面 except 兜住，
-            # 但每次都白跑一遍请求且永远拿不到缓存。
-            def _valid_blob_sha(val):
-                if isinstance(val, str) and 7 <= len(val) <= 64 and all(c in '0123456789abcdefABCDEF' for c in val):
-                    return val.lower()
-                return ''
-            shas = ({it['name']: _valid_blob_sha(it.get('sha'))
-                     for it in items
-                     if isinstance(it, dict) and isinstance(it.get('name'), str) and it['name']}
-                    if isinstance(items, list) else {})
-            if shas:
-                try:
-                    with _ver_cache_lock:
-                        _ver_cache['t'] = now
-                        _ver_cache['data'] = shas
-                except NameError:
-                    _ver_cache['t'] = now
-                    _ver_cache['data'] = shas
-                return dict(shas)
-        except Exception as exc:
-            _log_ignored('version_check', exc)
-        try:
-            with _ver_cache_lock:
-                _ver_cache['t'] = now
-                _ver_cache['data'] = None
-        except NameError:
-            _ver_cache['t'] = now
-            _ver_cache['data'] = None
-        return None
-
-    def _version_triple(local_path, remote_name):
-        """返回 (本地短sha, 远端短sha, 是否有更新)。
-
-        用 git blob sha 比对而不是「日期常量」或「提交 sha」：
-          - 面板文件本身不带 git 元数据，拿不到本地提交 sha；
-          - blob sha 只取决于文件内容，远端 sha 能从 API 的 JSON 直接取到。
-        远端取不到时返回 has_update=False —— 宁可漏报也不误报"有新版本"。
-        """
-        loc = _local_blob_sha(local_path)
-        if not loc:
-            return ('未安装', '', False)
-        shas = _remote_root_shas() or {}
-        rem = shas.get(remote_name, '')
-        if not rem:
-            return (loc[:7], '', False)
-        return (loc[:7], rem[:7], loc != rem)
-
     def awg_run(args, timeout=420, refuse_if_suspended=False):
         """调用 hy2-awgctl。返回 (returncode, stdout, stderr)。
 
@@ -22016,8 +21980,7 @@ def serve(path):
         data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
         meta_path=meta_path, unit_suspended=unit_suspended, PORTAL_SELF=PORTAL_SELF,
         _active_anytls_config=_active_anytls_config, _active_tuic_config=_active_tuic_config,
-        _core_ver_cache=_core_ver_cache, _remote_root_shas=_remote_root_shas,
-        _usage_runtime=_usage_runtime, _ver_cache=_ver_cache, _version_triple=_version_triple,
+        _usage_runtime=_usage_runtime,
         awg_run=awg_run, portal_upgrade_lock=portal_upgrade_lock,
         reality_apply_lock=reality_apply_lock, usage_meter=usage_meter, usage_summary=usage_summary,
     )
