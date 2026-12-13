@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from installer_script_fixture import generated_tool
+from installer_script_fixture import generated_tool, installer_functions
 
 ROOT = Path(__file__).resolve().parents[1]
 BASH = (r'C:\Program Files\Git\bin\bash.exe' if os.name == 'nt' else shutil.which('bash'))
@@ -73,10 +73,11 @@ class MeterBundleGuardTests(unittest.TestCase):
 
     def test_terminal_upgrade_is_all_or_nothing_when_cache_is_stale(self):
         source = (ROOT / 'install.sh').read_text(encoding='utf-8')
-        start = source.index('    REPO="yys9253462-gif/hysteria2-installer"', source.index('elif [[ "$TARGET" == "portal" ]]'))
-        # 此测试仅验证真实下载/校验段；事务行为由 terminal transaction 测试执行。
-        end = source.index('    if [[ "$_file_ok" == "1" ]]; then', start)
-        block = source[start:end]
+        tool = generated_tool(source, 'do_upgrade.sh')
+        start = tool.index('    AWG_REPO=', tool.index('elif [[ "$TARGET" == "portal" ]]'))
+        # 仅运行真实生成脚本中的下载和校验段，事务由独立的发布用例覆盖。
+        end = tool.index('    if [[ "$_file_ok" == "1" ]]; then', start)
+        block = tool[start:end]
         for stale in (False, True):
             with self.subTest(stale=stale), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -155,7 +156,8 @@ portal_files_ok() { return 0; }
 portal_remote_blob_shas() { [[ "$1" == aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ]] || return 1; echo "x aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; }
 portal_verify_blobs() { return 0; }
 '''.replace('PAYLOAD', '{"sha":"' + 'a' * 40 + '"}' if resolve else '{}')
-                result = self.run_shell(script + 'portal_fetch_py() {' + body +
+                result = self.run_shell(script + installer_functions(source, 'portal_resolve_main') +
+                                        'portal_fetch_py() {' + body +
                                         '\n}\nportal_fetch_py "$PWD"\n', root)
                 self.assertEqual(result.returncode == 0, resolve, result.stderr)
                 self.assertEqual((root / 'pinned').exists(), resolve)

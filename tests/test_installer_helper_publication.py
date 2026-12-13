@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 
-from installer_script_fixture import UPGRADE_FUNCTIONS, installer_functions
+from installer_script_fixture import UPGRADE_FUNCTIONS, installer_functions, installer_manifest
 
 BASH = shutil.which('bash')
 NAMES = ('do_upgrade.sh', 'toggle_warp.sh')
@@ -92,7 +92,8 @@ _publish_portal_helper "$1"
         source = (Path(__file__).resolve().parents[1] / 'install.sh').read_text(encoding='utf-8')
         dest = self.directory / 'do_upgrade.sh'
         dest.write_bytes(OLD)
-        script = (installer_functions(source, '_publish_portal_helper', *UPGRADE_FUNCTIONS)
+        script = (installer_manifest(source)
+                  + installer_functions(source, '_publish_portal_helper', *UPGRADE_FUNCTIONS)
                   + 'HY2_DIR="$PWD"\nunset -f config_tls_cert\n_write_portal_upgrade_script\n')
         result = subprocess.run([BASH, '-s'], cwd=self.directory, input=script.encode('utf-8'),
                                 capture_output=True, timeout=8)

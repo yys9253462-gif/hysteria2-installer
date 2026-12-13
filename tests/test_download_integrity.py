@@ -687,7 +687,7 @@ echo "empty=$(portal_verify_blobs "{d}" "" && echo YES || echo NO)"
         tests/test_meter_bundle_guard.py 里的桩把 blob 校验替换成了恒真，
         只靠那个桩无法证明校验真的生效。
         """
-        fns = ('hy2_git_blob_sha', 'portal_remote_blob_shas', 'portal_verify_blobs',
+        fns = ('hy2_git_blob_sha', 'portal_resolve_main', 'portal_remote_blob_shas', 'portal_verify_blobs',
                'portal_files_ok', 'portal_fetch_files', 'portal_fetch_py')
         helpers = '\n'.join(extract_install_fn(n) for n in fns)
         body = 'def page_html():\n    return "ok"\n'

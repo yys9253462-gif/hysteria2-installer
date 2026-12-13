@@ -212,7 +212,7 @@ portal_remote_blob_shas "{ref}"
     @unittest.skipUnless(BASH, '需要 bash 执行脚本验证')
     def test_portal_fetch_py_succeeds_under_full_api_ratelimit_and_reports_token_hint_when_all_down(self):
         """接口全限流时可凭订阅源、官方归档与加速源完成整包校验；全不可达时保留三源原因与令牌提示。"""
-        fns = ('hy2_git_blob_sha', 'portal_remote_blob_shas', 'portal_verify_blobs',
+        fns = ('hy2_git_blob_sha', 'portal_resolve_main', 'portal_remote_blob_shas', 'portal_verify_blobs',
                'portal_files_ok', 'portal_fetch_files', 'portal_fetch_py')
         helpers = '\n'.join(_extract_install_fn(n) for n in fns)
         ref = 'c' * 40

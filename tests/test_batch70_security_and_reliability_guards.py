@@ -769,8 +769,8 @@ class Batch70SecurityAndReliabilityGuardsTests(unittest.TestCase):
 
     # ------------------------------------------------------------------ #70-8
     @unittest.skipUnless(BASH_BIN, '需要 bash')
-    def test_70_8_install_sh_29_curl_https_proto_redir_and_max_redirs(self):
-        """#70-8：install.sh 及 do_upgrade.sh 全部 29 处远端加密 curl -L 强制加密重定向与跳数上限，且保留纯 http 触发。"""
+    def test_70_8_install_sh_curl_https_proto_redir_and_max_redirs(self):
+        """#70-8：install.sh 及 do_upgrade.sh 全部远端加密 curl -L 强制加密重定向与跳数上限，且保留纯 http 触发。"""
         curl_l_lines = []
         for idx, line in enumerate(INSTALL_SRC.splitlines(), 1):
             s = line.strip()
@@ -779,7 +779,8 @@ class Batch70SecurityAndReliabilityGuardsTests(unittest.TestCase):
             if re.search(r'\bcurl\s+-[A-Za-z]*L[A-Za-z]*\b', line):
                 curl_l_lines.append((idx, s))
 
-        self.assertEqual(len(curl_l_lines), 29, f'预期 29 处远端加密 curl -L，实际 {len(curl_l_lines)} 处')
+        # 安装器和生成工具共享提交与清单读取，重复的两条 curl 已合并。
+        self.assertEqual(len(curl_l_lines), 27, f'预期 27 处远端加密 curl -L，实际 {len(curl_l_lines)} 处')
         for idx, s in curl_l_lines:
             self.assertIn("--proto '=https'", s, f'第 {idx} 行缺少 --proto \'=https\': {s}')
             self.assertIn("--proto-redir '=https'", s, f'第 {idx} 行缺少 --proto-redir \'=https\': {s}')

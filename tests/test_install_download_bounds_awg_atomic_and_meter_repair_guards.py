@@ -55,8 +55,8 @@ class InstallDownloadBoundsAwgAtomicAndMeterRepairGuardsTests(unittest.TestCase)
         self.assertRegex(body, r"trap\s+'.*'\s+RETURN", 'install_binary 必须注册 RETURN 清理临时文件')
 
     def test_portal_fetch_and_blob_shas_bound_download_sizes(self):
-        """portal_fetch_files / portal_remote_blob_shas / portal_fetch_py 必须全部带 --max-filesize 上限。"""
-        for fn_name in ('portal_fetch_files', 'portal_remote_blob_shas', 'portal_fetch_py'):
+        """portal_fetch_files / portal_remote_blob_shas / portal_resolve_main 必须全部带 --max-filesize 上限。"""
+        for fn_name in ('portal_fetch_files', 'portal_remote_blob_shas', 'portal_resolve_main'):
             body = _extract_fn(fn_name)
             self.assertIn('--max-filesize ', body, f'{fn_name} 必须对 curl 施加 --max-filesize 限制')
         self.assertRegex(_extract_fn('portal_remote_blob_shas'), r"trap\s+'.*'\s+RETURN",

@@ -4508,32 +4508,24 @@ elif [[ "$TARGET" == "portal" ]]; then
     # 而且不把查询串算进缓存键（加 ?cb=<时间戳> 无效）。按 API → jsDelivr → raw 回退。
     # 说明：Web 控制台的面板自更新已不走本脚本（它在 portal.py 内部用同一套回退
     # 取文件并原子替换），这里保留是为了手工调用 do_upgrade.sh portal 的场景。
-    REPO="yys9253462-gif/hysteria2-installer"
-    # 固定一次提交后，所有回退源都读取相同快照。
-    _bundle_ref="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${REPO}/commits/main" |
-        python3 -I -c 'import json,re,sys; s=json.load(sys.stdin).get("sha", ""); assert re.fullmatch("[0-9a-f]{40}", s); print(s)')" || exit 1
+EOUG
+    # 生成时写入同一份文件清单和身份校验函数。旧节点可独立运行，不需要保留安装器。
+    [[ -n "${AWG_REPO:-}" && -n "${PORTAL_FILES:-}" && -n "${METER_FILES:-}" ]] || return 1
+    printf '    AWG_REPO=%q\n    PORTAL_FILES=%q\n    METER_FILES=%q\n' \
+        "$AWG_REPO" "$PORTAL_FILES" "$METER_FILES" || return 1
+    declare -f portal_resolve_main portal_remote_blob_shas hy2_git_blob_sha portal_files_ok || return 1
+    cat <<'EOUGFETCH' || return 1
+    _bundle_ref="$(portal_resolve_main)" || _bundle_ref=""
     [[ "$_bundle_ref" =~ ^[0-9a-f]{40}$ ]] || { echo "无法固定门户版本，保留全部旧文件" >&2; exit 1; }
     _bundle_dir="$(mktemp -d)" || { echo "创建门户暂存目录失败，保留全部旧文件" >&2; exit 1; }
     [[ -n "$_bundle_dir" && -d "$_bundle_dir" ]] || { echo "门户暂存目录无效，保留全部旧文件" >&2; exit 1; }
     _bundle_map=""
     trap '_rc=$?; rm -f "${_bundle_map:-}"; [[ $_rc -ne 0 ]] && rm -rf "${_bundle_dir:-}"' EXIT
-    _bundle_files="portal.py portal_assets.py usage-meter-core-20261007-v1.py usage-meter-readers-20261007-v1.py usage-meter-runtime-20261007-v1.py usage-meter-xray-config-20261007-v1.py"
-    # 本脚本是独立生成的文件，不能依赖 install.sh 里的函数：内联 git blob 身份计算。
-    # blob sha = sha1("blob <len>\0" + content)，与 GitHub contents API 的 sha 一致，
-    # 注意它**不等于**文件的 sha1。
-    _blob_sha() {
-        local _f="$1" _n
-        _n="$(wc -c < "$_f" | tr -d '[:space:]')"
-        [[ "$_n" =~ ^[0-9]+$ ]] || return 1
-        { printf 'blob %s\0' "$_n"; cat -- "$_f"; } | sha1sum | awk '{print $1}'
-    }
-    # 该 commit 下每个文件的 git blob 身份（contents API 一次取回全部 sha）。
-    # 只有内容与该身份一致才算通过 —— 只校验 marker 挡不住 CDN 返回与所 pin
-    # commit 不符的内容。
+    _bundle_files="$PORTAL_FILES $METER_FILES"
     _bundle_map="$(mktemp)" || { rm -rf "$_bundle_dir"; echo "创建文件身份临时文件失败，保留全部旧文件" >&2; exit 1; }
     [[ -n "$_bundle_map" ]] || { rm -rf "$_bundle_dir"; echo "文件身份临时文件路径为空，保留全部旧文件" >&2; exit 1; }
-    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 20 --max-filesize 2097152 -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${REPO}/contents/?ref=${_bundle_ref}" -o "$_bundle_map" 2>/dev/null; then
+    # 只有官方目录请求不可用时才允许使用同一提交的官方归档。
+    if ! portal_remote_blob_shas "$_bundle_ref" --terminal $_bundle_files > "$_bundle_map"; then
         rm -rf "$_bundle_dir" "$_bundle_map"
         echo "无法取得 ${_bundle_ref:0:7} 的文件身份，保留全部旧文件" >&2
         exit 1
@@ -4546,19 +4538,7 @@ elif [[ "$TARGET" == "portal" ]]; then
             usage-meter-core-*|usage-meter-runtime-*) _marker='ACCOUNTING_REVISION = "2026-10-12-real-usage-v2"' ;;
             *) _marker='def ' ;;
         esac
-        _want_sha="$(python3 -I -c '
-import json, re, sys
-try:
-    items = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    sys.exit(1)
-for it in items if isinstance(items, list) else []:
-    if isinstance(it, dict) and it.get("name") == sys.argv[2]:
-        s = it.get("sha") or ""
-        if re.fullmatch(r"[0-9a-f]{40}", s):
-            print(s)
-        break
-' "$_bundle_map" "$_m" 2>/dev/null)" || _want_sha=""
+        _want_sha="$(awk -v n="$_m" '$1==n{print $2}' "$_bundle_map")" || _want_sha=""
         if [[ ! "$_want_sha" =~ ^[0-9a-f]{40}$ ]]; then
             rm -rf "$_bundle_dir" "$_bundle_map"
             echo "无法取得 ${_m}@${_bundle_ref:0:7} 的预期身份，保留全部旧文件" >&2
@@ -4566,13 +4546,13 @@ for it in items if isinstance(items, list) else []:
         fi
         _tmp_m="$_bundle_dir/$_m"
         _file_ok=0
-        for _url in "https://api.github.com/repos/${REPO}/contents/${_m}?ref=${_bundle_ref}" \
-                    "https://cdn.jsdelivr.net/gh/${REPO}@${_bundle_ref}/${_m}" \
-                    "https://raw.githubusercontent.com/${REPO}/${_bundle_ref}/${_m}"; do
+        for _url in "https://api.github.com/repos/${AWG_REPO}/contents/${_m}?ref=${_bundle_ref}" \
+                    "https://cdn.jsdelivr.net/gh/${AWG_REPO}@${_bundle_ref}/${_m}" \
+                    "https://raw.githubusercontent.com/${AWG_REPO}/${_bundle_ref}/${_m}"; do
             if curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --max-filesize 10485760 -H "Accept: application/vnd.github.raw" "$_url" -o "$_tmp_m" 2>/dev/null &&
                grep -Fq "$_marker" "$_tmp_m" &&
                python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1],encoding="utf-8").read())' "$_tmp_m" 2>/dev/null &&
-               [[ "$(_blob_sha "$_tmp_m")" == "$_want_sha" ]]; then
+               [[ "$(hy2_git_blob_sha "$_tmp_m")" == "$_want_sha" ]]; then
                 _file_ok=1; break
             fi
         done
@@ -4583,6 +4563,10 @@ for it in items if isinstance(items, list) else []:
         fi
     done
     rm -f "$_bundle_map"
+    if ! portal_files_ok "$_bundle_dir"; then
+        echo "门户整包兼容性校验失败，保留全部旧文件" >&2
+        exit 1
+    fi
     if [[ "$_file_ok" == "1" ]]; then
         # 配置自愈在持有跨进程锁的事务内执行，与发布/验证/回滚串行。
         if ! cat > "$_bundle_dir/repair-config.sh" <<'PORTALREPAIR'
@@ -4593,7 +4577,7 @@ for it in items if isinstance(items, list) else []:
         log_info() { printf '%s\n' "$1"; }
         log_warn() { printf '%s\n' "$1" >&2; }
         log_err()  { printf '%s\n' "$1" >&2; }
-EOUG
+EOUGFETCH
     declare -f traffic_stats_secret portal_write_meter_config config_tls_cert sync_cert_meta \
         _publish_selfheal_file _write_selfheal_files _enable_cert_selfheal || return 1
     cat <<'EOUGTAIL'
@@ -5005,7 +4989,7 @@ portal_files_ok() {
     [[ -s "${dir}/portal.py" ]] && grep -q 'def page_html' "${dir}/portal.py" 2>/dev/null || return 1
     [[ -s "${dir}/portal_assets.py" ]] && grep -q 'SCRIPT = r' "${dir}/portal_assets.py" 2>/dev/null || return 1
     # 计量模块：缺任何一个都不算通过（理由见 METER_FILES 处的注释）
-    local m
+    local m f
     for m in $METER_FILES; do
         [[ -s "${dir}/${m}" ]] || return 1
     done
@@ -5076,41 +5060,71 @@ portal_fetch_files() {
     return 0
 }
 
+# 只向官方主站回退。必须拿到完整提交，正文不能从浮动分支拉取。
+portal_resolve_main() {
+    local ref="" repo="$AWG_REPO"
+    ref="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${repo}/commits/main" 2>/dev/null |
+        python3 -I -c 'import json, sys
+obj = json.load(sys.stdin)
+sha = obj.get("sha") if isinstance(obj, dict) else None
+if isinstance(sha, str):
+    print(sha)' 2>/dev/null)" || ref=""
+    if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+        ref="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 "https://github.com/${repo}/commits/main.atom" 2>/dev/null |
+            python3 -I -c 'import re, sys
+m = re.search(r"/commit/([0-9a-f]{40})(?![0-9a-fA-F])", sys.stdin.read())
+if m:
+    print(m.group(1))' 2>/dev/null)" || return 1
+    fi
+    [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || return 1
+    printf '%s\n' "$ref"
+}
+
 # 取某个提交下仓库根目录各文件的对象哈希身份，输出 "文件名 哈希" 每行一条。
 # 优先走目录列表接口一次取回全部哈希；若匿名接口被限流或不可用，则自动回退至同源官方
 # 固定提交源码归档包（不计匿名接口额度），在内存中安全计算同等对象哈希。
 # 两个官方源都取不到时返回 1 —— 调用方必须闭环拒放。
 portal_remote_blob_shas() {
-    local ref="${1:-}" json="" tarball="" out=""
+    local ref="${1:-}" json="" tarball="" out="" max_listing=4194304
     trap 'trap - RETURN; rm -f "${json:-}" "${tarball:-}"' RETURN
     [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || return 1
+    shift
+    if [[ "${1:-}" == --terminal ]]; then
+        max_listing=2097152
+        shift
+    fi
     json="$(umask 077; mktemp)" || return 1
-    if curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 20 --max-filesize 4194304 -H "Accept: application/vnd.github+json" \
+    if curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 20 --max-filesize "$max_listing" -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${AWG_REPO}/contents/?ref=${ref}" -o "$json" 2>/dev/null; then
-        out="$(python3 -I -c '
+        # 服务器已返回清单时，缺件、重复或错误不能由另一个来源悄悄覆盖。
+        python3 -I -c '
 import json, re, sys
-try:
-    items = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    sys.exit(1)
+with open(sys.argv[1], encoding="utf-8") as source:
+    items = json.load(source)
 if not isinstance(items, list):
     sys.exit(1)
-rows = []
-for it in items:
-    if not isinstance(it, dict):
+required = set(sys.argv[2:])
+rows = {}
+seen = set()
+for item in items:
+    if not isinstance(item, dict):
         continue
-    name, sha = it.get("name"), it.get("sha")
-    if isinstance(name, str) and name and not any(c.isspace() for c in name) and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
-        rows.append(name + " " + sha)
-if not rows:
+    name, sha = item.get("name"), item.get("sha")
+    if not isinstance(name, str) or not name or any(c.isspace() for c in name):
+        continue
+    if required and name not in required:
+        continue
+    if name in seen:
+        sys.exit(1)
+    seen.add(name)
+    if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+        rows[name] = sha
+if not rows or not required.issubset(rows):
     sys.exit(1)
-print("\n".join(rows))
-' "$json" 2>/dev/null)" || out=""
-        if [[ -n "$out" ]]; then
-            rm -f "$json"
-            printf '%s\n' "$out"
-            return 0
-        fi
+for name, sha in rows.items():
+    print(name, sha)
+' "$json" "$@" 2>/dev/null || return 1
+        return 0
     fi
     rm -f "$json"
     json=""
@@ -5126,14 +5140,13 @@ print("\n".join(rows))
     out="$(python3 -I -c '
 import hashlib, re, sys, tarfile
 max_member = 8 * 1024 * 1024
-rows = []
+ref, required = sys.argv[2], set(sys.argv[3:])
+rows = {}
 seen = set()
 top_dirs = set()
 try:
     with tarfile.open(sys.argv[1], "r:gz") as tf:
         for m in tf.getmembers():
-            if not m.isfile() or m.size < 0 or m.size > max_member:
-                continue
             rel = m.name[2:] if m.name.startswith("./") else m.name
             parts = rel.split("/")
             if len(parts) != 2:
@@ -5141,10 +5154,18 @@ try:
             top, name = parts[0], parts[1]
             if not top or top in (".", "..") or not name or name in (".", "..") or any(c.isspace() for c in name):
                 continue
+            if not top.endswith("-" + ref):
+                sys.exit(1)
+            if not m.isfile() or m.size < 0 or m.size > max_member:
+                if name in required:
+                    sys.exit(1)
+                continue
             top_dirs.add(top)
             if len(top_dirs) > 1 or name in seen:
                 sys.exit(1)
             seen.add(name)
+            if required and name not in required:
+                continue
             fh = tf.extractfile(m)
             if fh is None:
                 continue
@@ -5153,13 +5174,14 @@ try:
                 continue
             sha = hashlib.sha1(("blob %d\0" % len(raw)).encode("ascii") + raw).hexdigest()
             if re.fullmatch(r"[0-9a-f]{40}", sha):
-                rows.append(name + " " + sha)
+                rows[name] = sha
 except Exception:
     sys.exit(1)
-if not rows:
+if not rows or not required.issubset(rows):
     sys.exit(1)
-print("\n".join(rows))
-' "$tarball" 2>/dev/null)" || { rm -f "$tarball"; return 1; }
+for name, sha in rows.items():
+    print(name, sha)
+' "$tarball" "$ref" "$@" 2>/dev/null)" || { rm -f "$tarball"; return 1; }
     rm -f "$tarball"
     [[ -n "$out" ]] || return 1
     printf '%s\n' "$out"
@@ -5195,28 +5217,9 @@ portal_fetch_py() {
     PORTAL_FETCH_ERR=""
     PORTAL_FETCH_FILES_ERR=""
     PORTAL_FETCH_ALL_VERIFY_FAILED=0
-    # 只解析一次 main，防止下载过程中 main 前进导致整包跨版本。
+    # 整包固定一次提交，三源都只取该版本。
     local PORTAL_FETCH_REF
-    # 先问 GitHub API；它被限流（匿名每 IP 60 次/小时，共享 IP 极常见）时
-    # 退回 jsDelivr 的 resolved 接口 —— 同样给出 main 对应的**具体 commit**，
-    # 于是「锁定一次提交、三源取同一份」的保证不变，又不会因为限流装不上。
-    PORTAL_FETCH_REF="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${repo}/commits/main" 2>/dev/null |
-        python3 -I -c 'import json,re,sys
-try:
-    obj=json.load(sys.stdin)
-    s=obj.get("sha","") if isinstance(obj, dict) else ""
-except Exception: s=""
-assert isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s); print(s)' 2>/dev/null)" || PORTAL_FETCH_REF=""
-    if [[ ! "$PORTAL_FETCH_REF" =~ ^[0-9a-f]{40}$ ]]; then
-        # 次选：仓库的 commits Atom feed。它由 github.com 直接提供、不计 API 额度，
-        # 且条目里带完整 40 位 commit —— 一样能锁定到具体提交。
-        # （jsDelivr 的 resolved 接口对分支名返回 null，不能用作回退。）
-        PORTAL_FETCH_REF="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 "https://github.com/${repo}/commits/main.atom" 2>/dev/null |
-            python3 -I -c 'import re,sys
-m=re.search(r"/commit/([0-9a-f]{40})", sys.stdin.read())
-assert m; print(m.group(1))' 2>/dev/null)" || PORTAL_FETCH_REF=""
-    fi
-    if [[ ! "$PORTAL_FETCH_REF" =~ ^[0-9a-f]{40}$ ]]; then
+    if ! PORTAL_FETCH_REF="$(portal_resolve_main)"; then
         PORTAL_FETCH_ERR="  [GitHub API] 无法取得 main 的 commit（通常是匿名 API 被限流）"$'
 '
         PORTAL_FETCH_ERR+="  [commits.atom] 无法解析 main 的最新提交"$'
@@ -5230,10 +5233,10 @@ assert m; print(m.group(1))' 2>/dev/null)" || PORTAL_FETCH_REF=""
     # 🔴 只校验 marker + 语法挡不住"CDN 返回与所 pin commit 不符的内容"：
     #    只要内容里含 marker 且语法合法，就会被写成 root 运行的面板代码。
     local PORTAL_BLOBS
-    if ! PORTAL_BLOBS="$(portal_remote_blob_shas "$PORTAL_FETCH_REF")" || [[ -z "$PORTAL_BLOBS" ]]; then
+    if ! PORTAL_BLOBS="$(portal_remote_blob_shas "$PORTAL_FETCH_REF" $PORTAL_FILES $METER_FILES)" || [[ -z "$PORTAL_BLOBS" ]]; then
         # 拿不到预期身份就无从核对，三个源一律不采信（闭环拒放）。
         # 归为「网络与身份获取类」而不是「校验类」：本地校验逻辑并没有跑过。
-        PORTAL_FETCH_ERR="  [GitHub API] 无法取得 ${PORTAL_FETCH_REF:0:7} 的文件身份（目录接口与官方归档均失败，可能是匿名接口被限流）"$'\n'
+        PORTAL_FETCH_ERR="  [GitHub API] 无法取得 ${PORTAL_FETCH_REF:0:7} 的完整文件身份（目录清单无效或官方来源不可用）"$'\n'
         PORTAL_FETCH_ERR+="  [jsDelivr] 缺少可核对的预期文件身份，未下载"$'\n'
         PORTAL_FETCH_ERR+="  [raw.githubusercontent] 缺少可核对的预期文件身份，未下载"$'\n'
         PORTAL_FETCH_ERR+="（提示：把只读令牌放到 /etc/hysteria/github-token 可解除接口限流）"
