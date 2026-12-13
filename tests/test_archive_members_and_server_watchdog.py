@@ -29,10 +29,10 @@ class ArchiveMembersAndServerWatchdogTests(unittest.TestCase):
         locked = []
         connection.shutdown.side_effect = lambda how: locked.append(server.deadline_lock.locked())
         # 第一轮时钟异常，第二轮仍要处理过期连接，第三轮在循环外结束测试。
-        with mock.patch.object(portal.time, 'sleep', side_effect=[None, None, StopIteration]), \
-             mock.patch.object(portal.time, 'monotonic', side_effect=[RuntimeError('clock'), 10]):
-            with self.assertRaises(StopIteration):
-                server.watch_deadlines()
+        server._deadline_stop = mock.Mock()
+        server._deadline_stop.wait.side_effect = [False, False, True]
+        with mock.patch.object(portal.time, 'monotonic', side_effect=[RuntimeError('clock'), 10]):
+            server.watch_deadlines()
         self.assertEqual(locked, [False])
         connection.shutdown.assert_called_once_with(socket.SHUT_RDWR)
         live.shutdown.assert_not_called()

@@ -11913,8 +11913,21 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         self._heavy = {}          # request -> True，表示已申领 heavy_slot
         self.deadlines = {}
         self.deadline_lock = threading.Lock()
+        self._deadline_stop = threading.Event()
+        self._watchdog = None
         super().__init__(*args, **kwargs)
-        threading.Thread(target=self.watch_deadlines, daemon=True).start()
+        self._watchdog = threading.Thread(target=self.watch_deadlines, name='portal-deadlines', daemon=True)
+        self._watchdog.start()
+
+    def server_close(self):
+        # HTTPServer 在绑定端口失败时也会调用此方法，此时线程尚未创建。
+        self._deadline_stop.set()
+        try:
+            super().server_close()
+        finally:
+            worker = self._watchdog
+            if worker is not None and worker is not threading.current_thread() and worker.is_alive():
+                worker.join(timeout=1)
 
     def claim_heavy(self, request):
         """把本请求标记为重型任务；返回 False 表示重型槽已满。
@@ -11964,8 +11977,7 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
                                               time.monotonic() + seconds)
 
     def watch_deadlines(self):
-        while True:
-            time.sleep(0.25)
+        while not self._deadline_stop.wait(0.25):
             try:
                 now = time.monotonic()
                 expired = []
@@ -19828,6 +19840,917 @@ def _make_network_routes(
     return NetworkRoutes
 
 
+def _make_http_transport(*, _is_self_signed_cert):
+    """管理连接、超时及响应头。证书状态只从当前门户实例读取。"""
+    class HTTPTransport:
+        def _extend_deadline(self, seconds, heavy=False):
+            """为本连接延长死线（见 ThreadingHTTPServer.extend_deadline 的说明）。
+
+            seconds 取该端点自己的最长预期耗时（subprocess 超时 + 余量）。
+            连接不存在或已结束就是无操作，不影响别的请求。
+
+            heavy=True 表示这是**重型**操作（安装 / 更新 / 卸载 / 重启），
+            需要单独申领 heavy_slot；返回 False 表示重型槽已满，调用方必须
+            立刻回 409。这类操作有副作用且耗时可到十分钟，排队执行比明确
+            拒绝更糟：用户以为没点上，会再点一次。
+            """
+            try:
+                if heavy and not self.server.claim_heavy(self.connection):
+                    return False
+                self.server.extend_deadline(self.connection, seconds)
+                return True
+            except Exception:
+                return True  # 续期本身失败不该阻断业务（保持旧行为）
+
+        server_version = 'Gateway'
+
+        sys_version = ''
+
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(5)
+
+        def log_message(self, *args):
+            pass
+
+        def reply_json(self, code, payload):
+            try:
+                body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+            except ValueError:
+                def _scrub(obj):
+                    if isinstance(obj, float):
+                        return obj if math.isfinite(obj) else None
+                    if isinstance(obj, dict):
+                        return {k: _scrub(v) for k, v in obj.items()}
+                    if isinstance(obj, (list, tuple)):
+                        return [_scrub(v) for v in obj]
+                    return obj
+                body = json.dumps(_scrub(payload), ensure_ascii=False, allow_nan=False).encode('utf-8')
+            self.send_response(code)
+            self._responded = True
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            # 与 reply() 保持一致的安全头（2026-10-24 补）。
+            # JSON 本身不渲染 HTML，但缺少 nosniff 时，某些浏览器/代理会把
+            # 被错误标成 text/html 的响应当页面执行，属于低成本纵深防御。
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('X-Frame-Options', 'DENY')
+            # 仅同源携带来源头：既防跨站外链泄露秘密路径，又避免浏览器对同源表单发 Origin: null 触发 403
+            self.send_header('Referrer-Policy', 'same-origin')
+            self._send_transport_security_headers()
+            # BUGFIX portal hang: 强制短连接避免 keepalive 导致 server 端等待 client 下一请求挂死
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(body)
+            try:
+                self.wfile.flush()
+            except Exception:
+                pass
+            try:
+                # 显式关闭 TCP, 防止 HTTP server keepalive 阻塞后续请求
+                self.connection.shutdown(socket.SHUT_WR)
+            except Exception:
+                pass
+
+        def _is_https_request(self):
+            """判断本请求是否经加密传输到达（决定会话凭证是否附加仅加密传输标记）。
+
+            判据顺序：
+              1. 仅对端为本机回环反代（或测试桩无对端地址）时采信转发协议头，合并全部同名头
+                 后取逗号分隔最后一项，防止客户端多头或前置伪造降级或造成死循环；
+              2. 直连或无转发协议头时检查底层连接套接字是否已建立加密传输。
+            """
+            headers = getattr(self, 'headers', None)
+            if _is_trusted_proxy_peer(self):
+                proto = _last_forwarded_header_item(headers, 'X-Forwarded-Proto').lower()
+                if proto:
+                    return proto == 'https'
+            try:
+                return isinstance(getattr(self.connection, 'cipher', lambda: None)(), tuple)
+            except Exception:
+                return False
+
+        def _send_transport_security_headers(self):
+            """仅在正式受信任域名加密访问时下发严格传输安全标头（自签证书或裸地址绝不下发防锁死浏览器），全分支下发权限策略标头。"""
+            _self_signed = _is_self_signed_cert()
+            _is_ip_host = _host_is_ip_literal(getattr(self, 'headers', None))
+            if self._is_https_request() and not _is_ip_host and not _self_signed:
+                self.send_header('Strict-Transport-Security', 'max-age=31536000')
+            self.send_header(
+                'Permissions-Policy',
+                'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+            )
+
+        def handle_one_request(self):
+            """兜住所有未捕获异常：转成 500 JSON 并记录，而不是掐断连接。
+
+            处理器里有大量分支没有各自的 try（历史上多次出现「客户端只看到
+            Remote end closed connection，日志里什么都没有」）。这里统一兜底，
+            至少留下异常类型与路径，前端也能拿到一个可读的错误
+            （2026-10-30 加）。
+            """
+            try:
+                super().handle_one_request()
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+            except Exception as exc:
+                raw_cmd = str(getattr(self, 'command', '?'))
+                raw_path = str(getattr(self, 'path', '?')).split('?', 1)[0]
+                safe_cmd = ''.join(ch if ord(ch) >= 32 and ord(ch) != 127 else ' ' for ch in raw_cmd)[:32]
+                safe_path = ''.join(ch if ord(ch) >= 32 and ord(ch) != 127 else ' ' for ch in raw_path)[:200]
+                safe_err = ''.join(ch if ord(ch) >= 32 and ord(ch) != 127 else ' ' for ch in str(exc))[:200]
+                print('[portal] unhandled error on %s %s: %s: %s'
+                      % (safe_cmd, safe_path, type(exc).__name__, safe_err), file=sys.stderr)
+                # 已经发过响应头就不能再发第二个（会把 HTTP 流写坏）。
+                if getattr(self, '_responded', False):
+                    self.close_connection = True
+                    return
+                try:
+                    self.reply_json(500, {'ok': False,
+                                          'error': 'Internal error: %s' % type(exc).__name__})
+                except Exception:
+                    self.close_connection = True
+
+        def do_HEAD(self):
+            """HEAD 与 GET 走同一套路由，只是不发正文（2026-11-04 修）。
+
+            BaseHTTPRequestHandler 没有 do_HEAD 时一律回 501：订阅管理器与可用性探测
+            用 HEAD 检查链接时，好好的订阅被报成「失效」。GET 路由都是只读的，
+            有副作用的操作只接 POST，所以复用 GET 是安全的。
+            """
+            real = self.wfile
+
+            class _HeadersOnly:
+                """状态行与响应头照常写出；end_headers 之后的正文丢弃。"""
+                def __init__(self, handler):
+                    self.handler = handler
+                def write(self, data):
+                    if getattr(self.handler, '_head_body_started', False):
+                        return len(data)
+                    return real.write(data)
+                def flush(self):
+                    return real.flush()
+
+            self._head_body_started = False
+            self.wfile = _HeadersOnly(self)
+            original_end_headers = self.end_headers
+
+            def end_headers():
+                original_end_headers()
+                real.flush()
+                self._head_body_started = True
+            self.end_headers = end_headers
+            try:
+                return self.do_GET()
+            finally:
+                self._head_body_started = False
+                self.wfile = real
+                self.end_headers = original_end_headers
+
+        def reply(self, code, body, mime='text/plain; charset=utf-8', www_auth=False, extra_headers=()):
+            self.send_response(code)
+            self._responded = True
+            safe_mime = ''.join(ch for ch in str(mime) if ord(ch) >= 32 and ord(ch) != 127) or 'text/plain; charset=utf-8'
+            self.send_header('Content-Type', safe_mime)
+            self.send_header('Content-Length', str(len(body)))
+            _has_retry_after = False
+            _has_referrer_policy = False
+            for _name, _value in extra_headers:
+                if not isinstance(_name, str) or not _name or any(ord(ch) <= 32 or ord(ch) == 127 or ch == ':' for ch in _name):
+                    continue
+                _safe_val = ''.join(ch for ch in str(_value) if ord(ch) >= 32 and ord(ch) != 127)
+                if _name.lower() == 'retry-after':
+                    if not _safe_val:
+                        continue
+                    _has_retry_after = True
+                elif _name.lower() == 'referrer-policy':
+                    if not _safe_val:
+                        continue
+                    _has_referrer_policy = True
+                self.send_header(_name, _safe_val)
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('X-Frame-Options', 'DENY')
+            if not _has_referrer_policy:
+                self.send_header('Referrer-Policy', 'same-origin')
+            self._send_transport_security_headers()
+            self.send_header('X-Robots-Tag', 'noindex, nofollow, noarchive')
+            if safe_mime.lower().startswith('image/svg+xml'):
+                self.send_header('Content-Security-Policy', _SVG_RESPONSE_CSP)
+            else:
+                self.send_header('Content-Security-Policy', content_policy())
+            # BUGFIX portal hang: 强制 Connection: close, HTTP server 处理完即关闭 TCP
+            self.send_header('Connection', 'close')
+            if www_auth:
+                self.send_header('WWW-Authenticate', 'Basic realm="Private", charset="UTF-8"')
+            if code == 429 and not _has_retry_after:
+                self.send_header('Retry-After', '60')
+            self.end_headers()
+            self.wfile.write(body)
+            try:
+                self.wfile.flush()
+            except Exception:
+                pass
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+            except Exception:
+                pass
+
+    return HTTPTransport
+
+
+def _make_http_dispatch(
+    *, data, data_lock, save_data, regenerate_page, session_epoch, verify_session,
+    global_ip_deny, ip_tracker, live_online_ips, reality_live_ips,
+):
+    """在完成请求校验后将 GET 和 POST 分发到对应的业务处理组。"""
+    class HTTPDispatch:
+        def do_POST(self):
+            # 整个 HTTP 请求只在分发前检查传输编码和全局上限。表单另有更小的限制。
+            body_length, _len_err_code, _len_err_msg = _parse_request_body_length(self.headers)
+            if _len_err_code is not None:
+                self.close_connection = True
+                return self.reply_json(_len_err_code, {'ok': False, 'error': _len_err_msg})
+            # 1. Hysteria 2 本地 HTTP 动态鉴权、实时流量统计与 IP 限额拦截端点
+            #
+            # 🔴 这里必须限流（2026-10-09 修）：原注释写「来自 127.0.0.1 豁免限流」，
+            # 但 masquerade 会把**公网 HTTPS 流量代理进本机 127.0.0.1:PORTAL**，
+            # 公网攻击者打到的同样是这个 loopback 端口，假设不成立。
+            # 实测经 masquerade 连发 20 次 /auth 全部放行，且回复可区分用户是否存在，
+            # 构成完美的密码 oracle。现在走 auth_rate_limited()，
+            # 并且**失败也计数**（低速爆破同样被挡）。
+            if self.path == '/auth':
+                # Hy2 核心直连 /auth 从不带 X-Forwarded-For；带了说明是公网请求经
+                # masquerade 代理进来的（config.yaml 里 xForwarded: true）。直接拒，
+                # 且不计入全局失败桶 —— 否则外人刷 30 次错误密码就能让全节点无法登录。
+                if (self.client_address[0] not in ('127.0.0.1', '::1') or
+                        any(name in self.headers for name in
+                            ('X-Forwarded-For', 'X-Forwarded-Host',
+                             'X-Forwarded-Proto', 'Forwarded', 'X-Caddy-Client-IP'))):
+                    return self.reply_json(200, {'ok': False, 'msg': 'Forbidden'})
+                # 先解析出客户端地址再限流：限流按来源分桶（H4，2026-11-02）。
+                try:
+                    if body_length > 65536:
+                        raise ValueError('invalid auth content-length')
+                    body = self.rfile.read(body_length).decode('utf-8', errors='replace') if body_length else ''
+                    req_data = json.loads(body)
+                    if not isinstance(req_data, dict):
+                        raise ValueError('auth payload must be an object')
+                    client_auth = req_data.get('auth', '')
+                    if not isinstance(client_auth, str):
+                        raise ValueError('auth must be a string')
+                    auth_bytes = client_auth.encode('utf-8')
+                    client_addr = req_data.get('addr', '')
+                    if client_addr is None:
+                        client_addr = ''
+                    if not isinstance(client_addr, str):
+                        raise ValueError('addr must be a string')
+                    # ⚠️ hysteria HTTP auth 的 tx/rx 是客户端**带宽声明**，
+                    # 不是实际传输字节。把它累加进用量会让数字虚高且离谱。
+                    # 真实用量由计量模块从 hysteria trafficStats / xray stats
+                    # 的单调计数器累计（见 usage-meter-core）。
+                    raw_addr = client_addr.strip()
+                    client_ip = ''
+                    if raw_addr:
+                        if raw_addr.startswith('['):
+                            if ']' not in raw_addr:
+                                raise ValueError('unclosed bracket addr')
+                            _close_idx = raw_addr.index(']')
+                            client_ip = raw_addr[1:_close_idx]
+                            _suffix = raw_addr[_close_idx + 1:]
+                            if _suffix:
+                                if not _suffix.startswith(':'):
+                                    raise ValueError('invalid bracket addr suffix')
+                                _port_s = _suffix[1:]
+                                if (not _port_s or not _port_s.isascii() or not _port_s.isdigit()
+                                        or len(_port_s) > 5
+                                        or (len(_port_s) > 1 and _port_s.startswith('0'))
+                                        or not (1 <= int(_port_s) <= 65535)):
+                                    raise ValueError('invalid bracket addr port')
+                        else:
+                            try:
+                                # 先直接解析裸 IPv4 / 裸 IPv6，避免 rsplit(':') 截断无端口 IPv6。
+                                ipaddress.ip_address(raw_addr)
+                                client_ip = raw_addr
+                            except ValueError:
+                                client_ip = raw_addr.rsplit(':', 1)[0].strip('[]')
+                    try:  # 与计量模块同一写法，避免 IPv6 表示不同导致同一设备被算两次
+                        _addr = ipaddress.ip_address(client_ip) if client_ip else None
+                        # 双栈监听时 IPv4 客户端报成 ::ffff:a.b.c.d（2026-11-06 修）：拦截名单与
+                        # Reality 在线 IP 都是纯 IPv4，不还原就永远对不上，同一设备还会被算成两个。
+                        if _addr is not None and _addr.version == 6 and _addr.ipv4_mapped:
+                            _addr = _addr.ipv4_mapped
+                        client_ip = str(_addr) if _addr is not None else ''
+                    except ValueError:
+                        pass
+                except Exception:
+                    self._auth_key = ''
+                    if self.auth_rate_limited():
+                        return self.reply_json(200, {'ok': False, 'msg': 'Auth service busy'})
+                    self.record_auth_failure()
+                    return self.reply_json(200, {'ok': False, 'msg': 'Bad auth request'})
+                self._auth_key = auth_rate_key(client_ip)
+                if self.auth_rate_limited():
+                    # 用与成功路径相同的 200 + JSON 形态回复：不给爆破者区分信号。
+                    # （Hysteria 只会看 ok 字段；非 200 可能让它反复重试并刷日志。）
+                    return self.reply_json(200, {'ok': False, 'msg': 'Auth service busy'})
+
+                # 🔴 锁内只做判定与状态更新，**不要在锁内写响应**（2026-10-29 修）。
+                # data_lock 是全局锁，/auth 又是每个新连接必走的路径；慢客户端
+                # 或发送缓冲区满时，reply_json 里的 socket 写入会阻塞（最长到
+                # 连接超时），期间所有请求都在排队，包括新的鉴权。
+                deny = None
+                with data_lock:
+                    now_ts = time.time()
+                    users = user_table(data)
+                    matched_uid, matched_user = None, None
+                    for uid, uinfo in users.items():
+                        if not isinstance(uinfo, dict):
+                            continue
+                        password = uinfo.get('password')
+                        if not isinstance(password, str) or not password:
+                            continue
+                        try:
+                            saved = password.encode('utf-8')
+                        except UnicodeEncodeError:
+                            # 单个旧账号损坏不能阻断排在其后的正常用户。
+                            continue
+                        if hmac.compare_digest(saved, auth_bytes):
+                            matched_uid, matched_user = uid, uinfo
+                            break
+
+                    if not matched_user:
+                        deny = 'User not found'
+                    else:
+                        deny = user_access_denial(matched_user, now_ts)
+                        if deny is None and client_ip and client_ip in active_ip_deny(global_ip_deny, matched_uid, now_ts):
+                            deny = 'Device limit exceeded across nodes'
+                        try:
+                            ip_limit = user_ip_limit(matched_user)
+                        except (ValueError, TypeError, OverflowError):
+                            deny = deny or 'Invalid user record'
+                        if deny is None and client_ip:
+                            # 无设备上限也要剪掉过期地址。计量与 Reality 仅在需要判定上限时读取。
+                            active_ips = recent_ip_entries(ip_tracker.get(matched_uid), now_ts, IP_TIMEOUT_SECONDS)
+                            ip_tracker[matched_uid] = active_ips
+                            if ip_limit > 0:
+                                occupied = (set(active_ips) | live_online_ips(matched_uid)
+                                            | reality_live_ips(matched_uid))
+                                if client_ip not in occupied and len(occupied) >= ip_limit:
+                                    deny = f'Concurrent IP limit exceeded ({ip_limit} max)'
+                            if deny is None:
+                                active_ips[client_ip] = now_ts
+
+                if deny == 'User not found':
+                    self.record_auth_failure()
+                if deny:
+                    return self.reply_json(200, {'ok': False, 'msg': deny})
+                return self.reply_json(200, {'ok': True, 'id': matched_uid})
+
+            # 2. REST API 接口通道 (独立 API 速率桶 + 按来源鉴权失败滑窗限流)
+            if self.path.startswith('/api/v1/'):
+                # 先检按来源鉴权失败冷却，再验密钥分桶，阻断持续密钥枚举且不影响其他合法来源。
+                _api_auth_raw = self.headers.get('Authorization') if getattr(self, 'headers', None) is not None else ''
+                _has_api_auth = isinstance(_api_auth_raw, str) and bool(_api_auth_raw.strip())
+                if hasattr(self, 'api_auth_rate_limited') and self.api_auth_rate_limited(_has_api_auth):
+                    return self.reply(429, b'Too many requests')
+                api_authed = self.verify_api_key()
+                if not self.check_rate_limit(bucket='api' if api_authed else 'api_anon'):
+                    return self.reply(429, b'Too many requests')
+
+                if not api_authed:
+                    if hasattr(self, 'record_api_auth_failure'):
+                        self.record_api_auth_failure(_has_api_auth)
+                    return self.reply_json(401, {'ok': False, 'error': 'Unauthorized API key'})
+
+                try:
+                    body = self.rfile.read(body_length).decode('utf-8', errors='replace') if body_length else '{}'
+                    params = json.loads(body)
+                except Exception:
+                    return self.reply_json(400, {'ok': False, 'error': 'Invalid JSON body'})
+
+                if not isinstance(params, dict):
+                    return self.reply_json(400, {'ok': False, 'error': 'JSON body must be an object'})
+                # JSON 允许 "\ud800" 这种孤立代理项，json.loads 照收、isinstance(str) 也过；
+                # 但 save_data 编码 UTF-8 时抛 UnicodeEncodeError（不是 OSError，回滚分支
+                # 接不住）。坏值留在内存里，此后每一次落盘都失败，直到门户重启
+                # （2026-11-03 修）。在入口处整包拒绝。
+                if not _utf8_encodable(params):
+                    return self.reply_json(400, {'ok': False, 'error': 'JSON body contains invalid Unicode'})
+                sub = self.path[len('/api/v1/'):].split('?', 1)[0]
+                if sub.startswith('users/'):
+                    try:
+                        for key in ('user_id', 'password'):
+                            if params.get(key) is not None and not isinstance(params[key], str):
+                                raise ValueError()
+                        for key in ('duration_days', 'ip_limit', 'expires_at', 'limit_bytes', 'used_bytes'):
+                            if key in params:
+                                value = params[key]
+                                if isinstance(value, bool) or (isinstance(value, float) and (not math.isfinite(value) or not value.is_integer())):
+                                    raise ValueError()
+                                if isinstance(value, str):
+                                    sval = value.strip()
+                                    if not (sval.isascii() and sval.isdigit()) or len(sval) > 24:
+                                        raise ValueError()
+                                    value = sval
+                                params[key] = int(value)
+                                if params[key] < (1 if key == 'duration_days' else 0):
+                                    raise ValueError()
+                        if 'traffic_gb' in params:
+                            # 与上面的整数字段一样拒绝 bool（2026-11-04 修）：float(True) == 1.0，
+                            # {"traffic_gb": true} 被当成 1 GB 配额写进去。
+                            if isinstance(params['traffic_gb'], bool):
+                                raise ValueError()
+                            if isinstance(params['traffic_gb'], str) and not params['traffic_gb'].isascii():
+                                raise ValueError()
+                            params['traffic_gb'] = float(params['traffic_gb'])
+                            if not math.isfinite(params['traffic_gb']) or params['traffic_gb'] < 0:
+                                raise ValueError()
+                        if 'active' in params and not isinstance(params['active'], bool):
+                            raise ValueError()
+                    except (ValueError, TypeError, OverflowError):
+                        return self.reply_json(400, {'ok': False, 'error': 'Invalid user parameter'})
+                now_ts = int(time.time())
+
+                # 动态开户 (支持 duration_days, ip_limit, traffic_gb)
+                if sub == 'users/create':
+                    return self._route_users_create(params, now_ts)
+
+                elif sub == 'users/update':
+                    return self._route_users_update(params)
+
+                elif sub == 'users/renew':
+                    return self._route_users_renew(params, now_ts)
+
+                elif sub == 'users/ip-deny':
+                    return self._route_users_ip_deny(params)
+
+                elif sub == 'users/delete':
+                    return self._route_users_delete(params)
+
+                elif sub == 'users/set_status':
+                    return self._route_users_set_status(params)
+
+                elif sub == 'users/list':
+                    return self._route_users_list()
+
+                elif sub == 'proxy-services/add':
+                    # API 通道此前没有异常保护：数据里某条代理的 port 被改坏时
+                    # int() 抛 ValueError 会穿透 do_POST，连接被直接掐断
+                    # （2026-10-29 修，与 users/create 同型）。
+                    try:
+                        status, payload = self._manage_proxy_operation('create', params)
+                    except Exception as exc:
+                        return self.reply_json(500, {'ok': False, 'error': 'proxy add failed: ' + api_error_text(exc)})
+                    return self.reply_json(status, payload)
+
+                elif sub == 'proxy-services/list':
+                    return self._route_proxy_list()
+
+                elif sub == 'proxy-services/delete':
+                    try:
+                        status, payload = self._manage_proxy_operation('delete', params)
+                    except Exception as exc:
+                        return self.reply_json(500, {'ok': False, 'error': 'proxy delete failed: ' + api_error_text(exc)})
+                    return self.reply_json(status, payload)
+
+                elif sub == 'node/suspend':
+                    return self._route_node_suspend(params)
+
+                return self.reply_json(404, {'ok': False, 'error': 'API endpoint not found'})
+
+            # 3. Web 网页版管理通道 (用户管理 / WARP 开关 / 触发升级)
+            with data_lock:
+                _portal_tok = data.get('token')
+            if (not isinstance(_portal_tok, str) or not _portal_tok
+                    or any(ord(c) < 32 or ord(c) == 127 or c in '/\\' for c in _portal_tok)):
+                return self.reply(503, b'Portal token unavailable')
+            prefix = '/' + _portal_tok + '/'
+            # 按无副作用轻量凭据预判拆分匿名与已认证网页速率桶，防零凭据 404 洪泛打垮全站管理。
+            _web_cred_fn = getattr(self, '_has_valid_web_credential', None)
+            _web_bucket = ('web' if (callable(_web_cred_fn) and _web_cred_fn(prefix, allow_share_key=False))
+                           else 'web_anon')
+            if not self.check_rate_limit(bucket=_web_bucket):
+                return self.reply(429, b'Too many requests')
+            if not self.path.startswith(prefix):
+                return self.reply(404, b'Not found')
+            if not self._verify_web_same_origin():
+                return self.reply_json(403, {'ok': False, 'error': '跨站写请求已被拒绝'})
+            if self.path == prefix + 'do-upgrade':
+                return self._h_post_do_upgrade(prefix)
+
+            if self.path == prefix + 'manage-proxy':
+                return self._h_post_manage_proxy(prefix)
+
+            if self.path == prefix + 'install-gost':
+                return self._h_post_install_gost(prefix)
+
+            # ---------------- AmneziaWG (AWG) ----------------
+            if self.path == prefix + 'install-amneziawg':
+                return self._h_post_install_amneziawg(prefix)
+
+            if self.path == prefix + 'manage-amneziawg':
+                return self._h_post_manage_amneziawg(prefix)
+
+            if self.path == prefix + 'manage-warp':
+                return self._h_post_manage_warp(prefix)
+
+            if self.path == prefix + 'install-xray':
+                return self._h_post_install_xray(prefix)
+
+            if self.path == prefix + 'manage-reality':
+                return self._h_post_manage_reality(prefix)
+
+            if self.path == prefix + 'manage-vmess':
+                return self._h_post_manage_vmess(prefix)
+
+            if self.path == prefix + 'manage-vlessenc':
+                return self._h_post_manage_vlessenc(prefix)
+
+            if self.path == prefix + 'manage-anytls':
+                return self._h_post_manage_anytls(prefix)
+
+            if self.path == prefix + 'manage-tuic':
+                return self._h_post_manage_tuic(prefix)
+
+            if self.path == prefix + 'install-core':
+                return self._h_post_install_core(prefix)
+
+            if self.path == prefix + 'uninstall-core':
+                return self._h_post_uninstall_core(prefix)
+
+            if self.path == prefix + 'set-bbr':
+                return self._h_post_set_bbr(prefix)
+
+            if self.path == prefix + 'reboot-server':
+                return self._h_post_reboot_server(prefix)
+
+            if self.path == prefix + 'manage-user':
+                return self._h_post_manage_user(prefix)
+
+            # 4. Web 表单登录 / 退出
+            if self.path == prefix + 'login':
+                return self._h_post_login(prefix)
+
+            # 退出登录（2026-10-29 加）：此前没有任何登出入口，勾了「记住我」
+            # 的用户只能去浏览器里手删 Cookie，共用电脑时不安全。
+            if self.path == prefix + 'logout':
+                # 只有带着有效会话的登出才作废服务端会话：不鉴权的登出若也能
+                # 推进纪元，任何人反复 POST 就能把机主一直踢下线。
+                if verify_session(self.headers.get('Cookie')):
+                    with data_lock:
+                        data['session_epoch'] = session_epoch() + 1
+                    try:
+                        save_data()
+                    except OSError as exc:
+                        _log_ignored('logout_epoch_save', exc)
+                with data_lock:
+                    portal_token = str(data.get('token') or '')
+                self.send_response(302)
+                self._responded = True
+                safe_loc = ''.join(ch for ch in str(prefix) if ord(ch) >= 32 and ord(ch) != 127)
+                self.send_header('Location', safe_loc or '/')
+                # 🔴 2026-10-31：Secure 属性必须与登入时**完全一致**，否则
+                # 清除不掉。HTTP 访问下浏览器不会回写带 Secure 的 Cookie，
+                # 于是「点了退出登录，其实还登录着」—— 共用电脑场景下这是
+                # 真事故（登出入口就是为它加的）。
+                _secure = '; Secure' if self._is_https_request() else ''
+                self.send_header('Set-Cookie',
+                                 'hy2_session=; Path=%s; HttpOnly; SameSite=Strict%s; Max-Age=0'
+                                 % (_safe_cookie_path_token(portal_token), _secure))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('X-Frame-Options', 'DENY')
+                self.send_header('Referrer-Policy', 'same-origin')
+                self._send_transport_security_headers()
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                return
+
+            if self.path == prefix + 'install-warp':
+                return self._h_post_install_warp(prefix)
+
+            # ---------------- 自定义出站（写） ----------------
+            if self.path == prefix + 'manage-outbounds':
+                return self._ob_manage()
+
+            if self.path == prefix + 'outbounds/probe':
+                return self._ob_probe()
+
+            if self.path == prefix + 'node-traffic-quota':
+                return self._h_post_node_traffic_quota(prefix)
+
+            return self.reply(404, b'Not found')
+
+        def do_GET(self):
+            # 存活探针：面板自更新后据此判断新版本是否真的起来了（失败则回滚）。
+            # 无需鉴权、不含任何数据，只回答「进程活着且能处理请求」。
+            if self.path.split('?', 1)[0] == '/api/health':
+                return self.reply_json(200, {'ok': True})
+            if self.path.startswith('/api/v1/'):
+                _api_auth_raw = self.headers.get('Authorization') if getattr(self, 'headers', None) is not None else ''
+                _has_api_auth = isinstance(_api_auth_raw, str) and bool(_api_auth_raw.strip())
+                if hasattr(self, 'api_auth_rate_limited') and self.api_auth_rate_limited(_has_api_auth):
+                    return self.reply(429, b'Too many requests')
+                api_authed = self.verify_api_key()
+                if not self.check_rate_limit(bucket='api' if api_authed else 'api_anon'):
+                    return self.reply(429, b'Too many requests')
+                if not api_authed:
+                    if hasattr(self, 'record_api_auth_failure'):
+                        self.record_api_auth_failure(_has_api_auth)
+                    return self.reply_json(401, {'ok': False, 'error': 'Unauthorized API key'})
+                sub = self.path[len('/api/v1/'):].split('?', 1)[0]
+                # 下方比较前 sub 已在上游剥掉 query（见 8160 行 split('?', 1)[0]），
+                # speedtest / unlock-check 处再剥一次是历史遗留的双保险 ——
+                # 保留无害。🔴 2026-10-28 更正：旧注释声称「既有端点
+                # (node/meta、users/list…) 会因 query 落空 → 404」已不成立，
+                # 上游统一剥 query 后所有端点都扛得住 `/api/v1/node/meta?x=1`。
+                # 该注释误导过排障方向（让人以为 404 是 query 引起的），删除。
+                if sub.split('?', 1)[0] == 'speedtest':
+                    return self._h_api_speedtest()
+                if sub.split('?', 1)[0] == 'unlock-check':
+                    return self._h_api_unlock_check()
+                if sub == 'capabilities':
+                    return self._route_capabilities()
+                if sub.startswith('users/get/'):
+                    return self._route_user_get(sub)
+                if sub == 'node/traffic':
+                    try:
+                        counters = node_traffic_counters()
+                    except Exception as e:
+                        return self.reply_json(500, {'ok': False, 'error': 'read counters failed: ' + str(e)[:120]})
+                    with data_lock:
+                        suspended = suspend_state(data).get('suspended') is True
+                    counters.update({'ok': True, 'suspended': suspended, 'time': int(time.time())})
+                    return self.reply_json(200, counters)
+                if sub == 'node/meta':
+                    return self._route_node_meta()
+                if sub == 'users/list':
+                    return self._route_users_list()
+                if sub == 'proxy-services/list':
+                    return self._route_proxy_list()
+                return self.reply_json(404, {'ok': False, 'error': 'API endpoint not found'})
+
+            with data_lock:
+                _portal_tok = data.get('token')
+            if (not isinstance(_portal_tok, str) or not _portal_tok
+                    or any(ord(c) < 32 or ord(c) == 127 or c in '/\\' for c in _portal_tok)):
+                return self.reply(503, b'Portal token unavailable')
+            prefix = '/' + _portal_tok + '/'
+            # 按无副作用轻量凭据预判拆分匿名与已认证网页速率桶，防零凭据 404 洪泛打垮全站管理与客户订阅。
+            _web_cred_fn = getattr(self, '_has_valid_web_credential', None)
+            _web_bucket = ('web' if (callable(_web_cred_fn) and _web_cred_fn(prefix, allow_share_key=True))
+                           else 'web_anon')
+            if not self.check_rate_limit(bucket=_web_bucket):
+                return self.reply(429, b'Too many requests')
+            if not self.path.startswith(prefix):
+                return self.reply(404, b'Not found')
+
+            subpath = self.path[len(prefix):].split('?', 1)[0]
+            auth_header = self.headers.get('Authorization', '')
+            is_client_api = subpath in ('clash.yaml', 'sing-box.json') or auth_header.startswith('Basic ')
+
+            # 1. 专属用户独立页面与客户端直连下载路由 (可免管理员登录凭证，支持 ?k= 访问)
+            if subpath.startswith('u/'):
+                return self._route_share(subpath, _portal_tok)
+
+            # 2. 版本检查与更新 API
+            if subpath == 'traffic-speed':
+                return self._h_get_traffic_speed(subpath)
+
+            if subpath.split('?', 1)[0] == 'node-traffic-quota':
+                return self._h_get_node_traffic_quota(subpath)
+
+            if subpath == 'proxy-services':
+                return self._h_get_proxy_services(subpath)
+
+            if subpath == 'check-version':
+                return self._h_get_check_version(subpath)
+
+            if subpath == 'reality-status':
+                return self._h_get_reality_status(subpath)
+
+            if subpath == 'vmess-status':
+                return self._h_get_vmess_status(subpath)
+
+            if subpath == 'vlessenc-status':
+                return self._h_get_vlessenc_status(subpath)
+
+            if subpath == 'anytls-status':
+                return self._h_get_anytls_status(subpath)
+
+            if subpath == 'tuic-status':
+                return self._h_get_tuic_status(subpath)
+
+            if subpath == 'cores-status':
+                return self._h_get_cores_status(subpath)
+
+            if subpath == 'bbr-status':
+                return self._h_get_bbr_status(subpath)
+
+            if subpath == 'upgrade-status':
+                if not self.is_authenticated():
+                    return _reject_admin_request(self)
+                with data_lock:
+                    _job_now = data.get('core_upgrade')
+                    job = dict(_job_now) if isinstance(_job_now, dict) else {}
+                return self.reply_json(200, {'ok': True, 'job': job})
+
+            if subpath == 'warp-status':
+                return self._h_get_warp_status(subpath)
+
+            # ---------------- 自定义出站（读） ----------------
+            # 🔴 走 prefix（网页会话）而不是 /api/v1/（api_key）：
+            #    出站含代理地址与凭据，属于管理操作，
+            #    必须走管理员会话，不能仅凭 api_key 就能改流量出口。
+            if subpath == 'outbounds/list':
+                return self._ob_list()
+            if subpath == 'cert-status':
+                return self._h_get_cert_status(subpath)
+
+            if subpath == 'user-config' or subpath.startswith('user-config?'):
+                return self._route_user_config(subpath)
+
+            # ---------------- AmneziaWG (AWG) ----------------
+            if subpath == 'awg-state':
+                return self._h_get_awg_state(subpath)
+
+            # 注意：这里的 subpath 是含查询串的（门户上游就是这么切分的），
+            # 所以必须先剥掉 ?query 再比对，否则带 ?name= 的路由永远匹配不上。
+            awg_route = subpath.split('?', 1)[0]
+            if awg_route in ('awg-conf', 'awg-qr.svg'):
+                return self._route_awg_file(awg_route)
+
+            if not self.is_authenticated():
+                if getattr(self, '_auth_rate_limited', False):
+                    return self.reply(429, '尝试次数过多，请 10 分钟后再试'.encode('utf-8'))
+                if is_client_api:
+                    if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
+                        self.record_failure()
+                    return self.reply(401, b'Authentication required', www_auth=True)
+                with data_lock:
+                    portal_token = str(data.get('token') or '')
+                page = login_html(portal_token)
+                return self.reply(200, page.encode('utf-8'), 'text/html; charset=utf-8')
+
+            if subpath == '':
+                # 先刷新产物快照（clash/sing/qr 与 page_digest），
+                # 再由路由分支直接渲染页面。
+                regenerate_page()
+
+            routes = {'': ('page', 'text/html; charset=utf-8'), 'qr.svg': ('qr', 'image/svg+xml'),
+                      'clash.yaml': ('clash', 'application/yaml'), 'sing-box.json': ('sing', 'application/json')}
+            route = routes.get(subpath)
+            if route is None:
+                return self.reply(404, b'Not found')
+            key, mime = route
+            # 🔴 2026-10-09 修（真机演练发现）：clash.yaml / sing-box.json / qr.svg
+            # 必须**每次都重生成**，不能直接吐内存里的 data[key]。
+            #
+            # 原因：selfheal 是在**另一个短命进程**里跑的（systemd timer/path unit
+            # 调 `portal.py selfheal`），它把修好的产物写进了 portal.json；而本门户
+            # 进程持有的 data 是**启动时的内存快照**，对这些磁盘写入一无所知。
+            # 于是磁盘上是新的、端点发出去的是旧的 —— 实测（容器内真机演练）：
+            #   meta / portal.json / 页面直链  = round2.example.com  ✅
+            #   clash.yaml 端点              = newnode.example.com  ❌
+            # 用户扫二维码/导入订阅就是旧节点，直接 CRYPTO_ERROR 0x150。
+            #
+            # 🔴 2026-10-31：''' 首页不能再从 data['page'] 取 —— portal.json
+            # 已经不再保存整页 HTML（见 regenerate_page 的说明，改为只存
+            # page_digest）。改成在这里**直接渲染**：regenerate_page() 已经把
+            # meta/产物快照刷新过了，page_html 本身是纯函数，约 27 ms/2000 用户，
+            # 而且这条路径本来就只在浏览器打开首页时走一次。
+            if key == 'page':
+                index_html = self._render_index_page()
+                if index_html is None:
+                    # 渲染失败不能回空 200（浏览器白屏、日志无痕）。
+                    # 退回登录页 + 503，至少让人看出「面板自己有问题」。
+                    return self.reply(503, b'Portal render failed; check journalctl -u hysteria-portal',
+                                      'text/plain')
+                return self.reply(200, index_html.encode('utf-8'), 'text/html; charset=utf-8')
+            if key in ('clash', 'sing', 'qr'):
+                regenerate_page()
+            with data_lock:
+                # 用 .get：qrencode 从未成功时 data 里可能根本没有 'qr'
+                # （例如从旧备份恢复的 portal.json），旧实现会 KeyError 并
+                # 直接掐断连接，而不是返回一个可读的错误（2026-10-29 修）。
+                # 值也可能被改成数字/列表：`.encode()` 抛 AttributeError，
+                # 连接照样被掐断 —— 这是用户点「下载配置」的路径。
+                raw_content = data.get(key)
+                content = raw_content.encode() if isinstance(raw_content, str) else b''
+            if key == 'qr' and not _is_safe_svg_payload(content):
+                # 生成不出二维码或内容异常时给一张说明图（2026-11-13 修）：旧实现回空内容，页面上是一个裂开的图片。
+                content = QR_UNAVAILABLE_SVG.encode('utf-8')
+            self.reply(200, content, mime)
+
+        # 默认带 charset（2026-11-04 修）：网页表单的错误回复是中文 UTF-8，旧默认值没写
+        # charset，浏览器按本地编码解出乱码（例如「该密码已被其他用户使用」）。
+    return HTTPDispatch
+
+
+def _bind_portal_server(port, handler):
+    """每个监听实例独立保存管理、API 和核心鉴权限流状态。"""
+    server = ThreadingHTTPServer(('127.0.0.1', port), handler)
+    server.requests, server.failures, server.api_requests = [], [], []
+    server.api_anon_requests = []
+    server.web_anon_requests = []
+    # 集群接口按来源鉴权失败滑窗限流（每来源 60 秒 30 次失败锁定返回 429，不影响其他合法来源）
+    server.api_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
+                                             failure_window=60, global_rate=10**6)
+    server.api_anon_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
+                                                  failure_window=60, global_rate=10**6)
+    # 每来源 60 秒 60 次失败；全局速率由 requests 桶管，这里不再设兜底。
+    server.web_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=60,
+                                             failure_window=60, global_rate=10**6)
+    # /auth 专用限流桶（2026-10-09）：见 auth_rate_limited() 的说明 ——
+    # /auth 经 masquerade 对公网可达，必须有独立的速率+失败计数。
+    # auth_requests 仍供 check_rate_limit('auth') 使用；/auth 本身走按来源分桶的 auth_limiter（H4）。
+    server.auth_requests = []
+    server.auth_limiter = AuthLimiter()
+    # Web 登录专用失败桶（2026-10-25）：见 login_rate_limited() 的说明。
+    server.login_failures = []
+    server.login_source_failures = collections.OrderedDict()
+    return server
+
+
+def _sync_startup_protocols(data, data_lock, portal_path, apply_access, unit_suspended):
+    # 启动时比较完整托管客户端列表；服务已停止时也尝试恢复。
+    try:
+        # 与 apply_access 用同一个文件（portal_path.parent），检查与修复看的是同一份配置。
+        _startup_note = recover_xray_service_on_start(
+            data, data_lock, apply_access, unit_suspended, portal_path.parent / 'xray.json')
+        if _startup_note:
+            print('[portal] ' + _startup_note, file=sys.stderr)
+    except Exception as e:
+        print('[portal] 启动补同步跳过: %s' % str(e)[:120], file=sys.stderr)
+
+    # 已启用但配置文件不在：说明配置被删或从未写成功。此时各协议的
+    # _active_*_config() 会如实返回「未启用」，订阅里也不会带上它 ——
+    # 但如果不提示，用户只会觉得「节点突然少了一个」（2026-10-29 加）。
+    try:
+        with data_lock:
+            _enabled = {k: bool(config_section(data, k).get('enabled'))
+                        for k in ('reality_config', 'vmess_config',
+                                  'vlessenc_config', 'anytls_config', 'tuic_config')}
+        _missing = []
+        if _enabled['reality_config'] and not Path('/etc/hysteria/xray.json').exists():
+            _missing.append('Reality')
+        if _enabled['vmess_config'] or _enabled['vlessenc_config']:
+            _cfg = _read_xray_json('/etc/hysteria/xray.json') or {'inbounds': []}
+            if _enabled['vmess_config'] and not has_managed_inbound(_cfg, VMESS_INBOUND_TAG):
+                _missing.append('VMess')
+            if _enabled['vlessenc_config'] and not has_managed_inbound(_cfg, VLESSENC_INBOUND_TAG):
+                _missing.append('VLESS Encryption')
+        if _enabled['anytls_config'] and not (portal_path.parent / ANYTLS_CONFIG_NAME).exists():
+            _missing.append('AnyTLS')
+        if _enabled['tuic_config'] and not (portal_path.parent / TUIC_CONFIG_NAME).exists():
+            _missing.append('TUIC')
+        if _missing:
+            print('[portal] 以下协议标记为已启用但配置文件缺失，当前不会生效：%s。'
+                  '请在面板重新开关一次以重建配置。' % '、'.join(_missing),
+                  file=sys.stderr)
+    except Exception as _e:
+        print('[portal] 协议状态自检跳过: %s' % str(_e)[:120], file=sys.stderr)
+
+    # sing-box 独立运行。任一协议同步失败都必须继续处理下一项。
+    for protocol, sync in (('AnyTLS', sync_anytls_users), ('TUIC', sync_tuic_users)):
+        try:
+            with data_lock:
+                snapshot = copy.deepcopy(data)
+            if sync(portal_path.parent, snapshot):
+                print(f'[portal] 启动时补同步了 {protocol} users', file=sys.stderr)
+        except Exception as exc:
+            print(f'[portal] {protocol} 启动补同步跳过: {str(exc)[:120]}', file=sys.stderr)
+
+
+def _replay_suspension(data, data_lock):
+    """重启后重放停用记录，补停误启动的托管服务。系统调用在数据锁外执行。"""
+    try:
+        with data_lock:
+            state = suspend_state(data)
+        if not state.get('suspended'):
+            return
+        services = TrafficServices(Path, subprocess.run)
+        units = [unit for unit in state['units'] if services.owned(unit.removesuffix('.service'))]
+        for unit in TRAFFIC_SUSPEND_UNITS:
+            if (unit not in units and unit + '.service' not in units
+                    and services.owned(unit) and _unit_active(unit)):
+                units.append(unit)
+        stopped, failed = [], []
+        for unit in units:
+            if services.stop(unit):
+                stopped.append(unit)
+            else:
+                failed.append(unit)
+        if stopped:
+            print('[portal] 流量超额停用中，已重新停止: ' + ','.join(stopped), file=sys.stderr)
+        if failed:
+            print('[portal] 流量超额停用中，部分服务停止失败: ' + ','.join(failed), file=sys.stderr)
+    except Exception as exc:
+        print('[portal] 重新应用超额停用失败: ' + str(exc)[:120], file=sys.stderr)
+
+
 def serve(path):
     # 以本次服务启动时的程序位置为准，配置目录可能由调用方另行指定。
     PORTAL_SELF = Path(__file__).resolve()
@@ -21327,935 +22250,33 @@ def serve(path):
         speedtest_lock=speedtest_lock, unlock_check_lock=unlock_check_lock,
     )
 
+    HTTPTransport = _make_http_transport(_is_self_signed_cert=_is_self_signed_cert)
+    HTTPDispatch = _make_http_dispatch(
+        data=data, data_lock=data_lock, save_data=save_data, regenerate_page=regenerate_page,
+        session_epoch=session_epoch, verify_session=verify_session, global_ip_deny=global_ip_deny,
+        ip_tracker=ip_tracker, live_online_ips=live_online_ips, reality_live_ips=reality_live_ips,
+    )
+
     class Handler(
         SessionRoutes, UserRoutes, SubscriptionRoutes, NodeRoutes, MaintenanceRoutes, ProxyRoutes,
-        AmneziaRoutes, EgressRoutes, XrayRoutes, SingBoxRoutes, NetworkRoutes, BaseHTTPRequestHandler,
+        AmneziaRoutes, EgressRoutes, XrayRoutes, SingBoxRoutes, NetworkRoutes,
+        HTTPDispatch, HTTPTransport, BaseHTTPRequestHandler,
     ):
-        def _extend_deadline(self, seconds, heavy=False):
-            """为本连接延长死线（见 ThreadingHTTPServer.extend_deadline 的说明）。
-
-            seconds 取该端点自己的最长预期耗时（subprocess 超时 + 余量）。
-            连接不存在或已结束就是无操作，不影响别的请求。
-
-            heavy=True 表示这是**重型**操作（安装 / 更新 / 卸载 / 重启），
-            需要单独申领 heavy_slot；返回 False 表示重型槽已满，调用方必须
-            立刻回 409。这类操作有副作用且耗时可到十分钟，排队执行比明确
-            拒绝更糟：用户以为没点上，会再点一次。
-            """
-            try:
-                if heavy and not self.server.claim_heavy(self.connection):
-                    return False
-                self.server.extend_deadline(self.connection, seconds)
-                return True
-            except Exception:
-                return True  # 续期本身失败不该阻断业务（保持旧行为）
-
-        server_version = 'Gateway'
-
-        sys_version = ''
-
-        def setup(self):
-            super().setup()
-            self.connection.settimeout(5)
-
-        def log_message(self, *args):
-            pass
-
-        def reply_json(self, code, payload):
-            try:
-                body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
-            except ValueError:
-                def _scrub(obj):
-                    if isinstance(obj, float):
-                        return obj if math.isfinite(obj) else None
-                    if isinstance(obj, dict):
-                        return {k: _scrub(v) for k, v in obj.items()}
-                    if isinstance(obj, (list, tuple)):
-                        return [_scrub(v) for v in obj]
-                    return obj
-                body = json.dumps(_scrub(payload), ensure_ascii=False, allow_nan=False).encode('utf-8')
-            self.send_response(code)
-            self._responded = True
-            self.send_header('Content-Type', 'application/json; charset=utf-8')
-            self.send_header('Content-Length', str(len(body)))
-            self.send_header('Cache-Control', 'no-store')
-            # 与 reply() 保持一致的安全头（2026-10-24 补）。
-            # JSON 本身不渲染 HTML，但缺少 nosniff 时，某些浏览器/代理会把
-            # 被错误标成 text/html 的响应当页面执行，属于低成本纵深防御。
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('X-Frame-Options', 'DENY')
-            # 仅同源携带来源头：既防跨站外链泄露秘密路径，又避免浏览器对同源表单发 Origin: null 触发 403
-            self.send_header('Referrer-Policy', 'same-origin')
-            self._send_transport_security_headers()
-            # BUGFIX portal hang: 强制短连接避免 keepalive 导致 server 端等待 client 下一请求挂死
-            self.send_header('Connection', 'close')
-            self.end_headers()
-            self.wfile.write(body)
-            try:
-                self.wfile.flush()
-            except Exception:
-                pass
-            try:
-                # 显式关闭 TCP, 防止 HTTP server keepalive 阻塞后续请求
-                self.connection.shutdown(socket.SHUT_WR)
-            except Exception:
-                pass
-
-        def _is_https_request(self):
-            """判断本请求是否经加密传输到达（决定会话凭证是否附加仅加密传输标记）。
-
-            判据顺序：
-              1. 仅对端为本机回环反代（或测试桩无对端地址）时采信转发协议头，合并全部同名头
-                 后取逗号分隔最后一项，防止客户端多头或前置伪造降级或造成死循环；
-              2. 直连或无转发协议头时检查底层连接套接字是否已建立加密传输。
-            """
-            headers = getattr(self, 'headers', None)
-            if _is_trusted_proxy_peer(self):
-                proto = _last_forwarded_header_item(headers, 'X-Forwarded-Proto').lower()
-                if proto:
-                    return proto == 'https'
-            try:
-                return isinstance(getattr(self.connection, 'cipher', lambda: None)(), tuple)
-            except Exception:
-                return False
-
-        def _send_transport_security_headers(self):
-            """仅在正式受信任域名加密访问时下发严格传输安全标头（自签证书或裸地址绝不下发防锁死浏览器），全分支下发权限策略标头。"""
-            _self_signed_fn = globals().get('_is_self_signed_cert')
-            try:
-                _self_signed = _is_self_signed_cert()
-            except NameError:
-                _self_signed = bool(_self_signed_fn()) if callable(_self_signed_fn) else False
-            _ip_host_fn = globals().get('_host_is_ip_literal')
-            _is_ip_host = bool(_ip_host_fn(getattr(self, 'headers', None))) if callable(_ip_host_fn) else False
-            if self._is_https_request() and not _is_ip_host and not _self_signed:
-                self.send_header('Strict-Transport-Security', 'max-age=31536000')
-            self.send_header(
-                'Permissions-Policy',
-                'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
-            )
-
-        def handle_one_request(self):
-            """兜住所有未捕获异常：转成 500 JSON 并记录，而不是掐断连接。
-
-            处理器里有大量分支没有各自的 try（历史上多次出现「客户端只看到
-            Remote end closed connection，日志里什么都没有」）。这里统一兜底，
-            至少留下异常类型与路径，前端也能拿到一个可读的错误
-            （2026-10-30 加）。
-            """
-            try:
-                super().handle_one_request()
-            except (BrokenPipeError, ConnectionResetError):
-                self.close_connection = True
-            except Exception as exc:
-                raw_cmd = str(getattr(self, 'command', '?'))
-                raw_path = str(getattr(self, 'path', '?')).split('?', 1)[0]
-                safe_cmd = ''.join(ch if ord(ch) >= 32 and ord(ch) != 127 else ' ' for ch in raw_cmd)[:32]
-                safe_path = ''.join(ch if ord(ch) >= 32 and ord(ch) != 127 else ' ' for ch in raw_path)[:200]
-                safe_err = ''.join(ch if ord(ch) >= 32 and ord(ch) != 127 else ' ' for ch in str(exc))[:200]
-                print('[portal] unhandled error on %s %s: %s: %s'
-                      % (safe_cmd, safe_path, type(exc).__name__, safe_err), file=sys.stderr)
-                # 已经发过响应头就不能再发第二个（会把 HTTP 流写坏）。
-                if getattr(self, '_responded', False):
-                    self.close_connection = True
-                    return
-                try:
-                    self.reply_json(500, {'ok': False,
-                                          'error': 'Internal error: %s' % type(exc).__name__})
-                except Exception:
-                    self.close_connection = True
-
-        def do_POST(self):
-            # 整个 HTTP 请求只在分发前检查传输编码和全局上限。表单另有更小的限制。
-            body_length, _len_err_code, _len_err_msg = _parse_request_body_length(self.headers)
-            if _len_err_code is not None:
-                self.close_connection = True
-                return self.reply_json(_len_err_code, {'ok': False, 'error': _len_err_msg})
-            # 1. Hysteria 2 本地 HTTP 动态鉴权、实时流量统计与 IP 限额拦截端点
-            #
-            # 🔴 这里必须限流（2026-10-09 修）：原注释写「来自 127.0.0.1 豁免限流」，
-            # 但 masquerade 会把**公网 HTTPS 流量代理进本机 127.0.0.1:PORTAL**，
-            # 公网攻击者打到的同样是这个 loopback 端口，假设不成立。
-            # 实测经 masquerade 连发 20 次 /auth 全部放行，且回复可区分用户是否存在，
-            # 构成完美的密码 oracle。现在走 auth_rate_limited()，
-            # 并且**失败也计数**（低速爆破同样被挡）。
-            if self.path == '/auth':
-                # Hy2 核心直连 /auth 从不带 X-Forwarded-For；带了说明是公网请求经
-                # masquerade 代理进来的（config.yaml 里 xForwarded: true）。直接拒，
-                # 且不计入全局失败桶 —— 否则外人刷 30 次错误密码就能让全节点无法登录。
-                if (self.client_address[0] not in ('127.0.0.1', '::1') or
-                        any(name in self.headers for name in
-                            ('X-Forwarded-For', 'X-Forwarded-Host',
-                             'X-Forwarded-Proto', 'Forwarded', 'X-Caddy-Client-IP'))):
-                    return self.reply_json(200, {'ok': False, 'msg': 'Forbidden'})
-                # 先解析出客户端地址再限流：限流按来源分桶（H4，2026-11-02）。
-                try:
-                    if body_length > 65536:
-                        raise ValueError('invalid auth content-length')
-                    body = self.rfile.read(body_length).decode('utf-8', errors='replace') if body_length else ''
-                    req_data = json.loads(body)
-                    if not isinstance(req_data, dict):
-                        raise ValueError('auth payload must be an object')
-                    client_auth = req_data.get('auth', '')
-                    if not isinstance(client_auth, str):
-                        raise ValueError('auth must be a string')
-                    auth_bytes = client_auth.encode('utf-8')
-                    client_addr = req_data.get('addr', '')
-                    if client_addr is None:
-                        client_addr = ''
-                    if not isinstance(client_addr, str):
-                        raise ValueError('addr must be a string')
-                    # ⚠️ hysteria HTTP auth 的 tx/rx 是客户端**带宽声明**，
-                    # 不是实际传输字节。把它累加进用量会让数字虚高且离谱。
-                    # 真实用量由计量模块从 hysteria trafficStats / xray stats
-                    # 的单调计数器累计（见 usage-meter-core）。
-                    raw_addr = client_addr.strip()
-                    client_ip = ''
-                    if raw_addr:
-                        if raw_addr.startswith('['):
-                            if ']' not in raw_addr:
-                                raise ValueError('unclosed bracket addr')
-                            _close_idx = raw_addr.index(']')
-                            client_ip = raw_addr[1:_close_idx]
-                            _suffix = raw_addr[_close_idx + 1:]
-                            if _suffix:
-                                if not _suffix.startswith(':'):
-                                    raise ValueError('invalid bracket addr suffix')
-                                _port_s = _suffix[1:]
-                                if (not _port_s or not _port_s.isascii() or not _port_s.isdigit()
-                                        or len(_port_s) > 5
-                                        or (len(_port_s) > 1 and _port_s.startswith('0'))
-                                        or not (1 <= int(_port_s) <= 65535)):
-                                    raise ValueError('invalid bracket addr port')
-                        else:
-                            try:
-                                # 先直接解析裸 IPv4 / 裸 IPv6，避免 rsplit(':') 截断无端口 IPv6。
-                                ipaddress.ip_address(raw_addr)
-                                client_ip = raw_addr
-                            except ValueError:
-                                client_ip = raw_addr.rsplit(':', 1)[0].strip('[]')
-                    try:  # 与计量模块同一写法，避免 IPv6 表示不同导致同一设备被算两次
-                        _addr = ipaddress.ip_address(client_ip) if client_ip else None
-                        # 双栈监听时 IPv4 客户端报成 ::ffff:a.b.c.d（2026-11-06 修）：拦截名单与
-                        # Reality 在线 IP 都是纯 IPv4，不还原就永远对不上，同一设备还会被算成两个。
-                        if _addr is not None and _addr.version == 6 and _addr.ipv4_mapped:
-                            _addr = _addr.ipv4_mapped
-                        client_ip = str(_addr) if _addr is not None else ''
-                    except ValueError:
-                        pass
-                except Exception:
-                    self._auth_key = ''
-                    if self.auth_rate_limited():
-                        return self.reply_json(200, {'ok': False, 'msg': 'Auth service busy'})
-                    self.record_auth_failure()
-                    return self.reply_json(200, {'ok': False, 'msg': 'Bad auth request'})
-                self._auth_key = auth_rate_key(client_ip)
-                if self.auth_rate_limited():
-                    # 用与成功路径相同的 200 + JSON 形态回复：不给爆破者区分信号。
-                    # （Hysteria 只会看 ok 字段；非 200 可能让它反复重试并刷日志。）
-                    return self.reply_json(200, {'ok': False, 'msg': 'Auth service busy'})
-
-                # 🔴 锁内只做判定与状态更新，**不要在锁内写响应**（2026-10-29 修）。
-                # data_lock 是全局锁，/auth 又是每个新连接必走的路径；慢客户端
-                # 或发送缓冲区满时，reply_json 里的 socket 写入会阻塞（最长到
-                # 连接超时），期间所有请求都在排队，包括新的鉴权。
-                deny = None
-                with data_lock:
-                    now_ts = time.time()
-                    users = user_table(data)
-                    matched_uid, matched_user = None, None
-                    for uid, uinfo in users.items():
-                        if not isinstance(uinfo, dict):
-                            continue
-                        password = uinfo.get('password')
-                        if not isinstance(password, str) or not password:
-                            continue
-                        try:
-                            saved = password.encode('utf-8')
-                        except UnicodeEncodeError:
-                            # 单个旧账号损坏不能阻断排在其后的正常用户。
-                            continue
-                        if hmac.compare_digest(saved, auth_bytes):
-                            matched_uid, matched_user = uid, uinfo
-                            break
-
-                    if not matched_user:
-                        deny = 'User not found'
-                    else:
-                        deny = user_access_denial(matched_user, now_ts)
-                        if deny is None and client_ip and client_ip in active_ip_deny(global_ip_deny, matched_uid, now_ts):
-                            deny = 'Device limit exceeded across nodes'
-                        try:
-                            ip_limit = user_ip_limit(matched_user)
-                        except (ValueError, TypeError, OverflowError):
-                            deny = deny or 'Invalid user record'
-                        if deny is None and client_ip:
-                            # 无设备上限也要剪掉过期地址。计量与 Reality 仅在需要判定上限时读取。
-                            active_ips = recent_ip_entries(ip_tracker.get(matched_uid), now_ts, IP_TIMEOUT_SECONDS)
-                            ip_tracker[matched_uid] = active_ips
-                            if ip_limit > 0:
-                                occupied = (set(active_ips) | live_online_ips(matched_uid)
-                                            | reality_live_ips(matched_uid))
-                                if client_ip not in occupied and len(occupied) >= ip_limit:
-                                    deny = f'Concurrent IP limit exceeded ({ip_limit} max)'
-                            if deny is None:
-                                active_ips[client_ip] = now_ts
-
-                if deny == 'User not found':
-                    self.record_auth_failure()
-                if deny:
-                    return self.reply_json(200, {'ok': False, 'msg': deny})
-                return self.reply_json(200, {'ok': True, 'id': matched_uid})
-
-            # 2. REST API 接口通道 (独立 API 速率桶 + 按来源鉴权失败滑窗限流)
-            if self.path.startswith('/api/v1/'):
-                # 先检按来源鉴权失败冷却，再验密钥分桶，阻断持续密钥枚举且不影响其他合法来源。
-                _api_auth_raw = self.headers.get('Authorization') if getattr(self, 'headers', None) is not None else ''
-                _has_api_auth = isinstance(_api_auth_raw, str) and bool(_api_auth_raw.strip())
-                if hasattr(self, 'api_auth_rate_limited') and self.api_auth_rate_limited(_has_api_auth):
-                    return self.reply(429, b'Too many requests')
-                api_authed = self.verify_api_key()
-                if not self.check_rate_limit(bucket='api' if api_authed else 'api_anon'):
-                    return self.reply(429, b'Too many requests')
-
-                if not api_authed:
-                    if hasattr(self, 'record_api_auth_failure'):
-                        self.record_api_auth_failure(_has_api_auth)
-                    return self.reply_json(401, {'ok': False, 'error': 'Unauthorized API key'})
-
-                try:
-                    body = self.rfile.read(body_length).decode('utf-8', errors='replace') if body_length else '{}'
-                    params = json.loads(body)
-                except Exception:
-                    return self.reply_json(400, {'ok': False, 'error': 'Invalid JSON body'})
-
-                if not isinstance(params, dict):
-                    return self.reply_json(400, {'ok': False, 'error': 'JSON body must be an object'})
-                # JSON 允许 "\ud800" 这种孤立代理项，json.loads 照收、isinstance(str) 也过；
-                # 但 save_data 编码 UTF-8 时抛 UnicodeEncodeError（不是 OSError，回滚分支
-                # 接不住）。坏值留在内存里，此后每一次落盘都失败，直到门户重启
-                # （2026-11-03 修）。在入口处整包拒绝。
-                if not _utf8_encodable(params):
-                    return self.reply_json(400, {'ok': False, 'error': 'JSON body contains invalid Unicode'})
-                sub = self.path[len('/api/v1/'):].split('?', 1)[0]
-                if sub.startswith('users/'):
-                    try:
-                        for key in ('user_id', 'password'):
-                            if params.get(key) is not None and not isinstance(params[key], str):
-                                raise ValueError()
-                        for key in ('duration_days', 'ip_limit', 'expires_at', 'limit_bytes', 'used_bytes'):
-                            if key in params:
-                                value = params[key]
-                                if isinstance(value, bool) or (isinstance(value, float) and (not math.isfinite(value) or not value.is_integer())):
-                                    raise ValueError()
-                                if isinstance(value, str):
-                                    sval = value.strip()
-                                    if not (sval.isascii() and sval.isdigit()) or len(sval) > 24:
-                                        raise ValueError()
-                                    value = sval
-                                params[key] = int(value)
-                                if params[key] < (1 if key == 'duration_days' else 0):
-                                    raise ValueError()
-                        if 'traffic_gb' in params:
-                            # 与上面的整数字段一样拒绝 bool（2026-11-04 修）：float(True) == 1.0，
-                            # {"traffic_gb": true} 被当成 1 GB 配额写进去。
-                            if isinstance(params['traffic_gb'], bool):
-                                raise ValueError()
-                            if isinstance(params['traffic_gb'], str) and not params['traffic_gb'].isascii():
-                                raise ValueError()
-                            params['traffic_gb'] = float(params['traffic_gb'])
-                            if not math.isfinite(params['traffic_gb']) or params['traffic_gb'] < 0:
-                                raise ValueError()
-                        if 'active' in params and not isinstance(params['active'], bool):
-                            raise ValueError()
-                    except (ValueError, TypeError, OverflowError):
-                        return self.reply_json(400, {'ok': False, 'error': 'Invalid user parameter'})
-                now_ts = int(time.time())
-
-                # 动态开户 (支持 duration_days, ip_limit, traffic_gb)
-                if sub == 'users/create':
-                    return self._route_users_create(params, now_ts)
-
-                elif sub == 'users/update':
-                    return self._route_users_update(params)
-
-                elif sub == 'users/renew':
-                    return self._route_users_renew(params, now_ts)
-
-                elif sub == 'users/ip-deny':
-                    return self._route_users_ip_deny(params)
-
-                elif sub == 'users/delete':
-                    return self._route_users_delete(params)
-
-                elif sub == 'users/set_status':
-                    return self._route_users_set_status(params)
-
-                elif sub == 'users/list':
-                    return self._route_users_list()
-
-                elif sub == 'proxy-services/add':
-                    # API 通道此前没有异常保护：数据里某条代理的 port 被改坏时
-                    # int() 抛 ValueError 会穿透 do_POST，连接被直接掐断
-                    # （2026-10-29 修，与 users/create 同型）。
-                    try:
-                        status, payload = self._manage_proxy_operation('create', params)
-                    except Exception as exc:
-                        return self.reply_json(500, {'ok': False, 'error': 'proxy add failed: ' + api_error_text(exc)})
-                    return self.reply_json(status, payload)
-
-                elif sub == 'proxy-services/list':
-                    return self._route_proxy_list()
-
-                elif sub == 'proxy-services/delete':
-                    try:
-                        status, payload = self._manage_proxy_operation('delete', params)
-                    except Exception as exc:
-                        return self.reply_json(500, {'ok': False, 'error': 'proxy delete failed: ' + api_error_text(exc)})
-                    return self.reply_json(status, payload)
-
-                elif sub == 'node/suspend':
-                    return self._route_node_suspend(params)
-
-                return self.reply_json(404, {'ok': False, 'error': 'API endpoint not found'})
-
-            # 3. Web 网页版管理通道 (用户管理 / WARP 开关 / 触发升级)
-            with data_lock:
-                _portal_tok = data.get('token')
-            if (not isinstance(_portal_tok, str) or not _portal_tok
-                    or any(ord(c) < 32 or ord(c) == 127 or c in '/\\' for c in _portal_tok)):
-                return self.reply(503, b'Portal token unavailable')
-            prefix = '/' + _portal_tok + '/'
-            # 按无副作用轻量凭据预判拆分匿名与已认证网页速率桶，防零凭据 404 洪泛打垮全站管理。
-            _web_cred_fn = getattr(self, '_has_valid_web_credential', None)
-            _web_bucket = ('web' if (callable(_web_cred_fn) and _web_cred_fn(prefix, allow_share_key=False))
-                           else 'web_anon')
-            if not self.check_rate_limit(bucket=_web_bucket):
-                return self.reply(429, b'Too many requests')
-            if not self.path.startswith(prefix):
-                return self.reply(404, b'Not found')
-            if not self._verify_web_same_origin():
-                return self.reply_json(403, {'ok': False, 'error': '跨站写请求已被拒绝'})
-            if self.path == prefix + 'do-upgrade':
-                return self._h_post_do_upgrade(prefix)
-
-            if self.path == prefix + 'manage-proxy':
-                return self._h_post_manage_proxy(prefix)
-
-            if self.path == prefix + 'install-gost':
-                return self._h_post_install_gost(prefix)
-
-            # ---------------- AmneziaWG (AWG) ----------------
-            if self.path == prefix + 'install-amneziawg':
-                return self._h_post_install_amneziawg(prefix)
-
-            if self.path == prefix + 'manage-amneziawg':
-                return self._h_post_manage_amneziawg(prefix)
-
-            if self.path == prefix + 'manage-warp':
-                return self._h_post_manage_warp(prefix)
-
-            if self.path == prefix + 'install-xray':
-                return self._h_post_install_xray(prefix)
-
-            if self.path == prefix + 'manage-reality':
-                return self._h_post_manage_reality(prefix)
-
-            if self.path == prefix + 'manage-vmess':
-                return self._h_post_manage_vmess(prefix)
-
-            if self.path == prefix + 'manage-vlessenc':
-                return self._h_post_manage_vlessenc(prefix)
-
-            if self.path == prefix + 'manage-anytls':
-                return self._h_post_manage_anytls(prefix)
-
-            if self.path == prefix + 'manage-tuic':
-                return self._h_post_manage_tuic(prefix)
-
-            if self.path == prefix + 'install-core':
-                return self._h_post_install_core(prefix)
-
-            if self.path == prefix + 'uninstall-core':
-                return self._h_post_uninstall_core(prefix)
-
-            if self.path == prefix + 'set-bbr':
-                return self._h_post_set_bbr(prefix)
-
-            if self.path == prefix + 'reboot-server':
-                return self._h_post_reboot_server(prefix)
-
-            if self.path == prefix + 'manage-user':
-                return self._h_post_manage_user(prefix)
-
-            # 4. Web 表单登录 / 退出
-            if self.path == prefix + 'login':
-                return self._h_post_login(prefix)
-
-            # 退出登录（2026-10-29 加）：此前没有任何登出入口，勾了「记住我」
-            # 的用户只能去浏览器里手删 Cookie，共用电脑时不安全。
-            if self.path == prefix + 'logout':
-                # 只有带着有效会话的登出才作废服务端会话：不鉴权的登出若也能
-                # 推进纪元，任何人反复 POST 就能把机主一直踢下线。
-                if verify_session(self.headers.get('Cookie')):
-                    with data_lock:
-                        data['session_epoch'] = session_epoch() + 1
-                    try:
-                        save_data()
-                    except OSError as exc:
-                        _log_ignored('logout_epoch_save', exc)
-                with data_lock:
-                    portal_token = str(data.get('token') or '')
-                self.send_response(302)
-                self._responded = True
-                safe_loc = ''.join(ch for ch in str(prefix) if ord(ch) >= 32 and ord(ch) != 127)
-                self.send_header('Location', safe_loc or '/')
-                # 🔴 2026-10-31：Secure 属性必须与登入时**完全一致**，否则
-                # 清除不掉。HTTP 访问下浏览器不会回写带 Secure 的 Cookie，
-                # 于是「点了退出登录，其实还登录着」—— 共用电脑场景下这是
-                # 真事故（登出入口就是为它加的）。
-                _secure = '; Secure' if self._is_https_request() else ''
-                self.send_header('Set-Cookie',
-                                 'hy2_session=; Path=%s; HttpOnly; SameSite=Strict%s; Max-Age=0'
-                                 % (_safe_cookie_path_token(portal_token), _secure))
-                self.send_header('Cache-Control', 'no-store')
-                self.send_header('X-Content-Type-Options', 'nosniff')
-                self.send_header('X-Frame-Options', 'DENY')
-                self.send_header('Referrer-Policy', 'same-origin')
-                self._send_transport_security_headers()
-                self.send_header('Connection', 'close')
-                self.end_headers()
-                return
-
-            if self.path == prefix + 'install-warp':
-                return self._h_post_install_warp(prefix)
-
-            # ---------------- 自定义出站（写） ----------------
-            if self.path == prefix + 'manage-outbounds':
-                return self._ob_manage()
-
-            if self.path == prefix + 'outbounds/probe':
-                return self._ob_probe()
-
-            if self.path == prefix + 'node-traffic-quota':
-                return self._h_post_node_traffic_quota(prefix)
-
-            return self.reply(404, b'Not found')
-
-        def do_HEAD(self):
-            """HEAD 与 GET 走同一套路由，只是不发正文（2026-11-04 修）。
-
-            BaseHTTPRequestHandler 没有 do_HEAD 时一律回 501：订阅管理器与可用性探测
-            用 HEAD 检查链接时，好好的订阅被报成「失效」。GET 路由都是只读的，
-            有副作用的操作只接 POST，所以复用 GET 是安全的。
-            """
-            real = self.wfile
-
-            class _HeadersOnly:
-                """状态行与响应头照常写出；end_headers 之后的正文丢弃。"""
-                def __init__(self, handler):
-                    self.handler = handler
-                def write(self, data):
-                    if getattr(self.handler, '_head_body_started', False):
-                        return len(data)
-                    return real.write(data)
-                def flush(self):
-                    return real.flush()
-
-            self._head_body_started = False
-            self.wfile = _HeadersOnly(self)
-            original_end_headers = self.end_headers
-
-            def end_headers():
-                original_end_headers()
-                real.flush()
-                self._head_body_started = True
-            self.end_headers = end_headers
-            try:
-                return self.do_GET()
-            finally:
-                self._head_body_started = False
-                self.wfile = real
-                self.end_headers = original_end_headers
-
-        def do_GET(self):
-            # 存活探针：面板自更新后据此判断新版本是否真的起来了（失败则回滚）。
-            # 无需鉴权、不含任何数据，只回答「进程活着且能处理请求」。
-            if self.path.split('?', 1)[0] == '/api/health':
-                return self.reply_json(200, {'ok': True})
-            if self.path.startswith('/api/v1/'):
-                _api_auth_raw = self.headers.get('Authorization') if getattr(self, 'headers', None) is not None else ''
-                _has_api_auth = isinstance(_api_auth_raw, str) and bool(_api_auth_raw.strip())
-                if hasattr(self, 'api_auth_rate_limited') and self.api_auth_rate_limited(_has_api_auth):
-                    return self.reply(429, b'Too many requests')
-                api_authed = self.verify_api_key()
-                if not self.check_rate_limit(bucket='api' if api_authed else 'api_anon'):
-                    return self.reply(429, b'Too many requests')
-                if not api_authed:
-                    if hasattr(self, 'record_api_auth_failure'):
-                        self.record_api_auth_failure(_has_api_auth)
-                    return self.reply_json(401, {'ok': False, 'error': 'Unauthorized API key'})
-                sub = self.path[len('/api/v1/'):].split('?', 1)[0]
-                # 下方比较前 sub 已在上游剥掉 query（见 8160 行 split('?', 1)[0]），
-                # speedtest / unlock-check 处再剥一次是历史遗留的双保险 ——
-                # 保留无害。🔴 2026-10-28 更正：旧注释声称「既有端点
-                # (node/meta、users/list…) 会因 query 落空 → 404」已不成立，
-                # 上游统一剥 query 后所有端点都扛得住 `/api/v1/node/meta?x=1`。
-                # 该注释误导过排障方向（让人以为 404 是 query 引起的），删除。
-                if sub.split('?', 1)[0] == 'speedtest':
-                    return self._h_api_speedtest()
-                if sub.split('?', 1)[0] == 'unlock-check':
-                    return self._h_api_unlock_check()
-                if sub == 'capabilities':
-                    return self._route_capabilities()
-                if sub.startswith('users/get/'):
-                    return self._route_user_get(sub)
-                if sub == 'node/traffic':
-                    try:
-                        counters = node_traffic_counters()
-                    except Exception as e:
-                        return self.reply_json(500, {'ok': False, 'error': 'read counters failed: ' + str(e)[:120]})
-                    with data_lock:
-                        suspended = suspend_state(data).get('suspended') is True
-                    counters.update({'ok': True, 'suspended': suspended, 'time': int(time.time())})
-                    return self.reply_json(200, counters)
-                if sub == 'node/meta':
-                    return self._route_node_meta()
-                if sub == 'users/list':
-                    return self._route_users_list()
-                if sub == 'proxy-services/list':
-                    return self._route_proxy_list()
-                return self.reply_json(404, {'ok': False, 'error': 'API endpoint not found'})
-
-            with data_lock:
-                _portal_tok = data.get('token')
-            if (not isinstance(_portal_tok, str) or not _portal_tok
-                    or any(ord(c) < 32 or ord(c) == 127 or c in '/\\' for c in _portal_tok)):
-                return self.reply(503, b'Portal token unavailable')
-            prefix = '/' + _portal_tok + '/'
-            # 按无副作用轻量凭据预判拆分匿名与已认证网页速率桶，防零凭据 404 洪泛打垮全站管理与客户订阅。
-            _web_cred_fn = getattr(self, '_has_valid_web_credential', None)
-            _web_bucket = ('web' if (callable(_web_cred_fn) and _web_cred_fn(prefix, allow_share_key=True))
-                           else 'web_anon')
-            if not self.check_rate_limit(bucket=_web_bucket):
-                return self.reply(429, b'Too many requests')
-            if not self.path.startswith(prefix):
-                return self.reply(404, b'Not found')
-
-            subpath = self.path[len(prefix):].split('?', 1)[0]
-            auth_header = self.headers.get('Authorization', '')
-            is_client_api = subpath in ('clash.yaml', 'sing-box.json') or auth_header.startswith('Basic ')
-
-            # 1. 专属用户独立页面与客户端直连下载路由 (可免管理员登录凭证，支持 ?k= 访问)
-            if subpath.startswith('u/'):
-                return self._route_share(subpath, _portal_tok)
-
-            # 2. 版本检查与更新 API
-            if subpath == 'traffic-speed':
-                return self._h_get_traffic_speed(subpath)
-
-            if subpath.split('?', 1)[0] == 'node-traffic-quota':
-                return self._h_get_node_traffic_quota(subpath)
-
-            if subpath == 'proxy-services':
-                return self._h_get_proxy_services(subpath)
-
-            if subpath == 'check-version':
-                return self._h_get_check_version(subpath)
-
-            if subpath == 'reality-status':
-                return self._h_get_reality_status(subpath)
-
-            if subpath == 'vmess-status':
-                return self._h_get_vmess_status(subpath)
-
-            if subpath == 'vlessenc-status':
-                return self._h_get_vlessenc_status(subpath)
-
-            if subpath == 'anytls-status':
-                return self._h_get_anytls_status(subpath)
-
-            if subpath == 'tuic-status':
-                return self._h_get_tuic_status(subpath)
-
-            if subpath == 'cores-status':
-                return self._h_get_cores_status(subpath)
-
-            if subpath == 'bbr-status':
-                return self._h_get_bbr_status(subpath)
-
-            if subpath == 'upgrade-status':
-                if not self.is_authenticated():
-                    return _reject_admin_request(self)
-                with data_lock:
-                    _job_now = data.get('core_upgrade')
-                    job = dict(_job_now) if isinstance(_job_now, dict) else {}
-                return self.reply_json(200, {'ok': True, 'job': job})
-
-            if subpath == 'warp-status':
-                return self._h_get_warp_status(subpath)
-
-            # ---------------- 自定义出站（读） ----------------
-            # 🔴 走 prefix（网页会话）而不是 /api/v1/（api_key）：
-            #    出站含代理地址与凭据，属于管理操作，
-            #    必须走管理员会话，不能仅凭 api_key 就能改流量出口。
-            if subpath == 'outbounds/list':
-                return self._ob_list()
-            if subpath == 'cert-status':
-                return self._h_get_cert_status(subpath)
-
-            if subpath == 'user-config' or subpath.startswith('user-config?'):
-                return self._route_user_config(subpath)
-
-            # ---------------- AmneziaWG (AWG) ----------------
-            if subpath == 'awg-state':
-                return self._h_get_awg_state(subpath)
-
-            # 注意：这里的 subpath 是含查询串的（门户上游就是这么切分的），
-            # 所以必须先剥掉 ?query 再比对，否则带 ?name= 的路由永远匹配不上。
-            awg_route = subpath.split('?', 1)[0]
-            if awg_route in ('awg-conf', 'awg-qr.svg'):
-                return self._route_awg_file(awg_route)
-
-            if not self.is_authenticated():
-                if getattr(self, '_auth_rate_limited', False):
-                    return self.reply(429, '尝试次数过多，请 10 分钟后再试'.encode('utf-8'))
-                if is_client_api:
-                    if not getattr(self, '_auth_failed_counted', False) and hasattr(self, 'record_failure'):
-                        self.record_failure()
-                    return self.reply(401, b'Authentication required', www_auth=True)
-                with data_lock:
-                    portal_token = str(data.get('token') or '')
-                page = login_html(portal_token)
-                return self.reply(200, page.encode('utf-8'), 'text/html; charset=utf-8')
-
-            if subpath == '':
-                # 先刷新产物快照（clash/sing/qr 与 page_digest），
-                # 再由路由分支直接渲染页面。
-                regenerate_page()
-
-            routes = {'': ('page', 'text/html; charset=utf-8'), 'qr.svg': ('qr', 'image/svg+xml'),
-                      'clash.yaml': ('clash', 'application/yaml'), 'sing-box.json': ('sing', 'application/json')}
-            route = routes.get(subpath)
-            if route is None:
-                return self.reply(404, b'Not found')
-            key, mime = route
-            # 🔴 2026-10-09 修（真机演练发现）：clash.yaml / sing-box.json / qr.svg
-            # 必须**每次都重生成**，不能直接吐内存里的 data[key]。
-            #
-            # 原因：selfheal 是在**另一个短命进程**里跑的（systemd timer/path unit
-            # 调 `portal.py selfheal`），它把修好的产物写进了 portal.json；而本门户
-            # 进程持有的 data 是**启动时的内存快照**，对这些磁盘写入一无所知。
-            # 于是磁盘上是新的、端点发出去的是旧的 —— 实测（容器内真机演练）：
-            #   meta / portal.json / 页面直链  = round2.example.com  ✅
-            #   clash.yaml 端点              = newnode.example.com  ❌
-            # 用户扫二维码/导入订阅就是旧节点，直接 CRYPTO_ERROR 0x150。
-            #
-            # 🔴 2026-10-31：''' 首页不能再从 data['page'] 取 —— portal.json
-            # 已经不再保存整页 HTML（见 regenerate_page 的说明，改为只存
-            # page_digest）。改成在这里**直接渲染**：regenerate_page() 已经把
-            # meta/产物快照刷新过了，page_html 本身是纯函数，约 27 ms/2000 用户，
-            # 而且这条路径本来就只在浏览器打开首页时走一次。
-            if key == 'page':
-                index_html = self._render_index_page()
-                if index_html is None:
-                    # 渲染失败不能回空 200（浏览器白屏、日志无痕）。
-                    # 退回登录页 + 503，至少让人看出「面板自己有问题」。
-                    return self.reply(503, b'Portal render failed; check journalctl -u hysteria-portal',
-                                      'text/plain')
-                return self.reply(200, index_html.encode('utf-8'), 'text/html; charset=utf-8')
-            if key in ('clash', 'sing', 'qr'):
-                regenerate_page()
-            with data_lock:
-                # 用 .get：qrencode 从未成功时 data 里可能根本没有 'qr'
-                # （例如从旧备份恢复的 portal.json），旧实现会 KeyError 并
-                # 直接掐断连接，而不是返回一个可读的错误（2026-10-29 修）。
-                # 值也可能被改成数字/列表：`.encode()` 抛 AttributeError，
-                # 连接照样被掐断 —— 这是用户点「下载配置」的路径。
-                raw_content = data.get(key)
-                content = raw_content.encode() if isinstance(raw_content, str) else b''
-            if key == 'qr' and not _is_safe_svg_payload(content):
-                # 生成不出二维码或内容异常时给一张说明图（2026-11-13 修）：旧实现回空内容，页面上是一个裂开的图片。
-                content = QR_UNAVAILABLE_SVG.encode('utf-8')
-            self.reply(200, content, mime)
-
-        # 默认带 charset（2026-11-04 修）：网页表单的错误回复是中文 UTF-8，旧默认值没写
-        # charset，浏览器按本地编码解出乱码（例如「该密码已被其他用户使用」）。
-        def reply(self, code, body, mime='text/plain; charset=utf-8', www_auth=False, extra_headers=()):
-            self.send_response(code)
-            self._responded = True
-            safe_mime = ''.join(ch for ch in str(mime) if ord(ch) >= 32 and ord(ch) != 127) or 'text/plain; charset=utf-8'
-            self.send_header('Content-Type', safe_mime)
-            self.send_header('Content-Length', str(len(body)))
-            _has_retry_after = False
-            _has_referrer_policy = False
-            for _name, _value in extra_headers:
-                if not isinstance(_name, str) or not _name or any(ord(ch) <= 32 or ord(ch) == 127 or ch == ':' for ch in _name):
-                    continue
-                _safe_val = ''.join(ch for ch in str(_value) if ord(ch) >= 32 and ord(ch) != 127)
-                if _name.lower() == 'retry-after':
-                    if not _safe_val:
-                        continue
-                    _has_retry_after = True
-                elif _name.lower() == 'referrer-policy':
-                    if not _safe_val:
-                        continue
-                    _has_referrer_policy = True
-                self.send_header(_name, _safe_val)
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('X-Frame-Options', 'DENY')
-            if not _has_referrer_policy:
-                self.send_header('Referrer-Policy', 'same-origin')
-            self._send_transport_security_headers()
-            self.send_header('X-Robots-Tag', 'noindex, nofollow, noarchive')
-            if safe_mime.lower().startswith('image/svg+xml'):
-                self.send_header('Content-Security-Policy', _SVG_RESPONSE_CSP)
-            else:
-                self.send_header('Content-Security-Policy', content_policy())
-            # BUGFIX portal hang: 强制 Connection: close, HTTP server 处理完即关闭 TCP
-            self.send_header('Connection', 'close')
-            if www_auth:
-                self.send_header('WWW-Authenticate', 'Basic realm="Private", charset="UTF-8"')
-            if code == 429 and not _has_retry_after:
-                self.send_header('Retry-After', '60')
-            self.end_headers()
-            self.wfile.write(body)
-            try:
-                self.wfile.flush()
-            except Exception:
-                pass
-            try:
-                self.connection.shutdown(socket.SHUT_WR)
-            except Exception:
-                pass
-
-    server = ThreadingHTTPServer(('127.0.0.1', _bind_port), Handler)
-    server.requests, server.failures, server.api_requests = [], [], []
-    server.api_anon_requests = []
-    server.web_anon_requests = []
-    # 集群接口按来源鉴权失败滑窗限流（每来源 60 秒 30 次失败锁定返回 429，不影响其他合法来源）
-    server.api_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
-                                             failure_window=60, global_rate=10**6)
-    server.api_anon_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=30,
-                                                  failure_window=60, global_rate=10**6)
-    # 每来源 60 秒 60 次失败；全局速率由 requests 桶管，这里不再设兜底。
-    server.web_failure_limiter = AuthLimiter(per_ip_rate=10**6, per_ip_failures=60,
-                                             failure_window=60, global_rate=10**6)
-    # /auth 专用限流桶（2026-10-09）：见 auth_rate_limited() 的说明 ——
-    # /auth 经 masquerade 对公网可达，必须有独立的速率+失败计数。
-    # auth_requests 仍供 check_rate_limit('auth') 使用；/auth 本身走按来源分桶的 auth_limiter（H4）。
-    server.auth_requests = []
-    server.auth_limiter = AuthLimiter()
-    # Web 登录专用失败桶（2026-10-25）：见 login_rate_limited() 的说明。
-    server.login_failures = []
-    server.login_source_failures = collections.OrderedDict()
-
-    # 启动时比较完整托管客户端列表；服务已停止时也尝试恢复。
-    try:
-        # 与 apply_access 用同一个文件（portal_path.parent），检查与修复看的是同一份配置。
-        _startup_note = recover_xray_service_on_start(
-            data, data_lock, apply_access, unit_suspended, portal_path.parent / 'xray.json')
-        if _startup_note:
-            print('[portal] ' + _startup_note, file=sys.stderr)
-    except Exception as e:
-        print('[portal] 启动补同步跳过: %s' % str(e)[:120], file=sys.stderr)
-
-    # 已启用但配置文件不在：说明配置被删或从未写成功。此时各协议的
-    # _active_*_config() 会如实返回「未启用」，订阅里也不会带上它 ——
-    # 但如果不提示，用户只会觉得「节点突然少了一个」（2026-10-29 加）。
-    try:
-        with data_lock:
-            _enabled = {k: bool(config_section(data, k).get('enabled'))
-                        for k in ('reality_config', 'vmess_config',
-                                  'vlessenc_config', 'anytls_config', 'tuic_config')}
-        _missing = []
-        if _enabled['reality_config'] and not Path('/etc/hysteria/xray.json').exists():
-            _missing.append('Reality')
-        if _enabled['vmess_config'] or _enabled['vlessenc_config']:
-            _cfg = _read_xray_json('/etc/hysteria/xray.json') or {'inbounds': []}
-            if _enabled['vmess_config'] and not has_managed_inbound(_cfg, VMESS_INBOUND_TAG):
-                _missing.append('VMess')
-            if _enabled['vlessenc_config'] and not has_managed_inbound(_cfg, VLESSENC_INBOUND_TAG):
-                _missing.append('VLESS Encryption')
-        if _enabled['anytls_config'] and not (portal_path.parent / ANYTLS_CONFIG_NAME).exists():
-            _missing.append('AnyTLS')
-        if _enabled['tuic_config'] and not (portal_path.parent / TUIC_CONFIG_NAME).exists():
-            _missing.append('TUIC')
-        if _missing:
-            print('[portal] 以下协议标记为已启用但配置文件缺失，当前不会生效：%s。'
-                  '请在面板重新开关一次以重建配置。' % '、'.join(_missing),
-                  file=sys.stderr)
-    except Exception as _e:
-        print('[portal] 协议状态自检跳过: %s' % str(_e)[:120], file=sys.stderr)
-
-    # AnyTLS 跑在独立的 sing-box 进程里，不在上面那段 xray.json 的兜底范围内。
-    # 只开 AnyTLS、从未启用过 Xray 协议的节点根本没有 xray.json，
-    # 不单独对一次的话，重启后 anytls.json 的用户表会与 data 长期不一致
-    # （2026-10-29 修）。
-    try:
-        with data_lock:
-            _any_snapshot = copy.deepcopy(data)
-        if sync_anytls_users(portal_path.parent, _any_snapshot):
-            print('[portal] 启动时补同步了 AnyTLS users', file=sys.stderr)
-    except Exception as e:
-        print('[portal] AnyTLS 启动补同步跳过: %s' % str(e)[:120], file=sys.stderr)
-    try:
-        with data_lock:
-            _tuic_snapshot = copy.deepcopy(data)
-        if sync_tuic_users(portal_path.parent, _tuic_snapshot):
-            print('[portal] 启动时补同步了 TUIC users', file=sys.stderr)
-    except Exception as e:
-        print('[portal] TUIC 启动补同步跳过: %s' % str(e)[:120], file=sys.stderr)
-
-    # 超额停用要扛住重启：开机后 systemd 会把服务重新拉起来，这里再停一次。
-    try:
-        with data_lock:
-            _susp = suspend_state(data)
-        if _susp.get('suspended'):
-            _replay_path_cls = globals().get('Path')
-            _replay_owned_fn = globals().get('_unit_owned_for_suspend')
-            _replay_owned = (lambda _n: _replay_owned_fn(_n, _replay_path_cls)) if callable(_replay_owned_fn) else (lambda _n: True)
-            _raw_units = _susp.get('units')
-            _units = [
-                _u.strip() for _u in (_raw_units if isinstance(_raw_units, (list, tuple)) else [])
-                if isinstance(_u, str)
-                and _u.strip()
-                and not _u.strip().startswith('-')
-                and not any(_c.isspace() or ord(_c) < 32 for _c in _u.strip())
-                and _replay_owned(_u.strip())
-            ]
-            # 整机任一停用原因（controller / local_quota / 历史无 reasons）启动时均补扫全部托管单元，
-            # 防止停用期间被绕过或开机自启误活的代理服务继续运行；严格跳过第三方宿主机单元。
-            try:
-                for _tu in TRAFFIC_SUSPEND_UNITS:
-                    if _tu not in _units and _replay_owned(_tu) and _unit_active(_tu):
-                        _units.append(_tu)
-            except NameError:
-                pass
-            _stopped_units = []
-            _failed_units = []
-            for _u in _units:
-                try:
-                    subprocess.run(['systemctl', 'stop', _u], capture_output=True, timeout=20)
-                    _stopped_units.append(_u)
-                except Exception as _u_err:
-                    _failed_units.append('%s(%s)' % (_u, type(_u_err).__name__))
-            if _stopped_units:
-                print('[portal] 流量超额停用中，已重新停止: %s' % ','.join(_stopped_units),
-                      file=sys.stderr)
-            if _failed_units:
-                print('[portal] 流量超额停用中，部分服务停止失败: %s' % ','.join(_failed_units),
-                      file=sys.stderr)
-    except Exception as e:
-        print('[portal] 重新应用超额停用失败: %s' % str(e)[:120], file=sys.stderr)
-
+        pass
+
+    server = _bind_portal_server(_bind_port, Handler)
+    _sync_startup_protocols(data, data_lock, portal_path, apply_access, unit_suspended)
+    _replay_suspension(data, data_lock)
     if usage_meter is not None:
         usage_meter.start()
     threading.Thread(target=expiry_access_worker,name="portal-expiry-enforcer",daemon=True).start()
     threading.Thread(target=reality_iplimit_worker,name="portal-reality-iplimit",daemon=True).start()
     threading.Thread(target=node_traffic_quota_worker,name="portal-node-quota-enforcer",daemon=True).start()
+    _run_portal_server(server, save_data)
 
+
+def _run_portal_server(server, save_data):
+    """处理服务器生命周期，退出信号在主线程收尾时才触发落盘。"""
     # 系统服务停止 / 重启 / 关机时异步安全退出并落盘：
     # 严禁在异步信号帧内获取 data_lock、执行磁盘写入或直接抛 SystemExit，
     # 改为信号帧仅置位并写入非阻塞自管道字节唤醒独立关闭线程调 server.shutdown()，

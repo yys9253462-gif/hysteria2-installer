@@ -656,29 +656,20 @@ class Batch69PortalSecurityAndReliabilityGuardsTests(unittest.TestCase):
                 sub_run.assert_not_called()
 
         # 3) 启动重放停服：无论 reasons 为 controller 还是无 reasons，均补扫 TRAFFIC_SUSPEND_UNITS 中误活服务
-        start = PORTAL_SRC.index('    # 超额停用要扛住重启：')
-        end = PORTAL_SRC.index('    if usage_meter is not None:', start)
-        block = PORTAL_SRC[start:end]
-        dedented = [ln[4:] if ln.startswith('    ') else ln for ln in block.splitlines()]
-        fn_src = (
-            'def _replay(data, data_lock, suspend_state, subprocess, sys, TRAFFIC_SUSPEND_UNITS, _unit_active):\n'
-            + '\n'.join(('    ' + ln) if ln else '' for ln in dedented)
-        )
-        ns = {}
-        exec(fn_src, ns)
         stopped = []
-        fake_sp = SimpleNamespace(run=lambda cmd, **kw: stopped.append(cmd[-1]) or SimpleNamespace(returncode=0))
-        ns['_replay'](
-            {},
-            threading.RLock(),
-            lambda _: {'suspended': True, 'units': ['hysteria-server'], 'reasons': ['controller']},
-            fake_sp,
-            SimpleNamespace(stderr=io.StringIO()),
-            ('hysteria-server', 'xray', 'gost', 'amneziawg-server', 'hy2-anytls', 'hy2-tuic'),
-            lambda u: u in ('xray', 'gost'),
-        )
-        self.assertEqual(stopped, ['hysteria-server', 'xray', 'gost'],
-                         'controller 停用态重启时也必须补停被绕过拉起的 xray/gost 等托管单元')
+        state = {'traffic_suspend': {'suspended': True, 'units': ['hysteria-server']}}
+        for reasons in (['controller'], ['local_quota'], None):
+            stopped.clear()
+            if reasons is None:
+                state['traffic_suspend'].pop('reasons', None)
+            else:
+                state['traffic_suspend']['reasons'] = reasons
+            with mock.patch.object(portal, '_unit_owned_for_suspend', return_value=True), \
+                 mock.patch.object(portal, '_unit_active', side_effect=lambda unit: unit in ('xray', 'gost')), \
+                 mock.patch.object(portal.subprocess, 'run', side_effect=lambda cmd, **kw: stopped.append(cmd[-1]) or SimpleNamespace(returncode=0)):
+                portal._replay_suspension(state, threading.RLock())
+            self.assertEqual(stopped, ['hysteria-server', 'xray', 'gost'], reasons)
+
 
     # ------------------------------------------------------------------ #69-6
     def test_69_06_user_create_update_set_status_kick_hy2_before_sync_503_and_retry(self):
