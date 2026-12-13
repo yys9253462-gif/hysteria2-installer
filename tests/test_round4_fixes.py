@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import portal  # noqa: E402
+from portal_handler_fixture import bind_account_views  # noqa: E402
 from test_round2_fixes import PortalServer  # noqa: E402
 
 INSTALL = (ROOT / 'install.sh').read_text(encoding='utf-8')
@@ -44,6 +45,7 @@ class ForwardedAuthTest(unittest.TestCase):
                'user_table': lambda data: (data.get('users')
                    if isinstance(data.get('users'), dict) else {})}
         env['_parse_request_body_length'] = portal._parse_request_body_length
+        bind_account_views(env)
         exec(compile(ast.Module(body=[fn], type_ignores=[]), 'auth', 'exec'), env)
         body = json.dumps({'auth': 'wrong', 'addr': '203.0.113.9:1'}).encode()
         handler = mock.Mock()

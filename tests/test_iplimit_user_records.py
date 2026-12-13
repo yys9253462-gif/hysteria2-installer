@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import portal
+from portal_handler_fixture import bind_account_views
 
 
 class IplimitUserRecordTests(unittest.TestCase):
@@ -17,6 +18,7 @@ class IplimitUserRecordTests(unittest.TestCase):
         assignment = next(n for n in ast.walk(worker) if isinstance(n, ast.Assign)
                           and any(isinstance(t, ast.Name) and t.id == 'limits' for t in n.targets))
         env = dict(portal.__dict__, data={'users': users})
+        bind_account_views(env)
         exec(compile(ast.Module(body=[copy.deepcopy(assignment)], type_ignores=[]),
                      '<worker-limits>', 'exec'), env)
         return env['limits']

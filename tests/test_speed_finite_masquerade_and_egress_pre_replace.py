@@ -14,6 +14,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import portal  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import bind_account_views  # noqa: E402
 
 
 def _extract_traffic_speed(data, speed_tracker):
@@ -35,6 +37,7 @@ def _extract_traffic_speed(data, speed_tracker):
             'measurement_scope': 'since_measurement_started',
         },
     )
+    bind_account_views(env)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[copy.deepcopy(fn_node)], type_ignores=[])),
                  '<speed-finite-test>', 'exec'), env)
     return env['_h_get_traffic_speed']

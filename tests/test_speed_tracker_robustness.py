@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import bind_account_views  # noqa: E402
 
 
 def load(tracker, data, summaries=None):
@@ -31,6 +33,7 @@ def load(tracker, data, summaries=None):
            'usage_meter': None, 'usage_hot_summary': summaries or (lambda uid: {
                'measured_bytes': None, 'measurement_ok': False,
                'measurement_started_at': None, 'measurement_scope': 'unavailable'})}
+    bind_account_views(env)
     exec(compile(ast.Module(body=funcs, type_ignores=[]), '<speed>', 'exec'), env)
     return env
 

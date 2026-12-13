@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import portal  # noqa: E402
+from portal_handler_fixture import bind_account_views  # noqa: E402
 from test_round2_fixes import PortalServer  # noqa: E402
 
 TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
@@ -60,6 +61,7 @@ class AuthDenyTests(unittest.TestCase):
         env = dict(portal.__dict__, data={'users': users}, data_lock=threading.RLock(),
                    ip_tracker={}, global_ip_deny=deny, live_online_ips=lambda uid: set(),
                    reality_live_ips=lambda uid: set())
+        bind_account_views(env)
         exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), '<ip-deny>', 'exec'), env)
         body = json.dumps({'auth': 'pw', 'addr': client + ':1234'}).encode()
         handler = SimpleNamespace(path='/auth', client_address=('127.0.0.1', 1234),

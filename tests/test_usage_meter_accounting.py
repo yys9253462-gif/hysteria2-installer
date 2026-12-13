@@ -14,6 +14,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
+sys.path.insert(0, str(ROOT / 'tests'))
+from portal_handler_fixture import bind_account_views  # noqa: E402
 
 
 spec = importlib.util.spec_from_file_location('meter_runtime_test', ROOT / 'usage-meter-runtime-20261007-v1.py')
@@ -474,6 +476,7 @@ class MeterAccountingTest(unittest.TestCase):
                'node_traffic_quota_summary': portal.node_traffic_quota_summary,
                'usage_summary': lambda uid: self.meter.summary(uid),
                'usage_meter': None, 'usage_hot_summary': lambda uid: self.meter.hot_summary(uid)}
+        bind_account_views(env)
         exec(compile(ast.Module(body=functions, type_ignores=[]), 'portal-speed', 'exec'), env)
         class Handler:
             path = '/fixture/check-version'
@@ -509,6 +512,7 @@ class MeterAccountingTest(unittest.TestCase):
                'user_ip_limit': portal.user_ip_limit,
                'auth_rate_key': portal.auth_rate_key}
         env['_parse_request_body_length'] = portal._parse_request_body_length
+        bind_account_views(env)
         exec(compile(ast.Module(body=[fn], type_ignores=[]), 'auth-quota', 'exec'), env)
         body = json.dumps({'auth': 'unchanged', 'addr': '127.0.0.1:1234'}).encode()
         class Handler:

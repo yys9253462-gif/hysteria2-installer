@@ -30,7 +30,7 @@ if str(ROOT) not in sys.path:
 if str(ROOT / 'tests') not in sys.path:
     sys.path.insert(0, str(ROOT / 'tests'))
 
-from portal_handler_fixture import with_routes  # noqa: E402
+from portal_handler_fixture import bind_account_views, with_routes  # noqa: E402
 import portal  # noqa: E402
 import portal_assets  # noqa: E402
 
@@ -65,6 +65,7 @@ def _extract_func(name, extra_ns=None):
         ns.update(extra_ns)
     mod = ast.Module(body=[copy.deepcopy(node)], type_ignores=[])
     ast.fix_missing_locations(mod)
+    bind_account_views(ns)
     exec(compile(mod, f'<{name}>', 'exec'), ns)
     if name in ('do_GET', 'do_POST') or name.startswith('_h_post_manage_'):
         return with_routes(ns[name], ns)

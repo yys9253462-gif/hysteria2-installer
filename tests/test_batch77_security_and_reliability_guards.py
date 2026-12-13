@@ -14,7 +14,7 @@ import threading
 import unittest
 from pathlib import Path
 
-from portal_handler_fixture import service_node
+from portal_handler_fixture import bind_account_views, service_node
 from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlencode
@@ -117,6 +117,7 @@ def _load_serve_nested(name: str, extra_ns: dict, nonlocal_to_global: bool = Fal
     ns.update(extra_ns)
     mod = ast.Module(body=[fn_copy], type_ignores=[])
     ast.fix_missing_locations(mod)
+    bind_account_views(ns)
     exec(compile(mod, f'<portal:{name}>', 'exec'), ns)
     return ns[name], ns
 

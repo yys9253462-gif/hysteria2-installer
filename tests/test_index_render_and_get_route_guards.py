@@ -11,7 +11,7 @@ if str(REPO) not in sys.path:
 
 sys.path.insert(0, str(REPO / 'tests'))
 import portal  # noqa: E402
-from portal_handler_fixture import handler_node, handler_source  # noqa: E402
+from portal_handler_fixture import bind_account_views, handler_node, handler_source  # noqa: E402
 
 
 class TestIndexRenderAndGetRouteGuards(unittest.TestCase):
@@ -71,6 +71,7 @@ class TestIndexRenderAndGetRouteGuards(unittest.TestCase):
             '_log_ignored': lambda tag, exc: captured.setdefault('err', exc),
         }
         method = handler_node('_render_index_page')
+        bind_account_views(ns)
         exec(compile(ast.Module(body=[method], type_ignores=[]), '<render-index>', 'exec'), ns)
         html_out = ns['_render_index_page'](object())
         self.assertEqual(html_out, '<html>ok</html>', f'unexpected error: {captured.get("err")}')

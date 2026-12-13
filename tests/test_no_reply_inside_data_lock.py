@@ -13,12 +13,13 @@ import copy
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from portal_handler_fixture import handler_node  # noqa: E402
+from portal_handler_fixture import bind_account_views, handler_node  # noqa: E402
 import re
 import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
 
 
@@ -29,6 +30,8 @@ def lock_names(with_node):
         if isinstance(expr, ast.Name):
             names.append(expr.id)
         elif isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr == 'changing':
+                names.append('state_write_lock')
             names.extend(a.id for a in expr.args if isinstance(a, ast.Name))
     return names
 
@@ -82,6 +85,7 @@ class ConflictBranchTests(unittest.TestCase):
                    now_ts=1000, params=dict(params, user_id='probe'),
                    pwd='pw', expires=2000, ip_limit=0, limit_bytes=0,
                    want_active=True, note='')
+        bind_account_views(env)
         exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])),
                      '<create>', 'exec'), env)
 

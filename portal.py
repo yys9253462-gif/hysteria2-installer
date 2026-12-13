@@ -12030,7 +12030,7 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
 # 请求处理按职责分组。每组只绑定当前服务所需的依赖，保留同一份用户状态、锁和回调。
 # 这些类不接管 HTTP 生命周期。最终的 Handler 统一处理分发、连接和响应。
 def _make_session_routes(
-    *, data, data_lock, SESSION_MAX_AGE, VALID_USER_ID_RE, current_session_secret, sign_session,
+    *, accounts, data, data_lock, SESSION_MAX_AGE, VALID_USER_ID_RE, current_session_secret, sign_session,
     verify_session,
 ):
     """网页登录、鉴权、同源检查和分桶限流。"""
@@ -12123,7 +12123,7 @@ def _make_session_routes(
                         k_val = query.get('k', [''])[0]
                         if isinstance(k_val, str) and k_val and k_val.isascii():
                             with data_lock:
-                                u = user_table(data).get(target_uid)
+                                u = accounts.users().get(target_uid)
                                 u_nonce = u.get('view_nonce', '') if isinstance(u, dict) else None
                             if u_nonce is not None:
                                 try:
@@ -12450,6 +12450,130 @@ def _make_session_routes(
     return SessionRoutes
 
 
+class AccountViews:
+    """同一门户的一次账户变更。读者持 data_lock，不等待文件锁或 fsync。
+
+    写请求由 state_write_lock 串行化。保存前只保留旧账户行及可能被删除的
+    计量索引，其他账户和计数器不逐项复制。这个视图不进入 portal.json。
+    """
+
+    def __init__(self, data, data_lock, state_write_lock):
+        self._data = data
+        self._data_lock = data_lock
+        self._writer = state_write_lock
+        self._published = None
+
+    def read(self):
+        """调用方已持有 data_lock，返回用于鉴权、订阅和对账的只读视图。"""
+        return self._data if self._published is None else self._published
+
+    def users(self):
+        return user_table(self.read())
+
+    def _snapshot(self, uid):
+        users = user_table(self._data).copy()
+        if uid in users:
+            users[uid] = copy.deepcopy(users[uid])
+        result = dict(self._data, users=users)
+        if isinstance(result.get('reality_users'), dict):
+            result['reality_users'] = result['reality_users'].copy()
+        meter = result.get('usage_meter')
+        if isinstance(meter, dict):
+            saved_meter = meter.copy()
+            for key in ('totals', 'adjustments'):
+                if isinstance(meter.get(key), dict):
+                    saved_meter[key] = meter[key].copy()
+            if isinstance(meter.get('retired_users'), list):
+                saved_meter['retired_users'] = meter['retired_users'].copy()
+            result['usage_meter'] = saved_meter
+        return result
+
+    def protocol_state(self):
+        """协议可以使用刚更新的配置，账户和 UUID 则始终取自同一已提交版本。"""
+        if self._published is None:
+            return self._data
+        result = dict(self._data, users=self.users())
+        registry = self._published.get('reality_users')
+        # reality_clients 会补全缺失的 UUID，不能让它改动读者的快照。
+        result['reality_users'] = registry.copy() if isinstance(registry, dict) else {}
+        return result
+
+    @staticmethod
+    def _restore_entry(current, old, key):
+        if key in old:
+            current[key] = old[key]
+        else:
+            current.pop(key, None)
+
+    def rollback(self, uid):
+        """在 data_lock 内撤回单个账户，保留其他用户的计量和新增的待办。"""
+        old = self._published
+        data = self._data
+        users, saved = user_table(data), user_table(old)
+        if uid in saved and uid not in users:
+            # 删除失败后仍按原顺序返回列表。
+            restored = {key: saved[uid] if key == uid else users[key]
+                        for key in saved if key == uid or key in users}
+            restored.update(users)
+            users.clear()
+            users.update(restored)
+        else:
+            self._restore_entry(users, saved, uid)
+        registry = data.get('reality_users')
+        if isinstance(registry, dict):
+            self._restore_entry(registry, config_section(old, 'reality_users'), uid)
+            if not registry and 'reality_users' not in old:
+                data.pop('reality_users', None)
+        if uid in pending_revocations(data) and uid not in pending_revocations(old):
+            pending = sorted(pending_revocations(data) - {uid})
+            if pending or '_pending_revocations' in old:
+                data['_pending_revocations'] = pending
+            else:
+                data.pop('_pending_revocations', None)
+        meter = config_section(data, 'usage_meter')
+        original = config_section(old, 'usage_meter')
+        for key in ('totals', 'adjustments'):
+            if isinstance(meter.get(key), dict):
+                self._restore_entry(meter[key], config_section(original, key), uid)
+                if not meter[key] and key not in original:
+                    meter.pop(key, None)
+        retired = meter.get('retired_users')
+        was_retired = original.get('retired_users')
+        if isinstance(retired, list):
+            others = [item for item in retired if item != uid]
+            if isinstance(was_retired, list) and uid in was_retired:
+                others.insert(was_retired.index(uid), uid)
+            if others:
+                meter['retired_users'] = others
+            else:
+                self._restore_entry(meter, original, 'retired_users')
+        if not meter and 'usage_meter' not in old:
+            data.pop('usage_meter', None)
+
+    @contextlib.contextmanager
+    def changing(self, uid):
+        with self._writer:
+            with self._data_lock:
+                if self._published is not None:
+                    raise RuntimeError('nested account write')
+                self._published = self._snapshot(uid)
+            # 删除落盘前，旧凭证仍要受设备数和跨节点 IP 限制。清理与发布共用一把锁。
+            clear_on_commit = []
+            try:
+                yield clear_on_commit
+            except Exception:
+                # 校验或生成协议名单时也可能失败，此时还没有进入 save_data。
+                with self._data_lock:
+                    self.rollback(uid)
+                raise
+            finally:
+                with self._data_lock:
+                    self._published = None
+                    if uid not in user_table(self._data):
+                        for tracker in clear_on_commit:
+                            tracker.pop(uid, None)
+
+
 def _restore_user_fields(user, previous, fields):
     """仅复原本次请求改动的字段，保留写盘期间计量线程更新的 used_bytes。"""
     for field in fields:
@@ -12511,7 +12635,7 @@ def _refresh_user_page(regenerate_page):
 
 
 def _make_user_routes(
-    *, data, data_lock, state_write_lock, save_data, portal_path, meta_path, regenerate_page, apply_access,
+    *, accounts, data, data_lock, save_data, portal_path, meta_path, regenerate_page, apply_access,
     VALID_USER_ID_RE, _active_anytls_config, _active_reality_config, _active_tuic_config,
     _active_vlessenc_config, _active_vmess_config, _served_singbox_config, global_ip_deny, ip_tracker,
     live_online_ips, speed_tracker, usage_list_summaries,
@@ -12634,7 +12758,7 @@ def _make_user_routes(
             _missing_meter = object()
             previous_record = None
             previous_reality_users = _missing_meter
-            with state_write_lock:
+            with accounts.changing(user_id):
                 with data_lock:
                     _raw_users = data.get('users')
                     users_map = _raw_users if isinstance(_raw_users, dict) else {}
@@ -12753,7 +12877,7 @@ def _make_user_routes(
                     except AtomicWriteDurabilityError:
                         # 文件已替换：保留新值并继续同步协议，随后返回不确定状态。
                         durability_uncertain = True
-                    except OSError:
+                    except Exception:
                         with data_lock:
                             if not previous_had_user:
                                 if isinstance(data.get('users'), dict):
@@ -12904,7 +13028,7 @@ def _make_user_routes(
             access_revoked = False
             result = None
             previous = None
-            with state_write_lock:
+            with accounts.changing(user_id):
                 with data_lock:
                     _raw_users = data.get('users')
                     users_map = _raw_users if isinstance(_raw_users, dict) else {}
@@ -12931,7 +13055,7 @@ def _make_user_routes(
                         save_data()
                     except AtomicWriteDurabilityError:
                         durability_uncertain = True
-                    except OSError:
+                    except Exception:
                         with data_lock:
                             _restore_user_fields(u, previous, (*changes, 'view_nonce'))
                         conflict = (503, 'User update save failed; disk state may require verification')
@@ -13005,7 +13129,7 @@ def _make_user_routes(
             conflict = None
             durability_uncertain = False
             previous = None
-            with state_write_lock:
+            with accounts.changing(user_id):
                 with data_lock:
                     _raw_users = data.get('users')
                     u = _raw_users.get(user_id) if isinstance(_raw_users, dict) else None
@@ -13064,7 +13188,7 @@ def _make_user_routes(
                         save_data()
                     except AtomicWriteDurabilityError:
                         durability_uncertain = True
-                    except OSError:
+                    except Exception:
                         with data_lock:
                             _restore_user_fields(u, previous, ('expires_at', 'limit_bytes'))
                         conflict = (503, 'Renewal save failed; disk state may require verification')
@@ -13141,55 +13265,18 @@ def _make_user_routes(
             if user_id == MASTER_USER_ID:
                 return self.reply_json(400, {'ok': False, 'error': 'Cannot delete the master account'})
             conflict = None
-            with state_write_lock:
+            with accounts.changing(user_id) as clear_on_commit:
                 with data_lock:
                     _raw_users = data.get('users')
                     users_map = _raw_users if isinstance(_raw_users, dict) else {}
-                    previous_global_deny = copy.deepcopy(global_ip_deny.get(user_id))
-                    previous_had_pending_key = '_pending_revocations' in data
-                    previous_user_was_pending = user_id in pending_revocations(data)
-                    meter_obj = data.get('usage_meter')
-                    previous_had_meter_total = False
-                    previous_meter_total = None
-                    previous_had_meter_adj = False
-                    previous_meter_adj = None
-                    previous_had_retired_key = False
-                    previous_retired_val = None
-                    previous_user_was_retired = False
-                    if isinstance(meter_obj, dict):
-                        totals_obj = meter_obj.get('totals')
-                        if isinstance(totals_obj, dict) and user_id in totals_obj:
-                            previous_had_meter_total = True
-                            previous_meter_total = copy.deepcopy(totals_obj[user_id])
-                        adj_obj = meter_obj.get('adjustments')
-                        if isinstance(adj_obj, dict) and user_id in adj_obj:
-                            previous_had_meter_adj = True
-                            previous_meter_adj = copy.deepcopy(adj_obj[user_id])
-                        previous_had_retired_key = 'retired_users' in meter_obj
-                        previous_retired_val = copy.deepcopy(meter_obj.get('retired_users'))
-                        if isinstance(previous_retired_val, list):
-                            previous_user_was_retired = user_id in previous_retired_val
-                    registry = data.get('reality_users')
-                    had_uuid = isinstance(registry, dict) and user_id in registry
-                    previous = {
-                        'uuid': registry[user_id] if had_uuid else None,
-                        'user': copy.deepcopy(users_map.get(user_id)),
-                        'ip': copy.deepcopy(ip_tracker.get(user_id)),
-                        'speed': copy.deepcopy(speed_tracker.get(user_id)),
-                    }
                     previous_had_user = user_id in users_map
                     data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
-                    # Even an already-absent account may have a live IP-deny row;
-                    # successful idempotent deletion must clear that stale scope.
-                    global_ip_deny.pop(user_id, None)
                     if previous_had_user:
                         data['users'].pop(user_id, None)
                         # 已删用户的累计用量不再有人读，留着只会让 portal.json 越写越大。
                         # 计数器游标不能删：服务没重启时同名用户再出现会被重复计数；
                         # 服务重启换 epoch 时 usage-meter-core 会自然丢弃它们。
                         drop_meter_totals(data, user_id)
-                        ip_tracker.pop(user_id, None)
-                        speed_tracker.pop(user_id, None)
                         reality_registry(data)
                 durability_uncertain = False
                 try:
@@ -13197,48 +13284,13 @@ def _make_user_routes(
                 except AtomicWriteDurabilityError:
                     # 文件已替换但目录 fsync 失败：仍须立即执行 apply_access 踢人撤权，并返回可重试 503。
                     durability_uncertain = True
-                except OSError:
+                except Exception:
                     with data_lock:
-                        if previous_had_user:
-                            if not isinstance(data.get('users'), dict):
-                                data['users'] = {}
-                            data['users'][user_id] = previous['user']
-                        if not previous_user_was_pending:
-                            remaining_pending = sorted(pending_revocations(data) - {user_id})
-                            if remaining_pending or previous_had_pending_key:
-                                data['_pending_revocations'] = remaining_pending
-                            else:
-                                data.pop('_pending_revocations', None)
-                        meter_obj = data.get('usage_meter')
-                        if isinstance(meter_obj, dict):
-                            if previous_had_meter_total and isinstance(meter_obj.get('totals'), dict):
-                                meter_obj['totals'][user_id] = previous_meter_total
-                            if previous_had_meter_adj and isinstance(meter_obj.get('adjustments'), dict):
-                                meter_obj['adjustments'][user_id] = previous_meter_adj
-                            if not previous_user_was_retired and isinstance(meter_obj.get('retired_users'), list):
-                                rem_retired = [uid for uid in meter_obj['retired_users'] if uid != user_id]
-                                if rem_retired:
-                                    meter_obj['retired_users'] = rem_retired
-                                elif not previous_had_retired_key:
-                                    meter_obj.pop('retired_users', None)
-                                elif isinstance(previous_retired_val, list):
-                                    meter_obj['retired_users'] = []
-                                else:
-                                    meter_obj['retired_users'] = previous_retired_val
-                        if previous['ip'] is None:
-                            ip_tracker.pop(user_id, None)
-                        else:
-                            ip_tracker[user_id] = previous['ip']
-                        if previous['speed'] is None:
-                            speed_tracker.pop(user_id, None)
-                        else:
-                            speed_tracker[user_id] = previous['speed']
-                        if previous_global_deny is not None:
-                            global_ip_deny[user_id] = previous_global_deny
-                        # 删除时 registry 已移除了该项，重新派生会丢失历史自定义 UUID。
-                        if previous_had_user and had_uuid:
-                            data['reality_users'][user_id] = previous['uuid']
+                        accounts.rollback(user_id)
                     conflict = (503, 'User deletion was not saved; no access changes were applied')
+                if conflict is None:
+                    # 幂等删除也要清掉同名账号残留的 IP 封禁和速率记录。
+                    clear_on_commit.extend((ip_tracker, speed_tracker, global_ip_deny))
             if conflict is not None:
                 return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
             deleted = previous_had_user
@@ -13276,7 +13328,7 @@ def _make_user_routes(
             durability_uncertain = False
             previous = None
             conflict = None
-            with state_write_lock:
+            with accounts.changing(user_id):
                 with data_lock:
                     _raw_users = data.get('users')
                     u = _raw_users.get(user_id) if isinstance(_raw_users, dict) else None
@@ -13295,7 +13347,7 @@ def _make_user_routes(
                         save_data()
                     except AtomicWriteDurabilityError:
                         durability_uncertain = True
-                    except OSError:
+                    except Exception:
                         with data_lock:
                             _restore_user_fields(u, previous, ('status', 'view_nonce'))
                         conflict = (503, 'User status save failed; disk state may require verification')
@@ -13365,7 +13417,7 @@ def _make_user_routes(
             with data_lock:
                 # 和 /auth 在锁内用同一精度取时，整张用户表共用一次快照。
                 now_ts = time.time()
-                records = users_list_rows(data.get('users'))
+                records = users_list_rows(accounts.users())
                 summaries, node_gaps, node_sources = usage_list_summaries([uid for uid, _ in records])
                 if len(summaries) != len(records):
                     raise RuntimeError('incomplete usage snapshot')
@@ -13412,18 +13464,6 @@ def _make_user_routes(
 
                 previous_had_user = False
                 previous_user = None
-                previous_had_pending_key = False
-                previous_user_was_pending = False
-                previous_meter_total = None
-                previous_had_meter_total = False
-                previous_meter_adj = None
-                previous_had_meter_adj = False
-                previous_had_retired_key = False
-                previous_retired_val = None
-                previous_user_was_retired = False
-                previous_ip = None
-                previous_speed = None
-                previous_deny = None
 
                 if action == 'create' and user_id:
                     # 不再静默去掉首尾空白（2026-11-04 修）：「abc 」被存成「abc」，客户端按输入的
@@ -13468,7 +13508,7 @@ def _make_user_routes(
 
                 conflict = None
                 delete_missing = False
-                with state_write_lock:
+                with accounts.changing(user_id) as clear_on_commit:
                     if action == 'create':
                         # 🔴 2026-10-09 修：原来是无条件赋值，同名 id 会被**静默覆盖** ——
                         # 密码被改、used_bytes 归零（已购/已用流量凭空消失）、有效期重算，
@@ -13521,31 +13561,9 @@ def _make_user_routes(
                             if user_id not in users_map:
                                 delete_missing = True
                             else:
-                                previous_had_user = True
-                                previous_user = copy.deepcopy(users_map.get(user_id))
                                 registry = data.get('reality_users')
-                                had_uuid = isinstance(registry, dict) and user_id in registry
-                                if had_uuid:
-                                    previous_uuid = registry.pop(user_id)
-                                previous_had_pending_key = '_pending_revocations' in data
-                                previous_user_was_pending = user_id in pending_revocations(data)
-                                meter_obj = data.get('usage_meter')
-                                if isinstance(meter_obj, dict):
-                                    totals_obj = meter_obj.get('totals')
-                                    if isinstance(totals_obj, dict) and user_id in totals_obj:
-                                        previous_had_meter_total = True
-                                        previous_meter_total = copy.deepcopy(totals_obj[user_id])
-                                    adj_obj = meter_obj.get('adjustments')
-                                    if isinstance(adj_obj, dict) and user_id in adj_obj:
-                                        previous_had_meter_adj = True
-                                        previous_meter_adj = copy.deepcopy(adj_obj[user_id])
-                                    previous_had_retired_key = 'retired_users' in meter_obj
-                                    previous_retired_val = copy.deepcopy(meter_obj.get('retired_users'))
-                                    if isinstance(previous_retired_val, list):
-                                        previous_user_was_retired = user_id in previous_retired_val
-                                previous_ip = copy.deepcopy(ip_tracker.get(user_id)) if user_id in ip_tracker else None
-                                previous_speed = copy.deepcopy(speed_tracker.get(user_id)) if user_id in speed_tracker else None
-                                previous_deny = copy.deepcopy(global_ip_deny.get(user_id)) if user_id in global_ip_deny else None
+                                if isinstance(registry, dict):
+                                    registry.pop(user_id, None)
                                 data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
                                 if isinstance(data.get('users'), dict):
                                     data['users'].pop(user_id, None)
@@ -13553,13 +13571,6 @@ def _make_user_routes(
                                 # 计数器游标不能删：服务没重启时同名用户再出现会被重复计数；
                                 # 服务重启换 epoch 时 usage-meter-core 会自然丢弃它们。
                                 drop_meter_totals(data, user_id)
-                                if user_id in ip_tracker:
-                                    del ip_tracker[user_id]
-                                # 速率样本同理：不删的话，同名用户重建后第一轮
-                                # 速率会沿用旧样本算出尖峰（2026-10-25 修）。
-                                speed_tracker.pop(user_id, None)
-                                # IP deny 的作用域绑定 user_id；同名重建必须从干净状态开始。
-                                global_ip_deny.pop(user_id, None)
                     if conflict is None and not delete_missing:
                         durability_uncertain = False
                         try:
@@ -13567,53 +13578,11 @@ def _make_user_routes(
                         except AtomicWriteDurabilityError:
                             # 文件已替换但目录 fsync 失败：仍须执行协议同步/撤权，并返回明确 503。
                             durability_uncertain = True
-                        except OSError:
-                            with data_lock:
-                                if previous_had_user:
-                                    if not isinstance(data.get('users'), dict):
-                                        data['users'] = {}
-                                    data['users'][user_id] = previous_user
-                                else:
-                                    if isinstance(data.get('users'), dict):
-                                        data['users'].pop(user_id, None)
-                                if action == 'delete':
-                                    if had_uuid:
-                                        data['reality_users'][user_id] = previous_uuid
-                                    if not previous_user_was_pending:
-                                        remaining_pending = sorted(pending_revocations(data) - {user_id})
-                                        if remaining_pending or previous_had_pending_key:
-                                            data['_pending_revocations'] = remaining_pending
-                                        else:
-                                            data.pop('_pending_revocations', None)
-                                    meter_obj = data.get('usage_meter')
-                                    if isinstance(meter_obj, dict):
-                                        if previous_had_meter_total and isinstance(meter_obj.get('totals'), dict):
-                                            meter_obj['totals'][user_id] = previous_meter_total
-                                        if previous_had_meter_adj and isinstance(meter_obj.get('adjustments'), dict):
-                                            meter_obj['adjustments'][user_id] = previous_meter_adj
-                                        if not previous_user_was_retired and isinstance(meter_obj.get('retired_users'), list):
-                                            rem_retired = [uid for uid in meter_obj['retired_users'] if uid != user_id]
-                                            if rem_retired:
-                                                meter_obj['retired_users'] = rem_retired
-                                            elif not previous_had_retired_key:
-                                                meter_obj.pop('retired_users', None)
-                                            elif isinstance(previous_retired_val, list):
-                                                meter_obj['retired_users'] = []
-                                            else:
-                                                meter_obj['retired_users'] = previous_retired_val
-                                    if previous_ip is None:
-                                        ip_tracker.pop(user_id, None)
-                                    else:
-                                        ip_tracker[user_id] = previous_ip
-                                    if previous_speed is None:
-                                        speed_tracker.pop(user_id, None)
-                                    else:
-                                        speed_tracker[user_id] = previous_speed
-                                    if previous_deny is None:
-                                        global_ip_deny.pop(user_id, None)
-                                    else:
-                                        global_ip_deny[user_id] = previous_deny
-                            raise
+                        except Exception as exc:
+                            # changing 在释放读视图前回滚。保存错误统一按服务器故障处理。
+                            raise OSError('user state save failed') from exc
+                        if action == 'delete':
+                            clear_on_commit.extend((ip_tracker, speed_tracker, global_ip_deny))
                 if conflict is not None:
                     if conflict[0] == 'exists':
                         hint = f'当前密码尾号 {conflict[1]}，' if conflict[1] else ''
@@ -13641,7 +13610,7 @@ def _make_user_routes(
                         return self.reply(503, '用户操作已落盘，但节点状态同步尚未确认，后台会自动重试；请稍后刷新页面确认'
                                           .encode('utf-8'))
                     # 部分协议可能已经放行。撤回本次开户时同时持久化撤销任务，供后台重试。
-                    with state_write_lock:
+                    with accounts.changing(user_id) as clear_on_commit:
                         with data_lock:
                             current = user_table(data).get(user_id)
                             # 同一用户的后续编辑优先。仅计量线程推进用量时，仍须收回失败开户。
@@ -13652,9 +13621,7 @@ def _make_user_routes(
                                 if not previous_had_user:
                                     data['users'].pop(user_id, None)
                                     drop_meter_totals(data, user_id)
-                                    ip_tracker.pop(user_id, None)
-                                    speed_tracker.pop(user_id, None)
-                                    global_ip_deny.pop(user_id, None)
+                                    clear_on_commit.extend((ip_tracker, speed_tracker, global_ip_deny))
                                 else:
                                     data['users'][user_id] = previous_user
                                 data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
@@ -13662,7 +13629,7 @@ def _make_user_routes(
                         if not superseded:
                             try:
                                 save_data()
-                            except OSError as rb_exc:
+                            except Exception as rb_exc:
                                 _log_ignored('manage_user_rollback_save', rb_exc)
                                 rollback_failed = True
                     if superseded:
@@ -13702,8 +13669,7 @@ def _make_user_routes(
             if not VALID_USER_ID_RE.match(user_id):
                 return self.reply_json(400, {'ok': False, 'error': 'Invalid user_id format'})
             with data_lock:
-                _raw_users = data.get('users')
-                u = _raw_users.get(user_id) if isinstance(_raw_users, dict) else None
+                u = accounts.users().get(user_id)
                 # 条目不是对象时按不存在返回 404（2026-11-06 修），旧实现 u.items() 抛异常
                 missing_user = not isinstance(u, dict)
                 result = None
@@ -13721,7 +13687,7 @@ def _make_user_routes(
 
 
 def _make_subscription_routes(
-    *, data, data_lock, portal_path, meta_path, VALID_USER_ID_RE, _active_anytls_config,
+    *, accounts, data, data_lock, portal_path, meta_path, VALID_USER_ID_RE, _active_anytls_config,
     _active_reality_config, _active_tuic_config, _active_vlessenc_config, _active_vmess_config,
     _served_singbox_config, current_session_secret, ip_tracker,
 ):
@@ -13742,7 +13708,7 @@ def _make_subscription_routes(
             if not authed and getattr(self, '_auth_rate_limited', False):
                 return self.reply(429, '尝试次数过多，请 10 分钟后再试'.encode('utf-8'))
             with data_lock:
-                u = user_table(data).get(target_uid)
+                u = accounts.users().get(target_uid)
                 # 条目被改成数字 / 字符串时按「不存在」处理（2026-11-06 修），旧实现 dict(7) 抛异常 → 500
                 u_copy = dict(u) if isinstance(u, dict) else None
 
@@ -13871,7 +13837,7 @@ def _make_subscription_routes(
             if not VALID_USER_ID_RE.match(target_uid):
                 return self.reply_json(400, {'ok': False, 'error': '用户标识格式不合法'})
             with data_lock:
-                u = user_table(data).get(target_uid)
+                u = accounts.users().get(target_uid)
                 # 条目被改成数字 / 字符串时按「不存在」处理（2026-11-06 修），旧实现 dict(7) 抛异常 → 500
                 u_copy = dict(u) if isinstance(u, dict) else None
             if not u_copy:
@@ -13997,7 +13963,7 @@ def _make_subscription_routes(
                 access = read_access_file(access_file)
                 host = meta_display_host(m)
                 with data_lock:
-                    users = display_user_snapshot(data, ip_tracker, time.time(), IP_TIMEOUT_SECONDS)
+                    users = display_user_snapshot(accounts.read(), ip_tracker, time.time(), IP_TIMEOUT_SECONDS)
                     _api_key = data.get('api_key')
                     raw_token = data.get('token')
                     _token = raw_token if isinstance(raw_token, str) else ''
@@ -14032,7 +13998,7 @@ def _make_subscription_routes(
 
 
 def _make_node_routes(
-    *, data, data_lock, save_data, meta_path, SPEED_WINDOW_SECONDS, _active_anytls_config,
+    *, accounts, data, data_lock, save_data, meta_path, SPEED_WINDOW_SECONDS, _active_anytls_config,
     _active_tuic_config, _node_quota_last_save, node_quota_lock, set_traffic_suspension,
     speed_tracker, usage_hot_summary, usage_meter,
 ):
@@ -14093,7 +14059,7 @@ def _make_node_routes(
                     'anytls': dict(config_section(data, 'anytls_config')),
                     'tuic': dict(config_section(data, 'tuic_config')),
                     'warp_enabled': bool(data.get('warp_enabled')),
-                    'users_count': len(user_table(data)),
+                    'users_count': len(accounts.users()),
                     'proxy_services': proxy_services(data),
                 }
             # 协议是否真的在服务，以 xray.json 里有没有托管入站为准 ——
@@ -14314,7 +14280,7 @@ def _make_node_routes(
         def _route_node_meta(self):
             m = read_meta_file(meta_path)
             with data_lock:
-                users_count = len(user_table(data))
+                users_count = len(accounts.users())
             # 🔴 白名单，2026-10-09 修（真实泄漏）：
             # 原来直接把整个 client_meta.json 原样返回，而 install.sh 往里写了
             # auth_password 与 obfs_password。api_key 是**低权限**凭据
@@ -14352,7 +14318,7 @@ def _make_node_routes(
                 # 整个字典被替换成非 dict 时只读本次的空视图，不回写。
                 tracker = speed_tracker if isinstance(speed_tracker, dict) else {}
                 for uid, sources in list(tracker.items()):
-                    if not isinstance(user_table(data).get(uid), dict):
+                    if not isinstance(accounts.users().get(uid), dict):
                         tracker.pop(uid, None)
                         continue
                     recent = {}
@@ -14377,7 +14343,7 @@ def _make_node_routes(
                     total_tx_speed += u_tx_speed
                     total_rx_speed += u_rx_speed
                     user_speeds[uid] = {'tx': u_tx_speed, 'rx': u_rx_speed}
-                rows = users_list_rows(user_table(data))
+                rows = users_list_rows(accounts.users())
                 batch = getattr(usage_meter, 'hot_summaries', None)
                 summaries = batch(uid for uid, user in rows if isinstance(user, dict)) if batch else {}
                 for uid, user in rows:
@@ -14442,7 +14408,7 @@ def _make_node_routes(
             with data_lock:
                 raw_q = copy.deepcopy(data.get('node_traffic_quota')) if isinstance(data.get('node_traffic_quota'), dict) else None
                 raw_susp = copy.deepcopy(data.get('traffic_suspend')) if isinstance(data.get('traffic_suspend'), dict) else None
-                users_map = _quota_users_byte_map(user_table(data))
+                users_map = _quota_users_byte_map(accounts.users())
             try:
                 counters = node_traffic_counters()
             except Exception:
@@ -14508,7 +14474,7 @@ def _make_node_routes(
                     old_q = normalize_node_traffic_quota(prev_quota)
                     old_susp = suspend_state(data)
                     old_reasons = suspend_reasons(old_susp)
-                    users_map = _quota_users_byte_map(user_table(data))
+                    users_map = _quota_users_byte_map(accounts.users())
 
                 if action == 'save':
                     ok_en, enabled, err_en = _quota_parse_bool(params.get('enabled', False))
@@ -17711,7 +17677,7 @@ log "Cloudflare WARP Local Proxy (wgcf + wireproxy) 部署完成"
 
 
 def _make_xray_routes(
-    *, data, data_lock, save_data, portal_path, meta_path, regenerate_page, unit_suspended,
+    *, accounts, data, data_lock, save_data, portal_path, meta_path, regenerate_page, unit_suspended,
     close_protocol_port, reality_apply_lock,
 ):
     """共享 Xray 进程的托管入站和协议状态。"""
@@ -17846,7 +17812,7 @@ def _make_xray_routes(
                     previous_cfg_exists = 'reality_config' in data
                     previous_cfg = copy.deepcopy(config_section(data, 'reality_config'))
                     data['reality_config'] = new_rcfg
-                    clients = reality_clients(data)
+                    clients = reality_clients(accounts.protocol_state())
 
                 desired_inbound = {
                     "tag": "vless-reality-in",
@@ -17932,7 +17898,7 @@ def _make_xray_routes(
                         else:
                             # 仅增量恢复本协议入站并叠加最新准入名单，绝不整文件覆盖并发新增入站或复活已撤销用户。
                             with data_lock:
-                                _latest_clients = reality_clients(data)
+                                _latest_clients = reality_clients(accounts.protocol_state())
                             rollback_cfg = _build_xray_inbound_rollback_config(
                                 xray_path, REALITY_INBOUND_TAG, prev_inbound,
                                 previous_xray, latest_clients=_latest_clients)
@@ -18098,7 +18064,7 @@ def _make_xray_routes(
                             except OSError:
                                 try:
                                     with data_lock:
-                                        _latest_clients = reality_clients(data)
+                                        _latest_clients = reality_clients(accounts.protocol_state())
                                     rollback_cfg = _build_xray_inbound_rollback_config(
                                         xray_path, REALITY_INBOUND_TAG, prev_inbound,
                                         original_config, latest_clients=_latest_clients)
@@ -18369,7 +18335,7 @@ def _make_xray_routes(
                                  'destOverride': ['http', 'tls', 'quic']},
                 }
                 with data_lock:
-                    inbound['settings']['clients'] = vmess_clients(data)
+                    inbound['settings']['clients'] = vmess_clients(accounts.protocol_state())
                 _, _prev_in = managed_inbound_index(original_config, VMESS_INBOUND_TAG) if original_config is not None else (-1, None)
                 prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
                 config = (copy.deepcopy(original_config) if original_config is not None else
@@ -18407,7 +18373,7 @@ def _make_xray_routes(
                                     pass
                         else:
                             with data_lock:
-                                _latest_clients = vmess_clients(data)
+                                _latest_clients = vmess_clients(accounts.protocol_state())
                             rollback_cfg = _build_xray_inbound_rollback_config(
                                 xray_path, VMESS_INBOUND_TAG, prev_inbound,
                                 original_config, latest_clients=_latest_clients)
@@ -18516,7 +18482,7 @@ def _make_xray_routes(
                                  'destOverride': ['http', 'tls', 'quic']},
                 }
                 with data_lock:
-                    inbound['settings']['clients'] = vlessenc_clients(data)
+                    inbound['settings']['clients'] = vlessenc_clients(accounts.protocol_state())
                 _, _prev_in = managed_inbound_index(original_config, VLESSENC_INBOUND_TAG) if original_config is not None else (-1, None)
                 prev_inbound = copy.deepcopy(_prev_in) if isinstance(_prev_in, dict) else None
                 config = (copy.deepcopy(original_config) if original_config is not None else
@@ -18554,7 +18520,7 @@ def _make_xray_routes(
                                     pass
                         else:
                             with data_lock:
-                                _latest_clients = vlessenc_clients(data)
+                                _latest_clients = vlessenc_clients(accounts.protocol_state())
                             rollback_cfg = _build_xray_inbound_rollback_config(
                                 xray_path, VLESSENC_INBOUND_TAG, prev_inbound,
                                 original_config, latest_clients=_latest_clients)
@@ -18709,7 +18675,7 @@ def _make_xray_routes(
                 except OSError:
                     try:
                         with data_lock:
-                            latest_clients = make_clients(data)
+                            latest_clients = make_clients(accounts.protocol_state())
                         rollback_cfg = _build_xray_inbound_rollback_config(
                             xray_path, tag, prev_inbound, original_config, latest_clients=latest_clients)
                         if rollback_cfg is not None:
@@ -18816,7 +18782,7 @@ def _make_xray_routes(
 
 
 def _make_singbox_routes(
-    *, data, data_lock, save_data, portal_path, meta_path, regenerate_page, unit_suspended,
+    *, accounts, data, data_lock, save_data, portal_path, meta_path, regenerate_page, unit_suspended,
     close_protocol_port, _active_anytls_config, _active_tuic_config,
 ):
     """独立 sing-box 服务的启停与状态。"""
@@ -18880,7 +18846,7 @@ def _make_singbox_routes(
                 # 并排队等待 anytls_apply_lock 补同步，彻底消除撤权逃逸窗口。
                 with data_lock:
                     data['anytls_config'] = new_cfg
-                    users = anytls_users(data)
+                    users = anytls_users(accounts.protocol_state())
                 try:
                     if unit_path.is_symlink():
                         raise RuntimeError('AnyTLS 服务单元不允许为符号链接')
@@ -19016,7 +18982,7 @@ def _make_singbox_routes(
                            'secret': _old_tuic_secret or secrets.token_hex(32)}
                 with data_lock:
                     data['tuic_config'] = new_cfg
-                    users = tuic_users(data)
+                    users = tuic_users(accounts.protocol_state())
                 try:
                     unit_path = Path('/etc/systemd/system/%s.service' % TUIC_SERVICE)
                     _u_sym = getattr(unit_path, 'is_symlink', None)
@@ -19891,7 +19857,7 @@ def _make_http_transport(*, _is_self_signed_cert):
 
 
 def _make_http_dispatch(
-    *, data, data_lock, save_data, regenerate_page, session_epoch, verify_session,
+    *, accounts, data, data_lock, save_data, regenerate_page, session_epoch, verify_session,
     global_ip_deny, ip_tracker, live_online_ips, reality_live_ips,
 ):
     """在完成请求校验后将 GET 和 POST 分发到对应的业务处理组。"""
@@ -19993,7 +19959,7 @@ def _make_http_dispatch(
                 deny = None
                 with data_lock:
                     now_ts = time.time()
-                    users = user_table(data)
+                    users = accounts.users()
                     matched_uid, matched_user = None, None
                     for uid, uinfo in users.items():
                         if not isinstance(uinfo, dict):
@@ -20683,6 +20649,7 @@ def serve(path):
     # 整份状态落盘。账户请求从改动开始到保存或回滚结束都占用这把锁，
     # 其他保存者不能在间隙把尚未提交的账户状态带入自己的文件。
     state_write_lock = threading.RLock()
+    accounts = AccountViews(data, data_lock, state_write_lock)
     portal_upgrade_lock = threading.Lock()
     warp_apply_lock = threading.Lock()
     egress_mutate_lock = threading.Lock()
@@ -21126,7 +21093,7 @@ def serve(path):
                 cur_q = normalize_node_traffic_quota(raw_q)
                 cur_susp = suspend_state(data)
                 cur_reasons = suspend_reasons(cur_susp)
-                users_map = _quota_users_byte_map(user_table(data))
+                users_map = _quota_users_byte_map(accounts.users())
                 was_suspended = cur_susp.get('suspended') is True
                 was_local_reason = 'local_quota' in cur_reasons
 
@@ -21272,6 +21239,7 @@ def serve(path):
                                               on_speed=_meter_speed_sample)
         usage_meter.user_allowed = user_metered
         usage_meter.state_write_lock = state_write_lock
+        usage_meter.read_state = accounts.read
     except Exception as _usage_exc:
         print('[portal] 真实计量未初始化: ' + type(_usage_exc).__name__, file=sys.stderr)
 
@@ -21430,7 +21398,7 @@ def serve(path):
                     ready = True
                     enable_retry_at = 0.0
                 with data_lock:
-                    limits = active_ip_limits(user_table(data))
+                    limits = active_ip_limits(accounts.users())
                     now_ts = time.time()
                     hy2 = {}
                     for uid in limits:
@@ -21492,7 +21460,7 @@ def serve(path):
         return {'measured_bytes': None, 'measurement_ok': False,
                 'measurement_scope': 'unavailable', 'measurement_sources': {},
                 'measurement_started_at': None, 'measurement_gaps': [],
-                'legacy_auth_value': legacy_used_bytes(data, uid)}
+                'legacy_auth_value': legacy_used_bytes(accounts.read(), uid)}
 
     def usage_list_summaries(uids):
         """Teyir 对账以原表顺序读取，整台节点的缺口和来源只放在响应顶层。"""
@@ -21831,7 +21799,7 @@ def serve(path):
 
         # 与 /auth 使用同一精度，且在持锁后取时间；渲染、二维码和落盘都在锁外。
         with data_lock:
-            display_users = display_user_snapshot(data, ip_tracker, time.time(), IP_TIMEOUT_SECONDS,
+            display_users = display_user_snapshot(accounts.read(), ip_tracker, time.time(), IP_TIMEOUT_SECONDS,
                                                   prune=True)
             _api_key = data.get('api_key')
             raw_token = data.get('token')
@@ -22011,12 +21979,13 @@ def serve(path):
 
     # 每个处理组只构造一次，实例由 HTTPServer 按连接创建。
     SessionRoutes = _make_session_routes(
+        accounts=accounts,
         data=data, data_lock=data_lock, SESSION_MAX_AGE=SESSION_MAX_AGE,
         VALID_USER_ID_RE=VALID_USER_ID_RE, current_session_secret=current_session_secret,
         sign_session=sign_session, verify_session=verify_session,
     )
     UserRoutes = _make_user_routes(
-        state_write_lock=state_write_lock,
+        accounts=accounts,
         data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
         meta_path=meta_path, regenerate_page=regenerate_page, apply_access=apply_access,
         VALID_USER_ID_RE=VALID_USER_ID_RE, _active_anytls_config=_active_anytls_config,
@@ -22027,6 +21996,7 @@ def serve(path):
         usage_list_summaries=usage_list_summaries,
     )
     SubscriptionRoutes = _make_subscription_routes(
+        accounts=accounts,
         data=data, data_lock=data_lock, portal_path=portal_path, meta_path=meta_path,
         VALID_USER_ID_RE=VALID_USER_ID_RE, _active_anytls_config=_active_anytls_config,
         _active_reality_config=_active_reality_config, _active_tuic_config=_active_tuic_config,
@@ -22035,6 +22005,7 @@ def serve(path):
         ip_tracker=ip_tracker,
     )
     NodeRoutes = _make_node_routes(
+        accounts=accounts,
         data=data, data_lock=data_lock, save_data=save_data, meta_path=meta_path,
         SPEED_WINDOW_SECONDS=SPEED_WINDOW_SECONDS, _active_anytls_config=_active_anytls_config,
         _active_tuic_config=_active_tuic_config, _node_quota_last_save=_node_quota_last_save,
@@ -22065,11 +22036,13 @@ def serve(path):
         warp_apply_lock=warp_apply_lock,
     )
     XrayRoutes = _make_xray_routes(
+        accounts=accounts,
         data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
         meta_path=meta_path, regenerate_page=regenerate_page, unit_suspended=unit_suspended,
         close_protocol_port=close_protocol_port, reality_apply_lock=reality_apply_lock,
     )
     SingBoxRoutes = _make_singbox_routes(
+        accounts=accounts,
         data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
         meta_path=meta_path, regenerate_page=regenerate_page, unit_suspended=unit_suspended,
         close_protocol_port=close_protocol_port, _active_anytls_config=_active_anytls_config,
@@ -22082,6 +22055,7 @@ def serve(path):
 
     HTTPTransport = _make_http_transport(_is_self_signed_cert=_is_self_signed_cert)
     HTTPDispatch = _make_http_dispatch(
+        accounts=accounts,
         data=data, data_lock=data_lock, save_data=save_data, regenerate_page=regenerate_page,
         session_epoch=session_epoch, verify_session=verify_session, global_ip_deny=global_ip_deny,
         ip_tracker=ip_tracker, live_online_ips=live_online_ips, reality_live_ips=reality_live_ips,

@@ -7,6 +7,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from portal_handler_fixture import bind_account_views
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('portal_iplimit_guard_test', ROOT / 'portal.py')
@@ -20,6 +21,7 @@ def _extract_worker(ns):
         if isinstance(node, ast.FunctionDef) and node.name == 'reality_iplimit_worker':
             mod = ast.Module(body=[node], type_ignores=[])
             ast.fix_missing_locations(mod)
+            bind_account_views(ns)
             exec(compile(mod, str(ROOT / 'portal.py'), 'exec'), ns)
             return ns['reality_iplimit_worker']
     raise AssertionError('找不到 reality_iplimit_worker')
@@ -127,6 +129,7 @@ class RealityIplimitWorkerGuardsTests(unittest.TestCase):
                 apply_reality_iplimit=lambda b, a, rules: (applied_calls.append(rules) or (len(rules), 0)),
                 time=SimpleNamespace(time=lambda: 1000.0, monotonic=lambda: 100.0, sleep=lambda s: None),
             )
+            bind_account_views(ns)
             exec(dedented, ns)
             ns['reality_iplimit_worker']()
             self.assertEqual(len(applied_calls), 1, '损坏的 ip_tracker 条目不应打断设备上限规则下发')

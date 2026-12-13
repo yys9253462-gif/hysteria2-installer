@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from portal_handler_fixture import load_suspension  # noqa: E402
+from portal_handler_fixture import bind_account_views, load_suspension  # noqa: E402
 
 TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
 
@@ -172,6 +172,7 @@ class LiveIpLimitTest(unittest.TestCase):
                'live_online_ips': lambda uid: set(live_ips),
                'reality_live_ips': lambda uid: set(reality_ips)}
         env['_parse_request_body_length'] = portal._parse_request_body_length
+        bind_account_views(env)
         exec(compile(ast.Module(body=[fn], type_ignores=[]), 'auth', 'exec'), env)
         body = json.dumps({'auth': 'pw', 'addr': addr}).encode()
 

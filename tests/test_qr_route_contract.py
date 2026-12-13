@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import portal
-from portal_handler_fixture import handler_node
+from portal_handler_fixture import bind_account_views, handler_node
 
 
 GOOD = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>'
@@ -54,6 +54,7 @@ class QrRouteContractTests(unittest.TestCase):
             artifacts=lambda *a, **kw: ('test://qr', '', ''), user_page_html=lambda *a, **kw: 'busy' if kw['qr_busy'] else a[9],
             gost_operation_lock=threading.Lock(), gost_owned=lambda: True, managed_reserved_ports=lambda *a, **kw: set(),
             _listening_ports=set, reload_gost=lambda: True, save_data=lambda: None, firewall_port=lambda *a, **kw: True)
+        bind_account_views(ns)
         exec(compile(ast.Module(body=[handler_node(method)], type_ignores=[]), '<qr-route>', 'exec'), ns)
 
         def invoke():

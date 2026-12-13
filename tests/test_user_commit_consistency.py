@@ -29,8 +29,9 @@ class UserCommitConsistencyTests(unittest.TestCase):
         self.page = Mock()
         self.apply = Mock(return_value=True)
         self.kick = Mock(return_value=True)
+        self.accounts = portal.AccountViews(self.data, self.lock, self.writer)
         routes = portal._make_user_routes(
-            data=self.data, data_lock=self.lock, state_write_lock=self.writer, save_data=self.save,
+            accounts=self.accounts, data=self.data, data_lock=self.lock, save_data=self.save,
             portal_path=Path('/fixture/portal.json'), meta_path=Path('/fixture/client_meta.json'),
             regenerate_page=self.page, apply_access=self.apply, VALID_USER_ID_RE=portal.USER_ID_RE,
             _active_anytls_config=lambda: None, _active_reality_config=lambda: None,

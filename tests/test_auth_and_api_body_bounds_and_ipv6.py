@@ -13,6 +13,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import portal  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import bind_account_views  # noqa: E402
 
 
 def _post(extra_env=None):
@@ -31,6 +33,7 @@ def _post(extra_env=None):
         regenerate_page=Mock(),
     )
     env.update(extra_env or {})
+    bind_account_views(env)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])),
                  '<auth-api-bounds>', 'exec'), env)
     return env['do_POST']

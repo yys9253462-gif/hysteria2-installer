@@ -19,7 +19,7 @@ import portal  # noqa: E402
 
 def _extract_handler_rate_methods():
     routes = portal._make_session_routes(
-        data={}, data_lock=threading.RLock(), SESSION_MAX_AGE=3600, VALID_USER_ID_RE=portal.USER_ID_RE,
+        accounts=mock.Mock(), data={}, data_lock=threading.RLock(), SESSION_MAX_AGE=3600, VALID_USER_ID_RE=portal.USER_ID_RE,
         current_session_secret=mock.Mock(), sign_session=mock.Mock(), verify_session=mock.Mock(),
     )
     return vars(routes)

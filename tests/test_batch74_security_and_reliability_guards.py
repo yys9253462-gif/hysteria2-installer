@@ -3,14 +3,12 @@
 import ast
 import contextlib
 import copy
-import hashlib
 import importlib.util
 import io
 import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -27,7 +25,7 @@ if str(ROOT) not in sys.path:
 if str(ROOT / 'tests') not in sys.path:
     sys.path.insert(0, str(ROOT / 'tests'))
 
-from portal_handler_fixture import handler_source, with_routes  # noqa: E402
+from portal_handler_fixture import bind_account_views, handler_source, with_routes  # noqa: E402
 import portal  # noqa: E402
 
 PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8').replace('\r\n', '\n')
@@ -139,6 +137,7 @@ def _extract_portal_method(name: str, extra_ns=None, base_ns=None):
     if extra_ns:
         ns.update(extra_ns)
     mod = ast.Module(body=[copy.deepcopy(node)], type_ignores=[])
+    bind_account_views(ns)
     exec(compile(ast.fix_missing_locations(mod), f'<b74-{name}>', 'exec'), ns)
     if name in ('do_GET', 'do_POST'):
         return with_routes(ns[name], ns)

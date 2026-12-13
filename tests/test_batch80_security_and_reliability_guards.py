@@ -27,7 +27,7 @@ if str(ROOT) not in sys.path:
 if str(ROOT / 'tests') not in sys.path:
     sys.path.insert(0, str(ROOT / 'tests'))
 
-from portal_handler_fixture import handler_node  # noqa: E402
+from portal_handler_fixture import bind_account_views, handler_node  # noqa: E402
 import portal  # noqa: E402
 import portal_assets  # noqa: E402
 
@@ -222,6 +222,7 @@ class Batch80SecurityAndReliabilityGuardsTests(unittest.TestCase):
             'json': json,
             'parse_qs': parse_qs,
         })
+        bind_account_views(env)
         exec(compile(ast.Module(body=[step_node, post_node, get_node], type_ignores=[]), '<b80-1>', 'exec'), env)
 
         # 场景 A：主线程先持 node_quota_lock，并发启动 step 线程等待锁；
@@ -1159,6 +1160,7 @@ cmd_update --line 3
                 '_served_singbox_config': lambda cfg, svc: None,
                 '_render_qr_svg_cached': lambda uri, **kw: ('<svg></svg>', 'ok'),
             })
+            bind_account_views(env)
             exec(compile(ast.Module(body=[route], type_ignores=[]), '<b80-7>', 'exec'), env)
             handle_config = env[route.name]
 

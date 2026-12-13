@@ -23,14 +23,14 @@ sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[1]
 
 import portal
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from portal_handler_fixture import handler_node, with_routes  # noqa: E402
+from portal_handler_fixture import bind_account_views, handler_node, with_routes  # noqa: E402
 
 SOURCE = Path(portal.__file__).read_text(encoding='utf-8')
 TREE = ast.parse(SOURCE)
 
 
 def extract_method(name, namespace):
-    namespace.setdefault('state_write_lock', threading.RLock())
+    bind_account_views(namespace)
     namespace.setdefault('_read_admin_body', portal._read_admin_body)
     namespace.setdefault('_reject_admin_request', portal._reject_admin_request)
     node = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == name)
@@ -159,6 +159,7 @@ class WebWorkflowTests(unittest.TestCase):
     def test_api_renew_cannot_set_quota_on_master_account(self):
         fn = handler_node('_route_users_renew')
         fn.name = 'renew'
+        bind_account_views(self.ns)
         exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])),
                      '<renew>', 'exec'), self.ns)
         user = {'password': 'master-test-only', 'status': 'active', 'expires_at': 2085974400,
@@ -175,6 +176,7 @@ class WebWorkflowTests(unittest.TestCase):
     def test_api_renew_rejects_corrupt_expiry_without_mutation(self):
         fn = handler_node('_route_users_renew')
         fn.name = 'renew'
+        bind_account_views(self.ns)
         exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])),
                      '<renew>', 'exec'), self.ns)
         user = {'expires_at': 'invalid', 'limit_bytes': 100}
@@ -1645,7 +1647,6 @@ class WebWorkflowTests(unittest.TestCase):
         self.assertEqual(events[-1], ('close', 23))
 
     def test_share_denial_for_corrupt_expiry_returns_403_without_type_error(self):
-        handler = extract_method('do_GET', self.ns)
         users = {'qa-user': {'password': 'pass', 'status': 'active',
                              'expires_at': '100', 'view_nonce': 'nonce'}}
         session_secret = 'secret'
@@ -1666,6 +1667,7 @@ class WebWorkflowTests(unittest.TestCase):
                         'user_share_available': portal.user_share_available,
                         'share_unavailable_reason': portal.share_unavailable_reason,
                         'time': portal.time})
+        handler = extract_method('do_GET', self.ns)
         code, body = handler(self.handler)
         self.assertEqual(code, 403)
         self.assertIn('服务已到期'.encode('utf-8'), body)

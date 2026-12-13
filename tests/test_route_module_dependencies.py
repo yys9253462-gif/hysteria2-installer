@@ -14,8 +14,9 @@ import portal  # noqa: E402
 
 
 def account_routes(data):
+    lock = threading.RLock()
     routes = portal._make_user_routes(
-        data=data, data_lock=threading.RLock(), state_write_lock=threading.RLock(),
+        accounts=portal.AccountViews(data, lock, threading.RLock()), data=data, data_lock=lock,
         save_data=Mock(), portal_path=Path('/fixture/portal.json'), meta_path=Path('/fixture/meta.json'),
         regenerate_page=Mock(), apply_access=Mock(return_value=True), VALID_USER_ID_RE=portal.USER_ID_RE,
         _active_reality_config=lambda: {'port': 443, 'dest_sni': 'sni.example', 'public_key': 'fixture', 'short_id': 'ab'},
@@ -95,6 +96,7 @@ class RouteModuleDependencyTests(unittest.TestCase):
         data = {'users': {'demo': {'used_bytes': 25}},
                 'node_traffic_quota': {'mode': 'users_total', 'enabled': False}}
         h = portal._make_node_routes(
+            accounts=portal.AccountViews(data, lock, threading.RLock()),
             data=data, data_lock=lock, save_data=Mock(), meta_path=None, SPEED_WINDOW_SECONDS=15,
             _active_anytls_config=lambda: None, _active_tuic_config=lambda: None, _node_quota_last_save=[None],
             node_quota_lock=threading.Lock(), set_traffic_suspension=Mock(), speed_tracker={},

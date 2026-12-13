@@ -3,6 +3,7 @@ import ast
 import importlib.util
 import io
 import json
+import sys
 import tempfile
 import threading
 import unittest
@@ -10,6 +11,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import bind_account_views  # noqa: E402
 SPEC = importlib.util.spec_from_file_location('portal_nt_auth_test', ROOT / 'portal.py')
 portal = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(portal)
@@ -94,6 +98,7 @@ class NodeTrafficAndAuthGuardsTests(unittest.TestCase):
             live_online_ips=lambda uid: set(),
             reality_live_ips=lambda uid: set(),
         )
+        bind_account_views(ns)
         do_post = _extract_funcs(('do_POST',), ns)['do_POST']
         do_post(handler)
         self.assertEqual(replies[-1], (200, {'ok': True, 'id': 'u1'}))

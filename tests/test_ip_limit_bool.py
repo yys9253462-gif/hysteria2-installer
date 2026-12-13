@@ -22,6 +22,15 @@ class IpLimitBoolTests(unittest.TestCase):
         self.assertTrue(first.get('ok'), first)
         self.assertTrue(second.get('ok'), 'Hy2 把 ip_limit=true 当成了 1 台设备：%r' % (second,))
 
+    def test_pending_limit_change_does_not_admit_a_second_device(self):
+        users = {'u1': {'password': 'fixture-only', 'status': 'active', 'ip_limit': 1}}
+        h = AuthEndToEndHarness(users)
+        self.assertTrue(h.auth('fixture-only', '203.0.113.1:1000')['ok'])
+        with h.env['accounts'].changing('u1'):
+            users['u1']['ip_limit'] = 0
+            self.assertFalse(h.auth('fixture-only', '203.0.113.2:1000')['ok'])
+        self.assertTrue(h.auth('fixture-only', '203.0.113.2:1000')['ok'])
+
     def test_integer_limit_still_enforced(self):
         h = AuthEndToEndHarness({'u1': {'password': 'goodpw', 'status': 'active', 'ip_limit': 1}})
         self.assertTrue(h.auth('goodpw', '203.0.113.1:1000').get('ok'))

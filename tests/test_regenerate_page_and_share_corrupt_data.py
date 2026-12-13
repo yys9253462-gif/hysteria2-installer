@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
-from portal_handler_fixture import handler_source  # noqa: E402
+from portal_handler_fixture import bind_account_views  # noqa: E402
 
 
 def _extract_regenerate_page(ns):
@@ -20,6 +20,7 @@ def _extract_regenerate_page(ns):
     end = src.index('    # 会话在服务端过期', start)
     lines = src[start:end].splitlines()
     dedented = '\n'.join(ln[4:] if ln.startswith('    ') else ln for ln in lines)
+    bind_account_views(ns)
     exec(compile(dedented, '<regenerate_page>', 'exec'), ns)
     return ns['regenerate_page']
 
@@ -72,19 +73,24 @@ class RegeneratePageAndShareCorruptDataTests(unittest.TestCase):
         self.assertEqual(portal.active_online_ips({'u1': {'4.4.4.4': now_ts - 0.125}}, 'u1', now_ts, 120),
                          [{'ip': '4.4.4.4', 'last_seen': int(now_ts)}])
 
-    def test_share_and_user_config_routes_use_user_table_and_clean_node_identity(self):
-        """/u/<uid> 与 /user-config 必须经 user_table(data) 读取用户，且 /u/<uid> 校验清洗后的真实节点身份。"""
-        u_block = handler_source('_route_share')
-        self.assertNotIn("data.get('users', {}).get(target_uid)", u_block,
-                         '/u/<uid> 直接访问 data.get("users", {})，当 users 损坏为列表时会抛 AttributeError')
-        self.assertIn('user_table(data).get(target_uid)', u_block)
-        self.assertNotIn("if not (m.get('server_name') or m.get('public_ip')):", u_block,
-                         '/u/<uid> 仅判断原始 m 字段，非字符串 server_name 会绕过校验退回 localhost')
-
-        uc_block = handler_source('_route_user_config')
-        self.assertNotIn("data.get('users', {}).get(target_uid)", uc_block,
-                         '/user-config 直接访问 data.get("users", {})，当 users 损坏为列表时会抛 AttributeError')
-        self.assertIn('user_table(data).get(target_uid)', uc_block)
+    def test_share_and_user_config_reject_bad_users_and_invalid_meta(self):
+        import inspect
+        lock = threading.RLock()
+        data = {'users': None}
+        factory = portal._make_subscription_routes
+        args = {k: mock.Mock() for k in inspect.signature(factory).parameters}
+        args.update(data=data, data_lock=lock, accounts=portal.AccountViews(data, lock, threading.RLock()),
+                    VALID_USER_ID_RE=portal.USER_ID_RE, current_session_secret=lambda: 'fixture')
+        handler = factory(**args)()
+        handler.path = '/sample/user-config?user_id=sample'
+        handler.is_authenticated = lambda: True
+        handler.reply = handler.reply_json = lambda status, *_: status
+        with mock.patch.object(portal, 'read_meta_file', return_value={'server_name': 7, 'public_ip': None}):
+            for users, expected in ((None, 404), (['sample'], 404),
+                                    ({'sample': {'password': 'test-credential', 'status': 'active'}}, 503)):
+                data['users'] = users
+                self.assertEqual(handler._route_share('u/sample/clash.yaml', 'sample'), expected)
+                self.assertEqual(handler._route_user_config('user-config'), expected)
 
 
 if __name__ == '__main__':

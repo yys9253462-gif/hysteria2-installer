@@ -12,6 +12,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import portal
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portal_handler_fixture import bind_account_views  # noqa: E402
 
 TREE = ast.parse(Path(portal.__file__).read_text(encoding='utf-8'))
 
@@ -22,6 +24,7 @@ class AuthBoundaryTests(unittest.TestCase):
         env = dict(portal.__dict__, data={'users': users}, data_lock=threading.RLock(),
                    ip_tracker={}, global_ip_deny={}, live_online_ips=lambda uid: set(),
                    reality_live_ips=lambda uid: set())
+        bind_account_views(env)
         exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])),
                      '<auth-boundary>', 'exec'), env)
         body = json.dumps({'auth': password, 'addr': '198.51.100.2:1234'}).encode()
@@ -73,6 +76,7 @@ class SpeedBoundaryTests(unittest.TestCase):
                     data={'users': {'live': {'used_bytes': 17}, 'bad': bad}},
                     data_lock=threading.RLock(), speed_tracker=tracker,
                     usage_meter=None, usage_hot_summary=lambda uid: {}, SPEED_WINDOW_SECONDS=15)
+                bind_account_views(env)
                 exec(compile(ast.Module(body=[node], type_ignores=[]), '<speed-boundary>', 'exec'), env)
                 handler = SimpleNamespace(is_authenticated=lambda: True,
                                           reply_json=lambda status, payload: payload)
@@ -91,6 +95,7 @@ class SpeedBoundaryTests(unittest.TestCase):
         env = dict(portal.__dict__, data={'users': {'live': {'used_bytes': 17}}},
                    data_lock=threading.RLock(), speed_tracker=tracker,
                    usage_meter=None, usage_hot_summary=lambda uid: {}, SPEED_WINDOW_SECONDS=15)
+        bind_account_views(env)
         exec(compile(ast.Module(body=[node], type_ignores=[]), '<speed-boundary>', 'exec'), env)
         handler = SimpleNamespace(is_authenticated=lambda: True,
                                   reply_json=lambda status, payload: payload)

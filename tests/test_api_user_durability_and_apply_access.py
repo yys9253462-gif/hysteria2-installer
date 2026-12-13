@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
-from portal_handler_fixture import handler_node, handler_source  # noqa: E402
+from portal_handler_fixture import bind_account_views, handler_node, handler_source  # noqa: E402
 
 
 class _TrackableLock:
@@ -125,6 +125,7 @@ class ApiUserDurabilityAndApplyAccessTests(unittest.TestCase):
         ns = dict(vars(portal), VALID_USER_ID_RE=portal.USER_ID_RE, data=data, data_lock=threading.RLock(),
                   state_write_lock=threading.RLock(), regenerate_page=refresh,
                   save_data=mock.Mock(side_effect=portal.AtomicWriteDurabilityError('directory fsync')))
+        bind_account_views(ns)
         exec(compile(ast.Module(body=[fn], type_ignores=[]), '<status>', 'exec'), ns)
         handler = SimpleNamespace(_kick_old_password_sessions=mock.Mock(return_value=True),
                                   _sync_reality_clients=mock.Mock(return_value=True),
