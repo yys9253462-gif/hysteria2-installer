@@ -14237,37 +14237,11 @@ def _make_subscription_routes(
     return SubscriptionRoutes
 
 
-def _make_node_routes(
-    *, accounts, data, data_lock, save_data, meta_path, SPEED_WINDOW_SECONDS, _active_anytls_config,
-    _active_tuic_config, quota_saves, node_quota_lock, state_write_lock, set_traffic_suspension,
-    speed_tracker, usage_hot_summary, usage_meter,
+def _make_node_info_routes(
+    *, accounts, data, data_lock, meta_path, _active_anytls_config, _active_tuic_config,
 ):
-    """节点能力、累计流量、配额和停用。"""
-    class NodeRoutes:
-        def _route_node_suspend(self, params):
-            # 主控制台的节点流量限额：超额时停代理服务，新周期恢复。
-            if not isinstance(params.get('suspended'), bool):
-                return self.reply_json(400, {'ok': False, 'error': 'suspended must be a boolean'})
-            # 停用或恢复涉及多个 systemd 单元启停，续期死线避免撞上默认 30 秒超时。
-            self._extend_deadline(120)
-            try:
-                state, results = set_traffic_suspension(params['suspended'], reason='controller')
-            except AtomicWriteDurabilityError:
-                return self.reply_json(503, {'ok': False,
-                    'error': 'Traffic suspension state written but durability uncertain; verify and retry'})
-            except OSError as exc:
-                return self.reply_json(503, {'ok': False,
-                    'error': 'Traffic suspension save failed; changes rolled back: ' + api_error_text(exc)})
-            except Exception as exc:
-                return self.reply_json(500, {'ok': False,
-                    'error': 'Traffic suspension failed: ' + api_error_text(exc)})
-            failed = [u for u, ok in results.items() if not ok]
-            return self.reply_json(200 if not failed else 500, {
-                'ok': not failed, 'suspended': state.get('suspended', False),
-                'reasons': suspend_reasons(state),
-                'units': results, 'failed': failed})
-
-        # 只读节点接口、用户订阅与下载。保留各路由原有的认证与响应顺序。
+    """节点能力与公开元数据，供控制台只读查询。"""
+    class NodeInfoRoutes:
         def _route_capabilities(self):
             # 节点能力总览（2026-10-04 加）。
             # 续期连接死线，避免多个 systemctl/sysctl/sing-box 子进程串行探测触顶超时。
@@ -14537,11 +14511,14 @@ def _make_node_routes(
             public_meta = {k: m[k] for k in _public_keys if k in m}
             return self.reply_json(200, {'ok': True, 'meta': public_meta, 'users_count': users_count, 'time': int(time.time())})
 
-        # ==========================================================================
-        # do_GET 各端点的处理逻辑（同样是纯代码搬移，逻辑未改）
-        # 参数按每个分支实际用到的上下文变量自动生成 —— 用到才传，不用不传。
-        # ==========================================================================
+    return NodeInfoRoutes
 
+
+def _make_traffic_query_routes(
+    *, accounts, data, data_lock, SPEED_WINDOW_SECONDS, speed_tracker, usage_hot_summary, usage_meter,
+):
+    """读取用量、速率和本地配额，独立于停用与写盘操作。"""
+    class TrafficQueryRoutes:
         def _h_get_traffic_speed(self, subpath):
             """GET /traffic-speed 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
@@ -14657,6 +14634,38 @@ def _make_node_routes(
                 raw_q, raw_susp, now_ts=int(time.time()),
                 live_counters=counters, users_map=users_map)
             return self.reply_json(200, {'ok': True, 'quota': summary})
+
+    return TrafficQueryRoutes
+
+
+def _make_quota_control_routes(
+    *, accounts, data, data_lock, save_data, quota_saves, node_quota_lock, state_write_lock,
+    set_traffic_suspension,
+):
+    """控制台停用与面板配额变更共享同一套停用原因。"""
+    class QuotaControlRoutes:
+        def _route_node_suspend(self, params):
+            # 主控制台的节点流量限额：超额时停代理服务，新周期恢复。
+            if not isinstance(params.get('suspended'), bool):
+                return self.reply_json(400, {'ok': False, 'error': 'suspended must be a boolean'})
+            # 停用或恢复涉及多个 systemd 单元启停，续期死线避免撞上默认 30 秒超时。
+            self._extend_deadline(120)
+            try:
+                state, results = set_traffic_suspension(params['suspended'], reason='controller')
+            except AtomicWriteDurabilityError:
+                return self.reply_json(503, {'ok': False,
+                    'error': 'Traffic suspension state written but durability uncertain; verify and retry'})
+            except OSError as exc:
+                return self.reply_json(503, {'ok': False,
+                    'error': 'Traffic suspension save failed; changes rolled back: ' + api_error_text(exc)})
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False,
+                    'error': 'Traffic suspension failed: ' + api_error_text(exc)})
+            failed = [u for u, ok in results.items() if not ok]
+            return self.reply_json(200 if not failed else 500, {
+                'ok': not failed, 'suspended': state.get('suspended', False),
+                'reasons': suspend_reasons(state),
+                'units': results, 'failed': failed})
 
         def _h_post_node_traffic_quota(self, prefix):
             """POST <prefix>node-traffic-quota：保存节点总流量限额配置或手动清零本周期已用（仅网页会话可访问）。"""
@@ -14979,20 +14988,41 @@ def _make_node_routes(
                     'failed': failed_units,
                 })
 
+    return QuotaControlRoutes
+
+
+def _make_node_routes(
+    *, accounts, data, data_lock, save_data, meta_path, SPEED_WINDOW_SECONDS, _active_anytls_config,
+    _active_tuic_config, quota_saves, node_quota_lock, state_write_lock, set_traffic_suspension,
+    speed_tracker, usage_hot_summary, usage_meter,
+):
+    """节点能力、累计流量、配额和停用。"""
+    NodeInfoRoutes = _make_node_info_routes(
+        accounts=accounts, data=data, data_lock=data_lock, meta_path=meta_path,
+        _active_anytls_config=_active_anytls_config, _active_tuic_config=_active_tuic_config,
+    )
+    TrafficQueryRoutes = _make_traffic_query_routes(
+        accounts=accounts, data=data, data_lock=data_lock, SPEED_WINDOW_SECONDS=SPEED_WINDOW_SECONDS,
+        speed_tracker=speed_tracker, usage_hot_summary=usage_hot_summary, usage_meter=usage_meter,
+    )
+    QuotaControlRoutes = _make_quota_control_routes(
+        accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
+        quota_saves=quota_saves, node_quota_lock=node_quota_lock, state_write_lock=state_write_lock,
+        set_traffic_suspension=set_traffic_suspension,
+    )
+
+    class NodeRoutes(NodeInfoRoutes, TrafficQueryRoutes, QuotaControlRoutes):
+        pass
+
     return NodeRoutes
 
 
-def _make_maintenance_routes(
-    *, data, data_lock, save_data, portal_path, meta_path, unit_suspended, PORTAL_SELF,
-    _active_anytls_config, _active_tuic_config, _usage_runtime,
-    awg_run, portal_upgrade_lock, reality_apply_lock, usage_meter,
-    usage_summary,
+def _make_upgrade_routes(
+    *, data, data_lock, save_data, portal_path, unit_suspended, PORTAL_SELF, awg_run,
+    portal_upgrade_lock, reality_apply_lock, core_versions,
 ):
-    """版本检查、门户升级和核心生命周期。"""
-    core_versions = _VersionCache(_latest_core_version, failure_ttl=30)
-    repo_versions = _VersionCache(_remote_root_shas, failure_ttl=60)
-
-    class MaintenanceRoutes:
+    """面板与各引擎的升级任务，核心操作完成后使本实例的版本缓存失效。"""
+    class UpgradeRoutes:
         def _h_post_do_upgrade(self, prefix):
             if not self.is_authenticated():
                 return _reject_admin_request(self)
@@ -15243,6 +15273,14 @@ def _make_maintenance_routes(
                     except OSError:
                         pass
 
+    return UpgradeRoutes
+
+
+def _make_core_admin_routes(
+    *, data, data_lock, portal_path, _active_anytls_config, _active_tuic_config,
+):
+    """核心安装、使用情况检查、卸载与重启互斥。"""
+    class CoreAdminRoutes:
         def _h_get_cores_status(self, subpath):
             """GET /cores-status —— 核心管理页：各核心装没装、版本、服务状态、被谁依赖。"""
             if not self.is_authenticated():
@@ -15572,6 +15610,15 @@ def _make_maintenance_routes(
             except Exception as e:
                 return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
 
+    return CoreAdminRoutes
+
+
+def _make_version_routes(
+    *, meta_path, PORTAL_SELF, _usage_runtime, usage_meter, usage_summary, core_versions,
+    repo_versions,
+):
+    """版本、计量运行时与证书状态查询。"""
+    class VersionRoutes:
         def _h_get_check_version(self, subpath):
             """GET /check-version 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
@@ -15680,15 +15727,45 @@ def _make_maintenance_routes(
             info['critical_days'] = CERT_EXPIRY_CRITICAL_DAYS
             return self.reply_json(200, info)
 
+    return VersionRoutes
+
+
+def _make_maintenance_routes(
+    *, data, data_lock, save_data, portal_path, meta_path, unit_suspended, PORTAL_SELF,
+    _active_anytls_config, _active_tuic_config, _usage_runtime,
+    awg_run, portal_upgrade_lock, reality_apply_lock, usage_meter,
+    usage_summary,
+):
+    """版本检查、门户升级和核心生命周期。"""
+    core_versions = _VersionCache(_latest_core_version, failure_ttl=30)
+    repo_versions = _VersionCache(_remote_root_shas, failure_ttl=60)
+    UpgradeRoutes = _make_upgrade_routes(
+        data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
+        unit_suspended=unit_suspended, PORTAL_SELF=PORTAL_SELF, awg_run=awg_run,
+        portal_upgrade_lock=portal_upgrade_lock, reality_apply_lock=reality_apply_lock,
+        core_versions=core_versions,
+    )
+    CoreAdminRoutes = _make_core_admin_routes(
+        data=data, data_lock=data_lock, portal_path=portal_path,
+        _active_anytls_config=_active_anytls_config, _active_tuic_config=_active_tuic_config,
+    )
+    VersionRoutes = _make_version_routes(
+        meta_path=meta_path, PORTAL_SELF=PORTAL_SELF, _usage_runtime=_usage_runtime,
+        usage_meter=usage_meter, usage_summary=usage_summary, core_versions=core_versions,
+        repo_versions=repo_versions,
+    )
+
+    class MaintenanceRoutes(UpgradeRoutes, CoreAdminRoutes, VersionRoutes):
+        pass
+
     return MaintenanceRoutes
 
 
-def _make_proxy_routes(
-    *, data, data_lock, save_data, portal_path, meta_path, unit_suspended, close_protocol_port,
-    gost_operation_lock, reload_gost,
+def _make_proxy_query_routes(
+    *, data, data_lock, meta_path,
 ):
-    """代理服务的读取、配置与安装。"""
-    class ProxyRoutes:
+    """读取代理快照，分别保留 API 与面板的地址和响应格式。"""
+    class ProxyQueryRoutes:
         def _route_proxy_list(self):
             with data_lock:
                 items = [dict(s) for s in proxy_services(data) if isinstance(s, dict)]
@@ -15704,6 +15781,33 @@ def _make_proxy_routes(
                 'services': items,
             })
 
+        def _h_get_proxy_services(self, subpath):
+            """GET /proxy-services 的处理逻辑（从 do_GET 机械搬移而来）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            with data_lock:
+                services = [dict(s) for s in proxy_services(data) if isinstance(s, dict)]
+            m = read_meta_file(meta_path)
+            host = meta_display_host(m)
+            return self.reply_json(200, {
+                'ok': True,
+                'gost_installed': Path('/usr/local/bin/gost').exists(),
+                'gost_active': gost_status(),
+                # 前端把它直接拼进 socks5:// / http:// 链接：IPv6 要带方括号（2026-11-04 修），
+                # 与新增代理时返回的 url 同一写法。
+                'host': _host_for_url(host),
+                'services': services
+            })
+
+    return ProxyQueryRoutes
+
+
+def _make_proxy_config_routes(
+    *, data, data_lock, save_data, portal_path, meta_path, close_protocol_port, gost_operation_lock,
+    reload_gost,
+):
+    """代理配置变更与回滚。"""
+    class ProxyConfigRoutes:
         def _manage_proxy_operation(self, action, params):
             # 报错在页面上原样弹给管理员（控制台也原样转给操作者），一律中文并说明怎么办（2026-11-13 修）。
             if action not in ('create', 'delete'):
@@ -15954,6 +16058,14 @@ def _make_proxy_routes(
             except Exception as exc:
                 return self.reply_json(500, {'ok': False, 'error': str(exc)})
 
+    return ProxyConfigRoutes
+
+
+def _make_gost_install_routes(
+    *, data, data_lock, unit_suspended, gost_operation_lock, reload_gost,
+):
+    """GOST 安装与资产恢复，和配置变更共用操作锁。"""
+    class GostInstallRoutes:
         def _h_post_install_gost(self, prefix):
             """POST /install-gost 的处理逻辑（从 do_POST 机械搬移而来）。"""
             if not self.is_authenticated():
@@ -16358,23 +16470,29 @@ def _make_proxy_routes(
                 if gost_lock_held:
                     gost_operation_lock.release()
 
-        def _h_get_proxy_services(self, subpath):
-            """GET /proxy-services 的处理逻辑（从 do_GET 机械搬移而来）。"""
-            if not self.is_authenticated():
-                return _reject_admin_request(self)
-            with data_lock:
-                services = [dict(s) for s in proxy_services(data) if isinstance(s, dict)]
-            m = read_meta_file(meta_path)
-            host = meta_display_host(m)
-            return self.reply_json(200, {
-                'ok': True,
-                'gost_installed': Path('/usr/local/bin/gost').exists(),
-                'gost_active': gost_status(),
-                # 前端把它直接拼进 socks5:// / http:// 链接：IPv6 要带方括号（2026-11-04 修），
-                # 与新增代理时返回的 url 同一写法。
-                'host': _host_for_url(host),
-                'services': services
-            })
+    return GostInstallRoutes
+
+
+def _make_proxy_routes(
+    *, data, data_lock, save_data, portal_path, meta_path, unit_suspended, close_protocol_port,
+    gost_operation_lock, reload_gost,
+):
+    """代理服务的读取、配置与安装。"""
+    ProxyQueryRoutes = _make_proxy_query_routes(
+        data=data, data_lock=data_lock, meta_path=meta_path,
+    )
+    ProxyConfigRoutes = _make_proxy_config_routes(
+        data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
+        meta_path=meta_path, close_protocol_port=close_protocol_port,
+        gost_operation_lock=gost_operation_lock, reload_gost=reload_gost,
+    )
+    GostInstallRoutes = _make_gost_install_routes(
+        data=data, data_lock=data_lock, unit_suspended=unit_suspended,
+        gost_operation_lock=gost_operation_lock, reload_gost=reload_gost,
+    )
+
+    class ProxyRoutes(ProxyQueryRoutes, ProxyConfigRoutes, GostInstallRoutes):
+        pass
 
     return ProxyRoutes
 
