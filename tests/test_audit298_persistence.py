@@ -184,6 +184,18 @@ class TrafficAndPersistenceTests(unittest.TestCase):
         data['traffic_suspend'] = {'suspended': False}
         return data
 
+    def test_idle_quota_does_not_rewrite_missing_or_disabled_configuration(self):
+        for original in ({}, {'node_traffic_quota': {'enabled': False, 'limit_bytes': 190 * GIB}}):
+            data = dict(users={}, **original)
+            expected = json.loads(json.dumps(data))
+            runner = mock.Mock()
+            ns, disk = runtime(data, runner)
+            ns['step_node_traffic_quota'](now_ts=700)
+            ns['save_data']()  # 其它写操作不得将标准化的默认限额带入磁盘
+            self.assertEqual(data, expected)
+            self.assertEqual(json.loads(disk[-1]), expected)
+            runner.assert_not_called()
+
     def test_quota_worker_cannot_leak_a_trip_to_a_meter_save_while_services_stop(self):
         data = self.active_state()
         paused, resume = threading.Event(), threading.Event()

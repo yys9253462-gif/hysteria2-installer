@@ -22040,8 +22040,9 @@ def serve(path):
                                 force_save = True
                             elif did_reset:
                                 force_save = True
-                if not (need_suspend or need_resume):
-                    data['node_traffic_quota'] = new_q
+                    # 仅提交已启用的计量状态。未配置或停用的限额不应被刷新操作补写默认值。
+                    if not (need_suspend or need_resume):
+                        data['node_traffic_quota'] = new_q
 
             # 防复活复核与周期保存独立；未发现复活的服务时仍需检查待写增量。
             if need_recheck_units:
