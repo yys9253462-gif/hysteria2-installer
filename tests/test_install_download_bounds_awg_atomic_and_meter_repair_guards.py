@@ -73,7 +73,7 @@ class InstallDownloadBoundsAwgAtomicAndMeterRepairGuardsTests(unittest.TestCase)
                       'awg_ensure_ctl 下载临时文件也应使用 umask 077')
 
         # 真跑 bash：验证 JSON 返回 [] 时干净返回 1（而非 python Traceback 漏出），且正常 blob 时原子落盘
-        helpers = _extract_fn('hy2_git_blob_sha')
+        helpers = '\n'.join(_extract_fn(n) for n in ('hy2_git_blob_sha', 'portal_resolve_main', 'portal_remote_blob_shas'))
         content = '#!/bin/bash\n# hy2-awgctl ok\n'
         blob = hashlib.sha1(f'blob {len(content.encode())}\x00'.encode() + content.encode()).hexdigest()
         with tempfile.TemporaryDirectory() as td:
@@ -97,13 +97,15 @@ curl() {{
     printf '[]'
     return 0
   fi
+  if [[ "$url" == */contents/\\?ref=* ]]; then
+    printf '[{{"name":"awgctl.sh","sha":"{blob}"}}]' > "$dest"; return 0
+  fi
   if [[ -n "$dest" ]]; then
     printf '%s' "{content}" > "$dest"
     return 0
   fi
   case "$url" in
     */commits/main) printf '{{"sha":"1111111111111111111111111111111111111111"}}';;
-    */contents/awgctl.sh*) printf '{{"sha":"{blob}"}}';;
   esac
 }}
 CASE=array

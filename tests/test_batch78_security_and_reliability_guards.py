@@ -887,12 +887,12 @@ class Batch78SecurityAndReliabilityGuardsTests(unittest.TestCase):
             ob_manage(h)
             return box[0]
 
-        # 2a) SOCKS5 改端口、留空密码 -> 自动保留 SocksSecret!99
+        # 2a) SOCKS5 端点未变时才可留空沿用密码
         c1, _ = post_manage({'action': 'save', 'name': 's_auth', 'type': 'socks5',
-                             'addr': '1.2.3.4:2080', 'username': 'u1', 'password': ''})
+                             'addr': '1.2.3.4:1080', 'username': 'u1', 'password': ''})
         self.assertEqual(c1, 200)
         self.assertEqual(data['custom_outbounds'][0]['password'], 'SocksSecret!99')
-        self.assertEqual(data['custom_outbounds'][0]['addr'], '1.2.3.4:2080')
+        self.assertEqual(data['custom_outbounds'][0]['addr'], '1.2.3.4:1080')
 
         # 2b) HTTP 提交脱敏 ****** 且用户名/主机/端口不变（改 insecure=true）-> 保留 HttpSecret!88
         c2, _ = post_manage({'action': 'save', 'name': 'h_auth', 'type': 'http',
@@ -904,12 +904,17 @@ class Batch78SecurityAndReliabilityGuardsTests(unittest.TestCase):
         # 2c) HTTP 换新主机但带 ****** -> 绝不把旧密码套给新主机
         c3, _ = post_manage({'action': 'save', 'name': 'h_auth', 'type': 'http',
                              'url': 'http://alice:******@other.example:8080', 'insecure': 'false'})
-        self.assertEqual(c3, 200)
-        self.assertNotIn('HttpSecret!88', data['custom_outbounds'][2]['url'])
+        self.assertEqual(c3, 400)
+        self.assertEqual(data['custom_outbounds'][2]['url'], 'http://alice:HttpSecret!88@proxy.example:8080')
+        for addr, username in (('1.2.3.4:2080', 'u1'), ('1.2.3.4:1080', 'u2')):
+            c, _ = post_manage({'action': 'save', 'name': 's_auth', 'type': 'socks5',
+                                'addr': addr, 'username': username, 'password': ''})
+            self.assertEqual(c, 400)
+            self.assertEqual(data['custom_outbounds'][0]['password'], 'SocksSecret!99')
 
         # 2d) SOCKS5 显式 clear_password=1 -> 清除密码
         c4, _ = post_manage({'action': 'save', 'name': 's_auth', 'type': 'socks5',
-                             'addr': '1.2.3.4:2080', 'username': 'u1', 'password': '', 'clear_password': '1'})
+                             'addr': '1.2.3.4:1080', 'username': 'u1', 'password': '', 'clear_password': '1'})
         self.assertEqual(c4, 200)
         self.assertNotIn('password', data['custom_outbounds'][0])
 
@@ -947,8 +952,8 @@ console.log('OB_FILL_OK');
             self.assertIn('OB_FILL_OK', proc.stdout)
 
     # ------------------------------------------------------------------ #78-7
-    def test_78_07_post_transfer_encoding_rejected_501_and_te_cl_rejected_400(self):
-        """#78-7：do_POST 与公共长度解析器拦截 TE+CL 返回 400、纯 Transfer-Encoding 返回 501，并经真实套接字验证。"""
+    def test_78_07_post_chunked_and_ambiguous_framing(self):
+        """#78-7：do_POST 与公共长度解析器拦截 TE+CL 返回 400、单一 chunked 解码，未知编码返回 501，并经真实套接字验证。"""
         # 1) 单元级验证（同时覆盖 dict 大小写变体与 email.message.Message.get_all）
         do_post, _ = _load_serve_nested('do_POST', {})
 
@@ -965,15 +970,12 @@ console.log('OB_FILL_OK');
                 self.resp = (code, payload)
                 return self.resp
 
-        # 仅 Transfer-Encoding -> 501
-        for hdr in (
-            {'Transfer-Encoding': 'chunked'},
-            {'transfer-encoding': 'gzip'},
-            {'TRANSFER-ENCODING': 'chunked'},
-        ):
+        # 未支持或组合的传输编码不可当成空请求执行。
+        for hdr in ({'Transfer-Encoding': 'gzip, chunked'}, {'transfer-encoding': 'gzip'},
+                    {'TRANSFER-ENCODING': 'chunked, chunked'}):
             h = _StubHandler(hdr)
             do_post(h)
-            self.assertEqual(h.resp[0], 501, f'{hdr!r} 应返回 501')
+            self.assertEqual(h.resp[0], 501)
             self.assertTrue(h.close_connection)
 
         # 同时存在 TE + CL -> 400
@@ -1009,7 +1011,7 @@ console.log('OB_FILL_OK');
                 self.wfile.write(raw)
 
             def do_POST(self):
-                length, code, msg = portal._parse_request_body_length(self.headers)
+                length, code, msg = portal._parse_request_body_length(self.headers, handler=self)
                 if code is not None:
                     self.close_connection = True
                     return self.reply_json(code, {'ok': False, 'error': msg})
@@ -1032,8 +1034,9 @@ console.log('OB_FILL_OK');
                         chunks.append(buf)
                 return b''.join(chunks).decode('utf-8', errors='replace')
 
-            r501 = send_raw(b'POST /tok/manage-outbounds HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n')
-            self.assertTrue(r501.startswith('HTTP/1.0 501') or r501.startswith('HTTP/1.1 501'), r501)
+            rchunked = send_raw(b'POST /tok/manage-outbounds HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n')
+            self.assertIn(' 200 ', rchunked.splitlines()[0])
+            self.assertIn('"length": 4', rchunked)
 
             r400 = send_raw(b'POST /tok/manage-outbounds HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n')
             self.assertTrue(r400.startswith('HTTP/1.0 400') or r400.startswith('HTTP/1.1 400'), r400)

@@ -33,6 +33,8 @@ def _extract_method(name, extra_ns):
             dedented = '\n'.join(line[8:] if line.startswith('        ') else line for line in src.splitlines())
             ns = {
                 '_read_admin_body': portal._read_admin_body,
+                'restore_meter_user': portal.restore_meter_user,
+                '_refresh_user_page': portal._refresh_user_page,
                 'state_write_lock': threading.RLock(),
                 '_reject_admin_request': portal._reject_admin_request,
                 'os': os,

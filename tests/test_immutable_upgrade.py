@@ -31,20 +31,34 @@ class ImmutableUpgradeTests(unittest.TestCase):
         with self.assertRaises(ValueError):env['_fetch_repo_file']('portal.py',ref='../main')
 
     def test_upgrade_lock_rejects_concurrent_and_releases_on_failure(self):
-        tree=ast.parse((ROOT/'portal.py').read_text(encoding='utf-8'))
-        fn=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='_h_post_do_upgrade')
-        lock=threading.Lock();env={'portal_upgrade_lock':lock}
-        exec(compile(ast.Module(body=[fn],type_ignores=[]),'upgrade-lock','exec'),env)
-        class Handler:
-            def is_authenticated(self):return True
-            def reply_json(self,code,body):return code,body
-            def _h_post_do_upgrade_impl(self,prefix):return 200,{'ok':True}
-        lock.acquire()
-        self.assertEqual(env['_h_post_do_upgrade'](Handler(),'')[0],409)
-        lock.release()
-        self.assertEqual(env['_h_post_do_upgrade'](Handler(),'')[0],200)
-        self.assertFalse(lock.locked())
-        class Broken(Handler):
-            def _h_post_do_upgrade_impl(self,prefix):raise OSError('write failed')
-        with self.assertRaises(OSError):env['_h_post_do_upgrade'](Broken(),'')
-        self.assertFalse(lock.locked())
+        import io
+        import sys
+        import tempfile
+        sys.path.insert(0, str(ROOT))
+        import portal
+
+        with tempfile.TemporaryDirectory() as root:
+            lock = threading.Lock()
+            routes = portal._make_maintenance_routes(
+                data={}, data_lock=threading.RLock(), save_data=None, portal_path=Path(root) / 'portal.json',
+                meta_path=None, unit_suspended=None, PORTAL_SELF=Path(root) / 'portal.py',
+                _active_anytls_config=None, _active_tuic_config=None, _usage_runtime=None,
+                awg_run=None, portal_upgrade_lock=lock, reality_apply_lock=None,
+                usage_meter=None, usage_summary=lambda _: {})
+
+            def invoke():
+                h = routes()
+                h.is_authenticated = lambda: True
+                h._extend_deadline = lambda *a, **kw: True
+                h.reply_json = lambda code, body: (code, body)
+                h.headers = {'Content-Length': '13'}
+                h.rfile = io.BytesIO(b'target=portal')
+                return h._h_post_do_upgrade('')
+
+            with patch.object(portal, 'portal_update_restart_prefix', side_effect=OSError('write failed')) as prefix:
+                with lock:
+                    self.assertEqual(invoke()[0], 409)
+                prefix.assert_not_called()
+                self.assertEqual(invoke()[0], 500)
+                prefix.assert_called_once_with()
+                self.assertFalse(lock.locked())

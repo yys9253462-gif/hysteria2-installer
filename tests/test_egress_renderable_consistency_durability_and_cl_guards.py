@@ -33,6 +33,8 @@ def _extract_method(name, extra_ns):
                 'Path': Path,
                 'parse_qs': parse_qs,
                 'routing_state': portal.routing_state,
+                'suspend_state': portal.suspend_state, 'sanitize_outbound_name': portal.sanitize_outbound_name,
+                '_outbound_credentials': portal._outbound_credentials,
                 'clean_outbounds': portal.clean_outbounds,
                 '_renderable_outbounds': portal._renderable_outbounds,
                 'validate_outbound': portal.validate_outbound,

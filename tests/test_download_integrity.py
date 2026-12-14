@@ -450,7 +450,7 @@ class AwgctlFetchTests(unittest.TestCase):
     """awgctl.sh 获取：必须 pin commit + 比对 git blob 身份。"""
 
     def prelude(self):
-        helpers = '\n'.join(extract_install_fn(n) for n in ('hy2_git_blob_sha',))
+        helpers = '\n'.join(extract_install_fn(n) for n in ('hy2_git_blob_sha', 'portal_resolve_main', 'portal_remote_blob_shas'))
         return helpers + '\nAWG_REPO="owner/repo"\nlog_err() { echo "ERR: $*"; }\nlog_warn() { echo "WARN: $*"; }\n'
 
     def test_rejects_content_not_matching_blob(self):
@@ -471,7 +471,7 @@ curl() {{
   done
   case "$url" in
     */commits/main) printf '{{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}'; return 0;;
-    */contents/awgctl.sh\\?ref=*) printf '{{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}'; return 0;;
+    */contents/\\?ref=*) printf '[{{"name":"awgctl.sh","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}]' > "$dest"; return 0;;
     *) printf '#!/bin/bash\\n# hy2-awgctl evil\\n' > "$dest"; return 0;;
   esac
 }}
@@ -502,10 +502,12 @@ curl() {{
     esac
   done
   URLS="$URLS $url"
+  if [[ "$url" == */contents/\\?ref=* ]]; then
+    printf '[{{"name":"awgctl.sh","sha":"{blob}"}}]' > "$dest"; return 0
+  fi
   if [[ -n "$dest" ]]; then printf '%s' "{content}" > "$dest"; return 0; fi
   case "$url" in
     */commits/main) printf '{{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}'; return 0;;
-    */contents/awgctl.sh*) printf '{{"sha":"{blob}"}}'; return 0;;
   esac
   return 1
 }}

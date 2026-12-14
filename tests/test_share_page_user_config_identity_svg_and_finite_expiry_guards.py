@@ -45,7 +45,7 @@ class _FakeGetHandler:
     def _extend_deadline(self, seconds, heavy=False):
         return True
 
-    def _user_extra_links(self, uid, pub, with_qr=False):
+    def _user_extra_links(self, uid, pub, with_qr=False, *, protocols=None):
         return []
 
     def reply(self, code, body, ctype='text/plain', extra_headers=()):

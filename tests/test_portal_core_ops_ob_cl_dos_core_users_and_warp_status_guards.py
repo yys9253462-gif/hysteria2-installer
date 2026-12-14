@@ -74,7 +74,8 @@ class TestPortalCoreOpsObClDosCoreUsersAndWarpStatusGuards(unittest.TestCase):
             non_dict = Path(td) / 'xray.json'
             non_dict.write_text('[]', encoding='utf-8')
             env = {
-                'Path': lambda p: non_dict if str(p) == '/etc/hysteria/xray.json' else Path(p),
+                'portal_path': non_dict.parent / 'portal.json', 'config_section': portal.config_section,
+                'data_lock': threading.RLock(), 'data': {},
                 'json': json,
                 'REALITY_INBOUND_TAG': portal.REALITY_INBOUND_TAG,
                 'VMESS_INBOUND_TAG': portal.VMESS_INBOUND_TAG,
@@ -86,9 +87,8 @@ class TestPortalCoreOpsObClDosCoreUsersAndWarpStatusGuards(unittest.TestCase):
             res = fn(SimpleNamespace(), 'xray')
             self.assertTrue(res, 'xray.json 顶层为数组 [] 时 _core_users 必须 fail-closed 阻止卸载')
 
-            big = Path(td) / 'big_xray.json'
+            big = Path(td) / 'xray.json'
             big.write_bytes(b'{' + b' ' * (4 * 1024 * 1024 + 16) + b'}')
-            env['Path'] = lambda p: big if str(p) == '/etc/hysteria/xray.json' else Path(p)
             fn2 = _load_method('_core_users', env)
             res2 = fn2(SimpleNamespace(), 'xray')
             self.assertTrue(res2, '超大 xray.json 时 _core_users 必须 fail-closed 阻止卸载')
@@ -102,7 +102,7 @@ class TestPortalCoreOpsObClDosCoreUsersAndWarpStatusGuards(unittest.TestCase):
             env = {
                 'data_lock': threading.RLock(),
                 'data': {'warp_enabled': True, 'warp_rules': [], 'custom_outbounds': [], 'outbound_mode': 'rules'},
-                'routing_state': portal.routing_state,
+                'routing_state': portal.routing_state, 'suspend_state': portal.suspend_state,
                 'normalize_route_rules': portal.normalize_route_rules,
                 '_renderable_outbounds': portal._renderable_outbounds,
                 'clean_outbounds': portal.clean_outbounds,

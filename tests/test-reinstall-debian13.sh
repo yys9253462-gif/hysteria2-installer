@@ -12,6 +12,7 @@
 #   · InstallNET 下载与完整性校验
 #   · 非交互模式密码自动生成
 #
+# CI 使用 sh tests/test-reinstall-debian13.sh --ci，仅运行无需 root、磁盘或网络的用例。
 # 用法：sh test-reinstall-debian13.sh
 # ===========================================================================
 set -u
@@ -19,6 +20,11 @@ set -u
 SCRIPT="./reinstall-debian13.sh"
 [ -f "$SCRIPT" ] || SCRIPT="$(dirname "$0")/reinstall-debian13.sh"
 [ -f "$SCRIPT" ] || { echo "找不到被测脚本"; exit 1; }
+
+case "${1:-}" in
+    ''|--ci) ;;
+    *) echo "用法：sh tests/test-reinstall-debian13.sh [--ci]" >&2; exit 2 ;;
+esac
 
 PASS=0
 FAIL=0
@@ -121,6 +127,31 @@ else
 fi
 
 echo ""
+
+# CI 不枚举宿主设备、不接触 loop、挂载和网络。以下非法输入在环境检查前就应被拒绝。
+if [ "${1:-}" = "--ci" ]; then
+    for _bad_port in 0 0123 65536 bad; do
+        _out="$(sh "$SCRIPT" --check --port "$_bad_port" 2>&1)"
+        _rc=$?
+        if [ "$_rc" -ne 0 ] && printf '%s' "$_out" | grep -qF '端口'; then
+            a_ok "拒绝非法端口 $_bad_port"
+        else
+            a_no "拒绝非法端口 $_bad_port"
+        fi
+    done
+    for _flag in --port --disk --mirror --pwd --net --swap --release; do
+        _out="$(sh "$SCRIPT" --check "$_flag" 2>&1)"
+        _rc=$?
+        if [ "$_rc" -ne 0 ] && printf '%s' "$_out" | grep -qF '缺少取值'; then
+            a_ok "缺失参数 $_flag 被拒绝"
+        else
+            a_no "缺失参数 $_flag 未被正确拒绝"
+        fi
+    done
+    printf '离线自检通过 %s 项，失败 %s 项。\n' "$PASS" "$FAIL"
+    [ "$FAIL" -eq 0 ] || exit 1
+    exit 0
+fi
 
 # ── 4. --check 模式（在这个容器里跑真环境）──────────────────────────────
 echo "【4】--check 模式（真实环境）"

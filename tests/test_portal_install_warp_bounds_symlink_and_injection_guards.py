@@ -107,7 +107,7 @@ class PortalInstallWarpBoundsSymlinkAndInjectionGuardsTests(unittest.TestCase):
                 'Path': lambda p: cfg if str(p) == '/etc/hysteria/config.yaml' else Path(p),
                 'data': state,
                 'data_lock': threading.RLock(),
-                'warp_apply_lock': threading.Lock(),
+                'warp_apply_lock': threading.Lock(), 'egress_mutate_lock': threading.Lock(),
                 '_warp_install_lock': threading.Lock(),
                 'subprocess': SimpleNamespace(
                     run=lambda *a, **k: SimpleNamespace(returncode=0, stdout='ok', stderr='')

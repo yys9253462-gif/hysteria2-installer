@@ -262,6 +262,16 @@ info "第 1/9 步：检查运行环境"
 
 [ "$(id -u)" = "0" ] || die "必须以 root 运行"
 
+# 此安装路径固定为 amd64 内核和 BIOS 引导。在探测磁盘或写入分区前核实宿主机。
+check_boot_platform() {
+    case "$(uname -m)" in
+        x86_64|amd64) ;;
+        *) die "当前脚本仅支持 x86_64 / amd64，请选择与宿主架构匹配的安装方式" ;;
+    esac
+    [ ! -d /sys/firmware/efi ] || die "当前环境使用 UEFI，本脚本只安装 BIOS 引导，已中止"
+}
+check_boot_platform
+
 if [ -f /etc/alpine-release ]; then
     ok "当前系统：Alpine $(cat /etc/alpine-release)"
 else
@@ -364,10 +374,14 @@ fi
 # ── 第 3 步：抽取网络配置（★ 防失联的关键）─────────────────────────────
 info "第 3/9 步：抽取当前网络配置（重装后用于恢复，防止失联）"
 
-MAIN_IFACE=$(ip route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}' | tr -d '[:space:]')
-MAIN_IP=$(ip -4 addr show "$MAIN_IFACE" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n1 | tr -d '[:space:]')
-MAIN_GATE=$(ip route show default 2>/dev/null | awk '/^default/{for(i=1;i<NF;i++) if($i=="via"){print $(i+1); exit}}' | tr -d '[:space:]')
-MAIN_CIDR=$(ip -4 addr show "$MAIN_IFACE" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f2 | head -n1 | tr -d '[:space:]')
+MAIN_IFACE="$(ip route show default 2>/dev/null | awk '/^default/{v=""; d=""; for(i=1;i<NF;i++){if($i=="via") v=$(i+1); if($i=="dev") d=$(i+1)} if(v!="" && d!="" && best==""){best=d} else if(d!="" && fb==""){fb=d}} END{print(best!=""?best:fb)}' | tr -d '[:space:]')"
+MAIN_GATE="$(ip route show default 2>/dev/null | awk -v iface="$MAIN_IFACE" '/^default/{v=""; d=""; for(i=1;i<NF;i++){if($i=="via") v=$(i+1); if($i=="dev") d=$(i+1)} if(v!="" && (iface=="" || d==iface)){print v; exit}}' | tr -d '[:space:]')"
+MAIN_IP=""
+MAIN_CIDR=""
+if [ -n "$MAIN_IFACE" ]; then
+    MAIN_IP="$(ip -4 addr show dev "$MAIN_IFACE" scope global 2>/dev/null | awk '/inet / && !/scope (host|link)/{a=$2; sub(/\/.*/, "", a); print a; exit}' | tr -d '[:space:]')"
+    MAIN_CIDR="$(ip -4 addr show dev "$MAIN_IFACE" scope global 2>/dev/null | awk '/inet / && !/scope (host|link)/{if(index($2,"/")>0){m=$2; sub(/^.*\//, "", m); print m} else if($3=="peer" && index($4,"/")>0){m=$4; sub(/^.*\//, "", m); print m} else {print "32"}; exit}' | tr -d '[:space:]')"
+fi
 
 if [ -z "$MAIN_IFACE" ] || [ -z "$MAIN_IP" ] || [ -z "$MAIN_GATE" ] || [ -z "$MAIN_CIDR" ]; then
     die "无法抽取网络配置（网卡=$MAIN_IFACE IP=$MAIN_IP 网关=$MAIN_GATE 掩码=$MAIN_CIDR）
@@ -835,6 +849,9 @@ else
 fi
 
 # chroot 里执行的一整套配置（写成脚本再执行，避免嵌套引号地狱）
+# Debian 12 起固件才单独归入 non-free-firmware。
+APT_COMPONENTS="main contrib non-free"
+[ "$DEBIAN_SUITE" = bullseye ] || APT_COMPONENTS="$APT_COMPONENTS non-free-firmware"
 BODY=$(cat <<CHROOT_EOF
 set -eu
 export DEBIAN_FRONTEND=noninteractive
@@ -842,9 +859,9 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 # 换镜像源（与 --mirror / MIRROR、SECURITY_MIRROR 一致）
 cat > /etc/apt/sources.list <<APT_EOF
-deb ${MIRROR} ${DEBIAN_SUITE} main contrib non-free non-free-firmware
-deb ${MIRROR} ${DEBIAN_SUITE}-updates main contrib non-free non-free-firmware
-deb ${SECURITY_MIRROR} ${DEBIAN_SUITE}-security main contrib non-free non-free-firmware
+deb ${MIRROR} ${DEBIAN_SUITE} ${APT_COMPONENTS}
+deb ${MIRROR} ${DEBIAN_SUITE}-updates ${APT_COMPONENTS}
+deb ${SECURITY_MIRROR} ${DEBIAN_SUITE}-security ${APT_COMPONENTS}
 APT_EOF
 
 apt-get update -qq

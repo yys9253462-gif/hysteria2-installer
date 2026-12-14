@@ -1135,7 +1135,7 @@ cmd_update --line 3
                 def is_authenticated(self):
                     return True
 
-                def _user_extra_links(self, uid, host):
+                def _user_extra_links(self, uid, host, *, protocols=None):
                     return []
 
                 def reply_json(self, code, payload):

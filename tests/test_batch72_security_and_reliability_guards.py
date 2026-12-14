@@ -183,7 +183,7 @@ class Batch72SecurityAndReliabilityGuardsTests(unittest.TestCase):
             'reality_ip_snapshot': {'ips': {}, 'at': 1000.0},
             'reality_iplimit_state': {'u1': {'admitted': {'1.1.1.1': 1000.0, '2.2.2.2': 1000.0}, 'blocked': {}}},
             'global_ip_deny': {'u1': {'1.1.1.1': 1200.0}},
-            'time': SimpleNamespace(time=lambda: 1005.0),
+            'time': SimpleNamespace(time=lambda: 1005.0, monotonic=lambda: 1005.0),
         })
         self.assertEqual(live_fn('u1'), {'2.2.2.2'})
 
@@ -307,6 +307,11 @@ class Batch72SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 fp.parent.mkdir(parents=True, exist_ok=True)
                 fp.write_text('installed', encoding='utf-8')
 
+            # 使用实际托管路径，以便归属核验通过后再注入启动失败。
+            (vroot / 'etc/systemd/system/xray.service').write_text(
+                'ExecStart=/usr/local/bin/xray run -config /etc/hysteria/xray.json')
+            (vroot / 'etc/systemd/system/gost.service').write_text(
+                'ExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml')
             data_act = {
                 'traffic_suspend': {
                     'suspended': True,

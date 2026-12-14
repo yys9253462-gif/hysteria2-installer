@@ -858,7 +858,7 @@ class TestRepoInvariants(unittest.TestCase):
         # called from setup_portal (fresh install) and refresh_portal (existing install)
         self.assertIn("    setup_cert_selfheal || log_warn", text)
         self.assertIn("setup_cert_selfheal >/dev/null 2>&1 || log_warn", text)
-        self.assertIn('if ! portal_ensure_py; then', text)
+        self.assertIn('portal_ensure_py refresh || exit 1', text)
         self.assertIn('if ! python3 -E -s "$HY2_DIR/portal.py" refresh "$HY2_META_FILE"; then', text)
         self.assertIn('if ! sync_cert_meta; then', text)
         # timer (30 min safety net) + path unit (instant on cert change)

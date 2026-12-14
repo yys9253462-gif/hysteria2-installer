@@ -14,7 +14,7 @@
   - **VMess-WS-TLS**、**VLESS Encryption**（后量子密钥交换）、**AnyTLS**：需要域名与可信证书；
   - **TUIC v5**（QUIC / UDP，sing-box 承载）：需要域名与可信证书，端口自动从 41000-49999 选取（避开端口跳跃区间），云安全组需放行该 UDP 端口。
   - 订阅里与 Hy2 一起下发，Clash / sing-box 用 url-test 自动择优，UDP 被限时自动走 TCP。
-  - ⚠️ **AnyTLS 的流量暂不计入用户已用流量，也不占用「同时在线 IP」名额**：它由独立的 sing-box 进程承载，而上游的 Clash API 不暴露按用户的用量。停用 / 到期 / 超额仍会同步收回它的登录凭据，但仅靠 AnyTLS 无法触发额度限制 —— 对计费敏感的用户请以 Hy2 或 Xray 协议为主。
+  - ⚠️ **AnyTLS 和 TUIC v5 都不计入用户已用流量，也不占用「同时在线 IP」名额**。两者由独立的 sing-box 服务承载，目前不提供所需的逐用户统计。停用、到期或超额时仍会收回登录凭据。仅使用这两种协议不会触发按用户流量计算的限额，计费场景请优先使用 Hy2 或 Xray 协议。
 - **核心管理页**：集中查看 Hysteria 2 / Xray / sing-box / GOST / WARP / AmneziaWG 的安装状态、版本与服务状态，Xray 与 sing-box（AnyTLS / TUIC 共用）可在此安装 / 卸载。
 - **扩展服务**：GOST 入站代理（SOCKS5 / HTTP / HTTPS）、Cloudflare WARP 分流（AI 站点走干净出口）、AmneziaWG 抗 DPI VPN。
 - **多用户**：每个用户独立的到期时间、流量额度、同时在线 IP 限制，按真实流量计量；停用 / 到期 / 超额 / 删除即时在所有协议上收回并断开现有连接。
@@ -116,12 +116,23 @@ AmneziaWG 的底层工具是 `hy2-awgctl`（`peer-add`、`peer-del`、`qr`、`cl
 
 ## 🔗 接入 Teyir 控制台
 
-接入需要门户地址、门户用户名 / 密码、API Key，可从以下任一处获取：菜单「显示接入 Teyir 控制台的信息」、网页里的接入卡片，或节点上运行 `panel-join.py`：
+**完整网页联动**需要四项信息。请在安装器菜单 **16「显示接入 Teyir 控制台的信息」** 或网页的「接入 Teyir 控制台」卡片查看带随机路径的门户地址、门户用户名、门户密码和 API Key，并在控制台的节点门户绑定界面填写。支持粘贴凭据 JSON 的界面也可以使用节点上的 `/etc/hysteria/portal-access.json`。仅在受信终端和控制台中使用，切勿公开分享。
+
+**基础 API 登记**只需要 API 根地址和 API Key。`panel-join.py` 读取这两项，并可随节点名提交至 `POST /api/nodes`。根地址不带随机管理路径。脚本不会读取或上报网页密码，需使用网页操作的节点还须按上面的步骤补充绑定。
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/yys9253462-gif/hysteria2-installer/main/panel-join.py
-python3 panel-join.py                    # 只打印
-PANEL_ADMIN_TOKEN=<JWT> python3 panel-join.py --register --panel https://你的控制台地址
+python3 panel-join.py    # 在私有终端查看登记信息，输出包含节点 API Key
+```
+
+如需直接登记，先将示例中的控制台地址改为自己的 HTTPS 地址。在 Bash 子 shell 中隐藏输入管理员令牌，结束后变量随子 shell 退出。
+
+```bash
+(
+  read -rsp '管理员令牌 ' PANEL_ADMIN_TOKEN || exit 1
+  export PANEL_ADMIN_TOKEN
+  python3 panel-join.py --register --panel https://panel.example.com
+)
 ```
 
 ### REST API
@@ -145,7 +156,7 @@ PANEL_ADMIN_TOKEN=<JWT> python3 panel-join.py --register --panel https://你的�
 | GET | `/api/v1/unlock-check` | 节点本机检测流媒体 / AI 服务解锁情况 |
 | GET | `/api/health` | 存活探针（无需鉴权） |
 
-> 各协议的启停（Reality / VMess / VLESS Encryption / AnyTLS）与核心安装都在**网页控制台**里，
+> 各协议的启停（Reality / VMess / VLESS Encryption / AnyTLS / TUIC v5）与核心安装都在**网页控制台**里，
 > 走 Basic / 会话鉴权，不在上表的 Bearer 通道内。`capabilities` 会返回各协议是否安装、是否启用。
 
 撤销类操作要确认旧连接已断开才返回成功，做不到时返回 503 并在后台重试。
@@ -178,7 +189,7 @@ PANEL_ADMIN_TOKEN=<JWT> python3 panel-join.py --register --panel https://你的�
 
 | 脚本 | 用途 |
 | :--- | :--- |
-| `panel-join.py` | 打印或登记接入 Teyir 控制台的信息 |
+| `panel-join.py` | 打印或登记 Teyir 基础 API 信息 |
 | `fix_cert_chain.sh` | 修复只有叶证书导致的 `x509: certificate signed by unknown authority` |
 | `alpine2debian.sh` | 把 Alpine 救援环境刷成 Debian 12 |
 | `reinstall-debian13.sh` | 从 Alpine 救援环境重装 Debian 13 |

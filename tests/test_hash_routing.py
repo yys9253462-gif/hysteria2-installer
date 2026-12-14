@@ -66,6 +66,11 @@ function makeEl(id, tag, cls) {
 
 const els = {};
 for (const id of M.ids) els[id] = makeEl(id);
+const quickProxyButtons = (M.quickProxyTypes || []).map(ptype => {
+  const btn = makeEl(null, 'BUTTON', ['btn-quick-proxy']);
+  btn.dataset.ptype = ptype;
+  return btn;
+});
 const tabBtns = [];
 const panes = [];
 const subPanes = [];
@@ -145,6 +150,7 @@ const sandbox = {
     getElementById: id => els[id] || null,
     querySelectorAll(sel) {
       if (sel === '.tab-btn' || sel === '[data-tab]') return tabBtns.slice();
+      if (sel === '.btn-quick-proxy') return quickProxyButtons.slice();
       if (sel === '.tab-pane') return panes.slice();
       if (sel === '.subtab-btn') return allSubBtns.slice();
       const m = /^form\.([\w-]+)$/.exec(sel);
@@ -234,6 +240,7 @@ def page_model(users=None):
                       'fields': fields, 'dataset': {'confirm': _attr(attrs, 'data-confirm') or ''}})
     return {
         'ids': sorted(set(re.findall(r'\bid="([^"]+)"', page))),
+        'quickProxyTypes': re.findall(r'class="[^"]*\bbtn-quick-proxy\b[^"]*" data-ptype="(\w+)"', page),
         'tabs': tabs,
         'active': re.search(r'class="tab-btn active" data-tab="([a-z]+)"', page).group(1),
         'subtabs': subtabs,
@@ -287,10 +294,24 @@ class HashRoutingTests(unittest.TestCase):
         self.assertIn('/t/cores-status', cores['fetched'])
         self.assertEqual(reality['tab'], ['pane-reality'])
         self.assertIn('sub-vmess', reality['sub'])
-        for name in ('reality', 'vmess', 'vlessenc', 'anytls', 'tuic'):
-            self.assertIn('/t/%s-status' % name, reality['fetched'])
+        self.assertEqual(reality['fetched'], ['/t/vmess-status'])
         self.assertEqual(unknown['tab'], ['pane-reality'], 'an unknown hash must leave the page alone')
         self.assertFalse([u for u in unknown['fetched'] if u.endswith('-status')], unknown['fetched'])
+
+    def test_hash_change_fetches_only_the_active_subtab(self):
+        targets = {
+            'reality/reality-node': 'reality-status', 'reality/vmess': 'vmess-status',
+            'reality/vlessenc': 'vlessenc-status', 'reality/anytls': 'anytls-status',
+            'reality/tuic': 'tuic-status', 'reality/cert': 'cert-status',
+            'reality/bbr': 'bbr-status', 'proxies/ingress': 'proxy-services',
+            'proxies/warp': 'warp-status', 'proxies/outbound': 'outbounds/list',
+            'proxies/awg': 'awg-state',
+        }
+        report = self.run_page('', ['#' + target for target in targets])
+        self.assertEqual(report['errors'], [])
+        for (target, endpoint), step in zip(targets.items(), report['steps']):
+            with self.subTest(target=target):
+                self.assertEqual(step['fetched'], ['/t/' + endpoint])
 
 
 if __name__ == '__main__':

@@ -28,7 +28,7 @@ def load_functions(installed=True, state='active', ports=(8443,)):
                     'vlessenc_config': {'port': 8443}},
            'REALITY_INBOUND_TAG': TAGS[0], 'VMESS_INBOUND_TAG': TAGS[1],
            'VLESSENC_INBOUND_TAG': TAGS[2], '_systemd_state': Mock(return_value=state),
-           '_listening_ports': Mock(return_value=set(ports))}
+           '_listening_ports': Mock(return_value=set(ports)), 'unit_suspended': lambda unit: False}
     nodes = [n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name in NAMES]
     exec(compile(ast.Module(body=nodes, type_ignores=[]), '<isolated-runtime>', 'exec'), env)
     return env, config

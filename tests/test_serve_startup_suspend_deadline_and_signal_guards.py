@@ -113,9 +113,9 @@ class ServeStartupSuspendDeadlineAndSignalGuardsTests(unittest.TestCase):
         def stop(cmd, **kwargs):
             self.assertFalse(lock.locked())
             stopped.append(cmd[-1])
-            if cmd[-1] == 'hysteria-server.service':
+            if cmd[-1] == 'hysteria-server':
                 raise subprocess.TimeoutExpired(cmd, 20)
-            return mock.Mock(returncode=int(cmd[-1] == 'xray.service'))
+            return mock.Mock(returncode=int(cmd[-1] == 'xray'))
 
         stderr = io.StringIO()
         state = {'traffic_suspend': {'suspended': True, 'units': [
@@ -124,9 +124,9 @@ class ServeStartupSuspendDeadlineAndSignalGuardsTests(unittest.TestCase):
              mock.patch.object(portal, '_unit_active', return_value=False), \
              mock.patch.object(portal.subprocess, 'run', side_effect=stop), mock.patch.object(sys, 'stderr', stderr):
             portal._replay_suspension(state, lock)
-        self.assertEqual(stopped, ['hysteria-server.service', 'xray.service', 'sing-box-anytls.service'])
-        self.assertIn('已重新停止: sing-box-anytls.service', stderr.getvalue())
-        self.assertIn('部分服务停止失败: hysteria-server.service,xray.service', stderr.getvalue())
+        self.assertEqual(stopped, ['hysteria-server', 'xray', 'sing-box-anytls'])
+        self.assertIn('已重新停止: sing-box-anytls', stderr.getvalue())
+        self.assertIn('部分服务停止失败: hysteria-server,xray', stderr.getvalue())
 
     def test_flush_and_exit_guards_reentry_and_registers_sigint(self):
         """退出信号处理器必须异步信号安全、防重入、仅通过关闭信号在主线程退出后落盘，并同时注册 SIGTERM 与 SIGINT。"""

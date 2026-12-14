@@ -33,48 +33,20 @@ echo "=== 2) 🔴 CSP 哈希必须与内联 SCRIPT 实际内容匹配 ==="
 # 一旦不匹配，浏览器会拒绝执行整个 SCRIPT ⇒ 页面上**所有**按钮/轮询全失效。
 # 历史事故：更新后 Web 面板菜单整个点不动。
 "$PY" - <<'PYEOF'
-import base64, hashlib, re, sys, importlib.util
-src = open('portal.py', encoding='utf-8').read()
-
-# 取出 SCRIPT / STYLE 常量的字面量（不执行 portal.py，避免副作用）
-def grab(name, src):
-    m = re.search(r"^%s = (r?'''|r?\"\"\")(.*?)\1" % name, src, re.M | re.S)
-    return m.group(2) if m else None
-
-script = grab('SCRIPT', src)
-style = grab('STYLE', src)
-if script is None:
-    # SCRIPT 可能来自 portal_assets
-    a = open('portal_assets.py', encoding='utf-8').read()
-    script = grab('SCRIPT', a)
-    style = grab('STYLE', a)
-if script is None:
-    print('  ❌ 未能提取 SCRIPT 常量，无法校验 CSP 哈希')
-    sys.exit(1)
-
-def digest(v):
-    return base64.b64encode(hashlib.sha256(v.encode()).digest()).decode()
-
-h = 'sha256-' + digest(script)
-print('  实测 script-src 哈希:', h[:30], '...')
-
-# content_policy() 是运行时按 SCRIPT 现算的，只要它存在且引用 digest() 就天然一致；
-# 真正的风险是：页面里注入的脚本内容与 SCRIPT 常量不是同一份。
-m = re.search(r"<script>\s*\{?\{?\s*%s" % re.escape('{'), src)
-# 检查页面模板里如何注入 SCRIPT
-uses = re.findall(r'\{SCRIPT\}|\{s|STYLE\}', src)
-print('  页面模板注入 SCRIPT 的方式:', 'f-string 直接插值' if 'SCRIPT}' in src else '未知')
-
-# 反向检查：SCRIPT 里是否有裸的 { }（f-string 注入会因裸花括号而崩溃）
-if re.search(r'\{[a-zA-Z_][a-zA-Z0-9_\[\]\'\" ]*\}', script):
-    print('  ⚠️  SCRIPT 中含 {xxx} 形态，注入 f-string 时可能被当插值')
-else:
-    print('  ✅ SCRIPT 无 f-string 风险插值')
-
-# SCRIPT 里必须真的含自定义出站代码
+import base64, hashlib
+import portal
+rules = dict(rule.strip().split(' ', 1) for rule in portal.content_policy().split(';') if ' ' in rule.strip())
+for key, values in [('script-src', (portal.THEME_SCRIPT, portal.SCRIPT, portal.LOGIN_SCRIPT, portal.USER_SCRIPT)),
+                    ('style-src', (portal.STYLE, portal.LOGIN_STYLE, portal.USER_STYLE, portal.UNAVAILABLE_STYLE))]:
+    for value in values:
+        digest = base64.b64encode(hashlib.sha256(value.encode()).digest()).decode()
+        if "'sha256-" + digest + "'" not in rules[key].split():
+            raise SystemExit('CSP 未覆盖 ' + key)
 for fn in ('obApi', 'loadOutbounds', 'renderOutboundList', 'probeOutbound'):
-    print(('  ✅' if fn in script else '  ❌') + ' SCRIPT 含 ' + fn)
+    if 'function ' + fn + '(' not in portal.SCRIPT:
+        raise SystemExit('SCRIPT 缺少 ' + fn)
 PYEOF
+[[ $? -eq 0 ]] && ok "CSP 与前端脚本一致" || bad "CSP 或前端脚本不一致"
 
 echo
 echo "=== 3) 🔴 不得有内联事件（CSP 无 unsafe-inline）==="
@@ -91,17 +63,18 @@ echo
 echo "=== 4) HTML id ↔ JS getElementById 一一对应 ==="
 "$PY" - <<'PYEOF'
 import re, sys
-h = open('portal.py', encoding='utf-8').read()
-a = open('portal_assets.py', encoding='utf-8').read()
+from portal_assets import OUTBOUND_PANEL as h, SCRIPT as a
 html_ids = set(re.findall(r'id="(ob-[a-z0-9-]+)"', h))
 js_ids = set(re.findall(r"getElementById\('(ob-[a-z0-9-]+)'\)", a))
-missing = sorted(js_ids - html_ids)
-unused = sorted(html_ids - js_ids)
+hint_ids = {name for value in re.findall(r'aria-describedby="([^"]+)"', h)
+            for name in value.split() if name.startswith('ob-')}
+missing = sorted((js_ids | hint_ids) - html_ids)
+unused = sorted(html_ids - js_ids - hint_ids)
 print('  HTML 定义 %d 个 ob- id / JS 引用 %d 个' % (len(html_ids), len(js_ids)))
 if missing:
-    print('  ❌ JS 引用但 HTML 缺失:', missing); sys.exit(1)
+    print('  ❌ JS 或辅助说明引用了缺失的 HTML 元素:', missing); sys.exit(1)
 if unused:
-    print('  ⚠️  HTML 有但 JS 未用:', unused)
+    print('  ⚠️  HTML 有但 JS 和辅助说明未引用:', unused)
 else:
     print('  ✅ 全部对应，无缺失无冗余')
 PYEOF
@@ -117,7 +90,7 @@ read = set(re.findall(r'closest\(.\[data-([a-z][a-z0-9-]*)', a)) | set(
     re.findall(r'getAttribute\(.data-([a-z][a-z0-9-]*)', a))
 print('  写出/读取的 data 属性:', sorted(written | read))
 need = {'ob-del', 'ob-edit', 'ob-test', 'rule-del'}
-miss = sorted(need - (written | read))
+miss = sorted((need - written) | (need - read))
 if miss:
     print('  ❌ 缺少事件委托所需属性:', miss); sys.exit(1)
 print('  ✅ 委托属性齐全')

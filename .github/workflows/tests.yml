@@ -5,7 +5,7 @@ name: Tests
 #      （内嵌副本曾占 install.sh 七成行数，每次改门户都要手动同步，极易漏）
 #   2. AmneziaWG 混淆参数必须始终满足上游硬约束，且服务端/客户端配置逐字节一致
 #   3. portal.py 改过 SCRIPT 之后 CSP 的 sha256 白名单必须自动跟上
-#   4. 三份 shell 脚本的语法
+#   4. 安装、维护和测试脚本的语法及重装参数校验
 
 on:
   push:
@@ -36,20 +36,19 @@ jobs:
         run: |
           bash -n install.sh
           bash -n awgctl.sh
-          bash -n tests/test_awgctl.sh
-          # 下面三个是「真机冒烟」脚本：需要 root + 已部署的服务（会真的装/卸 AWG、
-          # 创建删除用户、重启面板），所以 CI 里只做语法校验，不在 runner 上执行。
-          bash -n tests/awg-e2e-smoke.sh
-          bash -n tests/awg-internet-netns.sh
-          bash -n tests/awg-internet-capture.sh
-          bash -n tests/portal-buttons-smoke.sh
-          bash -n tests/portal-update-cycle.sh
           bash -n fix_cert_chain.sh
+          # 递归检查全部维护与演练脚本。真实安装、联网与服务操作脚本仅检查语法。
+          find tests -type f -name '*.sh' -print0 | xargs -0 -n 1 bash -n
           # 两个重装脚本是 POSIX sh（Alpine 救援环境），两种解析器都要过（2026-11-04 补）。
           for f in alpine2debian.sh reinstall-debian13.sh tests/test-reinstall-debian13.sh; do
             sh -n "$f"
             bash -n "$f"
           done
+
+      - name: 重装参数与门户静态回归
+        run: |
+          sh tests/test-reinstall-debian13.sh --ci
+          bash tests/regression-round1-static.sh
 
       - name: 交互逻辑行为测试
         # 这些不是语法检查，而是真的把脚本跑起来验行为 ——

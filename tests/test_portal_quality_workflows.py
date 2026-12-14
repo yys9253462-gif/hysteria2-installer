@@ -106,7 +106,7 @@ class PortalQualityTests(unittest.TestCase):
     def test_shared_form_keeps_original_rejection_and_read_count(self):
         for headers, raw, expected in [({'Content-Length': '3'}, b'a=b', {'a':['b']}),
                                        ({'Content-Length':'9' * 11}, b'', 413),
-                                       ({'Transfer-Encoding':'chunked'}, b'', 501),
+                                       ({'Transfer-Encoding':'chunked'}, b'', 400),
                                        ({'Content-Length':'7', 'Transfer-Encoding':'chunked'}, b'', 400)]:
             handler = SimpleNamespace(headers=headers, rfile=mock.Mock(wraps=io.BytesIO(raw)))
             body, rejection, _ = portal._read_admin_body(handler, over_limit_msg='请求体过大')
