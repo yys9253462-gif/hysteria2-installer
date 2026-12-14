@@ -501,7 +501,7 @@ class Batch79SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 'meta_path': root / 'client_meta.json',
                 'data': state,
                 'data_lock': threading.RLock(),
-                'core_operation_lock': _DummyLockCtx(),
+                'core_operation_lock': threading.Lock(),
                 'core_operation_file_lock': lambda *a, **k: _DummyLockCtx(),
                 'reality_apply_lock': _DummyLockCtx(),
                 'unit_suspended': lambda u: False,
@@ -571,9 +571,9 @@ class Batch79SecurityAndReliabilityGuardsTests(unittest.TestCase):
             self.assertEqual(st_ro, 409, f'reality-online 应返 409: {body_ro}')
             self.assertEqual(sub_calls, [], '第三方 xray.service 场景下绝不得触发任何子进程调用')
 
-        # 3) sing-box 协议管理（AnyTLS / TUIC 启停）遇 singbox_unit_foreign() 返回 True 均返 409 且零停服/覆写
+        # 3) sing-box 协议管理（AnyTLS / TUIC 启停）目标单元归属异常 均返 409 且零停服/覆写
         with tempfile.TemporaryDirectory(prefix='hy2-b79-sbproto-') as td, \
-             mock.patch.object(portal, 'singbox_unit_foreign', return_value=True):
+             mock.patch.object(portal, '_singbox_service_foreign', return_value=True):
             root = Path(td)
             (root / 'anytls.json').write_text('{"inbounds":[]}', encoding='utf-8')
             (root / 'tuic.json').write_text('{"inbounds":[]}', encoding='utf-8')

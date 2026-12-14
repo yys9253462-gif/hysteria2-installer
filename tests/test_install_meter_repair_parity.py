@@ -74,7 +74,7 @@ python3() { "$TEST_PYTHON" "$@"; }
             with self.subTest(entry=entry), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 cfg = root / 'config.yaml'
-                original = b'listen: :443\ntrafficStats:\n  secret: "existing~+/=KEY"\n'
+                original = b'listen: :443\ntrafficStats:\n  listen: 127.0.0.1:19996\n  secret: "existing~+/=KEY"\n'
                 cfg.write_bytes(original)
                 meter = root / 'usage-meter-config.json'
                 meter.write_bytes(b'{"sentinel":true}\n')

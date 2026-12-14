@@ -41,6 +41,7 @@ class InstallWarpHardeningTests(unittest.TestCase):
             'data': state,
             'data_lock': threading.RLock(),
             'warp_apply_lock': threading.Lock(),
+            'egress_mutate_lock': threading.Lock(),
             '_warp_install_lock': lock,
             'subprocess': SimpleNamespace(
                 run=lambda *a, **k: SimpleNamespace(returncode=0, stdout='ok', stderr='')
@@ -67,6 +68,7 @@ class InstallWarpHardeningTests(unittest.TestCase):
         status, payload = fn(FakeHandler(), '/tok/')
         self.assertEqual(status, 500)
         self.assertFalse(payload['ok'])
+        self.assertIn('disk full', payload['error'])
         self.assertFalse(state.get('warp_enabled'), 'save_data 失败后 warp_enabled 未回滚')
         self.assertNotIn('warp_rules', state, 'save_data 失败后新增的 warp_rules 未回滚')
 

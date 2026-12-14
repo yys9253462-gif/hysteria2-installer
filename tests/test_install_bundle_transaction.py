@@ -62,7 +62,7 @@ class InstallBundleTransactionTests(unittest.TestCase):
             before = snapshot(dest)
             expected = {name: (source / name).read_bytes() for name in FILES}
             config = dest / "config.yaml"
-            config.write_text("trafficStats:\n  secret: abcdef1234\n", encoding="utf-8")
+            config.write_text("trafficStats:\n  listen: 127.0.0.1:19996\n  secret: abcdef1234\n", encoding="utf-8")
             config_before = config.read_bytes()
             meter_config = dest / "usage-meter-config.json"
             meter_config.write_text("original-config", encoding="utf-8")

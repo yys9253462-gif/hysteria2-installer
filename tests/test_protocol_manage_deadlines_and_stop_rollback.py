@@ -41,7 +41,7 @@ class ProtocolManageDeadlinesAndStopRollbackTests(unittest.TestCase):
                                               _extend_deadline=mock.Mock(side_effect=DeadlineReached))
                     with self.subTest(action=action), self.assertRaises(DeadlineReached):
                         invoke(handler, '/tok/')
-                    handler._extend_deadline.assert_called_once_with(120)
+                    handler._extend_deadline.assert_called_once_with(120, heavy=True)
 
     def test_anytls_and_tuic_disable_hold_core_lock_and_rollback_on_stop_timeout(self):
         """AnyTLS/TUIC 停用必须持核心锁并在 systemctl disable --now 超时时恢复原服务状态。"""
@@ -92,7 +92,7 @@ class ProtocolManageDeadlinesAndStopRollbackTests(unittest.TestCase):
                 body = b'action=disable'
                 handler = SimpleNamespace(
                     is_authenticated=lambda: True,
-                    _extend_deadline=lambda sec: extended.append(sec),
+                    _extend_deadline=lambda sec, heavy: extended.append(sec) is None and heavy,
                     headers={'Content-Length': str(len(body))},
                     rfile=io.BytesIO(body),
                     reply_json=lambda code, payload: replies.append((code, payload)),

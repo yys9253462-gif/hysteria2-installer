@@ -1,39 +1,27 @@
 #!/usr/bin/env python3
-"""打印（或直接上报）本节点接入 hy2-ops-console 面板所需的全部信息。
+"""生成 hy2-ops-console 的基础 API 登记信息。
 
-## 为什么要有这个脚本
-
-面板导入节点只需要两个字段：api_url 和 api_key。但这两个值在节点上
-分散在两处，而且 api_url 不是「随便哪个端口」：
-
-  * portal.py 只监听 127.0.0.1:<portal.json 里的 port>，面板从外部连不到
-  * 真正对外可达的是 hysteria 的 masquerade 反代端口，即 config.yaml 里的
-    `masquerade.listenHTTPS`
-  * 这个端口**每台机器可能不一样** ——实测三台机器分别是 8443 / 8443 / 11690。
-    照抄 8443 会在第三台上直接失败，且报错只是「连接不上」，很难联想到是端口抄错。
-
-于是「把一台已经跑着的 hy2 节点接进面板」原本要手工做四步：
-  1. ssh 上机器
-  2. 从 portal.json 里找 api_key 和 portal 端口
-  3. 从 config.yaml 里找域名和 listenHTTPS 端口
-  4. 自己拼成 https://域名:端口 再粘到面板
-
-这个脚本把 2~4 步合成为一条命令。
+本工具只读取节点的公开 API 根地址和 API Key。根地址使用 config.yaml
+中 masquerade.listenHTTPS 对应的端口，不含随机管理路径，不读取网页密码。
+完整网页联动另需带随机路径的门户地址、用户名、密码和 API Key。请从
+安装器菜单 16 或门户的「接入 Teyir 控制台」卡片获得这四项，在已有节点
+的门户绑定界面补充。请勿将凭据发送到公开聊天或日志。
 
 ## 用法
 
-    # 只打印（最常用）：把两行结果粘进面板导入框
+    # 在节点私有终端查看基础登记信息
     python3 panel-join.py
-
-    # 输出可直接粘贴的 curl 命令 / JSON
     python3 panel-join.py --format json
-    python3 panel-join.py --format curl --panel https://mb.teyir.com --admin-token <JWT>
 
-    # 直接上报，连面板都不用开：脚本自己 POST /api/nodes
-    python3 panel-join.py --register --panel https://mb.teyir.com --admin-token <JWT>
+    # 仅在受信终端生成 curl 模板。模板含节点 API Key，并从环境读取管理员令牌。
+    python3 panel-join.py --format curl --panel https://panel.example.com
 
-    # 令牌不想出现在 ps / shell 历史里，就改用环境变量：
-    PANEL_ADMIN_TOKEN=<JWT> python3 panel-join.py --register --panel https://mb.teyir.com
+    # 在 Bash 子 shell 隐藏输入并读取管理员令牌，直接登记，无需将令牌放进命令行。
+    (
+        read -rsp '管理员令牌 ' PANEL_ADMIN_TOKEN || exit 1
+        export PANEL_ADMIN_TOKEN
+        python3 panel-join.py --register --panel https://panel.example.com
+    )
 
 ## 退出码
 
@@ -271,17 +259,17 @@ def acme_first_domain(text):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="生成本节点接入 hy2-ops-console 所需的信息")
+    ap = argparse.ArgumentParser(description="生成 Teyir 基础 API 登记信息。完整网页凭据见安装器菜单 16。")
     ap.add_argument("--config", default=CONFIG)
     ap.add_argument("--portal", dest="portal_file", default=PORTAL)
     ap.add_argument("--meta", dest="meta_file", default=META)
-    ap.add_argument("--panel", help="面板地址，如 https://mb.teyir.com")
+    ap.add_argument("--panel", help="控制台地址，如 https://panel.example.com")
     # 也可用环境变量 PANEL_ADMIN_TOKEN 传：命令行参数会出现在 ps / shell 历史里。
     ap.add_argument("--admin-token", default=os.environ.get("PANEL_ADMIN_TOKEN"),
-                    help="面板管理员 JWT（用于 --register 或 --format curl；也可设环境变量 PANEL_ADMIN_TOKEN）")
+                    help="仅兼容旧版 --register，推荐通过环境变量 PANEL_ADMIN_TOKEN 提供令牌。--format curl 忽略此参数")
     ap.add_argument("--name", help="节点名，默认用 域名-端口")
     ap.add_argument("--format", choices=["text", "json", "curl"], default="text")
-    ap.add_argument("--register", action="store_true", help="直接 POST 到面板完成登记")
+    ap.add_argument("--register", action="store_true", help="使用 PANEL_ADMIN_TOKEN 登记节点 API，不绑定网页凭据")
     args = ap.parse_args()
 
     cfg_text, portal_text = read(args.config), read(args.portal_file)
@@ -473,10 +461,14 @@ def main():
         }, ensure_ascii=False, allow_nan=False)
         # 每个值都按 shell 规则引用（2026-11-04 修）：旧实现原样放进单引号，--name 里一个 '
         # 就能拼出任意命令，用户粘贴即执行。JWT 不原样打印，用环境变量引用，免得留在终端/历史里。
-        print("curl -X POST %s \\" % shlex.quote(panel + "/api/nodes"))
-        print('  -H "Authorization: Bearer ${PANEL_ADMIN_TOKEN:?请先 export PANEL_ADMIN_TOKEN=<管理员JWT>}" \\')
-        print("  -H 'Content-Type: application/json' \\")
-        print("  -d %s" % shlex.quote(body))
+        # 用标准输入向 curl 交付请求头，避免展开后的管理员令牌出现在 curl 参数中。
+        print('case "${PANEL_ADMIN_TOKEN:-}" in')
+        print("  ''|*[!A-Za-z0-9._~+/=-]*) echo '请先设置有效的 PANEL_ADMIN_TOKEN' >&2; false ;;")
+        print("  *) printf 'Authorization: Bearer %s\\n' \"$PANEL_ADMIN_TOKEN\" | \\")
+        print("     curl -X POST %s \\" % shlex.quote(panel + "/api/nodes"))
+        print("       -H @- -H 'Content-Type: application/json' \\")
+        print("       -d %s ;;" % shlex.quote(body))
+        print("esac")
         return 0
 
     if args.register:
@@ -484,7 +476,7 @@ def main():
             print("--register 需要 --panel", file=sys.stderr)
             return 2
         if not args.admin_token or not args.admin_token.strip():
-            print("--register 需要 --admin-token", file=sys.stderr)
+            print("请先设置环境变量 PANEL_ADMIN_TOKEN，再运行 --register", file=sys.stderr)
             return 2
         admin_token = args.admin_token.strip()
         if (not admin_token.isascii()
@@ -525,7 +517,7 @@ def main():
 
     # 默认：人类可读
     print("=" * 58)
-    print("把下面两行粘进面板的「登记节点」对话框")
+    print("基础 API 登记用以下两项。完整网页凭据请查看安装器菜单 16 或门户接入卡片。")
     print("=" * 58)
     print(f"  节点 API 地址 (api_url) : {result['api_url']}")
     print(f"  通信密钥      (api_key) : {result['api_key']}")

@@ -152,7 +152,7 @@ class InstallSetupTransactionTests(unittest.TestCase):
                 self.assertEqual(events.count(('reuse', '')), int(mode == 'cli'))
                 self.assertIn(('cert', '1 1' if mode == 'cli' else '1 0'), events)
                 self.assertIn(('ports', '--defer-hopping'), events)
-                self.assertIn(('apply', '7443 21000 22000'), events)
+                self.assertIn(('apply', '7443 21000 22000 443 20000-20999'), events)
                 self.assertEqual(events[-3:], [('start', ''), ('close', '443 8443 20000-20999'), ('show', '')])
 
     def test_failure_stops_even_when_caller_tests_return_status(self):

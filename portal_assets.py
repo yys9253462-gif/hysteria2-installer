@@ -307,7 +307,7 @@ textarea:focus{outline:2px solid var(--accent);outline-offset:1px}
 .secret-field{position:relative;flex:auto;display:grid;grid-template-columns:minmax(0,1fr)}
 .secret-field textarea.link{height:100%;min-height:68px;max-height:255px;resize:vertical;line-height:1.62;color:var(--code);background:var(--soft)}
 #connect-methods .qr-frame,.client-aside .qr-frame{--corner:linear-gradient(var(--primary),var(--primary)) no-repeat;position:relative;border:1px solid #d9e4f2;border-radius:14px;padding:10px}
-#connect-methods:not(.credentials-hidden) .qr-frame:before,.client-aside .qr-frame:before{content:"";position:absolute;inset:-1px;pointer-events:none;border-radius:inherit;
+#connect-methods:not(.credentials-hidden) .qr-frame:before,.client-grid:not(.credentials-hidden) .client-aside .qr-frame:before{content:"";position:absolute;inset:-1px;pointer-events:none;border-radius:inherit;
  background:var(--corner) left top/24px 2px,var(--corner) left top/2px 24px,
             var(--corner) right top/24px 2px,var(--corner) right top/2px 24px,
             var(--corner) right bottom/24px 2px,var(--corner) right bottom/2px 24px,
@@ -490,12 +490,12 @@ UNAVAILABLE_STYLE = _BASE_STYLE + _PUBLIC_STYLE + _ENTRY_STYLE + """
 .access-issue .issue-reason{font-size:16px;font-weight:600}
 """
 
-USER_STYLE = _BASE_STYLE + _PUBLIC_STYLE + _CONNECTION_STYLE + _FEEDBACK_STYLE + """
+USER_STYLE = _BASE_STYLE + _PUBLIC_STYLE + _CONNECTION_STYLE + """
 /* 个人连接中心：首屏展示账号和配额，二维码与远程订阅并列。 */
 .personal-page .client-shell{max-width:1120px;margin:0 auto;padding:22px 28px 52px;overflow-wrap:anywhere}
 .client-top{display:flex;align-items:center;min-height:46px;justify-content:space-between;margin-bottom:22px;gap:10px}
 .client-top .access-brand span{font-weight:500;font-size:14px;letter-spacing:0;color:var(--muted);border-left:1px solid var(--line);padding-left:14px;margin-left:4px;line-height:1.4}
-.client-overview{overflow:hidden;border-radius:18px;background:var(--surface);box-shadow:var(--shadow);margin:0}
+.client-overview{margin:0}
 .client-banner{min-height:166px;padding:31px 34px;display:flex;flex-direction:column;justify-content:center;background:#0d2050;overflow-wrap:anywhere}
 .client-identity{display:flex;align-items:center;max-width:63%;gap:12px;flex-wrap:wrap}
 .client-identity h1{color:#fff;margin:0;font:700 34px/1.3 var(--display);letter-spacing:-.025em}
@@ -591,9 +591,9 @@ USER_STYLE = _BASE_STYLE + _PUBLIC_STYLE + _CONNECTION_STYLE + _FEEDBACK_STYLE +
   .personal-page .client-top .access-brand{gap:4px;font-size:15px}
 }
 @media(max-width:360px){
-  .client-methods .step{font-size:12px}
+  .client-methods .step{width:32px;height:32px;font-size:12px}
 }
-"""
+""" + _FEEDBACK_STYLE
 
 # 管理控制台。对外保留 STYLE 名称。
 STYLE = _BASE_STYLE + _CONNECTION_STYLE + """
@@ -900,6 +900,7 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 @media(max-width:760px){.modal-form{grid-template-columns:1fr;gap:14px;padding:16px}}
 
 /* 专属连接弹窗与独立页面样式 */
+#custom-confirm-modal{z-index:10010}
 .modal-backdrop{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(18,43,49,0.48);backdrop-filter:blur(5px);display:none;align-items:center;justify-content:center;z-index:9999;padding:16px}
 .modal-backdrop.show{display:flex;animation:fadeIn .15s ease-out}
 .modal-card{width:100%;max-width:700px;background:var(--surface);border:1px solid var(--line);border-radius:22px;padding:26px;box-shadow:0 20px 48px rgba(18,43,49,0.18);max-height:90vh;overflow-y:auto;display:flex;flex-direction:column;gap:16px}
@@ -1816,7 +1817,7 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 .svc-password{display:inline-block;vertical-align:middle}
 .svc-password summary{display:list-item;color:var(--accent);font:550 13px/1.6 var(--sans);white-space:nowrap;padding-block:7px}
 .svc-password code{display:block;max-width:16em;white-space:pre-wrap;font-size:13px;user-select:all}
-#proxy-modal .pm-qr-frame :is(p,span),#pane-reality .qr-frame :is(p,span){color:#435372!important}
+#proxy-modal .pm-qr-frame :is(p,span),#pane-reality .qr-frame :is(p,span),#user-modal .qr-frame :is(p,span){color:#435372!important}
 #pane-proxies .ob-item .ob-item-actions{align-items:center}
 @container svc (max-width:580px){
   #pane-proxies :is(.proxy-table,.awg-table) .button{min-height:44px;padding:8px 12px!important}
@@ -2461,16 +2462,14 @@ function switchTab(tabId, subId) {
   btn.classList.add('active');
   pane.classList.add('active');
   const heading = document.getElementById('view-name');
-  if (heading && btn.title) {
-    heading.textContent = btn.title;
-    document.querySelectorAll('.tab-btn').forEach(item => item.removeAttribute('aria-current'));
-    btn.setAttribute('aria-current', 'page');
-    if (document.body.classList.contains('drawer-open')) {
-      document.querySelector('.drawer-close').click();
-      document.getElementById('portal-content').focus({preventScroll:true});
-    }
-    window.scrollTo(0, 0);
+  if (heading && btn.title) heading.textContent = btn.title;
+  document.querySelectorAll('.tab-btn').forEach(item => item.removeAttribute('aria-current'));
+  btn.setAttribute('aria-current', 'page');
+  if (document.body?.classList.contains('drawer-open')) {
+    document.querySelector('.drawer-close')?.click();
+    document.getElementById('portal-content')?.focus({preventScroll:true});
   }
+  window.scrollTo(0, 0);
   const subs = pane.querySelectorAll('.subtab-btn');
   if (subs.length) {
     const safeSub = (typeof subId === 'string' && /^[a-z0-9_-]+$/i.test(subId)) ? subId : '';
@@ -2480,26 +2479,39 @@ function switchTab(tabId, subId) {
     const effective = wanted ? safeSub : subs[0].dataset.subtab;
     switchSubtab(tabId, effective);
     history.replaceState(null, null, '#' + tabId + '/' + effective);
+    return effective;
   } else {
     history.replaceState(null, null, '#' + tabId);
   }
 }
 
+// 菜单、页内跳转与地址栏共用当前子页的刷新路径。首次渲染由各卡片自行加载。
+function refreshPanel(tabId, subId) {
+  if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
+  if (tabId === 'cores') return loadCores();
+  if (tabId === 'users') return pollTrafficSpeed();
+  if (tabId === 'proxies') {
+    if (subId === 'warp') return checkWarpStatus();
+    if (subId === 'outbound') return loadOutbounds();
+    if (subId === 'ingress') return loadProxyServices();
+    if (subId === 'awg') return loadAwgState();
+  }
+  if (tabId !== 'reality') return;
+  if (subId === 'vmess') return checkVmessStatus();
+  if (subId === 'vlessenc') return checkVlessencStatus();
+  if (subId === 'anytls') return checkAnytlsStatus();
+  if (subId === 'tuic') return checkTuicStatus();
+  if (subId === 'reality-node') return checkRealityStatus();
+  if (subId === 'cert') return checkCertStatus();
+  if (subId === 'bbr') return checkBbrStatus();
+}
+
 document.querySelectorAll('[data-tab]').forEach(btn => {
   btn.addEventListener('click', () => {
-    switchTab(btn.dataset.tab);
+    const tabId = btn.dataset.tab;
+    const subId = switchTab(tabId);
     if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
-    // 备用通道页的状态可能在别处（终端、REST API、整机停用）被改过，
-    // 每次切回来都重新拉一次，避免显示上次加载时的旧状态。
-    if (btn.dataset.tab === 'reality') {
-      checkRealityStatus();
-      checkVmessStatus();
-      checkVlessencStatus();
-      checkAnytlsStatus();
-      checkTuicStatus();
-    }
-    if (btn.dataset.tab === 'cores') loadCores();
-    if (btn.dataset.tab === 'users') pollTrafficSpeed();
+    refreshPanel(tabId, subId);
   });
 });
 
@@ -2511,13 +2523,7 @@ document.querySelectorAll('.subtab-btn').forEach(btn => {
     switchSubtab(paneId, btn.dataset.subtab);
     history.replaceState(null, null, '#' + paneId + '/' + btn.dataset.subtab);
     if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
-    // 子页状态同样可能被终端 / REST API / 整机停用改过，切进来时重新拉一次。
-    if (btn.dataset.subtab === 'vmess') checkVmessStatus();
-    if (btn.dataset.subtab === 'vlessenc') checkVlessencStatus();
-    if (btn.dataset.subtab === 'anytls') checkAnytlsStatus();
-    if (btn.dataset.subtab === 'tuic') checkTuicStatus();
-    if (btn.dataset.subtab === 'reality-node') checkRealityStatus();
-    if (btn.dataset.subtab === 'warp') checkWarpStatus();
+    refreshPanel(paneId, btn.dataset.subtab);
   });
 });
 
@@ -2687,6 +2693,7 @@ async function addWarpRule(domain) {
       }
       // 与删除路径一致：新增后也要刷新状态，「N 个生效中」与徽章才会更新。
       await checkWarpStatus();
+      if (typeof loadOutbounds === 'function') await loadOutbounds();
     } else {
       alert((json && json.error) || ('添加失败（HTTP ' + res.status + '）'));
     }
@@ -2737,6 +2744,7 @@ async function delWarpRule(domain) {
       }
     }
     await checkWarpStatus();
+    if (typeof loadOutbounds === 'function') await loadOutbounds();
   } catch (e) {
     alert('请求异常: ' + (e && e.message ? e.message : e));
   } finally {
@@ -2794,7 +2802,7 @@ async function checkWarpStatus() {
     // 分流名单与 WARP 装没装无关（门户里一直有默认名单，未安装时也能增删）：先渲染。
     // 旧实现在「未安装」分支提前 return，数量与列表永远停在「加载中…」（2026-11-12 修）。
     if (Array.isArray(json.rules)) {
-      renderWarpRules(json.rules, json.installed && json.enabled && json.applied && !json.overridden);
+      renderWarpRules(json.rules, json.installed && json.enabled && json.applied && !json.overridden && !json.suspended);
     }
 
     if (btnInstallWarp) {
@@ -2815,7 +2823,16 @@ async function checkWarpStatus() {
       if (btnToggleWarp) btnToggleWarp.style.display = 'inline-flex';
     }
 
-    if (json.enabled) {
+    if (json.suspended && json.applied && !json.applying && !json.apply_error) {
+      warpBadge.textContent = '● 已保存，节点恢复后应用';
+      warpBadge.title = '';
+      warpBadge.style.background = 'var(--inset)';
+      warpBadge.style.color = 'var(--muted)';
+      if (btnToggleWarp) {
+        btnToggleWarp.textContent = json.enabled ? '已开启 (点击关闭)' : '已关闭 (点击开启)';
+        btnToggleWarp.className = 'toggle-btn ' + (json.enabled ? 'on' : 'off');
+      }
+    } else if (json.enabled) {
       const effective = json.connected && json.applied && !json.overridden;
       warpBadge.textContent = effective
         ? ('● 运行中 (' + (json.ip || '已连通') + ')')
@@ -2836,7 +2853,7 @@ async function checkWarpStatus() {
         warpBadge.style.background = '#e6f4ff';
         warpBadge.style.color = '#0958d9';
       } else if (json.applied === false) {
-        warpBadge.textContent = '● 停用未生效（配置已回滚，请检查）';
+        warpBadge.textContent = '● 停用尚未生效，请检查配置';
         warpBadge.title = json.apply_error || '';
         warpBadge.style.background = '#fff1f0';
         warpBadge.style.color = '#cf3c3c';
@@ -2891,6 +2908,7 @@ if (btnToggleWarp) {
     } finally {
       try {
         await checkWarpStatus();
+        if (typeof loadOutbounds === 'function') await loadOutbounds();
       } catch (_) {
       } finally {
         if (btnToggleWarp.textContent === '切换中...') btnToggleWarp.textContent = prevText;
@@ -2919,8 +2937,8 @@ if (btnInstallWarp) {
     if (!confirmed || btnInstallWarp.disabled) return;
     btnInstallWarp.disabled = true;
     const origText = btnInstallWarp.textContent;
-    let installedOk = false;
-    btnInstallWarp.textContent = '⏳ 正在安装 WARP (耗时约 30 秒)...';
+    const busyText = '⏳ 正在安装 WARP (耗时约 30 秒)...';
+    btnInstallWarp.textContent = busyText;
     try {
       const res = await fetch(location.pathname + 'install-warp', {
         method: 'POST',
@@ -2936,9 +2954,18 @@ if (btnInstallWarp) {
       // {"ok": false, "error": ...} 一串；会话过期或反代回 502 时是整页 HTML。
       const json = await res.json().catch(() => null);
       if (res.ok && json && json.ok) {
-        installedOk = true;
-        showToast(json.message || 'Cloudflare WARP 安装成功！服务已自动就绪。', 'success');
-        await checkWarpStatus();
+        let applied;
+        try {
+          if (json.applying) applied = await waitForEgressApply();
+          const message = applied?.suspended ? '安装完成，节点恢复后应用分流配置'
+            : json.applying ? 'WARP 已安装，分流配置已生效' : (json.message || 'Cloudflare WARP 安装成功！');
+          showToast(message, 'success');
+        } catch (err) {
+          showToast('WARP 已安装，分流应用未确认：' + (err.message || err), 'error');
+        } finally {
+          await checkWarpStatus();
+          if (typeof loadOutbounds === 'function') await loadOutbounds();
+        }
       } else {
         showToast((json && json.error) || ('安装失败（HTTP ' + res.status + '），请检查网络'), 'error');
       }
@@ -2946,6 +2973,7 @@ if (btnInstallWarp) {
       showToast('安装请求异常: ' + e.message, 'error');
     } finally {
       btnInstallWarp.disabled = false;
+      const installedOk = btnInstallWarp.textContent !== busyText;
       if (!installedOk) btnInstallWarp.textContent = origText;
     }
   });
@@ -3011,6 +3039,7 @@ if (btnResetWarpRules) {
         }
       }
       await checkWarpStatus();
+      if (typeof loadOutbounds === 'function') await loadOutbounds();
     } catch (e) {
       alert('重置失败: ' + e.message);
     } finally {
@@ -3065,6 +3094,8 @@ const obEls = {
   socksAddr: document.getElementById('ob-socks-addr'),
   socksUser: document.getElementById('ob-socks-user'),
   socksPass: document.getElementById('ob-socks-pass'),
+  clearPass: document.getElementById('ob-clear-password'),
+  clearPassBox: document.getElementById('ob-clear-password-box'),
   httpUrl: document.getElementById('ob-http-url'),
   httpInsecure: document.getElementById('ob-http-insecure'),
   directMode: document.getElementById('ob-direct-mode'),
@@ -3095,7 +3126,7 @@ function obMaskProxyUrl(raw) {
     const hostPart = mAuth[3];
     const colon = userinfo.indexOf(':');
     const maskedAuth = colon >= 0
-      ? (userinfo.slice(0, colon) ? userinfo.slice(0, colon) + ':******@' : '******@')
+      ? userinfo.slice(0, colon) + ':******@'
       : '******@';
     return mAuth[1] + maskedAuth + hostPart + mAuth[4];
   }
@@ -3106,7 +3137,7 @@ function obMaskProxyUrl(raw) {
     const hostPart = s.slice(atPlain + 1);
     const colon = userinfo.indexOf(':');
     const maskedAuth = colon >= 0
-      ? (userinfo.slice(0, colon) ? userinfo.slice(0, colon) + ':******@' : '******@')
+      ? userinfo.slice(0, colon) + ':******@'
       : '******@';
     return maskedAuth + hostPart;
   }
@@ -3244,6 +3275,7 @@ function obTypeSwitch() {
   if (obEls.blockSocks) obEls.blockSocks.hidden = (t !== 'socks5');
   if (obEls.blockHttp) obEls.blockHttp.hidden = (t !== 'http');
   if (obEls.blockDirect) obEls.blockDirect.hidden = (t !== 'direct');
+  if (obEls.clearPassBox) obEls.clearPassBox.hidden = !(t === 'socks5' && obEls.savedAuth?.type === t);
   document.querySelectorAll('[data-ob-type]').forEach(b => {
     const on = b.dataset.obType === t;
     b.classList.toggle('active', on);
@@ -3297,7 +3329,7 @@ async function waitForEgressApply() {
       continue;
     }
     if (!json.applying) {
-      if (!json.applied) throw new Error(json.apply_error || '配置尚未成功加载');
+      if (json.apply_error || !json.applied) throw new Error(json.apply_error || '配置尚未成功加载');
       return json;
     }
   }
@@ -3355,7 +3387,8 @@ async function loadOutbounds() {
     obSetModeUI(OB_STATE.mode);
     renderOutboundList(OB_STATE.outbounds);
     renderOutboundRules(OB_STATE.rules, OB_STATE.outbounds, OB_STATE.builtin);
-    if (json.apply_error && !json.applying && !json.applied) obMsg(json.apply_error, 'err');
+    if (!json.applying && json.apply_error) obMsg(json.apply_error, 'err');
+    else if (!json.applying && json.applied && json.suspended) obMsg('配置已保存，节点恢复后应用', 'ok');
   } catch (e) {
     if (seq !== loadOutbounds._seq) return;
     failure = (e && e.message) || '网络异常';
@@ -3370,6 +3403,11 @@ async function loadOutbounds() {
 async function probeOutbound(kind, addr, insecure = false, outboundName = '') {
   if (!obEls.ip) return;
   const savedName = typeof outboundName === 'string' ? outboundName.trim() : '';
+  if (!savedName && /\*{6}@/.test(addr || '')) {
+    obEls.ip.textContent = '未探测';
+    if (obEls.ipNote) obEls.ipNote.textContent = '请重新填写代理密码后再测试';
+    return;
+  }
   // 代理地址没填且未指定已保存出站名就不发请求（2026-11-13 修）：旧实现照发，换回一行英文报错。
   if (!savedName && (kind === 'socks5' || kind === 'http') && !addr) {
     obEls.ip.textContent = '未探测';
@@ -3420,6 +3458,12 @@ async function probeOutbound(kind, addr, insecure = false, outboundName = '') {
 }
 
 function obResetForm() {
+  obEls.savedAuth = null;
+  obEls.probeSeq = (obEls.probeSeq || 0) + 1;
+  if (obEls.btnTest) obEls.btnTest.disabled = false;
+  if (obEls.clearPass) obEls.clearPass.checked = false;
+  if (obEls.btnEye) obEls.btnEye.disabled = false;
+  if (obEls.socksPass) obEls.socksPass.disabled = false;
   if (obEls.name) obEls.name.value = '';
   if (obEls.socksAddr) obEls.socksAddr.value = '';
   if (obEls.socksUser) obEls.socksUser.value = '';
@@ -3502,8 +3546,9 @@ function obParseLink(raw) {
 }
 
 function obSuggestName(type, host) {
-  let base = (type === 'http' ? 'http_' : 'socks_') + String(host || '').toLowerCase().replace(/[^a-z0-9]+/g, '_');
-  base = base.replace(/_+$/, '').slice(0, 32);
+  const prefix = type === 'http' ? 'http_' : 'socks_';
+  const stem = type === 'direct' ? 'direct_local' : prefix + String(host || '').toLowerCase().replace(/[^a-z0-9]+/g, '_');
+  const base = stem.slice(0, 32).replace(/_+$/, '');
   const taken = new Set(Array.from(document.querySelectorAll('[data-ob-edit]')).map(b => b.dataset.obEdit));
   let name = base, n = 2;
   while (taken.has(name)) {
@@ -3522,7 +3567,7 @@ function obAutoName() {
     const m = obEls.httpUrl.value.trim().match(/^https?:\/\/(?:[^@\/\s]*@)?(\[[0-9a-fA-F:]+\]|[^\/:@\s]+)/i);
     host = m ? m[1] : '';
   }
-  obEls.name.value = t === 'direct' ? 'direct_local' : (host ? obSuggestName(t, host) : '');
+  obEls.name.value = t === 'direct' || host ? obSuggestName(t, host) : '';
 }
 
 function obApplyQuick() {
@@ -3587,11 +3632,15 @@ async function obTestForm() {
   } else {
     kind = 'direct';
   }
+  const seq = (obEls.probeSeq = (obEls.probeSeq || 0) + 1);
   if (obEls.btnTest) obEls.btnTest.disabled = true;
   obMsg('测试中...', '');
   try {
     const params = { kind: kind, addr: addr,
-      insecure: (kind === 'http' && obEls.httpInsecure && obEls.httpInsecure.checked) ? 'true' : '' };
+      insecure: (kind === 'http' && obEls.httpInsecure && obEls.httpInsecure.checked) ? 'true' : 'false' };
+    const credentials = obFormCredentials(kind, addr, socksUser, socksPass);
+    if (credentials.reuse) params.outbound_name = obEls.savedAuth.name;
+    if (credentials.clear) params.clear_password = '1';
     if (kind === 'socks5' && (socksUser || socksPass)) {
       params.username = socksUser;
       params.password = socksPass;
@@ -3602,12 +3651,14 @@ async function obTestForm() {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
     });
+    if (seq !== obEls.probeSeq) return;
     if (res.status === 401) {
       if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
       throw new Error('登录已失效，请刷新页面重新登录');
     }
     let json = null;
     try { json = await res.json(); } catch (_) { json = null; }
+    if (seq !== obEls.probeSeq) return;
     if (res.ok === false || !json || !json.ok) {
       throw new Error((json && json.error) || ('测试失败（HTTP ' + res.status + '）'));
     }
@@ -3615,14 +3666,49 @@ async function obTestForm() {
     if (probedIp) obMsg('✓ 连通，出口 IP：' + probedIp, 'ok');
     else obMsg('✗ 连不通：请检查地址、端口与认证信息', 'err');
   } catch (e) {
+    if (seq !== obEls.probeSeq) return;
     obMsg('测试失败：' + (e && e.message ? e.message : e), 'err');
   } finally {
-    if (obEls.btnTest) obEls.btnTest.disabled = false;
+    if (seq === obEls.probeSeq && obEls.btnTest) obEls.btnTest.disabled = false;
   }
+}
+
+// 仅使用已脱敏的信息匹配编辑前后的目标，原密码由服务端按相同条件补齐。
+function obFormCredentials(type, addr, user, pass) {
+  const saved = obEls.savedAuth;
+  if (type === 'socks5') {
+    if (obEls.clearPass?.checked) return {clear: true};
+    if (!pass && saved?.type === type) {
+      if (saved.addr.toLowerCase() !== addr.toLowerCase() || saved.username !== user) {
+        throw new Error('代理地址或用户名已更改，请重新填写密码或选择清除已保存密码');
+      }
+      return {reuse: true};
+    }
+  }
+  if (type === 'http' && /\*{6}@/.test(addr)) {
+    const identity = value => {
+      const match = /^(https?:\/\/)([^/\s]+)@([^/\s@?#]+)(?:[/?#]|$)/i.exec(value);
+      return match && [match[1].toLowerCase(), match[2], match[3].toLowerCase()];
+    };
+    const prior = saved?.type === type && identity(saved.url);
+    const next = identity(addr);
+    if (!prior || !next || prior.some((value, i) => value !== next[i])) {
+      throw new Error('代理协议、地址或用户名已更改，请重新填写密码或移除认证信息');
+    }
+    return {reuse: true};
+  }
+  return {};
+}
+
+function cancelOutboundTest() {
+  obEls.probeSeq = (obEls.probeSeq || 0) + 1;
+  if (obEls.btnTest) obEls.btnTest.disabled = false;
+  if (obEls.msg) obEls.msg.textContent = '';
 }
 
 document.querySelectorAll('[data-ob-type]').forEach(b => {
   b.addEventListener('click', () => {
+    cancelOutboundTest();
     if (obEls.type) obEls.type.value = b.dataset.obType;
     obTypeSwitch();
     obAutoName();
@@ -3637,7 +3723,21 @@ if (obEls.name) obEls.name.addEventListener('input', () => { obNameAuto = !obEls
 if (obEls.btnEye) obEls.btnEye.addEventListener('click', () => { if (obEls.socksPass) obShowPass(obEls.socksPass.type === 'password'); });
 if (obEls.btnTest) obEls.btnTest.addEventListener('click', obTestForm);
 if (obEls.btnClose) obEls.btnClose.addEventListener('click', () => obResetForm());
+if (obEls.clearPass) obEls.clearPass.addEventListener('change', () => {
+  cancelOutboundTest();
+  if (obEls.socksPass) {
+    const clear = obEls.clearPass.checked;
+    if (clear) {
+      obEls.socksPass.value = '';
+      obShowPass(false);
+    }
+    obEls.socksPass.disabled = clear;
+    obEls.socksPass.placeholder = clear ? '保存时清除密码' : '留空保持原密码不变';
+    if (obEls.btnEye) obEls.btnEye.disabled = clear;
+  }
+});
 if (obEls.formCard) {
+  obEls.formCard.addEventListener('input', cancelOutboundTest);
   // 表单里按回车 = 保存（快速填写框除外：回车只是确认识别）。
   obEls.formCard.addEventListener('keydown', e => {
     if (e.key !== 'Enter' || e.isComposing || e.target === obEls.quick || e.target.tagName !== 'INPUT') return;
@@ -3651,8 +3751,10 @@ function obOpenForm() {
   if (!obEls.formCard) return;
   obEls.formCard.hidden = false;
   obEls.formCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  const first = (obEls.quickBox && !obEls.quickBox.hidden) ? obEls.quick : obEls.socksAddr;
-  if (first) first.focus({ preventScroll: true });
+  const type = obEls.type?.value;
+  const first = obEls.quickBox && !obEls.quickBox.hidden ? obEls.quick
+    : type === 'http' ? obEls.httpUrl : type === 'direct' ? obEls.directMode : obEls.socksAddr;
+  first?.focus?.({ preventScroll: true });
 }
 
 if (obEls.btnNew) {
@@ -3661,6 +3763,13 @@ if (obEls.btnNew) {
 
 function obFillForm(o) {
   if (!o) return;
+  obEls.probeSeq = (obEls.probeSeq || 0) + 1;
+  if (obEls.btnTest) obEls.btnTest.disabled = false;
+  if (obEls.msg) obEls.msg.textContent = '';
+  if (obEls.clearPass) obEls.clearPass.checked = false;
+  if (obEls.btnEye) obEls.btnEye.disabled = false;
+  if (obEls.socksPass) { obEls.socksPass.disabled = false; obEls.socksPass.type = 'password'; }
+  if (obEls.btnEye) { obEls.btnEye.textContent = '显示'; obEls.btnEye.setAttribute('aria-label', '显示密码'); }
   if (obEls.name) obEls.name.value = o.name;
   if (obEls.type) obEls.type.value = o.type;
   if (obEls.socksAddr) obEls.socksAddr.value = o.addr || '';
@@ -3674,6 +3783,9 @@ function obFillForm(o) {
     const rawUrl = o.url || '';
     obEls.httpUrl.value = (typeof obMaskProxyUrl === 'function') ? obMaskProxyUrl(rawUrl) : rawUrl;
   }
+  obEls.savedAuth = (o.has_password || o.password || (o.type === 'http' && /\*{6}@/.test(obEls.httpUrl?.value || '')))
+    ? {type: o.type, name: o.name, addr: (o.addr || '').trim(), username: (o.username || '').trim(), url: obEls.httpUrl?.value || ''}
+    : null;
   if (obEls.httpInsecure) obEls.httpInsecure.checked = !!o.insecure;
   if (obEls.directMode) obEls.directMode.value = o.mode || 'auto';
   if (obEls.formTitle) obEls.formTitle.textContent = '✏️ 编辑出站：' + o.name;
@@ -3741,18 +3853,20 @@ if (obEls.btnSave) {
     obEls.btnSave.disabled = true;
     try {
       const t = obEls.type ? obEls.type.value : 'socks5';
-      await obApi('save', {
+      const addr = t === 'socks5' && obEls.socksAddr ? obEls.socksAddr.value.trim() : '';
+      const url = t === 'http' && obEls.httpUrl ? obEls.httpUrl.value.trim() : '';
+      const username = t === 'socks5' && obEls.socksUser ? obEls.socksUser.value.trim() : '';
+      const password = t === 'socks5' && obEls.socksPass ? obEls.socksPass.value.trim() : '';
+      const credentials = t === 'direct' ? {} : obFormCredentials(t, addr || url, username, password);
+      const result = await obApi('save', {
         name: obEls.name ? obEls.name.value.trim() : '',
-        type: t,
-        addr: obEls.socksAddr ? obEls.socksAddr.value.trim() : '',
-        url: obEls.httpUrl ? obEls.httpUrl.value.trim() : '',
-        username: obEls.socksUser ? obEls.socksUser.value : '',
-        password: obEls.socksPass ? obEls.socksPass.value : '',
-        insecure: (obEls.httpInsecure && obEls.httpInsecure.checked) ? 'true' : '',
+        type: t, addr, url, username, password,
+        clear_password: credentials.clear ? '1' : '',
+        insecure: (t === 'http' && obEls.httpInsecure && obEls.httpInsecure.checked) ? 'true' : '',
         mode: t === 'direct' && obEls.directMode ? obEls.directMode.value : '',
       });
       obResetForm();
-      obMsg('已保存并生效 ✓', 'ok');
+      obMsg(result?.suspended ? '配置已保存，节点恢复后应用' : '已保存并生效 ✓', 'ok');
       await loadOutbounds();
     } catch (e) {
       // 🔴 失败必须原样显示原因 —— 服务可能已被回滚，用户需要知道
@@ -5087,13 +5201,13 @@ function renderCore(core) {
 let coresSeq = 0;
 async function loadCores() {
   if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
-  if (!coreGrid) return;
+  if (!coreGrid || loadCores._mutating) return;
   const seq = ++coresSeq;
   try {
     const res = await fetch(location.pathname + 'cores-status', { credentials: 'same-origin' });
     let json = null;
     try { json = await res.json(); } catch (_) { json = null; }
-    if (seq !== coresSeq) return;
+    if (seq !== coresSeq || loadCores._mutating) return;
     if (res.status === 401) {
       if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
       throw new Error('登录已失效，请刷新页面重新登录');
@@ -5106,14 +5220,30 @@ async function loadCores() {
     if (!cores.length) throw new Error('节点没有返回任何核心信息');
     cores.forEach(core => coreGrid.appendChild(renderCore(core)));
   } catch (e) {
-    if (seq === coresSeq) coreGrid.replaceChildren(coreEl('div', 'core-empty', '读取核心状态失败：' + e.message));
+    if (seq === coresSeq && !loadCores._mutating) coreGrid.replaceChildren(coreEl('div', 'core-empty', '读取核心状态失败：' + e.message));
   }
+}
+
+// 核心共用操作锁。切页和手动刷新均不能在写入中替换当前卡片。
+function setCoreControlsBusy(busy) {
+  if (busy) ++coresSeq;
+  if (btnRefreshCores) btnRefreshCores.disabled = busy;
+  if (coreGrid) coreGrid.querySelectorAll('button').forEach(control => {
+    if (busy && !control.disabled) {
+      control.disabled = true;
+      control.dataset.coreLocked = '1';
+    } else if (!busy && control.dataset.coreLocked) {
+      control.disabled = false;
+      delete control.dataset.coreLocked;
+    }
+  });
 }
 
 async function installCore(core, btn) {
   if (!core || !btn || btn.disabled) return;
-  if (btn._confirming) return;
+  if (btn._confirming || loadCores._mutating || loadCores._confirming) return;
   btn._confirming = true;
+  loadCores._confirming = true;
   let confirmed = false;
   try {
     confirmed = await showConfirm({
@@ -5124,8 +5254,12 @@ async function installCore(core, btn) {
     });
   } finally {
     btn._confirming = false;
+    loadCores._confirming = false;
   }
   if (!confirmed || btn.disabled) return;
+  if (loadCores._mutating) return;
+  loadCores._mutating = true;
+  if (typeof setCoreControlsBusy === 'function') setCoreControlsBusy(true);
   btn.disabled = true;
   const orig = btn.textContent;
   btn.textContent = '⏳ 正在下载并校验...';
@@ -5148,6 +5282,8 @@ async function installCore(core, btn) {
   } catch (e) {
     alert('请求异常: ' + e.message);
   } finally {
+    loadCores._mutating = false;
+    if (typeof setCoreControlsBusy === 'function') setCoreControlsBusy(false);
     btn.disabled = false;
     btn.textContent = orig;
     await loadCores();
@@ -5156,8 +5292,9 @@ async function installCore(core, btn) {
 
 async function uninstallCore(core, btn) {
   if (!core || !btn || btn.disabled) return;
-  if (btn._confirming) return;
+  if (btn._confirming || loadCores._mutating || loadCores._confirming) return;
   btn._confirming = true;
+  loadCores._confirming = true;
   let confirmed = false;
   try {
     confirmed = await showConfirm({
@@ -5169,8 +5306,12 @@ async function uninstallCore(core, btn) {
     });
   } finally {
     btn._confirming = false;
+    loadCores._confirming = false;
   }
   if (!confirmed || btn.disabled) return;
+  if (loadCores._mutating) return;
+  loadCores._mutating = true;
+  if (typeof setCoreControlsBusy === 'function') setCoreControlsBusy(true);
   btn.disabled = true;
   const orig = btn.textContent;
   btn.textContent = '⏳ 正在卸载...';
@@ -5193,6 +5334,8 @@ async function uninstallCore(core, btn) {
   } catch (e) {
     alert('请求异常: ' + e.message);
   } finally {
+    loadCores._mutating = false;
+    if (typeof setCoreControlsBusy === 'function') setCoreControlsBusy(false);
     btn.disabled = false;
     btn.textContent = orig;
     await loadCores();
@@ -5201,20 +5344,9 @@ async function uninstallCore(core, btn) {
 
 function gotoTarget(target) {
   const [tabId, subId] = String(target).split('/');
-  switchTab(tabId, subId);
-  if (!(typeof portalSessionExpired !== 'undefined' && portalSessionExpired)) {
-    if (tabId === 'cores') loadCores();
-    if (tabId === 'users') pollTrafficSpeed();
-    if (panelVisible('proxies', 'warp')) checkWarpStatus();
-    if (tabId === 'reality') {
-      checkRealityStatus();
-      checkVmessStatus();
-      checkVlessencStatus();
-      checkAnytlsStatus();
-      checkTuicStatus();
-    }
-  }
-  window.scrollTo({ top: 0, behavior: 'smooth' });
+  const effective = switchTab(tabId, subId);
+  if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
+  refreshPanel(tabId, effective);
 }
 
 document.querySelectorAll('.js-goto').forEach(btn => {
@@ -5286,15 +5418,16 @@ function markVersionsUnknown() {
 
 async function checkVersions(force = false) {
   if (!coreVerDisplay || !portalVerDisplay) return;
+  if (typeof doUpgrade === 'function' && doUpgrade._busy) return false;
   const seq = (checkVersions._seq = (checkVersions._seq || 0) + 1);
   try {
     const res = await fetch(location.pathname + 'check-version' + (force ? '?force=1' : ''), { credentials: 'same-origin' });
-    if (seq !== checkVersions._seq) return false;
+    if (seq !== checkVersions._seq || (typeof doUpgrade === 'function' && doUpgrade._busy)) return false;
     if (res.status === 401) { portalSessionExpired = true; markVersionsUnknown(); return false; }
     if (!res.ok) { markVersionsUnknown(); return false; }
     let json = null;
     try { json = await res.json(); } catch (_) { json = null; }
-    if (seq !== checkVersions._seq) return false;
+    if (seq !== checkVersions._seq || (typeof doUpgrade === 'function' && doUpgrade._busy)) return false;
     if (!json || typeof json !== 'object' || !json.ok) { markVersionsUnknown(); return false; }
 
     // 只设置展示状态，保留原版本文本和定制核心检测逻辑。
@@ -5391,6 +5524,10 @@ async function doUpgrade(target) {
   }
   if (!confirmed || doUpgrade._busy) return;
   doUpgrade._busy = true;
+  // 已发出的检查也失效，避免它在升级结束后覆盖这一轮的反馈。
+  if (typeof checkVersions === 'function') checkVersions._seq = (checkVersions._seq || 0) + 1;
+  const recheck = typeof btnRecheckUpdate === 'undefined' ? null : btnRecheckUpdate;
+  if (recheck) recheck.disabled = true;
   let reloading = false;
   if (btn) { btn.disabled = true; btn.textContent = '升级中...'; }
   if (updateStatusMsg && updateStatusMsg.dataset) updateStatusMsg.dataset.tone = 'pending';
@@ -5403,7 +5540,7 @@ async function doUpgrade(target) {
     }
     updateStatusMsg.dataset.tone = 'error';
     updateStatusMsg.textContent = message;
-    updateStatusMsg.scrollIntoView({block:'nearest'});
+    updateStatusMsg.scrollIntoView?.({block:'nearest'});
   }
   try {
     const res = await fetch(location.pathname + 'do-upgrade', {
@@ -5434,7 +5571,8 @@ async function doUpgrade(target) {
         if (updateStatusMsg) updateStatusMsg.textContent = msg + '，正在等待面板重启完成...';
         await new Promise(resolve => setTimeout(resolve, 3000));
         const back = await waitPortalBack();
-        if (updateStatusMsg) updateStatusMsg.textContent = back ? '面板已恢复，正在刷新...' : '面板长时间未恢复，请稍后手动刷新页面';
+        if (!back) showUpdateError('面板长时间未恢复，请稍后手动刷新页面');
+        else if (updateStatusMsg) updateStatusMsg.textContent = '面板已恢复，正在刷新...';
         if (back) reloading = true;
         if (back) { location.reload(); return; }
         if (btn) { btn.disabled = false; btn.textContent = '重试升级'; }
@@ -5458,6 +5596,7 @@ async function doUpgrade(target) {
     if (btn) { btn.disabled = false; btn.textContent = '重试升级'; }
   } finally {
     if (!reloading) doUpgrade._busy = false;
+    if (!reloading && recheck) recheck.disabled = false;
     if (!reloading && updateStatusMsg && updateStatusMsg.dataset && updateStatusMsg.dataset.tone === 'pending') {
       delete updateStatusMsg.dataset.tone;
     }
@@ -5467,13 +5606,17 @@ async function doUpgrade(target) {
 if (btnRecheckUpdate) {
   btnRecheckUpdate.addEventListener('click', async () => {
     if (btnRecheckUpdate.disabled) return;
+    if (doUpgrade._busy) return;
     btnRecheckUpdate.disabled = true;
     if (updateStatusMsg && updateStatusMsg.dataset) delete updateStatusMsg.dataset.tone;
     if (updateStatusMsg) updateStatusMsg.textContent = '正在重新检测...';
     try {
-      const ok = await checkVersions(true);
+      const task = checkVersions(true);
+      const seq = checkVersions._seq;
+      const ok = await task;
+      if (doUpgrade._busy || checkVersions._seq !== seq) return;
       if (updateStatusMsg) updateStatusMsg.textContent = ok ? '检测完成（已主动刷新缓存）' : '检测失败，请检查网络；未把未知结果当成最新';
-    } finally { btnRecheckUpdate.disabled = false; }
+    } finally { btnRecheckUpdate.disabled = !!doUpgrade._busy; }
   });
 }
 
@@ -5733,6 +5876,10 @@ function showProxyResult(data) {
 document.querySelectorAll('.btn-quick-proxy').forEach(btn => {
   btn.addEventListener('click', async () => {
     if (btn.disabled) return;
+    if (loadProxyServices._mutating) return;
+    loadProxyServices._mutating = true;
+    const controls = Array.from(document.querySelectorAll('.btn-quick-proxy')).filter(b => !b.disabled);
+    controls.forEach(b => { b.disabled = true; });
     const ptype = btn.dataset.ptype;
     const cPortEl = document.getElementById('custom-proxy-port');
     const customPort = cPortEl ? cPortEl.value.trim() : '';
@@ -5758,13 +5905,15 @@ document.querySelectorAll('.btn-quick-proxy').forEach(btn => {
       if (res.ok !== false && json && json.ok) {
         if (cPortEl) cPortEl.value = '';
         showProxyResult(json);
-        loadProxyServices();
+        await loadProxyServices();
       } else {
         alert((json && json.error) || ('生成失败 (HTTP ' + res.status + ')'));
       }
     } catch (e) {
       alert('生成异常: ' + (e && e.message ? e.message : e));
     } finally {
+      loadProxyServices._mutating = false;
+      controls.forEach(b => { b.disabled = false; });
       btn.disabled = false;
       btn.textContent = origText;
     }
@@ -5774,7 +5923,7 @@ document.querySelectorAll('.btn-quick-proxy').forEach(btn => {
 if (btnInstallGost) {
   btnInstallGost.addEventListener('click', async () => {
     if (btnInstallGost.disabled) return;
-    if (btnInstallGost._confirming) return;
+    if (btnInstallGost._confirming || loadProxyServices._mutating) return;
     btnInstallGost._confirming = true;
     let confirmed = false;
     try {
@@ -5788,6 +5937,8 @@ if (btnInstallGost) {
       btnInstallGost._confirming = false;
     }
     if (!confirmed || btnInstallGost.disabled) return;
+    if (loadProxyServices._mutating) return;
+    loadProxyServices._mutating = true;
     btnInstallGost.disabled = true;
     const origText = btnInstallGost.textContent;
     let installedOk = false;
@@ -5805,15 +5956,15 @@ if (btnInstallGost) {
       }
       const json = await res.json().catch(() => null);
       if (res.ok !== false && json && json.ok) {
-        installedOk = true;
         alert(json.message || 'GOST 安装成功！服务已就绪。');
-        await loadProxyServices();
+        installedOk = await loadProxyServices();
       } else {
         alert((json && json.error) || ('安装失败 (HTTP ' + res.status + ')，请检查服务器网络或日志'));
       }
     } catch (e) {
       alert('安装请求异常: ' + (e && e.message ? e.message : e));
     } finally {
+      loadProxyServices._mutating = false;
       btnInstallGost.disabled = false;
       if (!installedOk) btnInstallGost.textContent = origText;
     }
@@ -5821,28 +5972,28 @@ if (btnInstallGost) {
 }
 
 async function loadProxyServices() {
-  if (!proxyTbody) return;
+  if (!proxyTbody || (typeof portalSessionExpired !== 'undefined' && portalSessionExpired)) return false;
   const seq = (loadProxyServices._seq = (loadProxyServices._seq || 0) + 1);
   try {
     const res = await fetch(location.pathname + 'proxy-services', { credentials: 'same-origin' });
-    if (seq !== loadProxyServices._seq) return;
+    if (seq !== loadProxyServices._seq) return false;
     if (res.status === 401) {
       portalSessionExpired = true;
       markStatusUnknown(gostBadge, '登录已过期');
       markLoadFailed(proxyTbody, '登录已过期，请刷新页面重新登录');
-      return;
+      return false;
     }
     if (!res.ok) {
       markStatusUnknown(gostBadge);
       markLoadFailed(proxyTbody, '代理服务列表加载失败（HTTP ' + res.status + '），请刷新页面重试');
-      return;
+      return false;
     }
     const json = await res.json();
-    if (seq !== loadProxyServices._seq) return;
+    if (seq !== loadProxyServices._seq) return false;
     if (!json || !json.ok) {
       markStatusUnknown(gostBadge, json && json.error);
       markLoadFailed(proxyTbody, '代理服务列表加载失败（' + ((json && json.error) || '服务器返回失败') + '），请刷新页面重试');
-      return;
+      return false;
     }
 
     if (gostBadge) {
@@ -5875,7 +6026,7 @@ async function loadProxyServices() {
     const services = (Array.isArray(json.services) ? json.services : []).filter(s => s && typeof s === 'object');
     if (services.length === 0) {
       proxyTbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:24px">暂无代理服务，请在上方选择协议创建。</td></tr>';
-      return;
+      return true;
     }
     if (typeof json.host === 'string' && json.host.trim()) curProxyServerHost = json.host.trim();
     const rawHost = String(curProxyServerHost || '');
@@ -5910,6 +6061,7 @@ async function loadProxyServices() {
     proxyTbody.querySelectorAll('[data-proxy-del]').forEach(btn => {
       btn.addEventListener('click', async () => {
         if (btn.disabled) return;
+        if (loadProxyServices._mutating) return;
         if (btn.dataset.confirming === '1') return;
         btn.dataset.confirming = '1';
         let confirmed = false;
@@ -5925,6 +6077,8 @@ async function loadProxyServices() {
           delete btn.dataset.confirming;
         }
         if (!confirmed || btn.disabled) return;
+        if (loadProxyServices._mutating) return;
+        loadProxyServices._mutating = true;
         btn.disabled = true;
         try {
           const res = await fetch(location.pathname + 'manage-proxy', {
@@ -5941,14 +6095,16 @@ async function loadProxyServices() {
           await loadProxyServices();
         } catch (err) {
           alert(err.message || '删除代理请求失败');
-        } finally { btn.disabled = false; }
+        } finally { loadProxyServices._mutating = false; btn.disabled = false; }
       });
     });
+    return true;
   } catch (_) {
     if (seq === loadProxyServices._seq) {
       markStatusUnknown(gostBadge);
       markLoadFailed(proxyTbody, '代理服务列表加载失败，请刷新页面重试');
     }
+    return false;
   }
 }
 
@@ -6368,7 +6524,7 @@ if (btnInstallAwg) {
 if (btnDoInstallAwg) {
   btnDoInstallAwg.addEventListener('click', async () => {
     if (btnDoInstallAwg.disabled) return;
-    if (btnDoInstallAwg._confirming) return;
+    if (btnDoInstallAwg._confirming || globalThis._awgMutating) return;
     const line = awgLineSelect ? awgLineSelect.value : '3';
     const endpoint = awgEndpointInput ? awgEndpointInput.value.trim() : '';
     if (!endpoint) { alert('请填写客户端连接地址（域名或公网 IP）'); return; }
@@ -6385,16 +6541,19 @@ if (btnDoInstallAwg) {
       btnDoInstallAwg._confirming = false;
     }
     if (!confirmed || btnDoInstallAwg.disabled) return;
+    if (globalThis._awgMutating) return;
+    globalThis._awgMutating = true;
     btnDoInstallAwg.disabled = true;
     const orig = btnDoInstallAwg.textContent;
     btnDoInstallAwg.textContent = '⏳ 安装中，请稍候...';
     try {
       const json = await awgPost('install-amneziawg', { line: line, endpoint: endpoint });
-      if (json && json.ok) { showToast(json.message || '安装完成', 'success'); loadAwgState(); }
+      if (json && json.ok) { showToast(json.message || '安装完成', 'success'); await loadAwgState(); }
       else { alert((json && json.error) || '安装失败'); }
     } catch (err) {
       alert('安装失败: ' + (err && err.message ? err.message : err));
     } finally {
+      globalThis._awgMutating = false;
       btnDoInstallAwg.disabled = false;
       btnDoInstallAwg.textContent = orig;
     }
@@ -8044,6 +8203,11 @@ OUTBOUND_PANEL = r"""  <div class="subtab-pane" id="sub-outbound">
             </span>
           </label>
         </div>
+        <div id="ob-clear-password-box" hidden>
+          <label class="ob-inline-check">
+            <input type="checkbox" id="ob-clear-password">清除已保存密码
+          </label>
+        </div>
       </div>
       <!-- 直连地址族（Hysteria direct outbound 的 mode） -->
       <div class="ob-form-block" id="ob-block-direct" hidden>
@@ -8053,8 +8217,8 @@ OUTBOUND_PANEL = r"""  <div class="subtab-pane" id="sub-outbound">
             <option value="auto">自动选择</option>
             <option value="4">仅 IPv4</option>
             <option value="6">仅 IPv6</option>
-            <option value="64">优先 IPv4，回退 IPv6</option>
-            <option value="46">优先 IPv6，回退 IPv4</option>
+            <option value="46">优先 IPv4，回退 IPv6</option>
+            <option value="64">优先 IPv6，回退 IPv4</option>
           </select>
         </label>
       </div>
@@ -8093,8 +8257,8 @@ OUTBOUND_PANEL = r"""  <div class="subtab-pane" id="sub-outbound">
         <span class="ob-rules-hint" id="ob-rules-hint">仅在「按域名分流」模式下生效</span>
       </div>
       <div class="ob-add-form">
-        <input type="text" id="ob-rule-domain" class="ob-input" aria-label="分流规则的域名" placeholder="域名，如 openai.com">
-        <select id="ob-rule-outbound" class="ob-select" aria-label="该域名走哪个出站"></select>
+        <input type="text" id="ob-rule-domain" class="ob-input" aria-label="分流规则的域名" aria-describedby="ob-rules-hint" placeholder="域名，如 openai.com">
+        <select id="ob-rule-outbound" class="ob-select" aria-label="该域名走哪个出站" aria-describedby="ob-rules-hint"></select>
         <button class="button" id="btn-ob-rule-add" type="button">添加规则</button>
       </div>
       <div class="ob-rules-list" id="ob-rules-list">

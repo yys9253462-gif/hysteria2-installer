@@ -114,6 +114,7 @@ class DoUpgradeHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             handler = _extract_do_upgrade_impl({
                 'PORTAL_SELF': Path(td) / 'portal.py',
+                'portal_upgrade_lock': threading.Lock(),
                 'data': Data(port=18080), 'data_lock': lock,
                 'portal_update_process_lock': lambda _: None,
                 'portal_update_restart_prefix': lambda: [],

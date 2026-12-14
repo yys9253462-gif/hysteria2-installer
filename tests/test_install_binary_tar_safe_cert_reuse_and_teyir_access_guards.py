@@ -57,7 +57,8 @@ class InstallBinaryTarSafeCertReuseAndTeyirAccessGuardsTests(unittest.TestCase):
         fn_reuse = _extract_fn('reuse_existing_cert_config')
         self.assertIn('[[ -L "$HY2_CONFIG" || -L "$HY2_META_FILE" ]]', fn_reuse)
         self.assertIn('if has("is_insecure") then (.is_insecure|tostring) else "" end', fn_reuse)
-        self.assertIn('"$cert" != -*', fn_reuse)
+        self.assertIn('for _path in "$cert" "$key"', fn_reuse)
+        self.assertIn('"$_path" == -*', fn_reuse)
 
         fn_setup = _extract_fn('setup_certificates')
         self.assertIn('"$HY2_CUSTOM_CERT_FILE" == -*', fn_setup)

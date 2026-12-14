@@ -207,11 +207,13 @@ class WebWorkflowTests(unittest.TestCase):
         self.assertEqual(status, 400)
 
     def test_save_failure_after_create_is_reported_as_server_error(self):
-        """建户后保存失败要回 500 并说明原因，不是 400「Bad request」（2026-11-04 修）。"""
+        """开户已提交而页面刷新失败时返回 503，并说明不必重复提交。"""
         self.ns['regenerate_page'] = Mock(side_effect=OSError('No space left on device'))
         status, body = self.invoke('_h_post_manage_user', {'action': 'create', 'user_id': 'qa-user',
                                                            'password': 'pw-new-user'})
-        self.assertEqual(status, 500, body)
+        self.assertEqual(status, 503, body)
+        self.assertIn('已生效', body.decode())
+        self.assertIn('qa-user', self.data['users'])
 
     def test_outbound_list_survives_damaged_containers(self):
         """custom_outbounds / warp_rules 损坏时出口列表照常返回（2026-11-04 修）。"""
@@ -1201,7 +1203,7 @@ class WebWorkflowTests(unittest.TestCase):
             Path(path).write_bytes(payload)
         self.ns.update(
             Path=lambda value: conf if str(value) == '/etc/hysteria/config.yaml' else Path(value),
-            warp_apply_lock=RecordingLock(), atomic_write_private=atomic_write,
+            warp_apply_lock=RecordingLock(), egress_mutate_lock=threading.Lock(), atomic_write_private=atomic_write,
             DEFAULT_WARP_DOMAINS=portal.DEFAULT_WARP_DOMAINS)
         self.run.side_effect = lambda args, **kw: SimpleNamespace(returncode=0, stdout='', stderr='')
         self.handler._reply_with_warp_apply = lambda payload: self.reply_json(200, payload)

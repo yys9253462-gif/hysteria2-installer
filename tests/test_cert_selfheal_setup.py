@@ -88,7 +88,7 @@ class CertSelfhealSetupTests(unittest.TestCase):
 
     def test_portal_refresh_warns_when_selfheal_cannot_be_enabled(self):
         body = (relocated('setup_cert_selfheal') + '\n' + extract('refresh_portal') + '\n'
-                'portal_ensure_py(){ return 0; }; sync_cert_meta(){ return 0; }\n'
+                'acquire_installer_core_lock(){ :; }; portal_ensure_py(){ return 0; }; sync_cert_meta(){ return 0; }\n'
                 'python3(){ return 0; }; chmod(){ :; }; sleep(){ :; }; journalctl(){ :; }\n'
                 'refresh_portal; echo "RC=$?"\n')
         out, _ = self.run_bash(body, fail_unit='hy2-cert-selfheal.path')

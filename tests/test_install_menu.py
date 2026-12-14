@@ -154,39 +154,24 @@ class MenuTest(unittest.TestCase):
 
 
 class RefreshPortalFailureTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which('bash'), 'requires Bash')
+    @unittest.skipUnless(os.name == 'posix' and shutil.which('bash'), 'requires Bash and flock')
     def test_portal_that_dies_right_after_restart_is_reported(self):
-        """刚换上的门户文件 import 失败、零点几秒后退出时，不能报「网页已更新」（2026-11-12 修）。
+        from installer_script_fixture import bundle_program
+        from types import SimpleNamespace
+        from unittest.mock import Mock
 
-        Type=simple 下 restart 一 fork 就返回，紧接着查 is-active 必然是 active；
-        桩里 is-active 在 sleep 之后才反映「进程已退出」。
-        """
-        for dies, expect_ok in ((True, False), (False, True)):
-            with self.subTest(dies=dies), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                hy2 = root / 'etc/hysteria'
-                hy2.mkdir(parents=True)
-                (hy2 / 'portal.json').write_text('{}', encoding='utf-8')
-                script = (
-                    'HY2_DIR="$TEST_ROOT/etc/hysteria"; HY2_META_FILE="$HY2_DIR/client_meta.json"\n'
-                    'log_err(){ printf "ERR:%s\\n" "$*"; }\n'
-                    'log_info(){ printf "INFO:%s\\n" "$*"; }\n'
-                    'log_warn(){ :; }\n'
-                    'portal_ensure_py(){ return 0; }; sync_cert_meta(){ return 0; }; setup_cert_selfheal(){ return 0; }\n'
-                    'python3(){ return 0; }; chmod(){ :; }; journalctl(){ echo "JOURNAL"; }\n'
-                    'slept=0; sleep(){ slept=1; }\n'
-                    'systemctl(){ [[ "$1" == is-active ]] || return 0; [[ "$DIES" == 1 && "$slept" == 1 ]] && return 3; return 0; }\n'
-                    + extract_shell_function('refresh_portal') + '\n'
-                    'refresh_portal; echo "RC=$?"\n')
-                run = subprocess.run([shutil.which('bash'), '-c', script],
-                                     env=dict(os.environ, TEST_ROOT=str(root), DIES='1' if dies else '0'),
-                                     capture_output=True, text=True, encoding='utf-8', errors='replace')
-                if expect_ok:
-                    self.assertIn('RC=0', run.stdout)
-                    self.assertIn('网页已更新', run.stdout)
-                else:
-                    self.assertIn('RC=1', run.stdout)
-                    self.assertNotIn('网页已更新', run.stdout)
+        env = {'__name__': 'fixture'}
+        exec(bundle_program((ROOT / 'install.sh').read_text(encoding='utf-8')), env)
+        # 模拟 Type=simple 进程在延迟复核期间才退出，必须先等待再判定。
+        slept = []
+        def run(cmd, **_kw):
+            dying = cmd[1] == 'is-active' and slept
+            return SimpleNamespace(returncode=3 if dying else 0)
+        env.update(time=SimpleNamespace(sleep=slept.append),
+                   subprocess=SimpleNamespace(run=run), _LOOPBACK_OPENER=Mock())
+        self.assertFalse(env['restart_and_verify'](8123, settle=True))
+        self.assertEqual(slept, [3])
+        env['_LOOPBACK_OPENER'].open.assert_not_called()
 
     @unittest.skipUnless(shutil.which('bash'), 'requires Bash')
     def test_portal_fetch_failure_stops_refresh_before_restart(self):
@@ -202,6 +187,7 @@ class RefreshPortalFailureTests(unittest.TestCase):
                 'log_err(){ printf "ERR:%s\\n" "$*"; }\n'
                 'log_info(){ printf "INFO:%s\\n" "$*"; }\n'
                 'log_warn(){ :; }\n'
+                'acquire_installer_core_lock(){ :; }\n'
                 'portal_ensure_py(){ return 1; }\n'
                 'systemctl(){ printf "%s\\n" "$*" >> "$TEST_ROOT/calls"; }\n'
                 'chmod(){ :; }\n'
@@ -231,12 +217,15 @@ class RefreshPortalFailureTests(unittest.TestCase):
                 'log_err(){ printf "ERR:%s\\n" "$*"; }\n'
                 'log_info(){ printf "INFO:%s\\n" "$*"; }\n'
                 'log_warn(){ :; }\n'
-                'portal_ensure_py(){ :; }\n'
+                'acquire_installer_core_lock(){ :; }\n'
+                'portal_write_meter_config(){ :; }\n'
+                'portal_ensure_py(){ [[ "$1" == refresh ]] && _refresh_live_config; }\n'
                 'sync_cert_meta(){ :; }\n'
                 'setup_cert_selfheal(){ :; }\n'
                 'python3(){ return 7; }\n'
                 'systemctl(){ printf "%s\\n" "$*" >> "$TEST_ROOT/calls"; }\n'
                 'chmod(){ :; }\n'
+                + extract_shell_function('_refresh_live_config') + '\n'
                 + extract_shell_function('refresh_portal') + '\n'
                 'refresh_portal\n')
             run = subprocess.run([shutil.which('bash'), '-c', script],

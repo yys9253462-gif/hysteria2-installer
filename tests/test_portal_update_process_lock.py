@@ -162,6 +162,8 @@ class PortalUpdateFixture(unittest.TestCase):
             '_ForeignUnitError': portal._ForeignUnitError,
             'PortalBundleTransaction': portal.PortalBundleTransaction,
             'PORTAL_BUNDLE_FILES': BUNDLE,
+            '_MaintenanceBusy': portal._MaintenanceBusy,
+            '_exclusive_maintenance': portal._exclusive_maintenance,
             'portal_upgrade_lock': self.lock, 'data': {'port': 18080},
             '_log_ignored': lambda *args: None,
             'portal_update_restart_script': Mock(return_value='exit 0'),
@@ -248,7 +250,7 @@ class PortalUpdateProcessLockTests(PortalUpdateFixture):
         self.assertEqual(status, 500)
         self.assertIs(payload['ok'], False)
         self.assertIn('内存', payload['error'])
-        self.assertIn('256 MiB', payload['error'])
+        self.assertIn('%d MiB' % portal.PORTAL_CHECK_MEMORY_MIB, payload['error'])
         self.assert_original_bundle()
         self.assertFalse(list(self.base.glob('*.bak-*')))
         self.popen.assert_not_called()

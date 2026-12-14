@@ -262,7 +262,7 @@ class Batch71SecurityAndReliabilityGuardsTests(unittest.TestCase):
             def _extend_deadline(self, seconds, heavy=False):
                 return True
 
-            def _user_extra_links(self, uid, pub, with_qr=False):
+            def _user_extra_links(self, uid, pub, with_qr=False, *, protocols=None):
                 return [('Reality', 'vless://FAKE-LINK-TEST-ONLY', portal.qr_svg_for('vless://FAKE-LINK-TEST-ONLY', timeout=5) or '')] if with_qr else []
 
             def reply(self, code, body, ctype='text/plain', extra_headers=()):
@@ -914,7 +914,7 @@ echo "ROLLBACK_FAILED_AS_EXPECTED"
             fn_upgrade = _extract_portal_func('_h_post_do_upgrade_impl', {
                 'portal_path': root / 'portal.json',
                 'unit_suspended': lambda u: box1['suspended'],
-                'core_operation_lock': _NoopLock(),
+                'core_operation_lock': threading.Lock(),
                 'core_operation_file_lock': lambda: _NoopLock(),
                 'reality_apply_lock': _FlippingLock(box1),
                 'importlib': SimpleNamespace(util=SimpleNamespace(

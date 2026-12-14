@@ -892,7 +892,7 @@ class Batch75SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 check_rate_limit=lambda bucket='web': True,
                 _has_valid_web_credential=lambda *a, **k: True,
                 _extend_deadline=lambda *a, **k: True,
-                _user_extra_links=lambda uid, pub, with_qr=False: (seen_extra_host.append(pub) or [('Reality', f'vless://u@{pub}:2086')]),
+                _user_extra_links=lambda uid, pub, with_qr=False, *, protocols=None: (seen_extra_host.append(pub) or [('Reality', f'vless://u@{pub}:2086')]),
                 reply_json=lambda code, payload: get_replies.append((code, payload)),
             )
             get_fn(h_get)
@@ -958,7 +958,7 @@ globalThis.fetch = async (url) => {{
   // 2) enabled=false, applying=false, applied=false -> 告警红底 + apply_error
   nextWarpStatus = {{ ok: true, installed: true, enabled: false, applying: false, applied: false, apply_error: 'Hysteria 重载失败', rules: [] }};
   await checkWarpStatus();
-  assert.strictEqual(warpBadge.textContent, '● 停用未生效（配置已回滚，请检查）');
+  assert.strictEqual(warpBadge.textContent, '● 停用尚未生效，请检查配置');
   assert.strictEqual(warpBadge.style.background, '#fff1f0');
   assert.strictEqual(warpBadge.style.color, '#cf3c3c');
   assert.strictEqual(warpBadge.title, 'Hysteria 重载失败');
@@ -976,6 +976,17 @@ globalThis.fetch = async (url) => {{
   await checkWarpStatus();
   assert.strictEqual(warpBadge.textContent, '○ 已停用 (直连模式)');
   assert.strictEqual(warpBadge.title, '');
+
+  // 停机期间已保存配置，不应误报回滚；若实际应用失败，错误仍要展示。
+  nextWarpStatus = {{ ok: true, installed: true, enabled: false, applying: false, applied: true, suspended: true, rules: [] }};
+  await checkWarpStatus();
+  assert.strictEqual(warpBadge.textContent, '● 已保存，节点恢复后应用');
+  assert.strictEqual(warpBadge.title, '');
+  nextWarpStatus.applied = false;
+  nextWarpStatus.apply_error = '直连规则有误';
+  await checkWarpStatus();
+  assert.strictEqual(warpBadge.textContent, '● 停用尚未生效，请检查配置');
+  assert.strictEqual(warpBadge.title, '直连规则有误');
 
   // 5) btnToggleWarp 返回 applying=true 时先 await waitForEgressApply 再 checkWarpStatus
   events.length = 0;
@@ -998,7 +1009,7 @@ globalThis.fetch = async (url) => {{
   await toggleClick();
   assert.deepStrictEqual(events, ['fetch:/tok/manage-warp', 'wait_start', 'fetch:/tok/warp-status']);
   assert(alerts.length === 1 && alerts[0].includes('重载失败已回滚'), '应弹窗提示回滚错误: ' + JSON.stringify(alerts));
-  assert.strictEqual(warpBadge.textContent, '● 停用未生效（配置已回滚，请检查）');
+  assert.strictEqual(warpBadge.textContent, '● 停用尚未生效，请检查配置');
   console.log('WARP_UI_OK');
 }})().catch(e => {{ console.error(e); process.exitCode = 1; }});
 """

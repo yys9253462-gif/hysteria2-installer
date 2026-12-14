@@ -780,7 +780,7 @@ class Batch70SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 curl_l_lines.append((idx, s))
 
         # 安装器和生成工具共享提交与清单读取，重复的两条 curl 已合并。
-        self.assertEqual(len(curl_l_lines), 27, f'预期 27 处远端加密 curl -L，实际 {len(curl_l_lines)} 处')
+        self.assertEqual(len(curl_l_lines), 25, f'AWG 复用门户的元数据请求后，远端加密 curl -L 共 25 处，实际 {len(curl_l_lines)} 处')
         for idx, s in curl_l_lines:
             self.assertIn("--proto '=https'", s, f'第 {idx} 行缺少 --proto \'=https\': {s}')
             self.assertIn("--proto-redir '=https'", s, f'第 {idx} 行缺少 --proto-redir \'=https\': {s}')

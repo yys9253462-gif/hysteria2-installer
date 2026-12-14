@@ -168,6 +168,48 @@ if [[ "$DRY_RUN" != "1" && "${EUID:-$(id -u)}" -ne 0 ]]; then
     err "需要 root 运行（要改 $CONFIG 并重启服务）；只检查请加 --dry-run。"; exit 1
 fi
 
+# 与安装器、门户共同使用配置目录中的核心操作锁。只读检查不创建锁。
+lock_core_for_repair () {
+    local lock_file="${_cfg_dir}/.core-operation.lock" old_umask
+    [[ ! -L "$lock_file" && ( ! -e "$lock_file" || -f "$lock_file" ) ]] || return 1
+    old_umask="$(umask)" || return 1
+    umask 077
+    if ! exec {repair_lock_fd}>>"$lock_file"; then
+        umask "$old_umask"
+        return 1
+    fi
+    umask "$old_umask"
+    flock -n "$repair_lock_fd" || return 1
+    [[ ! -L "$lock_file" && -f "$lock_file" && "$lock_file" -ef "/proc/self/fd/$repair_lock_fd" ]]
+}
+
+repair_can_restart () {
+    local state="${_cfg_dir}/portal.json"
+    [[ -e "$state" || -L "$state" ]] || return 0
+    [[ ! -L "$state" && -f "$state" && -r "$state" ]] || return 1
+    python3 -I - "$state" 2>/dev/null <<'PYSTATE'
+import json, os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, 'rb') as stream:
+    info = os.fstat(fd)
+    limit = 16 * 1024 * 1024
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        sys.exit(1)
+    raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        sys.exit(1)
+state = json.loads(raw.decode('utf-8'))
+if not isinstance(state, dict):
+    sys.exit(1)
+flag = state.get('traffic_suspend')
+sys.exit(0 if flag is None or (isinstance(flag, dict) and flag.get('suspended', False) is False) else 1)
+PYSTATE
+}
+
+if [[ "$DRY_RUN" != "1" ]] && ! lock_core_for_repair; then
+    err "无法取得核心操作锁，未修改配置。请检查锁文件、flock 或正在执行的升级。"
+    exit 1
+fi
 CERT_FILE="$(cert_of "$CONFIG")"
 
 if [[ -z "$CERT_FILE" ]]; then
@@ -266,6 +308,10 @@ if [[ "$DRY_RUN" == "1" ]]; then
     exit 0
 fi
 
+if ! repair_can_restart; then
+    warn "节点已停用或停用状态不可确认。保留当前配置，跳过重启与在线验证，待恢复后生效。"
+    exit 0
+fi
 if [[ "$CHANGED" == "1" ]]; then
     info "重启 hysteria-server ..."
     restart_hysteria
@@ -274,6 +320,10 @@ if [[ "$CHANGED" == "1" ]]; then
     if ! systemctl is-active --quiet hysteria-server 2>/dev/null; then
         err "新配置下 hysteria-server 未能启动，已恢复原配置：$BK"
         restore_config_file "$BK" "$CONFIG" "$ORIG_MODE" "$ORIG_OWNER" || true
+        if ! repair_can_restart; then
+            warn "节点已停用或停用状态不可确认，已跳过回滚重启。"
+            exit 1
+        fi
         restart_hysteria
         sleep 2
         if ! systemctl is-active --quiet hysteria-server 2>/dev/null; then

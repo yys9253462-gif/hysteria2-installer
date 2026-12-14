@@ -89,12 +89,13 @@ class MeterRecoveryTests(unittest.TestCase):
         tree = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
         nodes = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
                     and n.name in ('save_data', '_prepare_save_payload')]
+        import portal
         write = Mock(side_effect=OSError('disk full'))
         fallback = Mock()
         fallback.exists.return_value = False
         env = {'data': {'users': {}}, 'data_lock': threading.RLock(),
                'json': __import__('json'), 'portal_path': Path('/fixture/portal.json'),
-               'atomic_write_private': write, 'Path': Mock(return_value=fallback),
+               'AtomicWriteDurabilityError': portal.AtomicWriteDurabilityError, 'atomic_write_private': write, 'Path': Mock(return_value=fallback),
                'state_write_lock': threading.RLock(), 'portal_state_file_lock': lambda *_: __import__('contextlib').nullcontext(), 'contextlib': __import__('contextlib'),
                'hashlib': __import__('hashlib'), 'disk_state': {'digest': b''},
                'merge_cli_owned_state': lambda *_: None}

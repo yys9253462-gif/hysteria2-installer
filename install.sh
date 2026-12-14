@@ -1253,7 +1253,18 @@ reuse_existing_cert_config() {
                 else { sub(/[[:space:]]+#.*$/, "", v); sub(/[[:space:]]+$/, "", v) }
                 print v; exit
             }' <<<"$txt")"
-        if ! [[ -n "$cert" && -n "$key" && "$cert" != -* && "$key" != -* && ! "$cert" =~ [[:cntrl:]] && ! "$key" =~ [[:cntrl:]] && -f "$cert" && -f "$key" ]]; then
+        # 按核心工作目录解析引用，避免重装时误用启动脚本目录下的同名证书。
+        local _path
+        for _path in "$cert" "$key"; do
+            if [[ -z "$_path" || "$_path" == -* || "$_path" =~ [[:cntrl:]] ||
+                  ( "$_path" != /* && ( "/$_path/" == */../* || "$_path" == *\\* ) ) ]]; then
+                unset -f _reuse_dom_ok _reuse_email_ok
+                return 1
+            fi
+        done
+        [[ "$cert" == /* ]] || cert="$HY2_DIR/$cert"
+        [[ "$key" == /* ]] || key="$HY2_DIR/$key"
+        if ! [[ -f "$cert" && -f "$key" ]]; then
             unset -f _reuse_dom_ok _reuse_email_ok
             return 1
         fi
@@ -2648,7 +2659,9 @@ setup_acme_certificate() {
         log_warn "    Hysteria 主监听是 UDP 端口，与反代互不冲突。"
         log_warn ""
 
-        local existing_pair
+        local existing_pair _hog
+        # HTTP-01 由实际占用 TCP 80 的服务处理。
+        _hog="$(port_owner tcp 80)" || _hog=""
         if existing_pair="$(find_cert_in_webserver "$SERVER_NAME")" && [[ -n "$existing_pair" ]]; then
             CERT_TYPE="custom"
             CERT_FILE="${existing_pair%%|*}"
@@ -2656,7 +2669,7 @@ setup_acme_certificate() {
             IS_INSECURE="false"
             log_info "已找到 Caddy/Nginx 为 ${SERVER_NAME} 签发的证书，直接复用。"
             return 0
-        elif command -v caddy >/dev/null 2>&1; then
+        elif [[ "${_hog,,}" == *caddy* ]] && command -v caddy >/dev/null 2>&1; then
             read -rp "是否让本机 Caddy 为 ${SERVER_NAME} 自动签发证书? [Y/n]: " use_caddy || true
             use_caddy="${use_caddy:-Y}"
             if [[ "$use_caddy" =~ ^[Yy]$ ]]; then
@@ -2682,10 +2695,8 @@ setup_acme_certificate() {
             # 🔴 占端口的不是 Caddy。常见是 Nginx，而 Nginx **不会自动签发**，
             # 所以不能像 Caddy 那样"借它一签"——必须说清差异，
             # 否则用户会以为脚本还能自动搞定，转而去折腾 Nginx 配置。
-            _hog="$(port_owner tcp 80) $(port_owner tcp 443)"
-            _hog="${_hog% }"; _hog="${_hog# }"   # 只留非空的那几个
-            log_warn "占用 ${ACRE_PORT_BLOCKER} 的服务不是 Caddy（检测到: ${_hog:-未知}）。"
-            if [[ "${_hog}" == *nginx* ]]; then
+            log_warn "TCP 80 的监听服务为 ${_hog:-未知}。"
+            if [[ "${_hog,,}" == *nginx* ]]; then
                 log_step "检测到 Nginx，尝试借 Nginx 完成 HTTP-01 验证签发..."
                 _ngres=0
                 _ngpair="$(setup_cert_via_nginx "$SERVER_NAME" "$ACME_EMAIL")" || _ngres=$?
@@ -3503,8 +3514,12 @@ _hy2_iptables_unit_owned() {
     declare -p HY2_META_FILE >/dev/null 2>&1 \
         && [[ -n "$HY2_META_FILE" && ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]] || return 1
     local _saved_range _legacy_target _legacy_start _legacy_end
-    _saved_range="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
-    _legacy_target="$(jq -r '.listen_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+    if (( $# >= 2 )); then
+        _legacy_target="$1"; _saved_range="$2"
+    else
+        _saved_range="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+        _legacy_target="$(jq -r '.listen_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+    fi
     [[ "$_saved_range" =~ ^([1-9][0-9]{0,4})-([1-9][0-9]{0,4})$ ]] || return 1
     _legacy_start="${BASH_REMATCH[1]}"
     _legacy_end="${BASH_REMATCH[2]}"
@@ -3520,9 +3535,13 @@ clear_all_hopping_rules() {
     # Commented rules prove current installer ownership. For older unmarked rules,
     # require both matching saved metadata and the legacy installer unit signature.
     local legacy_start='' legacy_end='' legacy_target='' saved_range=''
-    if [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]] && _hy2_iptables_unit_owned; then
-        saved_range="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
-        legacy_target="$(jq -r '.listen_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+    if [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]] && _hy2_iptables_unit_owned "$@"; then
+        if (( $# >= 2 )); then
+            legacy_target="$1"; saved_range="$2"
+        else
+            saved_range="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+            legacy_target="$(jq -r '.listen_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+        fi
         if [[ "$saved_range" =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
             legacy_start="${BASH_REMATCH[1]}"
             legacy_end="${BASH_REMATCH[2]}"
@@ -3541,7 +3560,7 @@ clear_all_hopping_rules() {
         _clear_hop_chain ip6tables OUTPUT "$legacy_start" "$legacy_end" "$legacy_target"
     fi
     persist_hopping_rules || log_warn "端口跳跃规则持久化状态未能同步，重启后请检查 netfilter-persistent 配置。"
-    if _hy2_iptables_unit_owned; then
+    if _hy2_iptables_unit_owned "$@"; then
         systemctl disable --now hy2-iptables.service >/dev/null 2>&1 || true
         rm -f -- /etc/systemd/system/hy2-iptables.service >/dev/null 2>&1 || true
     fi
@@ -3552,6 +3571,9 @@ setup_iptables_port_hopping() {
     local s_port="$2"
     local e_port="$3"
     local hop_skip=""
+    # 延迟执行时元数据已写入新端口，必须用旧快照识别并清理历史规则。
+    local -a previous=()
+    if (( $# >= 5 )); then previous=("$4" "$5"); fi
 
     if [[ ! "$l_port" =~ ^[1-9][0-9]{0,4}$ || ! "$s_port" =~ ^[1-9][0-9]{0,4}$ || ! "$e_port" =~ ^[1-9][0-9]{0,4}$ ]] \
             || (( 10#$l_port < 1 || 10#$l_port > 65535 || 10#$s_port < 1 || 10#$s_port > 65535 || 10#$e_port < 1 || 10#$e_port > 65535 || 10#$s_port > 10#$e_port )); then
@@ -3571,14 +3593,14 @@ setup_iptables_port_hopping() {
     elif ! iptables -t nat -S PREROUTING >/dev/null 2>&1; then
         hop_skip="iptables 的 nat 表不可用（常见于 OpenVZ / LXC 容器）"
     else
-        if [[ -e /etc/systemd/system/hy2-iptables.service ]] && ! _hy2_iptables_unit_owned; then
+        if [[ -e /etc/systemd/system/hy2-iptables.service ]] && ! _hy2_iptables_unit_owned "${previous[@]}"; then
             log_err "发现同名但不属于本安装器的 hy2-iptables.service，拒绝覆盖。"
             return 1
         fi
 
         log_step "配置 iptables 端口跳跃转发规则 (${s_port}-${e_port} -> ${l_port})..."
 
-        clear_all_hopping_rules
+        clear_all_hopping_rules "${previous[@]}"
 
         # 注入新规则 (IPv4 + IPv6)
         # BUGFIX #12: 同时加 PREROUTING + OUTPUT 链, 这样本机 loopback 拨测也能跳到主监听端口
@@ -3586,7 +3608,7 @@ setup_iptables_port_hopping() {
         # 20000-40000 端口的 UDP（游戏、WebRTC、VoIP）也被 REDIRECT 到本机监听口，直接断流。
         if ! iptables -t nat -A PREROUTING -p udp --dport "${s_port}:${e_port}" -m comment --comment hy2-installer -j REDIRECT --to-ports "${l_port}" \
                 || ! iptables -t nat -A OUTPUT -p udp -m addrtype --dst-type LOCAL --dport "${s_port}:${e_port}" -m comment --comment hy2-installer -j REDIRECT --to-ports "${l_port}"; then
-            clear_all_hopping_rules
+            clear_all_hopping_rules "${previous[@]}"
             hop_skip="iptables 添加 nat 转发规则失败"
         fi
     fi
@@ -3598,7 +3620,7 @@ setup_iptables_port_hopping() {
         HOP_START=""
         HOP_END=""
         HOP_PORT_RANGE=""
-        if _hy2_iptables_unit_owned; then
+        if _hy2_iptables_unit_owned "${previous[@]}"; then
             systemctl disable --now hy2-iptables.service >/dev/null 2>&1 || true
             rm -f /etc/systemd/system/hy2-iptables.service >/dev/null 2>&1 || true
         fi
@@ -4178,7 +4200,7 @@ _LOOPBACK_OPENER = urllib.request.build_opener(
     _NoRedirectHandler(),
 )
 
-def restart_and_verify(port):
+def restart_and_verify(port, settle=False):
     try:
         subprocess.run(['systemctl', 'reset-failed', 'hysteria-portal'], timeout=15)
     except (OSError, subprocess.TimeoutExpired):
@@ -4187,6 +4209,12 @@ def restart_and_verify(port):
         result = subprocess.run(['systemctl', 'restart', 'hysteria-portal'], timeout=30)
         if result.returncode:
             return False
+        if settle:
+            # 刷新入口保留延迟复查，防止 Type=simple 已返回但新进程随即崩溃。
+            time.sleep(3)
+            active = subprocess.run(['systemctl', 'is-active', '--quiet', 'hysteria-portal'], timeout=15)
+            if active.returncode:
+                return False
     except (OSError, subprocess.TimeoutExpired):
         return False
     url = 'http://127.0.0.1:%d/api/health' % port
@@ -4218,10 +4246,10 @@ def stop_before_restore():
         return '无法执行门户停服命令：%s' % err
 
 
-def apply_bundle(dest, stage, files, download=None):
-    upgrade = download is not None
-    if upgrade:
+def apply_bundle(dest, stage, files, download=None, refresh=False):
+    if download is not None or refresh:
         port = read_port(dest)
+    if download is not None:
         for name in files:
             regular(download / name)
             shutil.copyfile(download / name, stage / name)
@@ -4230,14 +4258,15 @@ def apply_bundle(dest, stage, files, download=None):
     new_start_attempted = False
     try:
         tx.publish()
-        if not upgrade:
+        if download is None and not refresh:
             return
         # 即便整包无变化也可能需要修复旧配置并验证服务。
-        result = subprocess.run(['bash', str(download / 'repair-config.sh')], timeout=120)
+        repair = stage / 'refresh-config.sh' if refresh else download / 'repair-config.sh'
+        result = subprocess.run(['bash', str(repair)], timeout=120)
         if result.returncode:
-            raise RuntimeError('门户配置自愈失败')
+            raise RuntimeError('门户刷新失败' if refresh else '门户配置自愈失败')
         new_start_attempted = True
-        if not restart_and_verify(port):
+        if not (restart_and_verify(port, settle=True) if refresh else restart_and_verify(port)):
             raise RuntimeError('新门户启动或健康检查失败')
     except Exception as exc:
         if not tx.written:
@@ -4265,12 +4294,12 @@ def apply_bundle(dest, stage, files, download=None):
 
 def main(mode, destination, source, *files):
     dest, source = pathlib.Path(destination), pathlib.Path(source)
-    if (mode not in ('install', 'upgrade') or len(files) != 6 or len(set(files)) != 6
+    if (mode not in ('install', 'upgrade', 'refresh') or len(files) != 6 or len(set(files)) != 6
             or any(pathlib.Path(name).name != name or not name.endswith('.py') for name in files)):
         sys.exit('门户发布参数不完整，保留全部旧文件')
     with publication_lock(dest):
-        if mode == 'install':
-            apply_bundle(dest, source, files)
+        if mode in ('install', 'refresh'):
+            apply_bundle(dest, source, files, refresh=mode == 'refresh')
         else:
             # 下载目录不一定与门户同一文件系统，必须先完整复制到该目录下的私有暂存区。
             with tempfile.TemporaryDirectory(prefix='.portal-bundle-', dir=dest) as stage:
@@ -4439,7 +4468,7 @@ import json, os, stat, sys
 p = sys.argv[1]
 if os.path.islink(p):
     sys.exit(1)
-fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
 try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
@@ -4464,8 +4493,7 @@ if 'suspended' not in ts or ts['suspended'] is False:
     sys.exit(0)
 sys.exit(1)
 PYCORESUSP
-            _val="$(jq -r '.traffic_suspend.suspended // false' "$_pj" 2>/dev/null)" || return 1
-            [[ "$_val" == "false" ]]
+            return 0
         else
             _val="$(jq -r 'if type=="object" then if (.traffic_suspend == null) then "false" elif (.traffic_suspend|type)=="object" then if ((.traffic_suspend | has("suspended") | not) or (.traffic_suspend.suspended == false)) then "false" elif (.traffic_suspend.suspended == true) then "true" else "invalid" end else "invalid" end else "invalid" end' "$_pj" 2>/dev/null)" || return 1
             [[ "$_val" == "false" ]]
@@ -5400,9 +5428,21 @@ portal_ensure_py() {
         [[ -n "$tmpdir" ]] && rm -rf "$tmpdir"
         return 1
     fi
-    local bundle_program
+    local bundle_program mode=install
+    if [[ "${1:-}" == refresh ]]; then
+        mode=refresh
+        # 在私有暂存目录生成受控回调，由整包事务在发布锁内执行。
+        # 仅传入已验证的路径与域名，排除调用者的凭据和其它环境变量。
+        {
+            printf 'set -eo pipefail\nHY2_DIR=%q\nHY2_CONFIG=%q\nHY2_META_FILE=%q\nHY2_CERT_DIR=%q\nSERVER_NAME=%q\n' \
+                "$HY2_DIR" "$HY2_CONFIG" "$HY2_META_FILE" "$HY2_CERT_DIR" "${SERVER_NAME:-${HY2_DOMAIN:-}}" &&
+            declare -f log_err log_info log_warn traffic_suspended traffic_stats_secret portal_write_meter_config \
+                config_tls_cert sync_cert_meta _refresh_live_config &&
+            printf '_refresh_live_config\n'
+        } > "$stage/refresh-config.sh" || return 1
+    fi
     if ! bundle_program="$(_portal_bundle_program)" || [[ -z "$bundle_program" ]] ||
-       ! python3 -I - install "$dest_dir" "$stage" $PORTAL_FILES $METER_FILES <<< "$bundle_program"; then
+       ! python3 -I - "$mode" "$dest_dir" "$stage" $PORTAL_FILES $METER_FILES <<< "$bundle_program"; then
         log_err "写入门户整包失败，请查看上方具体原因及备份位置。"
         rm -rf "$stage"
         [[ -n "$tmpdir" ]] && rm -rf "$tmpdir"
@@ -5410,6 +5450,7 @@ portal_ensure_py() {
     fi
     rm -rf "$stage"
     [[ -n "$tmpdir" ]] && rm -rf "$tmpdir"
+    [[ "$mode" != refresh ]] || return 0
     # 安装流程先只取包（见 generate_server_config），计量配置等 config.yaml 写完再做。
     if [[ "${PORTAL_BUNDLE_ONLY:-0}" == "1" ]]; then
         log_info "门户程序已就位: ${dest_dir}/portal.py + portal_assets.py + 计量模块"
@@ -5423,7 +5464,8 @@ portal_ensure_py() {
 portal_write_meter_config() {
     local dest_dir="${1:-$HY2_DIR}" mode="${2:-install}" _meter_secret=""
     # 安装可以复用先前生成的密钥。独立升级工具不能继承调用者指定的密钥。
-    if [[ "$mode" == upgrade ]]; then
+    local _meter_repaired=0
+    if [[ "$mode" == upgrade || "$mode" == refresh ]]; then
         local METER_SECRET=""
     fi
     # 计量配置：secret 取自本机 config.yaml 的 trafficStats，
@@ -5436,13 +5478,18 @@ portal_write_meter_config() {
     # 而安装**看起来完全成功**。这是本项目最忌的静默降级。
     # 现在改为：先尝试幂等补写 trafficStats 段；补不上就硬失败返回 1。
     _meter_secret="$(traffic_stats_secret "$HY2_CONFIG")" || return 1
-    if [[ -z "$_meter_secret" ]]; then
-        log_warn "config.yaml 缺 trafficStats 段，正在幂等补写以满足真实计量..."
-        local _meter_secret_cand="${METER_SECRET:-}"
+    # 合法密钥也可能缺少本地监听地址，不能将其误判为需要轮换密钥。
+    if [[ -z "$_meter_secret" ]] || { [[ -f "$HY2_CONFIG" ]] && ! awk '
+        /^trafficStats:[[:space:]]*(#.*)?$/ { inside=1; next }
+        /^[^[:space:]#]/ { inside=0 }
+        inside && /^[[:space:]]+listen:[[:space:]]*[^[:space:]#]/ { found=1 }
+        END { exit !found }' "$HY2_CONFIG"; }; then
+        log_warn "config.yaml 的 trafficStats 不完整，正在补齐真实计量配置..."
+        local _meter_secret_cand="${_meter_secret:-${METER_SECRET:-}}"
         if [[ -z "$_meter_secret_cand" ]]; then
             _meter_secret_cand="$(openssl rand -hex 16)" || return 1
         fi
-        if [[ ! "$_meter_secret_cand" =~ ^[A-Za-z0-9._-]{8,128}$ ]]; then
+        if [[ ! "$_meter_secret_cand" =~ ^[A-Za-z0-9._-]{8,128}$ && -z "$_meter_secret" ]]; then
             log_err "METER_SECRET 包含非法字符或长度不合法，已中止写入 config.yaml。"
             return 1
         fi
@@ -5451,14 +5498,16 @@ portal_write_meter_config() {
         # masquerade 之前；若找不到锚点则追加到末尾（hysteria 对顶层键顺序不敏感）。
         # 独立工具通过 declare -f 生成，避免把含 heredoc 的命令直接写在 if 条件里。
         {
-            HY2_METER_MODE="$mode" python3 -I - "$HY2_CONFIG" "$METER_SECRET" <<'PYEOF'
+            HY2_METER_MODE="$mode" HY2_KEEP_METER_KEY="${_meter_secret:+1}" python3 -I - "$HY2_CONFIG" "$METER_SECRET" <<'PYEOF'
 import os, re, stat, sys, tempfile
 path, secret = sys.argv[1], sys.argv[2]
 parent = os.path.dirname(os.path.abspath(path))
 if os.path.islink(parent) or os.path.islink(path):
     sys.exit('配置目录或 config.yaml 不允许为符号链接')
-upgrade = os.environ.get('HY2_METER_MODE') == 'upgrade'
-if not re.fullmatch(r'[A-Za-z0-9._-]{8,128}', secret):
+upgrade = os.environ.get('HY2_METER_MODE') in ('refresh', 'upgrade')
+keep_secret = os.environ.get('HY2_KEEP_METER_KEY') == '1'
+pattern = r'[A-Za-z0-9._~+/=-]{8,128}' if keep_secret else r'[A-Za-z0-9._-]{8,128}'
+if not re.fullmatch(pattern, secret):
     sys.exit('计量密钥格式非法')
 rflags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
 rfd = os.open(path, rflags)
@@ -5495,16 +5544,26 @@ else:
     section = lines[begin:end]
     indent = next((line[:len(line) - len(line.lstrip())] for line in section
                    if line.strip() and not line.lstrip().startswith('#')), '  ')
+    listen = [i for i in range(begin, end) if re.match(r'^\s+listen\s*:', lines[i])]
+    if len(listen) > 1:
+        sys.exit('trafficStats.listen 重复，拒绝自动修改')
+    missing = []
+    if not listen:
+        missing.append(indent + 'listen: 127.0.0.1:19996\n')
+    elif re.fullmatch(r'\s+listen\s*:\s*(?:#.*)?\s*', lines[listen[0]]):
+        lines[listen[0]] = indent + 'listen: 127.0.0.1:19996\n'
     entry = indent + 'secret: %s\n' % secret
     keys = [i for i in range(begin, end) if re.match(r'^\s+secret\s*:', lines[i])]
-    if keys:
+    if not keys:
+        missing.append(entry)
+    if missing:
+        if not lines[end - 1].endswith('\n'):
+            lines[end - 1] += '\n'
+        lines[end:end] = missing
+    if keys and not keep_secret:
         lines[keys[0]] = entry
         for i in reversed(keys[1:]):
             del lines[i]
-    else:
-        if not lines[end - 1].endswith('\n'):
-            lines[end - 1] += '\n'
-        lines.insert(end, entry)
     s = ''.join(lines)
 fd, tmp_path = tempfile.mkstemp(prefix='.config.yaml.repair.', dir=parent)
 try:
@@ -5536,9 +5595,7 @@ PYEOF
             return 1
         fi
         _meter_secret="$_verified_secret"
-        if [[ "$mode" == upgrade ]]; then
-            _restart_after_meter_repair || return 1
-        fi
+        _meter_repaired=1
     fi
     if [[ -z "$_meter_secret" ]]; then
         log_err "无法在 ${HY2_CONFIG} 中建立 trafficStats.secret —— 真实计量无法启用。"
@@ -5566,7 +5623,10 @@ with open(sys.argv[1], "wb") as fh:
         return 1
     fi
     unset _meter_secret
-    if [[ "$mode" == upgrade ]]; then
+    if [[ "$mode" == upgrade || "$mode" == refresh ]]; then
+        if (( _meter_repaired )); then
+            _restart_after_meter_repair || return 1
+        fi
         log_info "计量配置已生成（真实计量启用）"
     else
         log_info "门户程序已就位: ${dest_dir}/portal.py + portal_assets.py + 计量模块"
@@ -5778,6 +5838,26 @@ sync_cert_meta() {
     return 0
 }
 
+# 仅在整包刷新事务中调用，回调失败时由持锁的发布程序恢复原版程序。
+_refresh_live_config() {
+    _restart_after_meter_repair() {
+        if traffic_suspended; then
+            log_warn "节点已停用或状态不可读，暂不重启核心。"
+        elif systemctl is-active --quiet hysteria-server; then
+            systemctl restart hysteria-server || { log_err "计量修复后核心重启失败。"; return 1; }
+        fi
+    }
+    portal_write_meter_config "$HY2_DIR" refresh || return 1
+    if ! sync_cert_meta; then
+        log_err "证书元数据同步失败，未刷新门户。"
+        return 1
+    fi
+    if ! python3 -E -s "$HY2_DIR/portal.py" refresh "$HY2_META_FILE"; then
+        log_err "portal.py refresh 失败，未报告刷新成功。"
+        return 1
+    fi
+}
+
 refresh_portal() {
     # 只要求 portal.json：portal-access.json 丢失时 refresh 会重建一份凭据
     # （保留 token / API Key / 用户），不该让「刷新页面」直接失败（2026-10-30 修）。
@@ -5793,37 +5873,17 @@ refresh_portal() {
         return 1
     fi
     [[ -f "$HY2_DIR/portal.json" ]] || { log_err "未找到已有网页配置，请先安装。"; return 1; }
-    if ! portal_ensure_py; then
-        log_err "门户文件更新或完整性验证失败，保留现有门户服务。"
+    # 重配已持核心操作锁，独立刷新则在子 shell 内取得同一锁。返回时由内核释放。
+    if ! (
+        if [[ -z "${_INSTALLER_CORE_LOCK_FD:-}" ]]; then
+            acquire_installer_core_lock || exit 1
+        fi
+        portal_ensure_py refresh || exit 1
+    ); then
+        log_err "门户刷新或完整性验证失败，请检查上方错误及备份位置。"
         return 1
     fi
-    chmod 644 "$HY2_DIR/portal.py"
-    # 证书可能已被带外替换（Caddy 续期 / 手工换证），先自愈信任模型再 refresh，
-    # 否则 refresh 出来的订阅仍带漂移的 sni。
-    if ! sync_cert_meta; then
-        log_err "证书元数据同步失败，未刷新门户。"
-        return 1
-    fi
-    # 老装机此前没有证书自愈单元 —— 借着刷新顺带补齐（幂等，重复调用无副作用）。
     setup_cert_selfheal >/dev/null 2>&1 || log_warn "证书自愈单元未能补齐，门户刷新继续；请稍后检查 systemd。"
-    if ! python3 -E -s "$HY2_DIR/portal.py" refresh "$HY2_META_FILE"; then
-        log_err "portal.py refresh 失败，未报告刷新成功。"
-        return 1
-    fi
-    systemctl reset-failed hysteria-portal 2>/dev/null || true
-    if ! systemctl restart hysteria-portal; then
-        log_err "门户重启命令失败；原服务状态可能仍在运行，请检查日志。"
-        return 1
-    fi
-    # 与 restart_portal 同理等几秒再确认（2026-11-12 修）：Type=simple 下 restart 一 fork 就返回，
-    # 刚换上的门户文件 import 失败时零点几秒后才退出，旧实现紧接着查 is-active 照样是 active，
-    # 报「网页已更新」—— 而门户是 Hy2 的鉴权后端，它起不来所有用户都连不上。
-    sleep 3
-    if ! systemctl is-active --quiet hysteria-portal; then
-        log_err "门户重启失败（Hy2 鉴权后端不可用），最近日志："
-        journalctl -u hysteria-portal -n 15 --no-pager >&2 || true
-        return 1
-    fi
     log_info "网页已更新，节点参数和登录凭据保持不变。"
 }
 
@@ -6121,6 +6181,11 @@ install_warp_local_proxy() {
     WP_BIN="/usr/local/bin/wireproxy"
     HY2_WARP_OWNED_MARKER="${HY2_DIR}/.hy2-warp-owned"
     HY2_WGCF_OWNED_MARKER="${HY2_DIR}/.hy2-wgcf-owned"
+    if [[ -L "$HY2_DIR" || ( -e "$HY2_DIR" && ! -d "$HY2_DIR" ) ]]; then
+        log_err "WARP 配置目录不得为符号链接或普通文件。"
+        return 1
+    fi
+    (umask 077; mkdir -p -- "$HY2_DIR") && chmod 700 -- "$HY2_DIR" || return 1
     local _wpath
     for _wpath in "$WGCF_BIN" "$WP_BIN" "$HY2_WARP_OWNED_MARKER" "$WGCF_DIR" "$WGCF_ACCT" "$WGCF_CONF" /etc/wireguard/wp.conf /etc/systemd/system/wireproxy.service /usr/local/bin/hy2-warp-watchdog.sh /etc/systemd/system/hy2-warp-watchdog.service /etc/systemd/system/hy2-warp-watchdog.timer; do
         if [[ -L "$_wpath" ]]; then
@@ -7068,23 +7133,14 @@ awg_fetch_ctl() {
     trap 'trap - RETURN; [[ -n "${tmp:-}" ]] && rm -f -- "$tmp"; [[ -n "${staged:-}" ]] && rm -f -- "$staged"' RETURN
 
     # 只解析一次，三个源都读同一快照；解析失败就放弃，绝不回退到浮动 main。
-    ref="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${AWG_REPO}/commits/main" 2>/dev/null |
-        python3 -I -c 'import json,re,sys
-obj=json.load(sys.stdin)
-s=obj.get("sha","") if isinstance(obj, dict) else ""
-assert isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s); print(s)' 2>/dev/null)" || ref=""
+    ref="$(portal_resolve_main)" || ref=""
     if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
         log_err "无法把 main 固定到具体 commit，已放弃获取 awgctl.sh（不回退到浮动 main）"
         return 1
     fi
-
-    # 预期 blob 身份：走 contents API 的 JSON（只回一个 sha，不用下载内容）。
-    expected="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 -H "Accept: application/vnd.github+json" \
-        "https://api.github.com/repos/${AWG_REPO}/contents/awgctl.sh?ref=${ref}" 2>/dev/null |
-        python3 -I -c 'import json,re,sys
-obj=json.load(sys.stdin)
-s=obj.get("sha","") if isinstance(obj, dict) else ""
-assert isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s); print(s)' 2>/dev/null)" || expected=""
+    # 与门户共用官方清单及固定提交归档，拒绝不完整或冲突的身份。
+    expected="$(portal_remote_blob_shas "$ref" awgctl.sh)" || expected=""
+    expected="${expected#awgctl.sh }"
     if [[ ! "$expected" =~ ^[0-9a-f]{40}$ ]]; then
         log_err "无法取得 awgctl.sh@${ref} 的预期 blob 身份，已放弃获取（不做无身份比对的下载）"
         return 1
@@ -7531,12 +7587,17 @@ uninstall_amneziawg() {
         return 0
     fi
 
-    if ! "$AWG_CTL_BIN" uninstall; then
-        log_err "AmneziaWG 卸载失败，已保留控制工具；请修复服务问题后重试。"
-        return 1
-    fi
-    rm -f "$AWG_CTL_BIN"
-    log_info "AmneziaWG 已卸载，控制工具也已移除。"
+    # 保留打开的旧文件直到检查结束，避免重装时复用同名路径或索引节点。
+    {
+        if ! "$AWG_CTL_BIN" uninstall; then
+            log_err "AmneziaWG 卸载失败，已保留控制工具；请修复服务问题后重试。"
+            return 1
+        fi
+        if [[ ! -L "$AWG_CTL_BIN" && "$AWG_CTL_BIN" -ef /proc/self/fd/8 ]]; then
+            rm -f -- "$AWG_CTL_BIN" || return 1
+        fi
+    } 8<"$AWG_CTL_BIN" || return 1
+    log_info "AmneziaWG 已卸载。"
     return 0
 }
 
@@ -7560,7 +7621,7 @@ update_amneziawg() {
 # ------------------------------------------------ AmneziaWG 子菜单
 menu_amneziawg() {
     check_root
-    if ! awg_ensure_ctl; then
+    if awg_is_installed && ! awg_ensure_ctl; then
         log_err "AmneziaWG 控制工具不可用，请检查网络后重试。"
         return 1
     fi
@@ -7572,7 +7633,11 @@ menu_amneziawg() {
         echo -e "${GREEN}                    AmneziaWG 管理控制台                          ${PLAIN}"
         echo -e "${BLUE}       GitHub: https://github.com/${AWG_REPO}    ${PLAIN}"
         echo -e "${CYAN}================================================================${PLAIN}"
-        "$AWG_CTL_BIN" status 2>/dev/null | sed 's/^/  /' || true
+        if awg_is_installed; then
+            "$AWG_CTL_BIN" status 2>/dev/null | sed 's/^/  /' || true
+        else
+            echo "  AmneziaWG 尚未安装。"
+        fi
         echo -e "${CYAN}----------------------------------------------------------------${PLAIN}"
         echo -e "  ${GREEN}1.${PLAIN} 安装 / 重装 AmneziaWG"
         echo -e "  ${GREEN}2.${PLAIN} 新增客户端并导出配置"
@@ -7590,9 +7655,17 @@ menu_amneziawg() {
 
         case "$sub" in
             1) install_amneziawg || true ;;
-            2) awg_menu_add_peer || true ;;
-            3) echo ""; "$AWG_CTL_BIN" peer-list || true ;;
-            4) awg_menu_del_peer || true ;;
+            2|3|4)
+                if ! awg_is_installed; then
+                    log_err "AmneziaWG 尚未安装，请先选择 1 安装。"
+                else
+                    case "$sub" in
+                        2) awg_menu_add_peer || true ;;
+                        3) echo ""; "$AWG_CTL_BIN" peer-list || true ;;
+                        4) awg_menu_del_peer || true ;;
+                    esac
+                fi
+                ;;
             5)
                 if awg_is_installed; then
                     update_amneziawg || true
@@ -7656,7 +7729,8 @@ traffic_suspended() {
     fi
     [[ ! -L "$_pj" && -f "$_pj" && -r "$_pj" ]] || return 0
     if command -v python3 >/dev/null 2>&1 && python3 -I -c 'import json' >/dev/null 2>&1; then
-        if python3 -I - "$_pj" 2>/dev/null <<'PYTRAFFICSUSP'
+        # declare -f 生成刷新回调时，条件里的 here-document 须使用命令组保留边界。
+        if { python3 -I - "$_pj" 2>/dev/null <<'PYTRAFFICSUSP'
 import json, os, stat, sys
 p = sys.argv[1]
 if os.path.islink(p):
@@ -7686,7 +7760,7 @@ if 'suspended' not in ts or ts['suspended'] is False:
     sys.exit(0)
 sys.exit(1)
 PYTRAFFICSUSP
-        then
+        }; then
             return 1
         fi
         return 0
@@ -8444,9 +8518,13 @@ _run_server_setup() {
         acquire_installer_core_lock || exit 1
         trap 'release_installer_core_lock' EXIT
 
-        # 重配一定要备份。命令行重装即使只剩元数据也需要可恢复的快照。
-        if [[ "$_setup_mode" == reconfigure || -f "$HY2_CONFIG" ||
-              ( "$_setup_mode" == cli && -f "$HY2_META_FILE" ) ]]; then
+        # 即使只保留门户数据，重装也必须保留恢复点。
+        if [[ -L "$HY2_DIR/portal.json" ]]; then
+            log_err "${HY2_DIR}/portal.json 不允许为符号链接，已拒绝重装以保护现有门户数据。"
+            exit 1
+        fi
+        if [[ "$_setup_mode" == reconfigure || -f "$HY2_CONFIG" || -f "$HY2_META_FILE" ||
+              -f "$HY2_DIR/portal.json" || -f "$HY2_DIR/portal-access.json" ]]; then
             backup_state_before_reconfigure || exit 1
         fi
         if [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]]; then
@@ -8457,10 +8535,6 @@ _run_server_setup() {
 
         if [[ "$_setup_mode" == cli ]]; then
             # 沿用现有登录、密钥、订阅与用户。显式 HY2_PRESERVE_PORTAL=0 才重建。
-            if [[ -L "$HY2_DIR/portal.json" ]]; then
-                log_err "${HY2_DIR}/portal.json 不允许为符号链接，已拒绝重装以保护现有门户数据。"
-                exit 1
-            fi
             if [[ -f "$HY2_DIR/portal.json" ]]; then
                 PRESERVE_PORTAL="${HY2_PRESERVE_PORTAL:-1}"
             fi
@@ -8482,7 +8556,7 @@ _run_server_setup() {
         _setup_step setup_system_firewall "$LISTEN_PORT" "$HOP_START" "$HOP_END"
         _planned_hop="${HOP_PORT_RANGE:-}"
         if [[ -n "$_planned_hop" && -n "${HOP_START:-}" && -n "${HOP_END:-}" ]]; then
-            _setup_step setup_iptables_port_hopping "$LISTEN_PORT" "$HOP_START" "$HOP_END"
+            _setup_step setup_iptables_port_hopping "$LISTEN_PORT" "$HOP_START" "$HOP_END" "$_old_listen" "$_old_hop"
             if [[ -n "${HOP_PORT_RANGE:-}" ]]; then
                 _hop_applied=1
                 log_info "端口跳跃已默认自动启用: UDP ${HOP_PORT_RANGE} -> ${LISTEN_PORT}"
@@ -8512,7 +8586,11 @@ flow_install() {
     refuse_if_suspended || return 1
     # 已装机再按「1」会重生成配置、可能换掉端口/密码/证书，
     # 已发放的客户端配置随之失效 —— 必须让用户确认一次。
-    if [[ -f "$HY2_CONFIG" ]]; then
+    if [[ -L "$HY2_DIR/portal.json" ]]; then
+        log_err "portal.json 不允许为符号链接，已拒绝重装。"
+        return 1
+    fi
+    if [[ -f "$HY2_CONFIG" || -f "$HY2_DIR/portal.json" || -f "$HY2_META_FILE" ]]; then
         echo
         log_warn "检测到本机已安装 Hysteria 2。"
         log_warn "继续将重新生成服务端配置；若中途更换了端口/密码/证书，"
@@ -8534,7 +8612,7 @@ flow_update_core() {
     require_installed || return 1
     # 与门户终端升级共享同一锁，串行保护备份、替换、重启和回滚整个事务。
     local update_lock_fd="" rollback_file="" _lock_file="${HY2_DIR}/.core-operation.lock" _old_umask=""
-    local _core_trap='trap - RETURN; [[ -n "${rollback_file:-}" ]] && rm -f "$rollback_file"; [[ -n "${update_lock_fd:-}" ]] && exec {update_lock_fd}>&- 2>/dev/null || true'
+    local _core_trap='trap - RETURN; [[ -n "${rollback_file:-}" ]] && rm -f "$rollback_file"; [[ -n "${update_lock_fd:-}" ]] && { exec {update_lock_fd}>&-; } 2>/dev/null || true'
     trap "$_core_trap" RETURN
     if [[ -L "$_lock_file" ]]; then
         log_err "核心升级锁路径不得为符号链接: ${_lock_file}"

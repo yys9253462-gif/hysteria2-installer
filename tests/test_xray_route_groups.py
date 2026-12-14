@@ -89,7 +89,8 @@ class XrayRouteGroupTests(unittest.TestCase):
 
         def read(path, *, strict=False):
             seen.append(tuple(self.held))
-            current = self.inbounds if strict else self.inbounds + [changed]
+            self.assertTrue(strict)
+            current = self.inbounds if not self.held else self.inbounds + [changed]
             return {'inbounds': copy.deepcopy(current)}
 
         self.read.side_effect = read

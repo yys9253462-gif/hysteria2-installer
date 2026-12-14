@@ -207,7 +207,7 @@ class Batch67SecurityAndReliabilityGuardsTests(unittest.TestCase):
         fn_ok = _extract_fn(src, 'portal_files_ok')
         fn_ensure = _extract_fn(src, 'portal_ensure_py')
         fn_awg = _extract_fn(src, 'awg_ensure_ctl')
-        fn_refresh = _extract_fn(src, 'refresh_portal')
+        fn_refresh = _extract_fn(src, '_refresh_live_config')
         fn_setup = _extract_fn(src, 'setup_portal')
         fn_selfheal = _extract_fn(src, '_write_selfheal_files')
 
