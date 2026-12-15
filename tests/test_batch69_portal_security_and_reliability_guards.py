@@ -830,7 +830,8 @@ class Batch69PortalSecurityAndReliabilityGuardsTests(unittest.TestCase):
                 d_lock = _TrackingLock()
                 seen = {}
 
-                def spy_save():
+                def spy_save(*, protocol_update):
+                    self.assertFalse(protocol_update[cfg_key]['enabled'])
                     seen['locks'] = (core_lock.depth, file_lock.depth, proto_lock.depth, d_lock.depth)
                     raise OSError('disk full')
 

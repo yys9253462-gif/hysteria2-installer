@@ -39,7 +39,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 
 import portal  # noqa: E402
-from portal_handler_fixture import bind_account_views, empty_service_path  # noqa: E402
+from portal_handler_fixture import bind_account_views, empty_service_path, managed_gost_paths  # noqa: E402
 from test_hash_routing import NODE, page_model, run_portal_page  # noqa: E402
 
 PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8')
@@ -520,7 +520,7 @@ class HardTripAntiReviveAndReasonsCoexistenceTests(unittest.TestCase):
                 'data': data,
                 'data_lock': threading.RLock(),
                 'traffic_suspend_lock': threading.Lock(),
-                'Path': empty_service_path,
+                'Path': managed_gost_paths(self),
                 'node_quota_lock': threading.Lock(),
                 'quota_saves': portal.QuotaSaveSchedule(time.monotonic()),  # 故意设成刚刚落盘，验证超额瞬间能绕过 60 秒节流！
                 'TRAFFIC_SUSPEND_UNITS': ('hysteria-server', 'xray', 'gost', 'amneziawg-server',

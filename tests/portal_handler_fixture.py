@@ -2,6 +2,7 @@
 import ast
 import copy
 import functools
+import tempfile
 import types
 import threading
 from pathlib import Path
@@ -93,6 +94,7 @@ def bind_account_views(namespace):
     """给独立编译的读写处理器绑定当前夹具的数据和锁。"""
     import portal
 
+    namespace.setdefault('traffic_suspend_lock', threading.RLock())
     if 'data' in namespace and 'accounts' not in namespace:
         lock = namespace.setdefault('data_lock', threading.RLock())
         writer = namespace.setdefault('state_write_lock', threading.RLock())
@@ -120,6 +122,22 @@ def with_routes(fn, namespace):
 def empty_service_path(_path):
     """无本地安装记录的服务环境，避免读取测试宿主机的真实 systemd 配置。"""
     return types.SimpleNamespace(exists=lambda: False, is_symlink=lambda: False)
+
+
+def managed_gost_paths(test):
+    """只为需要启停 GOST 的用例提供托管单元、二进制占位文件和归属标记。"""
+    directory = tempfile.TemporaryDirectory()
+    test.addCleanup(directory.cleanup)
+    root = Path(directory.name)
+    (root / 'gost.service').write_text('[Service]\nExecStart=/usr/local/bin/gost -C /etc/hysteria/gost.yml\n')
+    (root / '.hy2-gost-owned').touch()
+    (root / 'gost').touch()
+
+    def service_path(name):
+        if name in ('/etc/systemd/system/gost.service', '/etc/hysteria/.hy2-gost-owned', '/usr/local/bin/gost'):
+            return root / Path(name).name
+        return empty_service_path(name)
+    return service_path
 
 
 def load_suspension(*, subprocess, **overrides):

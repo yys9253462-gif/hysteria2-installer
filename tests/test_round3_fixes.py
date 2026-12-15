@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import portal  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from portal_handler_fixture import bind_account_views, load_suspension  # noqa: E402
+from portal_handler_fixture import bind_account_views, load_suspension, managed_gost_paths  # noqa: E402
 
 TREE = ast.parse((ROOT / 'portal.py').read_text(encoding='utf-8'))
 
@@ -57,6 +57,7 @@ class SuspensionResumeTest(unittest.TestCase):
             ok = not (cmd[1] == 'start' and cmd[2] in failing)
             return SimpleNamespace(returncode=0 if ok else 1, stdout='active\n')
         fn = load_suspension(
+            Path=managed_gost_paths(self),
             data=data, data_lock=threading.RLock(), save_data=mock.Mock(),
             subprocess=SimpleNamespace(run=run), _unit_active=lambda unit: True,
             TRAFFIC_SUSPEND_UNITS=('hysteria-server', 'xray', 'gost', 'amneziawg-server'),
@@ -68,7 +69,8 @@ class SuspensionResumeTest(unittest.TestCase):
         resume, _ = self.build(data, failing={'xray'})
         state, results = resume(False)
         self.assertEqual(results, {'hysteria-server': True, 'xray': False})
-        self.assertEqual(state, {'suspended': True, 'units': ['xray'], 'since': 1})
+        self.assertEqual(state, {'suspended': True, 'units': ['xray'], 'since': 1,
+                                 'resume_units': ['hysteria-server', 'xray']})
         # 控制台下一轮再恢复：这次只去启动上次失败的 xray。
         resume, calls = self.build(data)
         state, results = resume(False)
@@ -78,8 +80,9 @@ class SuspensionResumeTest(unittest.TestCase):
 
     def test_clean_resume_clears_state(self):
         data = {'traffic_suspend': {'suspended': True, 'units': ['gost'], 'since': 1}}
-        resume, _ = self.build(data)
+        resume, calls = self.build(data)
         self.assertEqual(resume(False)[0], {'suspended': False})
+        self.assertIn(['systemctl', 'start', 'gost'], calls)
 
     def test_suspend_records_running_units(self):
         data = {}
