@@ -13901,7 +13901,7 @@ def _make_user_change_routes(
                             else:
                                 replayed = True
                     else:
-                        # 无业务 ID 时只保护尚未确认的同笔重试；成功回包前清除，允许连续续费。
+                        # 只有明确报错过的旧请求才允许重放。同步中的相同增量也可能是另一笔续费。
                         retry = u.get('_renew_retry')
                         replayed = (isinstance(retry, list) and len(retry) == 2 and retry[0] == delta
                                     and type(retry[1]) is int and 0 <= now_ts - retry[1] <= 300)
@@ -13953,9 +13953,6 @@ def _make_user_change_routes(
                                     # 请求回执、同步待办与实际权益同次落盘，每户只保留最近 32 笔。
                                     u['_renew_receipts'] = dict(list(receipts.items())[-31:])
                                     u['_renew_receipts'][request_id] = delta
-                                else:
-                                    # 首次落盘即保护重试，不能等到同步失败后再要求磁盘可写。
-                                    retry = u['_renew_retry'] = [delta, int(now_ts)]
                                 u['_renew_sync_pending'] = secrets.token_hex(16)
                                 cleared = _clear_restored_pending_revocation_in_lock(data, user_id)
                             generation = u.get('_renew_sync_pending')
@@ -13969,7 +13966,7 @@ def _make_user_change_routes(
                     except Exception:
                         with data_lock:
                             _restore_user_fields(u, previous, ('expires_at', 'limit_bytes', '_renew_receipts',
-                                                               '_renew_retry', '_renew_sync_pending'))
+                                                               '_renew_sync_pending'))
                             if cleared:
                                 data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
                         conflict = (503, 'Renewal save failed; disk state may require verification')
@@ -13985,17 +13982,22 @@ def _make_user_change_routes(
                     _log_ignored('renew_sync', exc)
                     synced = False
                 pending = pending or not page_ok or not synced
-            if not pending and (generation or not request_id):
+            if not request_id or (generation and not pending):
                 with accounts.changing(user_id):
                     with data_lock:
                         current = user_table(data).get(user_id)
-                        clear_sync = generation and current is u and u.get('_renew_sync_pending') == generation
-                        clear_retry = not request_id and current is u and u.get('_renew_retry') is retry
+                        clear_sync = (not pending and generation and current is u
+                                      and u.get('_renew_sync_pending') == generation)
+                        clear_retry = (not pending and not request_id and replayed and current is u
+                                       and u.get('_renew_retry') is retry)
+                        failed_legacy = pending and not request_id and current is u
                         if clear_sync:
                             u.pop('_renew_sync_pending')
                         if clear_retry:
                             u.pop('_renew_retry')
-                    if clear_sync or clear_retry:
+                        if failed_legacy:
+                            u['_renew_retry'] = [delta, int(now_ts)]
+                    if clear_sync or clear_retry or failed_legacy:
                         try:
                             save_data()
                         except Exception as exc:
@@ -14004,8 +14006,13 @@ def _make_user_change_routes(
                             with data_lock:
                                 if clear_sync:
                                     u['_renew_sync_pending'] = generation
-                                if clear_retry:
-                                    u['_renew_retry'] = retry
+                                if not request_id:
+                                    u['_renew_retry'] = [delta, int(now_ts)]
+                            if not request_id and not failed_legacy:
+                                try:
+                                    save_data()
+                                except Exception as retry_exc:
+                                    _log_ignored('renew_retry_receipt', retry_exc)
             result = {'ok': True, 'user_id': user_id, 'expires_at': new_expiry,
                       'limit_bytes': new_limit, 'traffic_gb': round(new_limit / (1024**3), 3),
                       'status': status_now, 'committed': True, 'sync_pending': pending, 'replayed': replayed}

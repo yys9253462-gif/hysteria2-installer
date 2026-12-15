@@ -111,6 +111,23 @@ class RenewalTests(unittest.TestCase):
         self.assertFalse(self.renew(add_traffic_gb=1)[1]['replayed'])
         self.assertEqual(self.user['limit_bytes'], 3 * GIB)
 
+    def test_legacy_concurrent_same_delta_credits_every_request(self):
+        # 每轮两个请求均进入同步才放行，确保重叠，避免仅靠线程调度概率复现。
+        barrier = threading.Barrier(2, timeout=5)
+        def sync():
+            barrier.wait()
+            return True
+        self.sync.side_effect = sync
+        def renew_four(_):
+            return [self.renew(extend_days=1, add_traffic_gb=1) for _ in range(4)]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replies = [r for batch in pool.map(renew_four, range(2)) for r in batch]
+        self.assertTrue(all(code == 200 and not body['replayed'] for code, body in replies))
+        self.restart()
+        self.assertEqual((self.user['limit_bytes'], self.user['expires_at']), (9 * GIB, NOW + 9 * DAY))
+        self.assertNotIn('_renew_retry', self.user)
+        self.assertNotIn('_renew_sync_pending', self.user)
+
     def test_legacy_retry_expires_even_if_page_build_failed(self):
         self.page.side_effect = OSError('mock page failure')
         self.assertTrue(self.renew(extend_days=1)[1]['sync_pending'])
