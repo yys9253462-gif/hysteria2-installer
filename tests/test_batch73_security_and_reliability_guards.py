@@ -121,7 +121,8 @@ def _run_sh_file(script: str, cwd: Path, extra_env=None, timeout: int = 40):
 
 def _extract_fn(src: str, name: str) -> str:
     """按顶层大括号边界提取 shell 函数定义（正确跳过函数内 heredoc 中的顶格大括号）。"""
-    start = src.index(f'{name}() {{\n')
+    # 跳过内嵌终端升级脚本的同名函数，仅提取安装器顶层定义。
+    start = src.index(f'\n{name}() {{\n') + 1
     lines = src[start:].splitlines(keepends=True)
     in_heredoc = None
     out = []

@@ -55,12 +55,13 @@ systemctl(){
 
 @unittest.skipUnless(shutil.which('bash'), '需要 bash')
 class CertSelfhealSetupTests(unittest.TestCase):
-    def run_bash(self, body, fail_unit='', make_units=True):
+    def run_bash(self, body, fail_unit='', make_units=True, existing=True):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for sub in ('bin', 'hy2', 'cert') + (('units',) if make_units else ()):
                 (root / sub).mkdir()
-            (root / 'hy2' / 'portal.json').write_text('{}', encoding='utf-8')
+            if existing:
+                (root / 'hy2' / 'portal.json').write_text('{}', encoding='utf-8')
             run = subprocess.run(
                 [shutil.which('bash'), '-c', STUBS + body],
                 env=dict(os.environ, TEST_ROOT=str(root), FAIL_UNIT=fail_unit),
@@ -102,11 +103,11 @@ class CertSelfhealSetupTests(unittest.TestCase):
                 'portal_write_meter_config(){ return 0; }\n'
                 'python3(){ return 0; }; chmod(){ :; }; sleep(){ :; }\n'
                 'setup_portal; echo "RC=$?"\n')
-        out, _ = self.run_bash(body, fail_unit='hy2-cert-selfheal.timer')
+        out, _ = self.run_bash(body, existing=False, fail_unit='hy2-cert-selfheal.timer')
         self.assertIn('RC=0', out)
         self.assertIn('证书一致性自愈单元未能启用', out)
         self.assertNotIn('证书一致性自愈已启用', out)
-        out, _ = self.run_bash(body)
+        out, _ = self.run_bash(body, existing=False)
         self.assertIn('RC=0', out)
         self.assertIn('证书一致性自愈已启用', out)
         self.assertNotIn('未能启用', out)
