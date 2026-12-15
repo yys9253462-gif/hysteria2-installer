@@ -118,7 +118,7 @@ globalThis.fetch = async () => ({
         script = portal.SCRIPT
         reboot_block = script[script.index('if (btnRebootServer)'):script.index('(function initUserTable()')]
         self.assertIn('if (btnRebootServer.disabled) return;', reboot_block)
-        recheck_block = script[script.index('if (btnRecheckUpdate)'):script.index('checkVersions();')]
+        recheck_block = script[script.index('if (btnRecheckUpdate)'):script.index('const speedRxEl =')]
         self.assertIn('if (btnRecheckUpdate.disabled) return;', recheck_block)
         self.assertIn('btn.parentElement && btn.parentElement.querySelector', portal.LOGIN_SCRIPT)
 

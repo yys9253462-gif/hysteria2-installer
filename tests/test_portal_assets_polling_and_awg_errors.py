@@ -25,7 +25,7 @@ class PortalAssetsPollingAndAwgErrorsTests(unittest.TestCase):
     def test_warp_reset_button_disables_while_in_flight(self):
         script = portal.SCRIPT
         start = script.index('if (btnResetWarpRules) {')
-        end = script.index('\ncheckWarpStatus();', start)
+        end = script.index('\n// 后台轮询', start)
         block = script[start:end]
         self.assertIn('btnResetWarpRules.disabled = true;', block)
         self.assertIn('finally', block)

@@ -45,6 +45,7 @@ class FixCertChainRepairTests(unittest.TestCase):
 
     def run_script(self, *args, active_rc=0):
         env = dict(os.environ, PATH='%s:%s' % (self.d / 'bin', os.environ['PATH']), ACTIVE_RC=str(active_rc))
+        env['SSL_CERT_FILE'] = str(self.d / 'ca.crt')
         return subprocess.run([BASH, str(ROOT / 'fix_cert_chain.sh'), '--config', str(self.cfg), *args],
                               env=env, capture_output=True, text=True, timeout=60)
 

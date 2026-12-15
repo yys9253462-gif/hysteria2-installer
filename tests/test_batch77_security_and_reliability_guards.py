@@ -917,7 +917,7 @@ class Batch77SecurityAndReliabilityGuardsTests(unittest.TestCase):
         add_blk = _slice_js(script, 'async function addWarpRule(domain)', 'async function delWarpRule(domain)')
         del_blk = _slice_js(script, 'async function delWarpRule(domain)', 'function markStatusUnknown(')
         tog_blk = _slice_js(script, "\nif (btnToggleWarp) {\n  btnToggleWarp.addEventListener(", '\nif (btnInstallWarp) {')
-        rst_blk = _slice_js(script, 'if (btnResetWarpRules) {', '\ncheckWarpStatus();\n')
+        rst_blk = _slice_js(script, 'if (btnResetWarpRules) {', '\n// 后台轮询')
 
         for name, blk in (('addWarpRule', add_blk), ('delWarpRule', del_blk), ('btnResetWarpRules', rst_blk)):
             self.assertIn('waitForEgressApply', blk, f'{name} 必须等待异步应用完成')

@@ -6,9 +6,13 @@ install.sh 写的是 `cert: "${CERT_FILE}"`。旧的 cert_of 原样保留引号�
 """
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cert_chain_fixture import issue_chain  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'fix_cert_chain.sh'
@@ -25,15 +29,9 @@ class FixCertChainPathTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.leaf = self.root / 'node.example.com.cer'
         key = self.root / 'node.key'
-        subprocess.run(
-            [OPENSSL, 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-             '-nodes', '-keyout', str(key), '-out', str(self.leaf), '-days', '1',
-             '-subj', '/CN=fixture.test'],
-            check=True, capture_output=True, timeout=30,
-        )
-        pem = self.leaf.read_text(encoding='utf-8')
+        pem, self.env = issue_chain(OPENSSL, self.leaf, key)
         self.full = self.root / 'fullchain.cer'
-        self.full.write_text(pem + pem, encoding='utf-8')
+        self.full.write_bytes(pem)
 
     def dry_run(self, cert_line, tls_header='tls:'):
         config = self.root / 'config.yaml'
@@ -41,7 +39,7 @@ class FixCertChainPathTest(unittest.TestCase):
                           'masquerade:\n  listenHTTPS: :8443\n' % (tls_header, cert_line, self.root.as_posix()),
                           encoding='utf-8')
         result = subprocess.run([BASH, str(SCRIPT), '--dry-run', '--config', str(config)],
-                                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30)
+                                env=self.env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30)
         return result.returncode, (result.stdout or '') + (result.stderr or '')
 
     def assert_finds_fullchain(self, cert_line, tls_header='tls:'):

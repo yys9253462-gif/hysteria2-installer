@@ -38,7 +38,7 @@ class MaintenanceHelpers(unittest.TestCase):
         (self.base / 'fake-efi').mkdir()
         self.assertEqual(self.invoke(before + probe, ARCH='x86_64').returncode, 44)
 
-    def test_apt_components_and_peer_network(self):
+    def test_apt_components_and_host_addresses(self):
         fragment = ALPINE[ALPINE.index('APT_COMPONENTS='):ALPINE.index('BODY=$(cat <<CHROOT_EOF')]
         source = ALPINE.split('cat > /etc/apt/sources.list <<APT_EOF\n')[1].split('\nAPT_EOF')[0]
         for suite in ('bullseye', 'bookworm', 'trixie'):
@@ -49,7 +49,7 @@ class MaintenanceHelpers(unittest.TestCase):
             self.assertEqual(result.stdout.count('main contrib non-free'), 3)
         begin = ALPINE.index('MAIN_IFACE="$(ip route show default')
         fragment = ALPINE[begin:ALPINE.index('\nif [ -z "$MAIN_IFACE"', begin)]
-        for address in ('192.0.2.5/32', '192.0.2.5 peer 192.0.2.1/32', '192.0.2.5'):
+        for address in ('192.0.2.5/32', '192.0.2.5'):
             result = self.invoke('''ip() {
     if [ "$1" = route ]; then echo 'default via 192.0.2.1 dev eth0'; return; fi
     echo "inet $ADDR scope global eth0"

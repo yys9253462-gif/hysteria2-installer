@@ -316,7 +316,7 @@ class PortalUpdateProcessLockTests(PortalUpdateFixture):
         def replace(*args, **kwargs):
             self.assertEqual(self.probe(), 9)
             return original_replace(*args, **kwargs)
-        self.env['portal_update_restart_script'].side_effect = lambda *args: (self.assertEqual(self.probe(), 9) or 'exit 0')
+        self.env['portal_update_restart_script'].side_effect = lambda *args, **kwargs: (self.assertEqual(self.probe(), 9) or 'exit 0')
         with patch.object(shutil, 'copy2', side_effect=copy), patch.object(os, 'replace', side_effect=replace):
             self.assertEqual(self.update()[0], 200)
         self.assertEqual(self.probe(), 0)

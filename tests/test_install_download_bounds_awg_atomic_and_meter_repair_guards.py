@@ -37,7 +37,7 @@ def _run_bash(script):
         git_bin = r'C:\Program Files\Git\bin'
         env['PATH'] = f'{git_bin};{git_usr_bin};' + env.get('PATH', '')
     return subprocess.run(
-        [BASH, '-c', script],
+        [BASH, '-s'], input=script,
         capture_output=True,
         text=True,
         encoding='utf-8',

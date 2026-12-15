@@ -197,8 +197,8 @@ class Batch76SecurityAndReliabilityGuardsTests(unittest.TestCase):
     """覆盖第七十六批全部十项修复的行为级回归测试与代码卫生断言。"""
 
     # ------------------------------------------------------------------ #76-1
-    def test_76_01_anytls_enable_publishes_early_inside_lock_and_closes_locked_old_port(self):
-        """#76-1：_apply_anytls_enable 须在协议锁内读旧配置/选口并提前发布启用态，阻断并发撤权逃逸且按锁内旧口回收。"""
+    def test_76_01_anytls_enable_rechecks_users_inside_lock_and_closes_locked_old_port(self):
+        """#76-1：协议锁内选口，提交前处理并发撤权，按锁内旧口回收。"""
         with tempfile.TemporaryDirectory(prefix='hy2-b76-01-') as td:
             root = Path(td)
             (root / 'etc/hysteria').mkdir(parents=True)
@@ -279,7 +279,7 @@ class Batch76SecurityAndReliabilityGuardsTests(unittest.TestCase):
                     data['users'].pop('victim', None)
                     snap = copy.deepcopy(data)
                 revoke_saw_enabled['value'] = bool(snap.get('anytls_config', {}).get('enabled'))
-                # 释放启用线程前，先拉起同步（会在 anytls_apply_lock 上阻塞排队）
+                # 此刻仍为未启用，常规同步可能跳过，提交环节必须补齐最新名单。
                 def _unblock_soon():
                     time.sleep(0.05)
                     release_apply.set()
@@ -299,7 +299,8 @@ class Batch76SecurityAndReliabilityGuardsTests(unittest.TestCase):
                 res_cfg = enable_fn(handler)
             t2.join(timeout=5)
             self.assertTrue(revoke_done.is_set(), '并发撤权线程应完成同步')
-            self.assertTrue(revoke_saw_enabled.get('value'), '启用阶段写配置前必须已提前发布 anytls_config.enabled=True')
+            self.assertIs(revoke_saw_enabled.get('value'), False, '未提交的配置不可见')
+            self.assertTrue(data['anytls_config']['enabled'])
             self.assertEqual(res_cfg['port'], 2443)
             # 确认选口与保留端口汇总均在 anytls_apply_lock 内且 data_lock 未跨越磁盘/子进程
             for stage, p_depth, d_depth, *_ in lock_trace:

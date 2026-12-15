@@ -253,7 +253,10 @@ class SelfUpdateScriptShapeTest(unittest.TestCase):
 
     def test_update_handler_uses_rollback_script(self):
         src = (ROOT / 'portal.py').read_text(encoding='utf-8')
-        self.assertIn("portal_update_restart_script(data['port'], backups, created)", src)
+        target = next(n for n in ast.walk(TREE) if isinstance(n, ast.Call)
+                      and isinstance(n.func, ast.Name) and n.func.id == 'portal_update_restart_script')
+        self.assertEqual([ast.unparse(a) for a in target.args], ["data['port']", 'backups', 'created'])
+        self.assertIn('meter_check', [kw.arg for kw in target.keywords])
         self.assertNotIn("['bash', '-c', 'sleep 1; systemctl restart hysteria-portal']", src)
 
 

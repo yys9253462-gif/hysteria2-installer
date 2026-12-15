@@ -28,6 +28,7 @@ log_warn() { :; }
 log_info() { :; }
 log_err() { echo "$*" >&2; }
 systemctl() { echo "$*" >> actions; }
+curl() { cat >/dev/null; printf '{}\n200'; }
 openssl() { [[ "$*" == 'rand -hex 16' ]] && echo "$GENERATED"; }
 python3() { "$TEST_PYTHON" "$@"; }
 ''' + extra + '\n'
@@ -69,7 +70,7 @@ python3() { "$TEST_PYTHON" "$@"; }
                     self.assertEqual(stat.S_IMODE(meter.stat().st_mode), 0o600)
                     self.assertEqual(stat.S_IMODE(cfg.stat().st_mode), 0o640 if entry == 'install' else 0o600)
 
-    def test_existing_meter_is_rebuilt_on_install_but_preserved_on_upgrade(self):
+    def test_existing_meter_is_rebuilt_and_upgrade_preserves_local_options(self):
         for entry in ('install', 'upgrade'):
             with self.subTest(entry=entry), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -84,7 +85,9 @@ python3() { "$TEST_PYTHON" "$@"; }
                 if entry == 'install':
                     self.assertEqual(json.loads(meter.read_bytes())['hysteria']['secret'], 'existing~+/=KEY')
                 else:
-                    self.assertEqual(meter.read_bytes(), b'{"sentinel":true}\n')
+                    config = json.loads(meter.read_bytes())
+                    self.assertTrue(config["sentinel"])
+                    self.assertEqual(config["hysteria"]["secret"], 'existing~+/=KEY')
                 self.assertFalse((root / 'actions').exists())
 
     def test_quoted_secret_with_comments_is_not_rotated(self):
@@ -101,7 +104,10 @@ python3() { "$TEST_PYTHON" "$@"; }
                     self.assertEqual(cfg.read_bytes(), original)
                     meter = json.loads((root / 'usage-meter-config.json').read_bytes())
                     self.assertEqual(meter['hysteria']['secret'], 'keep_Me123')
-                    self.assertFalse((root / 'actions').exists())
+                    if entry == 'upgrade':
+                        self.assertEqual((root / 'actions').read_text().splitlines(), ['is-active --quiet hysteria-server'])
+                    else:
+                        self.assertFalse((root / 'actions').exists())
 
     def test_repair_uses_existing_yaml_indentation(self):
         for entry in ('install', 'upgrade'):
@@ -128,12 +134,12 @@ python3() { "$TEST_PYTHON" "$@"; }
                 # 模拟另一写者在补写后、回读前更改密钥。仅第二次读出不同值。
                 result = self.invoke(root, entry, r'''
 python3() {
-    if [[ $# == 3 && "$3" == "$HY2_CONFIG" && -f read-once ]]; then
+    if [[ "$3" == "$HY2_CONFIG" && "$4" == secret && -f read-once ]]; then
         cat >/dev/null
         echo ChangedByAnotherWriter
         return 0
     fi
-    if [[ $# == 3 && "$3" == "$HY2_CONFIG" ]]; then touch read-once; fi
+    if [[ "$3" == "$HY2_CONFIG" && "$4" == secret ]]; then touch read-once; fi
     "$TEST_PYTHON" "$@"
 }
 ''')
@@ -157,7 +163,7 @@ python3() {
                     self.assertTrue((root / 'usage-meter-config.json').is_file())
                 actions = root / 'actions'
                 if state == '{}':
-                    self.assertEqual(actions.read_text().splitlines(),
+                    self.assertEqual([a for a in actions.read_text().splitlines() if not a.startswith('is-active')],
                                      ['reset-failed hysteria-server', 'restart hysteria-server'])
                 else:
                     self.assertFalse(actions.exists())

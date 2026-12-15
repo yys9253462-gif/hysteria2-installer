@@ -110,7 +110,7 @@ class TestPortalCoreOpsObClDosCoreUsersAndWarpStatusGuards(unittest.TestCase):
                 '_warp_probe_lock': threading.Lock(),
                 '_warp_probe_cache': {'value': ('1.1.1.1', True), 'at': 9999.0},
                 'time': SimpleNamespace(monotonic=lambda: 100.0),
-                'detect_outbound_ip': lambda *a, **kw: (probed.append(a) or '2.2.2.2'),
+                '_warp_probe_ip': lambda: (probed.append(True) or '2.2.2.2'),
                 'Path': lambda p: big_cfg if str(p) == '/etc/hysteria/config.yaml' else Path(p),
                 'render_egress_config': lambda text, st: text,
                 '_hy2_config_loaded': lambda _p: True,

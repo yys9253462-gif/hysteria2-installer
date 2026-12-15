@@ -648,6 +648,9 @@ class Batch78SecurityAndReliabilityGuardsTests(unittest.TestCase):
             (vroot / 'etc/systemd/system/hy2-anytls.service').write_text(
                 '[Service]\nExecStart=/usr/local/bin/sing-box run -c /etc/hysteria/anytls.json\n', encoding='utf-8')
             self.assertTrue(portal._unit_owned_for_suspend('xray', vpath))
+            self.assertFalse(portal._unit_owned_for_suspend('gost', vpath), '精确路径仍须配套归属标记')
+            (vroot / 'etc/hysteria').mkdir(exist_ok=True)
+            (vroot / 'etc/hysteria/.hy2-gost-owned').touch()
             self.assertTrue(portal._unit_owned_for_suspend('gost', vpath))
             self.assertTrue(portal._unit_owned_for_suspend(portal.ANYTLS_SERVICE, vpath))
 

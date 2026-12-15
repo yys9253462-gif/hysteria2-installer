@@ -627,6 +627,10 @@ class TestCertRuntimeReload(unittest.TestCase):
             with mock.patch.object(portal, '_systemd_state', return_value='inactive'):
                 self.assertTrue(portal.sync_cert_runtime(root, cert, state))
             cert.write_bytes(b'new certificate')
+            # 本场景验证已托管的 GOST 重启失败和重试，不读取宿主机的服务标记。
+            owned = mock.patch.object(portal, 'gost_owned', return_value=True)
+            owned.start()
+            self.addCleanup(owned.stop)
             calls = []
             def active(service):
                 return 'inactive' if service == 'hy2-tuic' else 'active'
@@ -966,7 +970,7 @@ class TestRepoInvariants(unittest.TestCase):
         """JS 必须在页面加载时就被调用，否则卡片永远停在「检测中...」。"""
         assets = (REPO / "portal_assets.py").read_text(encoding="utf-8")
         self.assertIn("async function checkCertStatus(", assets)
-        self.assertIn("checkCertStatus();", assets)
+        self.assertIn("readPanel(checkCertStatus)", assets)
         # 三档告警都要有文案，且不能是同一句（否则分级形同虚设）
         self.assertIn("已过期", assets)
         self.assertIn("天后到期", assets)

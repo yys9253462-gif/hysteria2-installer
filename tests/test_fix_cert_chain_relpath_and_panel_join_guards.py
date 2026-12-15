@@ -31,7 +31,7 @@ class FixCertChainRelpathAndPanelJoinGuardsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as other_cwd:
             td_path = Path(td)
             (td_path / 'cert').mkdir()
-            # 含两张证书的完整链，--dry-run 应识别成功返回 0
+            # 相对路径解析成功，但两个伪 PEM 块不能被认作有效链。
             (td_path / 'cert' / 'fullchain.pem').write_text(
                 '-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n'
                 '-----BEGIN CERTIFICATE-----\nBBB\n-----END CERTIFICATE-----\n',
@@ -43,8 +43,9 @@ class FixCertChainRelpathAndPanelJoinGuardsTests(unittest.TestCase):
                 [bash_exe, FIX_CERT.as_posix(), '--dry-run', '--config', cfg.as_posix()],
                 cwd=other_cwd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=15,
             )
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertIn('已包含完整链', res.stdout)
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn('该文件包含证书数量：2', res.stdout)
+            self.assertIn('校验失败', res.stdout)
 
     def test_panel_join_rejects_unicode_ports_control_api_key_and_userinfo_panel_url(self):
         """panel-join.py 必须拦截全角端口数字、含控制字符的 api_key 及带 user:pass@ 的 --panel 地址。"""

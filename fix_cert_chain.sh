@@ -53,16 +53,59 @@ cert_of () {   # 从 config.yaml 取出 tls.cert 路径
          }' "$1"
 }
 n_certs () { local n; n="$(grep -Ec '^-----BEGIN CERTIFICATE-----[[:space:]]*$' -- "$1" 2>/dev/null)" || true; echo "${n:-0}"; }
-# 证书文件第一张证书（叶证书）的公钥指纹；损坏或无法解析时返回空串，避免对空输入求 sha256 引发假匹配。
-leaf_pub () {
-    local p="${1:-}" pub h
-    [[ -n "$p" && ! "$p" =~ [[:cntrl:]] ]] || return 1
-    [[ "$p" == -* ]] && p="./$p"
-    pub="$(openssl x509 -in "$p" -noout -pubkey 2>/dev/null)" || return 1
-    [[ -n "$pub" ]] || return 1
-    h="$(printf '%s\n' "$pub" | openssl sha256 2>/dev/null | awk '{print $NF}')" || return 1
-    [[ -n "$h" && "$h" != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ]] || return 1
-    printf '%s\n' "$h"
+# 复用同一密钥签出的不同域名或不同批次证书不可互换。
+leaf_digest () {
+    openssl x509 -in "$1" -outform DER 2>/dev/null | openssl sha256 | awk '{print $NF}'
+}
+
+verify_chain () {
+    python3 -I - "$1" "$_want" "$SNI" "$_cfg_dir/client_meta.json" <<'PYCHAIN'
+import base64, hashlib, json, os, re, stat, subprocess, sys, tempfile
+from pathlib import Path
+
+def read(path, limit):
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError
+        return data
+
+def verify(*args):
+    subprocess.run(['openssl', 'verify', *args], check=True, capture_output=True, timeout=8)
+
+try:
+    path, expected, name, meta = sys.argv[1:]
+    if os.path.lexists(meta):
+        if os.path.islink(meta):
+            raise ValueError
+        name = json.loads(read(meta, 1024 * 1024)).get('server_name') or name
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}', name):
+        raise ValueError
+    raw = read(path, 4 * 1024 * 1024)
+    block = re.compile(rb'-----BEGIN CERTIFICATE-----\s+([a-zA-Z0-9+/=\s]+)-----END CERTIFICATE-----')
+    certs = list(block.finditer(raw))
+    if not 2 <= len(certs) <= 16 or block.sub(b'', raw).strip():
+        raise ValueError
+    ids = [hashlib.sha256(base64.b64decode(b''.join(c[1].split()), validate=True)).hexdigest() for c in certs]
+    if ids[0] != expected or len(set(ids)) != len(ids):
+        raise ValueError
+    with tempfile.TemporaryDirectory() as tmp:
+        files = [Path(tmp) / str(i) for i in range(len(certs))]
+        for file, cert in zip(files, certs):
+            file.write_bytes(cert[0] + b'\n')
+        # 逐对核实链顺序和签名，再以系统信任库校验全链、用途和原目标域名。
+        for child, issuer in zip(files, files[1:]):
+            verify('-partial_chain', '-trusted', issuer, child)
+        issuers = Path(tmp) / 'issuers.pem'
+        issuers.write_bytes(b''.join(c[0] + b'\n' for c in certs[1:]))
+        verify('-purpose', 'sslserver', '-verify_hostname', name, '-untrusted', issuers, files[0])
+    print(name)
+except (OSError, ValueError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError):
+    sys.exit(1)
+PYCHAIN
 }
 # 只改 tls: 段里的 cert: 行，按字面替换（2026-11-04 修）：旧实现 sed 全文替换且把路径当
 # 正则，key: "/x/a.cer.key" 这种同前缀路径会一起被改坏，hysteria 随即起不来。
@@ -232,13 +275,15 @@ info "当前证书文件：$CERT_FILE"
 
 COUNT="$(n_certs "$CERT_FILE")"
 info "该文件包含证书数量：$COUNT"
-FINAL_CERT="$CERT_FILE"
 CHANGED=0
+_want="$(leaf_digest "$CERT_FILE")" || _want=""
+SNI="$(cert_sni "$CERT_FILE")"
 
 if [[ ! "$COUNT" =~ ^[0-9]+$ || "$COUNT" -lt 1 ]]; then
     err "证书文件不含有效 PEM 证书块（COUNT=${COUNT:-0}）：$CERT_FILE"
     exit 1
 elif [[ "$COUNT" -ge 2 ]]; then
+    SNI="$(verify_chain "$CERT_FILE")" || { err "现有证书链、域名或系统信任校验失败，未修改配置。"; exit 1; }
     ok "证书文件已包含完整链（$COUNT 张），无需修改。"
 else
     warn "仅 1 张证书 = 只有叶证书，缺少中间证书。开始查找同目录的 fullchain。"
@@ -247,17 +292,15 @@ else
     FULL=""
     # 候选链的叶证书必须就是当前这张（2026-11-04 修）：多域名机器上上级目录的
     # fullchain 可能属于别的域名，旧实现照单全收，服务端随即出示错的证书。
-    _want="$(leaf_pub "$CERT_FILE")" || _want=""
     for cand in "$DIR/fullchain.cer" "$DIR/fullchain.pem" "$DIR/../fullchain.cer" "$DIR/../fullchain.pem"; do
         if [[ -f "$cand" ]] && [[ "$(n_certs "$cand")" -ge 2 ]] \
-                && [[ -n "$_want" && "$(leaf_pub "$cand" || true)" == "$_want" ]]; then
+                && [[ -n "$_want" ]] && verify_chain "$cand" >/dev/null; then
             FULL="$cand"; break
         fi
     done
 
     if [[ -z "$FULL" ]]; then
-        err "未找到可用的 fullchain 文件。请重新签发包含中间证书的证书链，"
-        err "或改用 hysteria 内置 ACME（把 config.yaml 的 tls: 段换成 acme: 段）。"
+        err "未找到可用的 fullchain 文件。请检查叶证书是否一致、目标域名、链顺序和系统信任库。"
         exit 1
     fi
     # 仅按物理路径规范化完整链父目录并保留原文件名，消除符号链接父目录逻辑/物理路径分叉且绝不解开叶文件自动续签软链接。
@@ -270,8 +313,9 @@ else
             FULL="${_full_dir}/${_full_base}"
         fi
     fi
-    # 对最终规范化路径复核存在性、证书链数量与叶公钥指纹，彻底封死校验对象与写入对象分离。
-    if [[ ! -f "$FULL" || "$(n_certs "$FULL")" -lt 2 || -z "$_want" || "$(leaf_pub "$FULL" || true)" != "$_want" ]]; then
+    # 规范化后重新校验两端，避免验证和写入之间的路径分叉或证书轮换。
+    if [[ ! -f "$FULL" || -z "$_want" || "$(leaf_digest "$CERT_FILE" || true)" != "$_want" ]] \
+            || ! SNI="$(verify_chain "$FULL")"; then
         err "规范化后的完整链文件校验未通过（可能存在路径解析分叉或文件变更）：$FULL"
         exit 1
     fi
@@ -299,7 +343,6 @@ else
         exit 1
     fi
     ok "tls.cert 已更新为：$NEW"
-    FINAL_CERT="$FULL"
     CHANGED=1
 fi
 
@@ -336,15 +379,14 @@ systemctl is-active --quiet hysteria-server 2>/dev/null || { warn "hysteria-serv
 
 SUB_PORT="$(masq_https_port "$CONFIG")"
 [[ -n "$SUB_PORT" ]] || SUB_PORT=8443
-SNI="$(cert_sni "$FINAL_CERT")"
 
 if command -v openssl >/dev/null 2>&1; then
     info "验证 127.0.0.1:${SUB_PORT} 服务出的证书链 (SNI=${SNI:-localhost}) ..."
     if command -v timeout >/dev/null 2>&1; then
-        CHAIN="$(echo | timeout 8 openssl s_client -connect "127.0.0.1:${SUB_PORT}" -servername "${SNI:-localhost}" 2>/dev/null \
+        CHAIN="$(echo | timeout 8 openssl s_client -connect "127.0.0.1:${SUB_PORT}" -servername "$SNI" -verify_hostname "$SNI" 2>/dev/null \
                  | grep -E 's:|i:|Verify return code' || true)"
     else
-        CHAIN="$(echo | openssl s_client -connect "127.0.0.1:${SUB_PORT}" -servername "${SNI:-localhost}" 2>/dev/null \
+        CHAIN="$(echo | openssl s_client -connect "127.0.0.1:${SUB_PORT}" -servername "$SNI" -verify_hostname "$SNI" 2>/dev/null \
                  | grep -E 's:|i:|Verify return code' || true)"
     fi
     echo "$CHAIN" | sed 's/^/    /'

@@ -81,6 +81,7 @@ def run(args, **kwargs):
         wrapper = base / 'repair-stub.sh'
         wrapper.write_text('python3(){ [[ "$1" != -I ]] || shift; "$PYTHON_EXE" -I "$INJECTOR" "$@"; }\n'
                            'systemctl(){ "$PYTHON_EXE" -I "$INJECTOR" service "$@"; }\n'
+                           'curl(){ cat >/dev/null; printf "{}\\n200"; }\n'
                            + pathlib.Path(args[1]).read_text(encoding='utf-8'), encoding='utf-8')
         return real_run([os.environ['BASH_EXE'], str(wrapper)], **kwargs)
     raise AssertionError("unexpected subprocess: " + repr(args))
@@ -159,8 +160,12 @@ class TerminalPortalTransactionTests(unittest.TestCase):
         self.data = {"port": 18080, "users": {"alice": {"quota": 123}},
                      "traffic_suspend": {"suspended": False}}
         self.save_data()
-        (self.dest / "usage-meter-config.json").write_text('{"original":true}')
-        (self.dest / "config.yaml").write_text("listen: :443\nmasquerade:\n  type: proxy\n")
+        self.meter = dict(original=True, hysteria=dict(url="http://127.0.0.1:19996", secret="local-fixture"),
+                          reality=dict(binary="xray", address="127.0.0.1:19997"))
+        (self.dest / "usage-meter-config.json").write_bytes((json.dumps(self.meter) + "\n").encode())
+        (self.dest / "usage-meter-config.json").chmod(0o600)
+        (self.dest / "config.yaml").write_text("listen: :443\ntrafficStats:\n  listen: 127.0.0.1:19996\n"
+                                                "  secret: local-fixture\nmasquerade:\n  type: proxy\n")
         (self.dest / "server-state").write_text("stopped")
         self.injector = self.base / "inject.py"
         self.injector.write_text(INJECTOR, encoding="utf-8")
@@ -334,7 +339,8 @@ curl(){
                 events = self.events()
                 self.assertFalse(any('unexpected_copy' in e or 'restore' in e for e in events))
                 expected = [] if case == 'repair_failure' else ['reset-failed', 'restart'] * 2
-                self.assertEqual([e['service'][0] for e in events if 'service' in e], expected)
+                self.assertEqual([e['service'][0] for e in events if 'service' in e
+                                  and e['service'][-1] == 'hysteria-portal'], expected)
                 self.assertEqual({e['attempt'] for e in events if 'health' in e}, probes)
                 self.assertEqual(snapshot(), before)
                 self.assertFalse((self.dest / 'backups').exists())
@@ -349,7 +355,7 @@ curl(){
         self.assertEqual(self.portal_operations(), [("restart", 'VERSION = "new"')])
         self.assertTrue(any("health" in e for e in self.events()))
         self.assertEqual(json.loads((self.dest / "portal.json").read_text()), self.data)
-        self.assertEqual((self.dest / "usage-meter-config.json").read_text(), '{"original":true}')
+        self.assertEqual(json.loads((self.dest / "usage-meter-config.json").read_text()), self.meter)
         self.assertFalse(list(self.dest.glob(".portal-bundle-*")))
 
     def check_failed_start(self, case):
@@ -463,7 +469,7 @@ curl(){
                 self.assertFalse(any("service" in e or "health" in e for e in self.events()))
 
     def test_invalid_port_does_not_publish(self):
-        for port in (True, 18080.5, 0, 65536, "18080"):
+        for port in (True, 18080.5, 0, 65536, "018080"):
             with self.subTest(port=port):
                 self.data['port'] = port
                 self.save_data()

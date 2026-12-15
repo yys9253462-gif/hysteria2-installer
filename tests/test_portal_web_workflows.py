@@ -1175,6 +1175,7 @@ class WebWorkflowTests(unittest.TestCase):
         self.data.update(copy.deepcopy(original))
         self.ns['save_data'] = Mock(side_effect=OSError('disk full'))
         self.ns['warp_backend_installed'] = lambda: True
+        self.ns['_warp_probe_ip'] = lambda: '203.0.113.5'
         scheduled = []
         self.handler._reply_with_warp_apply = Mock(side_effect=lambda payload:
             scheduled.append(payload) or self.reply_json(200, payload))
@@ -1205,7 +1206,7 @@ class WebWorkflowTests(unittest.TestCase):
             Path=lambda value: conf if str(value) == '/etc/hysteria/config.yaml' else Path(value),
             warp_apply_lock=RecordingLock(), egress_mutate_lock=threading.Lock(), atomic_write_private=atomic_write,
             DEFAULT_WARP_DOMAINS=portal.DEFAULT_WARP_DOMAINS)
-        self.run.side_effect = lambda args, **kw: SimpleNamespace(returncode=0, stdout='', stderr='')
+        self.run.side_effect = lambda args, **kw: SimpleNamespace(returncode=0, stdout='', stderr='WARP_EGRESS_READY')
         self.handler._reply_with_warp_apply = lambda payload: self.reply_json(200, payload)
         status, body = self.invoke('_h_post_install_warp', {})
         self.assertEqual(status, 200, body)
@@ -1935,6 +1936,7 @@ class WebWorkflowTests(unittest.TestCase):
 
     def test_warp_switches_materialise_the_default_list_only_when_warp_is_on(self):
         self.ns['warp_backend_installed'] = lambda: True
+        self.ns['_warp_probe_ip'] = lambda: '203.0.113.5'
         for action in ('disable', 'apply'):
             with self.subTest(action=action):
                 self._fresh_warp()

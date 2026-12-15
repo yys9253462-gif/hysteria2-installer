@@ -1,10 +1,15 @@
 """回归测试：_apply_anytls_enable 须在 data_lock 内深拷贝 previous_cfg；_apply_tuic_enable 失败回滚原无配置须移除脏键。"""
 
 import unittest
+import sys
+import threading
 from pathlib import Path
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 PORTAL = ROOT / 'portal.py'
+sys.path.insert(0, str(ROOT))
+import portal  # noqa: E402
 
 
 class AnytlsTuicEnableLockAndRollbackTests(unittest.TestCase):
@@ -20,14 +25,12 @@ class AnytlsTuicEnableLockAndRollbackTests(unittest.TestCase):
                       '_apply_anytls_enable 在 data_lock 外读取并 deepcopy 全局 data')
 
     def test_tuic_enable_rollback_pops_key_when_previously_absent(self):
-        src = PORTAL.read_text(encoding='utf-8')
-        start = src.index('def _apply_tuic_enable(self):')
-        end = src.index('def _h_post_manage_tuic(self, prefix):', start)
-        block = src[start:end]
-        rb_start = block.index('except Exception:', block.index('save_data()'))
-        rb_block = block[rb_start:]
-        self.assertIn("data.pop('tuic_config', None)", rb_block,
-                      '_apply_tuic_enable 原无配置时失败回滚残留了空 tuic_config 键')
+        data = {'users': {}}
+        accounts = portal.AccountViews(data, threading.RLock(), threading.RLock())
+        save = Mock(side_effect=OSError('disk full'))
+        with self.assertRaises(OSError):
+            accounts.commit_protocol('tuic_config', {'enabled': True}, save)
+        self.assertNotIn('tuic_config', data)
 
 
 if __name__ == '__main__':

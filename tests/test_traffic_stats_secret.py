@@ -53,12 +53,11 @@ class TrafficStatsSecretTests(unittest.TestCase):
                 self.assertEqual(out, want)
 
     def test_generated_reader_matches_install_helper(self):
-        body = generated_repair(SRC)
+        body = generated_repair(SRC).split('portal_write_meter_config ()', 1)[0]
         for line, want in CASES.items():
             with self.subTest(line=line), tempfile.TemporaryDirectory() as td:
                 self.config(td, line)
-                # 已有计量文件时自愈不应改写配置。在独立脚本执行后调用实际读取器。
-                (Path(td) / 'usage-meter-config.json').write_text('{}')
+                # 单独调用生成的读取器，避免自愈先将非法值替换为新密钥。
                 script = 'HY2_DIR="$1"\n' + body + 'traffic_stats_secret "$HY2_CONFIG"\n'
                 result = subprocess.run([BASH, '-c', script, 'test', bash_path(td)], capture_output=True, text=True,
                                         encoding='utf-8', timeout=20)

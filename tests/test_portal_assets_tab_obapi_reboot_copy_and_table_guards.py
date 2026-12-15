@@ -171,7 +171,7 @@ global.setInterval = (fn, _ms) => origSetInterval(fn, 1);
     def test_copy_with_feedback_cleans_textarea_on_error_and_user_table_handles_missing_search_attr(self):
         """copyWithFeedback 异常时仍须清理临时 textarea；initUserTable 行缺 data-search 时不得抛 TypeError。"""
         copy_src = _extract_fn(portal_assets.SCRIPT, "function copyWithFeedback(", "if (btnCopyRealityUri)")
-        table_src = _extract_fn(portal_assets.SCRIPT, "(function initUserTable() {", "checkBbrStatus();")
+        table_src = _extract_fn(portal_assets.SCRIPT, "(function initUserTable() {", "const coreGrid =")
         js = f"""
 const assert = require('assert');
 let taRemoved = false;

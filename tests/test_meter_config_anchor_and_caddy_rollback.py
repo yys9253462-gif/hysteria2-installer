@@ -72,7 +72,7 @@ class MeterConfigAnchorAndCaddyRollbackTests(unittest.TestCase):
                 fn_write,
                 f'portal_write_meter_config "{root_posix}"',
             ])
-            res = subprocess.run([BASH, '-c', script], capture_output=True, text=True,
+            res = subprocess.run([BASH, '-s'], input=script, capture_output=True, text=True,
                                  encoding='utf-8', errors='replace', timeout=20)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 

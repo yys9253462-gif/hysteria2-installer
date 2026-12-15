@@ -2125,8 +2125,8 @@ cmd_uninstall() {
     self="$(readlink -f -- "$0" 2>/dev/null || echo "$0")"
     if [[ "$self" == "$AWG_CTL_INSTALLED" ]]; then
         # 关闭继承的锁描述符 fd 9，避免卸载退出后后台子进程仍占住 /run/hy2-awgctl.lock 阻塞后续操作。
-        # 子进程仅保留旧工具本身的只读描述符。延迟期间即使重装复用了同名路径，也不删新文件。
-        nohup bash -c 'sleep 2; [[ ! -L "$1" && "$1" -ef /proc/self/fd/8 ]] && rm -f -- "$1"' _ "$AWG_CTL_INSTALLED" 8<"$AWG_CTL_INSTALLED" >/dev/null 2>&1 9>&- &
+        # 父进程先打开旧文件，再派生子进程。后台才打开路径会在并发重装时拿到新文件。
+        { nohup bash -c 'sleep 2; [[ ! -L "$1" && "$1" -ef /proc/self/fd/8 ]] && rm -f -- "$1"' _ "$AWG_CTL_INSTALLED" >/dev/null 2>&1 9>&- & } 8<"$AWG_CTL_INSTALLED"
         log_info "控制工具 ${AWG_CTL_INSTALLED} 将在本进程退出后自动移除"
     fi
 
