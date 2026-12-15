@@ -7085,7 +7085,7 @@ def users_list_entry(uid, info, tracker, now_ts, summary, ip_timeout):
                 return int(s)
         return 0
 
-    raw_exp = info.get('expires_at', 0)
+    raw_exp = info.get('expires_at')
     clean_exp = None if raw_exp is None else _clean_nonneg_int(raw_exp)
     raw_status = info.get('status', 'active')
     clean_status = (
@@ -12421,6 +12421,13 @@ def _claim_heavy_slot(server):
     slots = server.heavy_slots
     if not slots.acquire(blocking=False):
         return False
+    if not _portal_handoff_finished(server):
+        slots.release()
+        return False
+    return True
+
+
+def _portal_handoff_finished(server):
     directory = getattr(server, 'portal_directory', None)
     if fcntl is None or directory is None:
         return True
@@ -12433,7 +12440,6 @@ def _claim_heavy_slot(server):
     except FileNotFoundError:
         return True
     except OSError:
-        slots.release()
         return False
     finally:
         if fd is not None:
@@ -12475,15 +12481,28 @@ def _exclusive_maintenance(handler, directory, lock_portal, upgrade_lock=None):
         if update_fd is not None:
             # 只能关闭自己的描述符，不能解开交接子进程共享的锁。
             release.callback(os.close, update_fd)
-        release.enter_context(_try_core_operation(core_operation_lock))
-        try:
-            core_fd = acquire_core_operation_lock(directory)
-        except RuntimeError as exc:
-            if str(exc) != 'another core operation is running':
-                raise
-            raise _MaintenanceBusy('另一个核心操作正在进行，请稍后再试') from exc
-        release.callback(os.close, core_fd)
-        yield update_fd, core_fd
+        server = getattr(handler, 'server', None)
+        # 已拿到门户锁，说明上一轮重启交接已结束。新一轮下载不阻塞账户写入。
+        if hasattr(server, 'begin_publication'):
+            with server.deadline_lock:
+                server._handoff = False
+
+        def reserve_publication():
+            # 长时间下载只占用门户更新锁。发布前才排空账户写入，随后取得核心锁。
+            if hasattr(server, 'begin_publication'):
+                server.begin_publication()
+                release.callback(server.end_publication)
+            release.enter_context(_try_core_operation(core_operation_lock))
+            try:
+                core_fd = acquire_core_operation_lock(directory)
+            except RuntimeError as exc:
+                if str(exc) != 'another core operation is running':
+                    raise
+                raise _MaintenanceBusy('另一个核心操作正在进行，请稍后再试') from exc
+            release.callback(os.close, core_fd)
+            return core_fd
+
+        yield update_fd, reserve_publication
 
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
@@ -12509,6 +12528,9 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     def __init__(self, *args, **kwargs):
         self.heavy_slots = threading.BoundedSemaphore(_HEAVY_CAPACITY)
         self.portal_directory = Path(__file__).resolve().parent
+        self._writes = set()
+        self._publishing = False
+        self._handoff = False
         self.quick_slots = threading.BoundedSemaphore(32)
         self._heavy = {}          # request -> True，表示已申领 heavy_slot
         self.deadlines = {}
@@ -12534,6 +12556,29 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
             worker = self._watchdog
             if worker is not None and worker is not threading.current_thread() and worker.is_alive():
                 worker.join(timeout=1)
+
+    def claim_write(self, request):
+        # 不互斥普通写入。只在即将替换文件或已交接重启时拒绝新写入。
+        with self.deadline_lock:
+            if self._publishing:
+                return False
+            if self._handoff:
+                if not _portal_handoff_finished(self):
+                    return False
+                self._handoff = False
+            self._writes.add(request)
+            return True
+
+    def begin_publication(self):
+        with self.deadline_lock:
+            if self._writes or self._publishing:
+                raise _MaintenanceBusy('存在未完成的写操作，请稍后重试')
+            self._publishing = True
+
+    def end_publication(self):
+        with self.deadline_lock:
+            self._publishing = False
+            self._handoff = True
 
     def claim_heavy(self, request):
         """把本请求标记为重型任务；返回 False 表示重型槽已满。
@@ -12615,6 +12660,7 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         except BaseException:
             with self.deadline_lock:
                 self.deadlines.pop(request, None)
+                self._writes.discard(request)
                 heavy = self._heavy.pop(request, False)
             self.quick_slots.release()
             # BoundedSemaphore 多余释放会抛 ValueError：只有真申领过才还。
@@ -12628,6 +12674,7 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         finally:
             with self.deadline_lock:
                 self.deadlines.pop(request, None)
+                self._writes.discard(request)
                 heavy = self._heavy.pop(request, False)
             if heavy:
                 self.heavy_slots.release()
@@ -13445,6 +13492,10 @@ def _make_user_create_routes(
                             'view_nonce': secrets.token_hex(8),
                         }
                         if existing is not None:
+                            # 同一账户的合并更新不能丢失续期回执或待同步代际。
+                            for key in ('_renew_receipts', '_renew_retry', '_renew_sync_pending'):
+                                if key in existing:
+                                    record[key] = existing[key]
                             # 更新已有用户不能换 nonce，否则发出去的分享链接会失效。
                             if 'view_nonce' in existing:
                                 record['view_nonce'] = existing['view_nonce']
@@ -13638,6 +13689,31 @@ def _make_user_create_routes(
     return UserCreateRoutes
 
 
+def _acknowledge_renewals(data, writer, data_lock, save, versions):
+    """只确认本轮已同步的代际。期间再次续期的账户留到下一轮。"""
+    with writer:
+        cleared = {}
+        with data_lock:
+            users = user_table(data)
+            for uid, epoch in versions.items():
+                user = users.get(uid)
+                if isinstance(user, dict) and epoch and user.get('_renew_sync_pending') == epoch:
+                    cleared[uid] = user.pop('_renew_sync_pending')
+        if not cleared:
+            return
+        try:
+            save()
+        except AtomicWriteDurabilityError as exc:
+            _log_ignored('renew_sync.directory', exc)
+        except Exception:
+            with data_lock:
+                for uid, epoch in cleared.items():
+                    user = user_table(data).get(uid)
+                    if isinstance(user, dict):
+                        user.setdefault('_renew_sync_pending', epoch)
+            raise
+
+
 def _make_user_change_routes(
     *, accounts, data, data_lock, save_data, regenerate_page, VALID_USER_ID_RE,
 ):
@@ -13714,7 +13790,8 @@ def _make_user_change_routes(
                         now_ts = int(time.time())
                         access_revoked = not user_access_allowed(u, now=now_ts)
                         rotate_user_view_key_on_change(previous, u)
-                        result = {k: copy.deepcopy(v) for k, v in u.items() if k not in ('password', 'view_nonce')}
+                        result = {k: copy.deepcopy(v) for k, v in u.items() if k not in (
+                            'password', 'view_nonce', '_renew_sync_pending', '_renew_retry', '_renew_receipts')}
                         # 与 users/list 对齐：同时给 traffic_* 与原始名，任一套都能读到。
                         result.setdefault('traffic_limit_bytes', result.get('limit_bytes', 0))
                         result.setdefault('traffic_used_bytes', result.get('used_bytes', 0))
@@ -13781,23 +13858,31 @@ def _make_user_change_routes(
             if user_id in RESERVED_USER_IDS:
                 return self.reply_json(400, {'ok': False, 'error':
                     'Reserved user accounts cannot be renewed'})
+            request_id = params.get('request_id')
+            if 'request_id' in params and (not isinstance(request_id, str)
+                    or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', request_id)):
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid renewal request_id'})
             try:
-                raw_days = params.get('extend_days', 30)
-                if isinstance(raw_days, bool) or not str(raw_days).isascii() or not str(raw_days).isdigit():
-                    raise ValueError()
-                days = int(raw_days)
                 raw_traffic = params.get('add_traffic_gb', 0)
                 if isinstance(raw_traffic, bool) or (isinstance(raw_traffic, str) and not raw_traffic.isascii()):
                     raise ValueError()
                 add_traffic_gb = float(raw_traffic)
-                if not 1 <= days <= 36500 or not math.isfinite(add_traffic_gb) or not 0 <= add_traffic_gb <= 1000000:
+                if not math.isfinite(add_traffic_gb) or not 0 <= add_traffic_gb <= 1000000:
                     raise ValueError()
                 added_bytes = int(add_traffic_gb * (1024**3))
+                # 旧控制台省略零天数。仅加流量时不能隐式续 30 天，空请求仍按旧契约处理。
+                raw_days = params.get('extend_days', 0 if add_traffic_gb else 30)
+                if isinstance(raw_days, bool) or not str(raw_days).isascii() or not str(raw_days).isdigit():
+                    raise ValueError()
+                days = int(raw_days)
+                if days > 36500 or not (days or added_bytes):
+                    raise ValueError()
             except (ValueError, TypeError, OverflowError):
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid renewal: extend_days must be 1..36500; add_traffic_gb must be finite and 0..1000000'})
+                return self.reply_json(400, {'ok': False, 'error': 'Invalid renewal: extend_days must be 0..36500; add_traffic_gb must be finite and 0..1000000; a positive increment is required'})
             conflict = None
             durability_uncertain = False
-            previous = None
+            delta = [days, added_bytes]
+            replayed = cleared = False
             with accounts.changing(user_id):
                 with data_lock:
                     _raw_users = data.get('users')
@@ -13806,10 +13891,21 @@ def _make_user_change_routes(
                     # u.get 抛 AttributeError，续费在锁内 500。
                     if not isinstance(u, dict):
                         conflict = (404, 'User not found')
+                    elif request_id:
+                        receipts = u.get('_renew_receipts', {})
+                        if not isinstance(receipts, dict):
+                            conflict = (409, 'Invalid renewal history; verify account state')
+                        elif request_id in receipts:
+                            if receipts[request_id] != delta:
+                                conflict = (409, 'Renewal request_id already used for a different increment')
+                            else:
+                                replayed = True
                     else:
-                        # expires_at 可能是 None（「永久」的表示方式之一）：
-                        # max(None, int) 会抛 TypeError，而这里在锁内、无兜底，
-                        # 连接会被直接掐断（2026-10-29 修）。
+                        # 无业务 ID 时只保护尚未确认的同笔重试；成功回包前清除，允许连续续费。
+                        retry = u.get('_renew_retry')
+                        replayed = (isinstance(retry, list) and len(retry) == 2 and retry[0] == delta
+                                    and type(retry[1]) is int and 0 <= now_ts - retry[1] <= 300)
+                    if conflict is None:
                         try:
                             # 永久账号（未设到期）续费只加流量（2026-11-12 修，与下面不限量同理）：
                             # 旧实现 int(None or 0) 当成早已过期，写成「今天 + N 天」，extend_days
@@ -13823,6 +13919,8 @@ def _make_user_change_routes(
                                 raise ValueError()
                             if raw_expiry is None:
                                 new_expiry = None
+                            elif replayed or not days:
+                                new_expiry = int(raw_expiry)
                             else:
                                 base_time = max(int(raw_expiry), now_ts)
                                 new_expiry = int(base_time) + days * 86400
@@ -13836,7 +13934,7 @@ def _make_user_change_routes(
                             if isinstance(raw_limit, str) and (not raw_limit.strip().isascii() or len(raw_limit.strip()) > 24):
                                 raise ValueError()
                             old_limit = int(raw_limit or 0)
-                            new_limit = old_limit + added_bytes if old_limit > 0 else old_limit
+                            new_limit = old_limit + added_bytes if old_limit > 0 and not replayed else old_limit
                             if ((new_expiry is not None and not 0 <= new_expiry <= 253402300799)
                                     or not 0 <= new_limit <= 2**63 - 1):
                                 raise ValueError()
@@ -13846,12 +13944,23 @@ def _make_user_change_routes(
                             # 不能无条件写 status='active'：管理员因滥用手动停用的
                             # 用户，控制台一续费就会被静默恢复可用（2026-10-29 修）。
                             # 到期与否由 expires_at 判定，不依赖 status。
-                            previous = copy.deepcopy(u)
-                            u.update(expires_at=new_expiry, limit_bytes=new_limit)
-                            exp_at = u['expires_at']
-                            lim_b = u.get('limit_bytes', 0)
+                            if not replayed:
+                                previous = u.copy()
+                                if days:
+                                    u['expires_at'] = new_expiry
+                                u['limit_bytes'] = new_limit
+                                if request_id:
+                                    # 请求回执、同步待办与实际权益同次落盘，每户只保留最近 32 笔。
+                                    u['_renew_receipts'] = dict(list(receipts.items())[-31:])
+                                    u['_renew_receipts'][request_id] = delta
+                                else:
+                                    # 首次落盘即保护重试，不能等到同步失败后再要求磁盘可写。
+                                    retry = u['_renew_retry'] = [delta, int(now_ts)]
+                                u['_renew_sync_pending'] = secrets.token_hex(16)
+                                cleared = _clear_restored_pending_revocation_in_lock(data, user_id)
+                            generation = u.get('_renew_sync_pending')
                             status_now = u.get('status', 'active')
-                if conflict is None:
+                if conflict is None and not replayed:
                     # 落盘与 fsync 放到 data_lock 外执行，避免慢盘 fsync 阻塞全节点并发 /auth 鉴权。
                     try:
                         save_data()
@@ -13859,36 +13968,57 @@ def _make_user_change_routes(
                         durability_uncertain = True
                     except Exception:
                         with data_lock:
-                            _restore_user_fields(u, previous, ('expires_at', 'limit_bytes'))
+                            _restore_user_fields(u, previous, ('expires_at', 'limit_bytes', '_renew_receipts',
+                                                               '_renew_retry', '_renew_sync_pending'))
+                            if cleared:
+                                data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
                         conflict = (503, 'Renewal save failed; disk state may require verification')
             if conflict is not None:
                 return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
-            # 续费落盘后若锁内重判用户已恢复准入且无未完成改密踢断，则清理残留待撤销记录并持久化。
-            with data_lock:
-                _need_clear_save = _clear_restored_pending_revocation_in_lock(data, user_id)
-            if _need_clear_save:
+            # 已入账。重放只补做派生状态，以本次观察到的代际清理，不能抹掉更新一笔的待办。
+            pending = durability_uncertain
+            if generation:
+                page_ok = _refresh_user_page(regenerate_page)
                 try:
-                    save_data()
-                except AtomicWriteDurabilityError:
-                    durability_uncertain = True
-                except OSError:
+                    synced = self._sync_reality_clients()
+                except Exception as exc:
+                    _log_ignored('renew_sync', exc)
+                    synced = False
+                pending = pending or not page_ok or not synced
+            if not pending and (generation or not request_id):
+                with accounts.changing(user_id):
                     with data_lock:
-                        data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
-                    return self.reply_json(503, {'ok': False, 'error': 'Pending revocation clear save failed; retry required'})
-            # 续费后立即同步协议客户端：过期用户续费后不必等 5 秒的
-            # 后台 worker 才恢复连接。
-            page_ok = durability_uncertain or _refresh_user_page(regenerate_page)
-            if not self._sync_reality_clients():
-                return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
-            if durability_uncertain:
-                return self.reply_json(503, {'ok': False,
-                    'error': 'Renewal saved but durability uncertain; verify and retry'})
-            if not page_ok:
-                return self.reply_json(503, {'ok': False, 'error': 'User change saved but page refresh failed; verify current state'})
-            return self.reply_json(200, {'ok': True, 'user_id': user_id,
-                                         'expires_at': exp_at, 'limit_bytes': lim_b,
-                                         'traffic_gb': round(lim_b / (1024**3), 3),
-                                         'status': status_now})
+                        current = user_table(data).get(user_id)
+                        clear_sync = generation and current is u and u.get('_renew_sync_pending') == generation
+                        clear_retry = not request_id and current is u and u.get('_renew_retry') is retry
+                        if clear_sync:
+                            u.pop('_renew_sync_pending')
+                        if clear_retry:
+                            u.pop('_renew_retry')
+                    if clear_sync or clear_retry:
+                        try:
+                            save_data()
+                        except Exception as exc:
+                            _log_ignored('renew_sync_receipt', exc)
+                            pending = True
+                            with data_lock:
+                                if clear_sync:
+                                    u['_renew_sync_pending'] = generation
+                                if clear_retry:
+                                    u['_renew_retry'] = retry
+            result = {'ok': True, 'user_id': user_id, 'expires_at': new_expiry,
+                      'limit_bytes': new_limit, 'traffic_gb': round(new_limit / (1024**3), 3),
+                      'status': status_now, 'committed': True, 'sync_pending': pending, 'replayed': replayed}
+            if request_id:
+                result['request_id'] = request_id
+            if pending:
+                result['warning'] = 'Renewal committed; synchronization pending. Do not issue another renewal.'
+                if durability_uncertain:
+                    result['durability_uncertain'] = True
+                if not request_id:
+                    result.update(ok=False, error=result['warning'])
+                    return self.reply_json(503, result)
+            return self.reply_json(200, result)
 
         def _route_users_set_status(self, params):
             # 可恢复的停用/启用：只改 status，不动密码/到期/已用流量。
@@ -14077,6 +14207,7 @@ def _make_user_query_routes(
                     if entry is not None:
                         users_out.append(entry)
             return self.reply_json(200, {'ok': True, 'count': len(users_out), 'users': users_out,
+                                         'capabilities': {'renew_traffic_only': True, 'renew_request_id': True},
                                          'measurement_gaps': node_gaps,
                                          'measurement_sources': node_sources})
 
@@ -14090,7 +14221,8 @@ def _make_user_query_routes(
                 missing_user = not isinstance(u, dict)
                 result = None
                 if not missing_user:
-                    result = {k: copy.deepcopy(v) for k, v in u.items() if k not in ('password', 'view_nonce')}
+                    result = {k: copy.deepcopy(v) for k, v in u.items() if k not in (
+                            'password', 'view_nonce', '_renew_sync_pending', '_renew_retry', '_renew_receipts')}
                     # 与 users/list 对齐：同时给 traffic_* 与原始名，任一套都能读到。
                     result.setdefault('traffic_limit_bytes', result.get('limit_bytes', 0))
                     result.setdefault('traffic_used_bytes', result.get('used_bytes', 0))
@@ -15580,7 +15712,7 @@ def _make_upgrade_routes(
                         return self.reply_json(409, {'ok': False, 'error':
                             '已有重型任务在运行（安装 / 更新 / 卸载），完成后再试'})
                     with _exclusive_maintenance(self, PORTAL_SELF.parent, portal_update_process_lock,
-                                                portal_upgrade_lock) as (update_lock_fd, _):
+                                                portal_upgrade_lock) as (update_lock_fd, reserve_publication):
                         restart_prefix = portal_update_restart_prefix()
                         # 门户前后端与四个计量模块必须一起更新，避免新旧回调接口不兼容。
                         # Teyir 会下发两轮。每轮都核对六份内容，只编译、备份和替换变化的文件。
@@ -15592,6 +15724,7 @@ def _make_upgrade_routes(
                         transaction = PortalBundleTransaction(PORTAL_SELF.parent)
                         try:
                             with verified_portal_update(PORTAL_SELF, ref) as (ref, fetched):
+                                reserve_publication()
                                 changed = transaction.publish(fetched)
                             if changed:
                                 backups, created = transaction.backups, transaction.created
@@ -15601,6 +15734,8 @@ def _make_upgrade_routes(
                                 with data_lock:
                                     restart_script = portal_update_restart_script(data['port'], backups, created)
                                 portal_start_update(restart_prefix, restart_script, update_lock_fd)
+                        except _MaintenanceBusy:
+                            raise
                         except Exception as exc:
                             failures = transaction.rollback()
                             if failures:
@@ -16080,7 +16215,8 @@ def _make_core_admin_routes(
                 else:
                     return self.reply_json(500, {'ok': False, 'error': '未找到可用的重启命令（systemctl / reboot）'})
                 root = getattr(getattr(self, 'server', None), 'portal_directory', portal_path.parent)
-                with _exclusive_maintenance(self, root, portal_update_process_lock) as fds:
+                with _exclusive_maintenance(self, root, portal_update_process_lock) as (update_fd, reserve_publication):
+                    fds = (update_fd, reserve_publication())
                     inherited = tuple(fd for fd in fds if fd is not None) if fcntl is not None else ()
                     subprocess.Popen(['bash', '-c', 'sleep 1 && exec "$@"', '_', *reboot_cmd],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -20978,6 +21114,10 @@ def _make_http_dispatch(
                         return self.reply_json(400, {'ok': False, 'error': 'Invalid user parameter'})
                 now_ts = int(time.time())
 
+                server = getattr(self, 'server', None)
+                if (sub in ('users/create', 'users/update', 'users/renew', 'users/delete', 'users/set_status')
+                        and hasattr(server, 'claim_write') and not server.claim_write(self.connection)):
+                    return self.reply_json(409, {'ok': False, 'committed': False, 'error': 'Portal maintenance in progress'})
                 # 动态开户 (支持 duration_days, ip_limit, traffic_gb)
                 if sub == 'users/create':
                     return self._route_users_create(params, now_ts)
@@ -21092,6 +21232,9 @@ def _make_http_dispatch(
                 return self._h_post_reboot_server(prefix)
 
             if self.path == prefix + 'manage-user':
+                server = getattr(self, 'server', None)
+                if hasattr(server, 'claim_write') and not server.claim_write(self.connection):
+                    return self.reply_json(409, {'ok': False, 'error': '门户正在维护，未提交用户变更'})
                 return self._h_post_manage_user(prefix)
 
             # 4. Web 表单登录 / 退出
@@ -21748,6 +21891,7 @@ def serve(path):
                 print('[expiry] access enforcement recovered', file=sys.stderr)
                 last_enforce_error = ('', 0.0)
             return True
+
     def expiry_access_worker():
         while True:
             try:
@@ -21755,8 +21899,12 @@ def serve(path):
                     _pk_fn = globals().get('pending_password_kicks')
                     _has_pk = bool(_pk_fn(data)) if callable(_pk_fn) else False
                     needed=bool(pending_revocations(data)) or _has_pk or blocked_user_ids()!=(last_enforced_blocked or frozenset())
-                if needed or _singbox_restart_due(portal_path.parent):
-                    apply_access()
+                    renewals = {uid: user['_renew_sync_pending'] for uid, user in accounts.users().items()
+                                if isinstance(user, dict) and user.get('_renew_sync_pending')}
+                if needed or renewals or _singbox_restart_due(portal_path.parent):
+                    synced = apply_access()
+                    if synced and renewals and _refresh_user_page(regenerate_page):
+                        _acknowledge_renewals(data, state_write_lock, data_lock, save_data, renewals)
             except BaseException as exc:
                 # 🔴 2026-10-31：原来是 `except Exception`。这个循环**没有**
                 # 外层兜底，一旦有东西以 BaseException 的形式冒出来
