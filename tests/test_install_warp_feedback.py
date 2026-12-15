@@ -25,7 +25,10 @@ let handler;
 const btnInstallWarp = {disabled: false, textContent: '⚡ 一键安装 WARP',
                         addEventListener: (k, fn) => { handler = fn; }};
 let checked = 0;
-async function checkWarpStatus() { checked += 1; }
+async function checkWarpStatus() {
+  checked += 1;
+  if (checked > 1) return {installed: true, enabled: true, applied: true, connected: true};
+}
 const location = {pathname: '/t/'};
 """
 
@@ -42,8 +45,10 @@ CHECKS = r"""
   assert.ok(msg.includes('502') && msg.length < 260, msg.length + ': ' + msg.slice(0, 80));
   globalThis.fetch = async () => new Response(JSON.stringify({ok: true, message: 'WARP 通道安装完成'}));
   await handler();
-  assert.deepStrictEqual(toasts.pop(), ['success', 'WARP 通道安装完成']);
-  assert.strictEqual(checked, 1);
+  assert.deepStrictEqual(toasts.pop(), ['error', 'WARP 已安装，配置加载未确认，出口连通未确认，请重试']);
+  await handler();
+  assert.deepStrictEqual(toasts.pop(), ['success', 'WARP 已安装，配置已加载，出口已连通']);
+  assert.strictEqual(checked, 2);
   assert.strictEqual(btnInstallWarp.disabled, false);
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """

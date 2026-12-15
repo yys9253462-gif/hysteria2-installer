@@ -1023,7 +1023,7 @@ globalThis.fetch = async (url) => {{
         """#75-9：列表回填脱敏地址须绑定出站名供工具栏二次探测，编辑/切类型解绑并拦截 ****** 占位符误提交。"""
         probe_blk = _slice_script('async function probeOutbound(', 'function obResetForm(')
         list_click_blk = _slice_script('if (obEls.list) {', 'if (obEls.rulesList) {')
-        toolbar_blk = _slice_script('if (obEls.btnProbe) {', 'loadOutbounds();')
+        toolbar_blk = _slice_script('if (obEls.btnProbe) {', '\nobTypeSwitch();')
         js = f"""
 const assert = require('assert');
 const location = {{ pathname: '/tok/' }};

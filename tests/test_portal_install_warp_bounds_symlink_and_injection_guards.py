@@ -110,7 +110,7 @@ class PortalInstallWarpBoundsSymlinkAndInjectionGuardsTests(unittest.TestCase):
                 'warp_apply_lock': threading.Lock(), 'egress_mutate_lock': threading.Lock(),
                 '_warp_install_lock': threading.Lock(),
                 'subprocess': SimpleNamespace(
-                    run=lambda *a, **k: SimpleNamespace(returncode=0, stdout='ok', stderr='')
+                    run=lambda *a, **k: SimpleNamespace(returncode=0, stdout='ok', stderr='WARP_EGRESS_READY')
                 ),
                 'atomic_write_private': lambda p, b: writes.append((p, b)),
                 'save_data': lambda: None,

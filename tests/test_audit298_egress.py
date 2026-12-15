@@ -80,7 +80,7 @@ class Egress(unittest.TestCase):
 
             def install(*args, **kwargs):
                 self.assertFalse(lock.locked())
-                return SimpleNamespace(returncode=0, stderr='WARP_EGRESS_PENDING')
+                return SimpleNamespace(returncode=0, stderr='WARP_EGRESS_READY')
 
             save = Mock(side_effect=lambda: self.assertTrue(lock.locked()))
             req = portal._make_warp_install_routes(
@@ -94,7 +94,7 @@ class Egress(unittest.TestCase):
                     patch.object(portal.subprocess, 'run', side_effect=install), \
                     patch.object(portal, 'Path') as paths:
                 paths.return_value.is_symlink.return_value = True
-                self.assertIn('探测暂未通过', req._h_post_install_warp('/')['message'])
+                self.assertIn('出口验证通过', req._h_post_install_warp('/')['message'])
             save.assert_called_once()
             self.assertEqual(data['warp_rules'][0], custom)
             self.assertEqual(data['warp_rules'][1:], [] if installed else list(portal.DEFAULT_WARP_DOMAINS[1:]))

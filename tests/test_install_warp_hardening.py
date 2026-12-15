@@ -44,7 +44,7 @@ class InstallWarpHardeningTests(unittest.TestCase):
             'egress_mutate_lock': threading.Lock(),
             '_warp_install_lock': lock,
             'subprocess': SimpleNamespace(
-                run=lambda *a, **k: SimpleNamespace(returncode=0, stdout='ok', stderr='')
+                run=lambda *a, **k: SimpleNamespace(returncode=0, stdout='ok', stderr='WARP_EGRESS_READY')
             ),
             'save_data': lambda: (_ for _ in ()).throw(OSError('disk full')),
         })

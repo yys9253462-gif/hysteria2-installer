@@ -71,7 +71,10 @@ class EgressRouteTests(unittest.TestCase):
         self.assertNotIn('egress_applying', self.state)
         self.assertNotIn('_egress_pending', self.state)
         self.assertNotIn('outbound_apply_error', self.state)
-        self.assertIn('warp_apply_error', self.state)
+        # 之前排队的线程此时加载了最新整表，已覆盖启动失败的那轮配置。
+        self.assertNotIn('warp_apply_error', self.state)
+        self.assertNotIn('egress_apply_error', self.state)
+        self.assertNotIn('_egress_revision', self.state)
 
     def test_probe_limit_is_independent_of_the_write_lock(self):
         h = self.handler

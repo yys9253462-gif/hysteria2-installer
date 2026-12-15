@@ -2485,25 +2485,36 @@ function switchTab(tabId, subId) {
   }
 }
 
-// 菜单、页内跳转与地址栏共用当前子页的刷新路径。首次渲染由各卡片自行加载。
+// 只合并导航触发的在途读取。写操作之后的主动刷新仍可立即获取新状态。
+const panelReads = new Map();
+function readPanel(load) {
+  if (panelReads.has(load)) return panelReads.get(load);
+  const task = Promise.resolve(load()).finally(() => panelReads.delete(load));
+  panelReads.set(load, task);
+  return task;
+}
+
+// 首屏、菜单、页内跳转与地址栏共用当前子页的刷新路径。
 function refreshPanel(tabId, subId) {
-  if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
-  if (tabId === 'cores') return loadCores();
+  if (document.hidden || portalSessionExpired || !panelVisible(tabId, subId)) return;
+  if (tabId === 'connect') return Promise.all([pollTrafficSpeed(), readPanel(checkCertStatus)]);
   if (tabId === 'users') return pollTrafficSpeed();
+  if (tabId === 'cores') return readPanel(loadCores);
+  if (tabId === 'configs') return readPanel(checkVersions);
   if (tabId === 'proxies') {
-    if (subId === 'warp') return checkWarpStatus();
-    if (subId === 'outbound') return loadOutbounds();
-    if (subId === 'ingress') return loadProxyServices();
-    if (subId === 'awg') return loadAwgState();
+    if (subId === 'warp' && !checkWarpStatus._pending) return checkWarpStatus();
+    if (subId === 'outbound') return readPanel(loadOutbounds);
+    if (subId === 'ingress') return readPanel(loadProxyServices);
+    if (subId === 'awg') return readPanel(loadAwgState);
   }
   if (tabId !== 'reality') return;
-  if (subId === 'vmess') return checkVmessStatus();
-  if (subId === 'vlessenc') return checkVlessencStatus();
-  if (subId === 'anytls') return checkAnytlsStatus();
-  if (subId === 'tuic') return checkTuicStatus();
-  if (subId === 'reality-node') return checkRealityStatus();
-  if (subId === 'cert') return checkCertStatus();
-  if (subId === 'bbr') return checkBbrStatus();
+  if (subId === 'vmess') return readPanel(checkVmessStatus);
+  if (subId === 'vlessenc') return readPanel(checkVlessencStatus);
+  if (subId === 'anytls') return readPanel(checkAnytlsStatus);
+  if (subId === 'tuic') return readPanel(checkTuicStatus);
+  if (subId === 'reality-node') return readPanel(checkRealityStatus);
+  if (subId === 'cert') return readPanel(checkCertStatus);
+  if (subId === 'bbr') return readPanel(checkBbrStatus);
 }
 
 document.querySelectorAll('[data-tab]').forEach(btn => {
@@ -2527,8 +2538,7 @@ document.querySelectorAll('.subtab-btn').forEach(btn => {
   });
 });
 
-// 这里只切页、不拉状态：脚本还没执行到各状态卡片的 const 声明，此时调用 check*Status
-// 只会抛「Cannot access … before initialization」；各卡片在定义处已各自拉过一次。
+// 这里只切页、不拉状态。所有卡片的 const 初始化后，再刷新实际选中的页面。
 if (location.hash) {
   const hash = location.hash.substring(1);
   const [tabId, subId] = hash.split('/');
@@ -2802,12 +2812,14 @@ async function checkWarpStatus() {
     // 分流名单与 WARP 装没装无关（门户里一直有默认名单，未安装时也能增删）：先渲染。
     // 旧实现在「未安装」分支提前 return，数量与列表永远停在「加载中…」（2026-11-12 修）。
     if (Array.isArray(json.rules)) {
-      renderWarpRules(json.rules, json.installed && json.enabled && json.applied && !json.overridden && !json.suspended);
+      renderWarpRules(json.rules, json.installed && json.enabled && json.connected && json.applied
+        && !json.overridden && !json.suspended && !json.install_pending);
     }
 
     if (btnInstallWarp) {
-      if (!json.installed) {
+      if (!json.installed || json.install_pending) {
         btnInstallWarp.style.display = 'inline-flex';
+        if (json.install_pending) btnInstallWarp.textContent = '重新验证安装';
       } else {
         btnInstallWarp.style.display = 'none';
       }
@@ -2823,7 +2835,16 @@ async function checkWarpStatus() {
       if (btnToggleWarp) btnToggleWarp.style.display = 'inline-flex';
     }
 
-    if (json.suspended && json.applied && !json.applying && !json.apply_error) {
+    if (json.install_pending) {
+      warpBadge.textContent = '● 已安装，出口探测暂未通过，保留原分流，请重新验证';
+      warpBadge.title = json.apply_error || '';
+      warpBadge.style.background = '#fff1f0';
+      warpBadge.style.color = '#cf3c3c';
+      if (btnToggleWarp) {
+        btnToggleWarp.textContent = json.enabled ? '已开启 (点击关闭)' : '已关闭 (点击验证并开启)';
+        btnToggleWarp.className = 'toggle-btn ' + (json.enabled ? 'on' : 'off');
+      }
+    } else if (json.suspended && json.applied && !json.applying && !json.apply_error) {
       warpBadge.textContent = '● 已保存，节点恢复后应用';
       warpBadge.title = '';
       warpBadge.style.background = 'var(--inset)';
@@ -2838,7 +2859,8 @@ async function checkWarpStatus() {
         ? ('● 运行中 (' + (json.ip || '已连通') + ')')
         : (json.overridden ? '● 全局出口优先，WARP 名单分流待命'
            : json.applying ? '● 正在应用分流配置...'
-           : (json.connected ? '● WARP通道可用，分流未应用' : '● 正在连接 / 异常'));
+           : (json.connected ? '● WARP通道可用，分流未应用'
+              : json.applied ? '● 配置已加载，出口未连通' : '● 配置未加载，出口未连通'));
       warpBadge.title = json.apply_error || '';
       warpBadge.style.background = effective ? 'var(--good-bg)' : '#fff1f0';
       warpBadge.style.color = effective ? 'var(--good)' : '#cf3c3c';
@@ -2868,6 +2890,7 @@ async function checkWarpStatus() {
         btnToggleWarp.className = 'toggle-btn off';
       }
     }
+    return json;
   } catch (_) { if (seq === warpStatusSeq) { markStatusUnknown(warpBadge); markWarpRulesFailed(); } }
   finally { checkWarpStatus._pending = Math.max(0, (checkWarpStatus._pending || 1) - 1); }
 }
@@ -2899,6 +2922,7 @@ if (btnToggleWarp) {
       } else if (json.applying && typeof waitForEgressApply === 'function') {
         try {
           await waitForEgressApply();
+          if (json.warning) showToast(json.warning, 'error');
         } catch (waitErr) {
           alert('配置应用未成功：' + ((waitErr && waitErr.message) || waitErr));
         }
@@ -2927,7 +2951,7 @@ if (btnInstallWarp) {
     try {
       confirmed = await showConfirm({
         title: '部署 Cloudflare WARP',
-        text: '确定要在服务器上一键部署 Cloudflare WARP 本地出口吗？将自动安装 wgcf + wireproxy，并启用 127.0.0.1:19898 的 socks5 出口。',
+        text: '安装或复用 wgcf + wireproxy，验证 127.0.0.1:19898 的 SOCKS5 出口。验证通过后开启分流，失败时保留原分流。确定继续吗？',
         icon: '☁️',
         confirmText: '开始部署'
       });
@@ -2954,18 +2978,26 @@ if (btnInstallWarp) {
       // {"ok": false, "error": ...} 一串；会话过期或反代回 502 时是整页 HTML。
       const json = await res.json().catch(() => null);
       if (res.ok && json && json.ok) {
-        let applied;
+        let applied, applyError;
         try {
           if (json.applying) applied = await waitForEgressApply();
-          const message = applied?.suspended ? '安装完成，节点恢复后应用分流配置'
-            : json.applying ? 'WARP 已安装，分流配置已生效' : (json.message || 'Cloudflare WARP 安装成功！');
-          showToast(message, 'success');
         } catch (err) {
-          showToast('WARP 已安装，分流应用未确认：' + (err.message || err), 'error');
-        } finally {
-          await checkWarpStatus();
-          if (typeof loadOutbounds === 'function') await loadOutbounds();
+          applyError = err.message || String(err);
         }
+        const current = await checkWarpStatus();
+        const warning = json.warning || (json.install_pending || json.connected === false || /探测暂未通过/.test(json.message || '')
+          ? (json.message || 'WARP 已安装，出口探测暂未通过，请重新验证') : '');
+        if (warning || applyError) {
+          showToast([warning, applyError && ('WARP 已安装，分流应用未确认：' + applyError)].filter(Boolean).join('。'), 'error');
+        } else if (applied?.suspended || current?.suspended) {
+          showToast('安装完成，节点恢复后应用分流配置', 'success');
+        } else if (!current?.applied || !current.enabled || current.install_pending || !current.connected) {
+          showToast('WARP 已安装，' + (current?.applied ? '配置已加载' : '配置加载未确认')
+            + (current?.connected ? '，分流开启未确认' : '，出口连通未确认，请重试'), 'error');
+        } else {
+          showToast('WARP 已安装，配置已加载，出口已连通' + (current.overridden ? '，全局出口优先' : ''), 'success');
+        }
+        if (typeof loadOutbounds === 'function') await loadOutbounds();
       } else {
         showToast((json && json.error) || ('安装失败（HTTP ' + res.status + '），请检查网络'), 'error');
       }
@@ -3049,7 +3081,6 @@ if (btnResetWarpRules) {
   });
 }
 
-checkWarpStatus();
 // 后台轮询只在对应页面可见时进行（2026-11-12 修）：旧实现不论停在哪一页，WARP 状态每 10 秒、
 // 网速每 2 秒各请求一次。/warp-status 每次都要 systemctl show、把出站配置重渲染一遍比对，
 // 30 秒一次还要经 WARP 探测出口；/traffic-speed 在 data_lock 内给每个用户算用量摘要，会拖慢鉴权。
@@ -3097,6 +3128,7 @@ const obEls = {
   clearPass: document.getElementById('ob-clear-password'),
   clearPassBox: document.getElementById('ob-clear-password-box'),
   httpUrl: document.getElementById('ob-http-url'),
+  httpLiteral: document.getElementById('ob-http-literal'),
   httpInsecure: document.getElementById('ob-http-insecure'),
   directMode: document.getElementById('ob-direct-mode'),
   blockDirect: document.getElementById('ob-block-direct'),
@@ -3120,11 +3152,12 @@ const OB_TYPE_LABEL = {
 function obMaskProxyUrl(raw) {
   const s = String(raw == null ? '' : raw);
   if (!s) return '';
-  const mAuth = /^(https?:\/\/)([^/\s]+)@(\[[0-9a-fA-F:]+\](?::[0-9]+)?|[^/\s@?#]+)([\s\S]*)$/i.exec(s);
+  const mAuth = /^(https?:\/\/)([^/\s]+)@([^/\s@?#]+)([/?#].*|)$/i.exec(s);
   if (mAuth) {
     const userinfo = mAuth[2];
     const hostPart = mAuth[3];
     const colon = userinfo.indexOf(':');
+    if (colon === userinfo.length - 1) return s;
     const maskedAuth = colon >= 0
       ? userinfo.slice(0, colon) + ':******@'
       : '******@';
@@ -3401,11 +3434,14 @@ async function loadOutbounds() {
 }
 
 async function probeOutbound(kind, addr, insecure = false, outboundName = '') {
+  const seq = (probeOutbound._seq = (probeOutbound._seq || 0) + 1);
   if (!obEls.ip) return;
   const savedName = typeof outboundName === 'string' ? outboundName.trim() : '';
-  if (!savedName && /\*{6}@/.test(addr || '')) {
+  addr = (kind === 'http' || kind === 'socks5') ? String(addr || '').trim() : '';
+  if (!savedName && /^(?:https?:\/\/)?(?:[^:/\s]*:)?\*{6}@[^/\s@?#]+(?:[/?#]|$)/i.test(addr)) {
     obEls.ip.textContent = '未探测';
-    if (obEls.ipNote) obEls.ipNote.textContent = '请重新填写代理密码后再测试';
+    if (obEls.ipNote) obEls.ipNote.textContent = '地址包含脱敏密码，请填写真实密码，或从出站列表点击「测出口」';
+    obEls.probeAddr?.focus?.();
     return;
   }
   // 代理地址没填且未指定已保存出站名就不发请求（2026-11-13 修）：旧实现照发，换回一行英文报错。
@@ -3415,7 +3451,6 @@ async function probeOutbound(kind, addr, insecure = false, outboundName = '') {
     if (obEls.probeAddr && typeof obEls.probeAddr.focus === 'function') obEls.probeAddr.focus();
     return;
   }
-  const seq = (probeOutbound._seq = (probeOutbound._seq || 0) + 1);
   obEls.ip.textContent = '探测中...';
   if (obEls.ipNote) obEls.ipNote.textContent = '只检测所选出站端点的可达性，不代表已配置分流规则的实际出口';
   try {
@@ -3472,6 +3507,7 @@ function obResetForm() {
     obEls.socksPass.placeholder = '选填';
   }
   if (obEls.httpUrl) obEls.httpUrl.value = '';
+  if (obEls.httpLiteral) obEls.httpLiteral.checked = false;
   if (obEls.httpInsecure) obEls.httpInsecure.checked = false;
   if (obEls.directMode) obEls.directMode.value = 'auto';
   if (obEls.formTitle) obEls.formTitle.textContent = '➕ 新增出站';
@@ -3639,6 +3675,7 @@ async function obTestForm() {
     const params = { kind: kind, addr: addr,
       insecure: (kind === 'http' && obEls.httpInsecure && obEls.httpInsecure.checked) ? 'true' : 'false' };
     const credentials = obFormCredentials(kind, addr, socksUser, socksPass);
+    if (credentials.httpAuth) params.http_auth = credentials.httpAuth;
     if (credentials.reuse) params.outbound_name = obEls.savedAuth.name;
     if (credentials.clear) params.clear_password = '1';
     if (kind === 'socks5' && (socksUser || socksPass)) {
@@ -3685,17 +3722,22 @@ function obFormCredentials(type, addr, user, pass) {
       return {reuse: true};
     }
   }
-  if (type === 'http' && /\*{6}@/.test(addr)) {
+  if (type === 'http') {
     const identity = value => {
       const match = /^(https?:\/\/)([^/\s]+)@([^/\s@?#]+)(?:[/?#]|$)/i.exec(value);
       return match && [match[1].toLowerCase(), match[2], match[3].toLowerCase()];
     };
-    const prior = saved?.type === type && identity(saved.url);
     const next = identity(addr);
-    if (!prior || !next || prior.some((value, i) => value !== next[i])) {
+    const auth = next ? next[1] : '';
+    const password = auth.slice(auth.indexOf(':') + 1);
+    if (!password) return {httpAuth: 'clear'};
+    if (password !== '******' || obEls.httpLiteral?.checked) return {httpAuth: 'replace'};
+    const prior = saved?.type === type && identity(saved.url);
+    if (!prior) throw new Error('没有可沿用的密码，请填写真实密码。如果密码正好是六个星号，请勾选下方选项');
+    if (prior.some((value, i) => value !== next[i])) {
       throw new Error('代理协议、地址或用户名已更改，请重新填写密码或移除认证信息');
     }
-    return {reuse: true};
+    return {reuse: true, httpAuth: 'reuse'};
   }
   return {};
 }
@@ -3783,7 +3825,9 @@ function obFillForm(o) {
     const rawUrl = o.url || '';
     obEls.httpUrl.value = (typeof obMaskProxyUrl === 'function') ? obMaskProxyUrl(rawUrl) : rawUrl;
   }
-  obEls.savedAuth = (o.has_password || o.password || (o.type === 'http' && /\*{6}@/.test(obEls.httpUrl?.value || '')))
+  if (obEls.httpLiteral) obEls.httpLiteral.checked = false;
+  obEls.savedAuth = (o.has_password || o.password || (o.type === 'http' && o.has_password == null
+    && /^https?:\/\/(?:[^:/\s]*:)?\*{6}@/i.test(obEls.httpUrl?.value || '')))
     ? {type: o.type, name: o.name, addr: (o.addr || '').trim(), username: (o.username || '').trim(), url: obEls.httpUrl?.value || ''}
     : null;
   if (obEls.httpInsecure) obEls.httpInsecure.checked = !!o.insecure;
@@ -3861,6 +3905,7 @@ if (obEls.btnSave) {
       const result = await obApi('save', {
         name: obEls.name ? obEls.name.value.trim() : '',
         type: t, addr, url, username, password,
+        http_auth: credentials.httpAuth || '',
         clear_password: credentials.clear ? '1' : '',
         insecure: (t === 'http' && obEls.httpInsecure && obEls.httpInsecure.checked) ? 'true' : '',
         mode: t === 'direct' && obEls.directMode ? obEls.directMode.value : '',
@@ -4023,41 +4068,33 @@ if (obEls.btnProbe) {
       probeOutbound(kind, '', boundInsecure, boundName);
       return;
     }
-    // 拦截手工编辑残留的脱敏密码占位符，防止将字面量 ****** 当作真实密码发送
-    if ((kind === 'socks5' || kind === 'http') && /(?:^|\/|:)\*{6}@/.test(addr)) {
-      if (obEls.ip) obEls.ip.textContent = '未探测';
-      if (obEls.ipNote) obEls.ipNote.textContent = '代理地址包含脱敏密码占位符（******），请填写完整真实密码，或从下方出站列表点击「测出口」按出站名探测';
-      if (obEls.probeAddr && typeof obEls.probeAddr.focus === 'function') obEls.probeAddr.focus();
-      return;
-    }
     probeOutbound(kind, addr, false);
   });
 }
+function resetOutboundProbeTarget() {
+  probeOutbound._seq = (probeOutbound._seq || 0) + 1;
+  if (obEls.ip) obEls.ip.textContent = '未探测';
+  if (obEls.ipNote) obEls.ipNote.textContent = '';
+  const ds = obEls.probeAddr?.dataset;
+  if (ds) {
+    delete ds.boundOutboundName;
+    delete ds.boundKind;
+    delete ds.boundInsecure;
+  }
+}
 if (obEls.probeAddr && typeof obEls.probeAddr.addEventListener === 'function') {
-  obEls.probeAddr.addEventListener('input', () => {
-    if (obEls.probeAddr.dataset) {
-      delete obEls.probeAddr.dataset.boundOutboundName;
-      delete obEls.probeAddr.dataset.boundKind;
-      delete obEls.probeAddr.dataset.boundInsecure;
-    }
-  });
+  obEls.probeAddr.addEventListener('input', resetOutboundProbeTarget);
 }
 if (obEls.probeKind) {
   obEls.probeKind.addEventListener('change', () => {
+    resetOutboundProbeTarget();
     if (!obEls.probeAddr) return;
-    if (obEls.probeAddr.dataset) {
-      delete obEls.probeAddr.dataset.boundOutboundName;
-      delete obEls.probeAddr.dataset.boundKind;
-      delete obEls.probeAddr.dataset.boundInsecure;
-    }
     const k = obEls.probeKind.value;
     obEls.probeAddr.hidden = (k !== 'socks5' && k !== 'http');
     obEls.probeAddr.placeholder = (k === 'http') ? 'http://1.2.3.4:8080' : '1.2.3.4:1080';
   });
 }
 
-loadOutbounds();
-probeOutbound('direct', '');
 obTypeSwitch();
 
 // VLESS-Reality 客户端与状态交互
@@ -4276,8 +4313,6 @@ if (btnCopyRealityUri) {
   });
 }
 
-checkRealityStatus();
-
 // VMess-WS-TLS 卡片：与 Reality 分开显示，状态以「入站是否真的存在」为准。
 const vmessBadge = document.getElementById('vmess-badge');
 const btnToggleVmess = document.getElementById('btn-toggle-vmess');
@@ -4393,8 +4428,6 @@ if (btnCopyVmessUri) {
   });
 }
 
-checkVmessStatus();
-
 // VLESS Encryption 卡片：与 VMess / Reality 各自独立一个开关。
 const vlessencBadge = document.getElementById('vlessenc-badge');
 const btnToggleVlessenc = document.getElementById('btn-toggle-vlessenc');
@@ -4500,8 +4533,6 @@ if (btnCopyVlessencUri) {
     }
   });
 }
-
-checkVlessencStatus();
 
 // AnyTLS 与 TUIC 共用 sing-box 卡片行为。每张卡的 DOM 引用与请求序号只在各自闭包内使用。
 function createSingBoxCard({id, label, transport, statusPath, managePath}) {
@@ -4636,9 +4667,6 @@ function setAnytlsBadge(text, bg, color) { anytlsCard.setBadge(text, bg, color);
 function setTuicBadge(text, bg, color) { tuicCard.setBadge(text, bg, color); }
 function checkAnytlsStatus() { return anytlsCard.refresh(); }
 function checkTuicStatus() { return tuicCard.refresh(); }
-
-checkAnytlsStatus();
-checkTuicStatus();
 
 // BBR 状态获取与一键切换交互
 const bbrBadge = document.getElementById('bbr-badge');
@@ -5108,9 +5136,6 @@ if (btnRebootServer) {
   render();
 })();
 
-checkBbrStatus();
-checkCertStatus();
-
 // ---------------------------------------------------------------------------
 // 核心管理页（2026-10-28）：核心集中安装与查看，协议页只做启停。
 // ---------------------------------------------------------------------------
@@ -5354,12 +5379,11 @@ document.querySelectorAll('.js-goto').forEach(btn => {
 });
 const btnRefreshCores = document.getElementById('btn-refresh-cores');
 if (btnRefreshCores) btnRefreshCores.addEventListener('click', loadCores);
-if (location.hash.startsWith('#cores')) loadCores();
 
 // 门户开着时改地址栏哈希、打开同页书签不会重新加载页面，只触发 hashchange；
 // 旧实现没监听，地址栏写着 #cores，页面还停在原来的标签（2026-11-12 修）。
 function routeFromHash() {
-  const target = location.hash.substring(1);
+  const target = location.hash.substring(1) || 'connect';
   if (document.getElementById('pane-' + target.split('/')[0])) gotoTarget(target);
 }
 window.addEventListener('hashchange', routeFromHash);
@@ -5620,8 +5644,6 @@ if (btnRecheckUpdate) {
   });
 }
 
-checkVersions();
-
 // 实时吞吐量与网速轮询 (每 2 秒更新一次)
 const speedRxEl = document.getElementById('node-speed-rx');
 const speedTxEl = document.getElementById('node-speed-tx');
@@ -5768,7 +5790,6 @@ async function pollTrafficSpeed() {
 }
 
 setInterval(() => { if (!document.hidden && !portalSessionExpired && panelVisible('users')) pollTrafficSpeed(); }, 2000);
-pollTrafficSpeed();
 
 // 入站代理服务管理 (gost 驱动)
 const gostBadge = document.getElementById('gost-badge');
@@ -6109,8 +6130,6 @@ async function loadProxyServices() {
 }
 
 // proxyForm replaced with instant buttons
-
-loadProxyServices();
 
 function closeUserModal() {
   if (typeof userModalSeq !== 'undefined') userModalSeq += 1;
@@ -6677,8 +6696,6 @@ if (btnUpdateAwg) {
     }
   });
 }
-
-loadAwgState();
 
 // ============================================================================
 // 节点总流量限额与自动硬熔断交互与实时渲染
@@ -7296,7 +7313,21 @@ if (nqEls.btnReset) {
   });
 }
 
-loadNodeQuota(true);
+// 超额横幅全站可见，首次显示时同步一次完整配置。之后的流量轮询只更新摘要。
+let quotaStarted = false;
+function refreshVisiblePanel() {
+  if (document.hidden || portalSessionExpired) return;
+  if (!quotaStarted) {
+    quotaStarted = true;
+    loadNodeQuota(true);
+  }
+  const pane = Array.from(document.querySelectorAll('.tab-pane')).find(p => p.classList.contains('active'));
+  if (!pane) return;
+  const sub = Array.from(pane.querySelectorAll('.subtab-btn')).find(b => b.classList.contains('active'));
+  refreshPanel(pane.id.slice(5), sub?.dataset.subtab);
+}
+document.addEventListener('visibilitychange', refreshVisiblePanel);
+refreshVisiblePanel();
 
 // 手机使用抽屉，桌面端可收起导航。切换断点时清理遮罩和焦点限制。
 (function initWorkspace() {
@@ -8127,7 +8158,7 @@ OUTBOUND_PANEL = r"""  <div class="subtab-pane" id="sub-outbound">
       <!-- 真实出口 IP 探测 -->
       <div class="ob-probe-card">
         <div class="ob-probe-title">出口 IP</div>
-        <div class="ob-probe-ip" role="status" id="ob-outbound-ip">探测中...</div>
+        <div class="ob-probe-ip" role="status" id="ob-outbound-ip">未探测</div>
         <div class="ob-probe-sub" id="ob-outbound-ip-note">只检测所选出站端点的可达性，不代表已配置分流规则的实际出口</div>
         <div class="ob-probe-actions">
           <select id="ob-probe-kind" class="ob-select" aria-label="探测哪个出站">
@@ -8229,6 +8260,10 @@ OUTBOUND_PANEL = r"""  <div class="subtab-pane" id="sub-outbound">
           <span>HTTP 代理地址</span>
           <input type="text" id="ob-http-url" class="ob-input" placeholder="http://1.2.3.4:8080" spellcheck="false">
           <em>HTTP 出站不支持 UDP，UDP 流量会被拒绝</em>
+        </label>
+        <label class="ob-inline-check">
+          <input type="checkbox" id="ob-http-literal">
+          <span>把地址中的 ****** 作为新密码（仅当真实密码正好是六个星号时勾选）</span>
         </label>
         <label class="ob-inline-check">
           <input type="checkbox" id="ob-http-insecure">

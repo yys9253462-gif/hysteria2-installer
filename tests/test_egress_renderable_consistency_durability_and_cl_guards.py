@@ -153,6 +153,8 @@ class EgressRenderableConsistencyDurabilityAndClGuardsTests(unittest.TestCase):
         warp_fn = _extract_method('_h_post_manage_warp', {
             'data': {'warp_enabled': False},
             'data_lock': threading.Lock(),
+            '_warp_probe_ip': lambda: '203.0.113.5',
+            '_warp_probe_cache': {}, '_warp_probe_lock': threading.Lock(),
             'warp_backend_installed': lambda: True,
             'save_data': Mock(side_effect=portal.AtomicWriteDurabilityError('dir sync')),
         })

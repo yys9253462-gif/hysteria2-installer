@@ -783,7 +783,7 @@ globalThis.fetch = async () => ({{
         real_fn = _extract_js_fn('async function checkRealityStatus()')
         vmess_fn = _extract_js_fn('async function checkVmessStatus()')
         vless_fn = _extract_js_fn('async function checkVlessencStatus()')
-        sing_cards = _slice_script('function createSingBoxCard(', '\ncheckAnytlsStatus();')
+        sing_cards = _slice_script('function createSingBoxCard(', '\n// BBR 状态获取')
         cores_fn = _extract_js_fn('async function loadCores()')
 
         js = f"""
@@ -879,7 +879,7 @@ let warpStatusSeq = 0, realityStatusSeq = 0, vmessStatusSeq = 0, vlessencStatusS
     def test_72_9_node_quota_state_gen_dirty_and_mutating_guards(self):
         """#72-9：慢回包不回滚熔断横幅、编辑态不抹用户输入、保存清零互斥锁生效。"""
         poll_blk = _slice_script('let nqStateGen = 0;', 'setInterval(() => { if (!document.hidden')
-        nq_blk = _slice_script('// 节点总流量限额与自动硬熔断交互与实时渲染', '\nloadNodeQuota(true);')
+        nq_blk = _slice_script('// 节点总流量限额与自动硬熔断交互与实时渲染', '\nlet quotaStarted =')
 
         js = f"""
 const assert = require('assert');

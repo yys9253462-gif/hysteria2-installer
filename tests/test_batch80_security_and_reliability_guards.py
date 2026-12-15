@@ -1359,7 +1359,7 @@ globalThis.fetch = async (url) => {{
     def test_80_09_awg_four_mutations_shared_mutex_and_await_load_state(self):
         """#80-9：AWG 四处写操作共享 globalThis._awgMutating 互斥，且必须 await loadAwgState() 完成后再解锁。"""
         render_blk = _slice_js_block(portal_assets.SCRIPT, 'function renderAwgPeers(', 'if (btnInstallAwg) {')
-        add_blk = _slice_js_block(portal_assets.SCRIPT, 'if (btnAddAwgPeer) {', '\nloadAwgState();')
+        add_blk = _slice_js_block(portal_assets.SCRIPT, 'if (btnAddAwgPeer) {', '\n// 节点总流量限额')
 
         js = f'''
 const assert = require('assert');
@@ -1464,7 +1464,7 @@ function loadAwgState() {{
     def test_80_10_node_quota_refresh_and_warp_rule_mutex_reentry(self):
         """#80-10：节点限额三按钮联动禁用与 btnRefresh 守卫；WARP delWarpRule 确认防重入与 btnResetWarpRules 共享互斥。"""
         # Part A：节点总流量限额 btnRefresh / btnSave / btnReset
-        nq_handlers = _slice_js_block(portal_assets.SCRIPT, 'if (nqEls.btnRefresh) {', '\nloadNodeQuota(true);')
+        nq_handlers = _slice_js_block(portal_assets.SCRIPT, 'if (nqEls.btnRefresh) {', '\nlet quotaStarted =')
         js_nq = f'''
 const assert = require('assert');
 function mkBtn() {{ return {{ disabled: false, _fn: null, addEventListener(ev, fn) {{ if (ev === 'click') this._fn = fn; }} }}; }}
@@ -1542,7 +1542,7 @@ globalThis.fetch = () => new Promise(resolve => fetchQueue.push(resolve));
 
         # Part B：WARP delWarpRule 确认期防重入 + btnResetWarpRules 共享 warpRuleBusy 互斥
         warp_rules_blk = _slice_js_block(portal_assets.SCRIPT, 'let warpRuleBusy = false;', '// 状态查询失败时徽章')
-        reset_warp_blk = _slice_js_block(portal_assets.SCRIPT, 'if (btnResetWarpRules) {', '\ncheckWarpStatus();')
+        reset_warp_blk = _slice_js_block(portal_assets.SCRIPT, 'if (btnResetWarpRules) {', '\n// 后台轮询')
         js_warp = f'''
 const assert = require('assert');
 const btnResetWarpRules = {{ disabled: false, _fn: null, addEventListener(ev, fn) {{ if (ev === 'click') this._fn = fn; }} }};
