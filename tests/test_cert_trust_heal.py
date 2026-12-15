@@ -627,6 +627,10 @@ class TestCertRuntimeReload(unittest.TestCase):
             with mock.patch.object(portal, '_systemd_state', return_value='inactive'):
                 self.assertTrue(portal.sync_cert_runtime(root, cert, state))
             cert.write_bytes(b'new certificate')
+            # 本场景验证已托管的 GOST 重启失败和重试，不读取宿主机的服务标记。
+            owned = mock.patch.object(portal, 'gost_owned', return_value=True)
+            owned.start()
+            self.addCleanup(owned.stop)
             calls = []
             def active(service):
                 return 'inactive' if service == 'hy2-tuic' else 'active'
