@@ -18055,7 +18055,7 @@ def _make_egress_apply_routes(
 
 def _warp_defaults_key(rules):
     """只在首装待重试期间规则表保持不变时补预设。"""
-    return hashlib.sha256(json.dumps(rules, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(rules, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def _warp_default_additions(rules):
