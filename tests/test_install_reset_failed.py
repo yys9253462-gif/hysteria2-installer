@@ -30,7 +30,7 @@ class InstallResetFailedTests(unittest.TestCase):
 
     def test_setup_service_clears_start_limit_before_restart(self):
         setup_fn = extract_function(SRC, 'setup_systemd')
-        start = setup_fn.index('    systemctl daemon-reload\n')
+        start = setup_fn.index('    systemctl daemon-reload')
         end = setup_fn.rindex('\n}\n')
         snippet = setup_fn[start:end]
         script = f"""
@@ -39,8 +39,11 @@ log_err() {{ echo "ERR:$*" >&2; }}
 sleep() {{ :; }}
 RESET_DONE=0
 STARTED=0
+LISTEN_PORT=7443
+ss() {{ echo 'UNCONN 0 0 *:7443 *:* users:(("hysteria",pid=11,fd=8))'; }}
 systemctl() {{
     case "$1" in
+        show) echo $((10 + STARTED)) ;;
         reset-failed) [[ "$2" == "hysteria-server" ]] && RESET_DONE=1; return 0 ;;
         restart) [[ "$RESET_DONE" == "1" ]] || return 1; STARTED=1; return 0 ;;
         is-active) [[ "$STARTED" == "1" ]]; return $? ;;
@@ -56,7 +59,7 @@ run_snippet
         self.assertEqual(res.returncode, 0, res.stderr)
 
     def test_setup_portal_clears_start_limit_before_restart(self):
-        start = SRC.index('    systemctl daemon-reload\n    systemctl enable hysteria-portal')
+        start = SRC.index('    systemctl daemon-reload', SRC.index('\nsetup_portal() {'))
         end = SRC.index('    setup_cert_selfheal', start)
         snippet = SRC[start:end]
         script = f"""

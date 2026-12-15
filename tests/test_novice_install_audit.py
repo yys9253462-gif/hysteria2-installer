@@ -423,7 +423,7 @@ source bin/hy2-cert-selfheal.sh
 """
             (root / 'portal.py').write_text('def selfheal(): pass')
             result = _run_shell(probe, cwd=root)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn('simulated-error', result.stdout)
 
 

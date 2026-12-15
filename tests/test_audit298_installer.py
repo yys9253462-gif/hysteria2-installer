@@ -150,6 +150,8 @@ exit 0
                 events.write_text('')
                 out = self.shell(names, r'''
 export TEST_DIR="$HY2_DIR" PATH="$PWD:$PATH"
+curl(){ cat >/dev/null; printf '{}\n200'; }
+export -f curl
 _hy2_local_source_dir(){ echo "$PWD/source"; }
 portal_files_ok(){ :; }
 config_tls_cert(){ :; }

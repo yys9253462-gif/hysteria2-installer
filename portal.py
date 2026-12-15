@@ -2437,6 +2437,8 @@ def atomic_write_private(path, payload):
          让调用方走正常回滚。
     """
     path = Path(path)
+    if path.name == 'portal.json' and len(payload) > 8 * 1024 * 1024:
+        raise OSError('portal.json 体积超过 8 MiB 上限，保留原文件')
     fd, temp_name = tempfile.mkstemp(prefix='.' + path.name + '.', suffix='.tmp',
                                      dir=str(path.parent))
     temp = Path(temp_name)
@@ -2699,10 +2701,12 @@ def _replace_portal_file(dest, payload, mode):
 def _portal_update_headroom(proc=Path('/proc'), cgroup=Path('/sys/fs/cgroup'), *, isolated=False):
     """估算门户还能使用的内存与交换空间。取主机和 cgroup v2 各级剩余额度的下界。"""
     ram, swap = [], []
+    host = {}
     try:
         for line in (proc / 'meminfo').read_text(encoding='ascii').splitlines():
             fields = line.split()
             if len(fields) == 3 and fields[2] == 'kB' and fields[1].isdigit():
+                host[fields[0].rstrip(':')] = int(fields[1]) * 1024
                 if fields[0] == 'MemAvailable:':
                     ram.append(int(fields[1]) * 1024)
                 elif fields[0] == 'SwapFree:':
@@ -2737,10 +2741,16 @@ def _portal_update_headroom(proc=Path('/proc'), cgroup=Path('/sys/fs/cgroup'), *
         group = group.parent
     # 受独立限额约束的服务不会挤占门户自己的 cgroup。宿主可换出其它进程，
     # 但校验服务自身最多只能使用各级剩余内存，不把宿主交换区加到服务上限。
-    if isolated and host_ram is not None and ram[1:]:
-        if host_ram < 32 * 1024**2:
-            return host_ram
-        return min(host_ram + host_swap, min(ram[1:]))
+    if isolated and host_ram is not None:
+        reserve = 32 * 1024**2
+        # 只有宿主能换出的匿名页可释放物理内存，空闲交换区本身不能供校验器驻留。
+        locked = host.get('Unevictable', 0)
+        reclaim = min(host_swap, max(0, host.get('AnonPages', 0) - locked - reserve))
+        budget = host_ram + (reclaim if host_ram >= reserve else 0)
+        if 'MemTotal' in host:
+            kernel = sum(host.get(k, 0) for k in ('SUnreclaim', 'KernelStack', 'PageTables'))
+            budget = min(budget, max(0, host['MemTotal'] - locked - kernel - reserve))
+        return min([budget] + ram[1:])
     return min(ram) + min(swap, default=0) if ram else None
 
 
@@ -2843,7 +2853,7 @@ class PortalBundleTransaction:
 
 
 def portal_update_restart_script(port, backups, created, wait_seconds=20,
-                                  marker_path='/etc/hysteria/portal-rollback-failed'):
+                                  marker_path='/etc/hysteria/portal-rollback-failed', *, meter_check=''):
     """面板自更新后的重启脚本：起不来就自动回滚到旧版本。
 
     门户同时是 Hy2 的鉴权后端和 Teyir 管理节点的唯一入口。新版本一旦启动即崩，
@@ -2868,6 +2878,9 @@ def portal_update_restart_script(port, backups, created, wait_seconds=20,
 
     port_num = _strict_int_in_range(port, 1, 65535, 'invalid portal port')
     wait_num = _strict_int_in_range(wait_seconds, 1, 600, 'invalid wait_seconds')
+    if meter_check not in ('', 'initialized', 'meter'):
+        raise ValueError('invalid meter readiness check')
+    endpoint = '/api/health' + ('?ready=' + meter_check if meter_check else '')
     # 环回健康探针以隔离模式 -I 运行，显式禁用环境代理、禁用 3xx 重定向、校验 200 状态码并限读 65536 字节。
     probe = (
         "import json, sys, urllib.error, urllib.request\n"
@@ -2875,11 +2888,13 @@ def portal_update_restart_script(port, backups, created, wait_seconds=20,
         "    def redirect_request(self, req, fp, code, msg, headers, newurl):\n"
         "        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)\n"
         "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedir)\n"
-        "with opener.open('http://127.0.0.1:%d/api/health', timeout=2) as resp:\n"
+        "with opener.open('http://127.0.0.1:%d%s', timeout=2) as resp:\n"
         "    status = getattr(resp, 'status', None) or resp.getcode()\n"
         "    body = resp.read(65537)\n"
-        "sys.exit(0 if status == 200 and len(body) <= 65536 and json.loads(body).get('ok') is True else 1)"
-        % port_num
+        "expected = %r\n"
+        "result = json.loads(body) if status == 200 and len(body) <= 65536 else {}\n"
+        "sys.exit(0 if result.get('ok') is True and (not expected or result.get('ready') == expected) else 1)"
+        % (port_num, endpoint, meter_check)
     )
 
     def _atomic_restore_cmd(dest, bak):
@@ -5644,7 +5659,9 @@ def sync_cert_runtime(root, cert_file, state_path=None):
                 state.pop('cert_runtime_progress', None)
             else:
                 state.pop('loaded_cert_sha256', None)
-                state['cert_runtime_progress'] = {'digest': digest, 'units': acknowledgements}
+                state['cert_runtime_progress'] = {
+                    'digest': digest, 'units': acknowledgements, 'pending': sorted(pending),
+                }
             atomic_write_private(state_path, json.dumps(state, ensure_ascii=False, allow_nan=False).encode())
 
     try:
@@ -5661,9 +5678,13 @@ def sync_cert_runtime(root, cert_file, state_path=None):
             old = state.get('cert_runtime_progress')
             acknowledgements = old.get('units') if isinstance(old, dict) and old.get('digest') == digest else {}
             acknowledgements = dict(acknowledgements) if isinstance(acknowledgements, dict) else {}
+            services = ('hysteria-server', 'xray', ANYTLS_SERVICE, TUIC_SERVICE, 'gost')
+            # A failed reload is still pending after a second certificate rotation.
+            previous = old.get('pending') if isinstance(old, dict) else None
+            pending = {unit for unit in services if isinstance(previous, list) and unit in previous}
             save_progress()  # Prove the state writer works before touching any running service.
             unresolved = []
-            for service in ('hysteria-server', 'xray', ANYTLS_SERVICE, TUIC_SERVICE, 'gost'):
+            for service in services:
                 try:
                     if service != 'hysteria-server' and not _unit_owned_for_suspend(service, Path):
                         continue
@@ -5674,13 +5695,16 @@ def sync_cert_runtime(root, cert_file, state_path=None):
                         unresolved.append(service)
                         continue
                     before = _cert_invocation(service)
-                    if acknowledgements.get(service) == before:
+                    if service not in pending and acknowledgements.get(service) == before:
                         continue
                 except (OSError, subprocess.SubprocessError, CertRuntimeIncomplete):
                     unresolved.append(service)
                     continue
-                if current_digest() != digest:
-                    raise CertRuntimeIncomplete('同步期间证书已变更')
+                # Persist intent before systemctl. If the unit fails or stops, wait for
+                # it to become active again without starting a deliberately stopped unit.
+                pending.add(service)
+                acknowledgements.pop(service, None)
+                save_progress()
                 try:
                     result = subprocess.run(['systemctl', 'try-restart', service], capture_output=True, timeout=20)
                     if result.returncode or _systemd_state(service) != 'active':
@@ -5694,9 +5718,10 @@ def sync_cert_runtime(root, cert_file, state_path=None):
                     unresolved.append(service)
                     continue
                 acknowledgements[service] = after
+                pending.discard(service)
                 save_progress()
-            if unresolved:
-                raise CertRuntimeIncomplete('未确认服务: ' + ', '.join(unresolved))
+            if unresolved or pending:
+                raise CertRuntimeIncomplete('未确认服务: ' + ', '.join(sorted(pending.union(unresolved))))
             save_progress(complete=True)
             return True
     except (OSError, ValueError, TypeError, subprocess.SubprocessError, CertRuntimeIncomplete) as exc:
@@ -10913,8 +10938,8 @@ def _refresh_portal_state(meta_path, config_path='/etc/hysteria/config.yaml', pr
     path = root / 'portal.json'
     if path.is_symlink():
         raise OSError('portal.json 不得为符号链接')
-    if path.lstat().st_size > 16 * 1024 * 1024:
-        raise ValueError('portal.json 体积过大（超过 16 MiB）')
+    if path.lstat().st_size > 8 * 1024 * 1024:
+        raise ValueError('portal.json 体积过大（超过 8 MiB）')
     data = json.loads(path.read_bytes().decode('utf-8', errors='replace'))
     if not isinstance(data, dict):
         raise ValueError('portal.json 顶层必须是 JSON 对象')
@@ -10992,7 +11017,7 @@ def _refresh_portal_state(meta_path, config_path='/etc/hysteria/config.yaml', pr
     # that ensure_portal_access may have repaired in this refresh snapshot.
     # This preserves user, usage and service writes from the portal process.
     try:
-        if not path.is_symlink() and path.is_file() and path.lstat().st_size <= 16 * 1024 * 1024:
+        if not path.is_symlink() and path.is_file() and path.lstat().st_size <= 8 * 1024 * 1024:
             latest = json.loads(path.read_bytes().decode('utf-8', errors='replace'))
         else:
             latest = None
@@ -11057,8 +11082,8 @@ def refresh(meta_path, config_path='/etc/hysteria/config.yaml'):
     with portal_state_file_lock(root):
         if portal_file.is_symlink() or access_file.is_symlink():
             raise OSError('门户状态文件不得为符号链接，已拒绝刷新')
-        if portal_file.lstat().st_size > 16 * 1024 * 1024:
-            raise ValueError('portal.json 体积过大（超过 16 MiB）')
+        if portal_file.lstat().st_size > 8 * 1024 * 1024:
+            raise ValueError('portal.json 体积过大（超过 8 MiB）')
         old_portal = portal_file.read_bytes()
         if access_file.exists():
             if access_file.lstat().st_size > 1024 * 1024:
@@ -11085,7 +11110,7 @@ def refresh(meta_path, config_path='/etc/hysteria/config.yaml'):
         if isinstance(qr, str) and qr:
             with portal_state_file_lock(root):
                 try:
-                    if not portal_file.is_symlink() and portal_file.lstat().st_size <= 16 * 1024 * 1024:
+                    if not portal_file.is_symlink() and portal_file.lstat().st_size <= 8 * 1024 * 1024:
                         latest = json.loads(portal_file.read_bytes().decode('utf-8', errors='replace'))
                         if isinstance(latest, dict):
                             latest['qr'] = qr
@@ -15815,6 +15840,10 @@ def _make_upgrade_routes(
                         transaction = PortalBundleTransaction(PORTAL_SELF.parent)
                         try:
                             with verified_portal_update(PORTAL_SELF, ref) as (ref, fetched):
+                                readiness = getattr(self, '_meter_readiness', None)
+                                meter_check = readiness() if readiness else ''
+                                if meter_check and unit_suspended('hysteria-server'):
+                                    meter_check = 'initialized'
                                 reserve_publication(data)
                                 changed = transaction.publish(fetched)
                             if changed:
@@ -15823,7 +15852,8 @@ def _make_upgrade_routes(
                                                       protected=[str(b) for _, b in backups])
                                 # 全部文件就绪后才交给持锁子进程，交接失败时本进程负责还原。
                                 with data_lock:
-                                    restart_script = portal_update_restart_script(data['port'], backups, created)
+                                    restart_script = portal_update_restart_script(
+                                        data['port'], backups, created, meter_check=meter_check)
                                 portal_start_update(restart_prefix, restart_script, update_lock_fd)
                         except _MaintenanceBusy:
                             raise
@@ -16327,6 +16357,15 @@ def _make_version_routes(
 ):
     """版本、计量运行时与证书状态查询。"""
     class VersionRoutes:
+        def _meter_readiness(self):
+            # 进程内的采样时刻不会从旧 portal.json 恢复，避免把上次启动的健康快照当作新样本。
+            if usage_meter is None:
+                return ''
+            if (getattr(usage_meter, 'sample_times', {}).get('hysteria') is not None
+                    and usage_summary(MASTER_USER_ID).get('measurement_current_ok') is True):
+                return 'meter'
+            return 'initialized'
+
         def _h_get_check_version(self, subpath):
             """GET /check-version 的处理逻辑（从 do_GET 机械搬移而来）。"""
             if not self.is_authenticated():
@@ -21394,6 +21433,11 @@ def _make_http_dispatch(
             # 存活探针：面板自更新后据此判断新版本是否真的起来了（失败则回滚）。
             # 无需鉴权、不含任何数据，只回答「进程活着且能处理请求」。
             if self.path.split('?', 1)[0] == '/api/health':
+                if self.path in ('/api/health?ready=meter', '/api/health?ready=initialized'):
+                    expected = self.path.split('=', 1)[1]
+                    current = self._meter_readiness()
+                    ok = current == expected or (expected == 'initialized' and current == 'meter')
+                    return self.reply_json(200 if ok else 503, {'ok': ok, 'ready': expected if ok else ''})
                 return self.reply_json(200, {'ok': True})
             if self.path.startswith('/api/v1/'):
                 _api_auth_raw = self.headers.get('Authorization') if getattr(self, 'headers', None) is not None else ''

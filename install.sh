@@ -1001,6 +1001,17 @@ install_dependencies() {
     if ! command -v qrencode >/dev/null 2>&1; then
         log_warn "未安装 qrencode：节点二维码将不可用（可改用「节点直链 (URI)」导入）。"
     fi
+    if [[ "${1:-}" == --verify-core-listener ]] && ! ss -H -ulnp >/dev/null 2>&1; then
+        local ss_pkg=iproute2
+        case "${_pm[0]:-}" in dnf|yum) ss_pkg=iproute ;; esac
+        if (( ${#_pm[@]} )); then
+            "${_pm[@]}" "$ss_pkg" || true
+        fi
+        ss -H -ulnp >/dev/null 2>&1 || {
+            log_err "无法使用 ss 核对核心 UDP 监听，请检查 ${ss_pkg}，已中止安装。"
+            return 1
+        }
+    fi
     return 0
 }
 
@@ -2130,15 +2141,15 @@ if os.path.islink(p):
 fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
 try:
     st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 8 * 1024 * 1024:
         sys.exit(1)
     with os.fdopen(fd, 'rb') as fh:
         fd = -1
-        raw = fh.read(16 * 1024 * 1024 + 1)
+        raw = fh.read(8 * 1024 * 1024 + 1)
 finally:
     if fd >= 0:
         os.close(fd)
-if len(raw) > 16 * 1024 * 1024:
+if len(raw) > 8 * 1024 * 1024:
     sys.exit(1)
 data = json.loads(raw.decode('utf-8'))
 if not isinstance(data, dict):
@@ -2158,7 +2169,7 @@ PYRELOADSUSP
         return 0
     elif command -v jq >/dev/null 2>&1; then
         sz="$(wc -c < "$pj" 2>/dev/null | tr -d '[:space:]')" || return 0
-        [[ "$sz" =~ ^[0-9]+$ && "$sz" -le 16777216 ]] || return 0
+        [[ "$sz" =~ ^[0-9]+$ && "$sz" -le 8388608 ]] || return 0
         val="$(jq -r 'if type=="object" then if (.traffic_suspend == null) then "false" elif (.traffic_suspend|type)=="object" then if ((.traffic_suspend | has("suspended") | not) or (.traffic_suspend.suspended == false)) then "false" elif (.traffic_suspend.suspended == true) then "true" else "invalid" end else "invalid" end else "invalid" end' "$pj" 2>/dev/null)" || return 0
         [[ "$val" == "false" ]] && return 1
         return 0
@@ -3269,8 +3280,12 @@ setup_system_firewall() {
 #    出事后用户唯一能做的事是手工翻备份目录，而他根本不知道备份存在哪。
 # 这里在动手之前把四个关键文件各留一份带时间戳的快照，并在菜单里告知位置。
 backup_state_before_reconfigure() {
-    local ts snapshot_id saved=0 failed=0 f
-    ts="$(date +%Y%m%d-%H%M%S)"
+    local ts snapshot_id saved=0 failed=0 f digest
+    local -a created=()
+    _setup_snapshot_files=()
+    _setup_snapshot_hashes=()
+    ts="$(date +%Y%m%d-%H%M%S)" || return 1
+    [[ "$ts" =~ ^[0-9]{8}-[0-9]{6}$ ]] || return 1
     snapshot_id="${ts}-$$-${RANDOM}"
     # 配置、用户数据和自签证书一起快照：menu 4 会覆盖固定证书路径，
     # 若随后失败/中断，旧 config.yaml 仍可能引用旧证书指纹。
@@ -3281,20 +3296,29 @@ backup_state_before_reconfigure() {
             continue
         fi
         [[ -f "$f" ]] || continue
-        if [[ ! -L "${f}.bak-${snapshot_id}" ]] \
+        # 先独占创建，失败时只删除本次确实创建的文件。
+        if [[ ! -L "${f}.bak-${snapshot_id}" && ! -e "${f}.bak-${snapshot_id}" ]] \
+                && (umask 077; set -C; : > "${f}.bak-${snapshot_id}"); then
+            created+=("${f}.bak-${snapshot_id}")
+        else
+            failed=$((failed + 1))
+            continue
+        fi
+        if digest="$(sha256sum < "$f")" && [[ "$digest" =~ ^[a-f0-9]{64}[[:space:]] ]] \
                 && (umask 077 && cp -p -- "$f" "${f}.bak-${snapshot_id}" 2>/dev/null) \
-                && chmod 600 -- "${f}.bak-${snapshot_id}" 2>/dev/null; then
+                && chmod 600 -- "${f}.bak-${snapshot_id}" 2>/dev/null \
+                && [[ "$(sha256sum < "${f}.bak-${snapshot_id}")" == "$digest" ]]; then
+            _setup_snapshot_files+=("${f}.bak-${snapshot_id}")
+            _setup_snapshot_hashes+=("$digest")
             saved=$((saved + 1))
         else
             failed=$((failed + 1))
-            rm -f -- "${f}.bak-${snapshot_id}" 2>/dev/null || true
         fi
     done
     if (( failed > 0 )); then
         # 任何已有关键文件备份失败都中止后续写入，且保留之前可用的恢复点。
-        for f in "$HY2_META_FILE" "${HY2_DIR}/portal.json" "${HY2_DIR}/portal-access.json" \
-                 "$HY2_CONFIG" "${HY2_CERT_DIR}/server.crt" "${HY2_CERT_DIR}/server.key"; do
-            [[ -n "$f" ]] && rm -f -- "${f}.bak-${snapshot_id}" 2>/dev/null || true
+        for f in "${created[@]}"; do
+            rm -f -- "$f" 2>/dev/null || true
         done
         log_err "关键配置快照有 ${failed} 个文件失败；已中止重配置，原服务配置未改动。"
         return 1
@@ -3303,21 +3327,38 @@ backup_state_before_reconfigure() {
         log_warn "没有可快照的现有配置文件（可能是首次安装）。"
         return 0
     fi
-    # 每个文件只保留最近 5 份快照（含本次）：在内存数组中排序淘汰，不在配置目录写临时清单文件。
-    local _old
+    # 本次固定保留，另留四份历史快照。仅接受旧时间戳或时间戳-PID-随机数。
+    local _old suffix current
     local -a _snaps
-    for f in "$HY2_META_FILE" "${HY2_DIR}/portal.json" "${HY2_DIR}/portal-access.json" \
-             "$HY2_CONFIG" "${HY2_CERT_DIR}/server.crt" "${HY2_CERT_DIR}/server.key"; do
+    for current in "${_setup_snapshot_files[@]}"; do
+        f="${current%.bak-*}"
         _snaps=()
         for _old in "${f}".bak-*; do
-            [[ -f "$_old" && ! -L "$_old" ]] && _snaps+=("$_old")
+            suffix="${_old##*.bak-}"
+            [[ "$_old" != "$current" && -f "$_old" && ! -L "$_old" &&
+               "$suffix" =~ ^[0-9]{8}-[0-9]{6}(-[0-9]+-[0-9]+)?$ &&
+               "$_old" == "${f}.bak-${suffix}" ]] && _snaps+=("$suffix")
         done
-        if (( ${#_snaps[@]} > 5 )); then
-            printf '%s\n' "${_snaps[@]}" | sort -r | tail -n +6 | while IFS= read -r _old; do
-                [[ -n "$_old" ]] && rm -f -- "$_old" 2>/dev/null || true
+        if (( ${#_snaps[@]} > 4 )); then
+            printf '%s\n' "${_snaps[@]}" | LC_ALL=C sort -r | tail -n +5 | while IFS= read -r suffix; do
+                _old="${f}.bak-${suffix}"
+                [[ "$_old" != "$current" && -f "$_old" && ! -L "$_old" ]] || continue
+                rm -f -- "$_old" 2>/dev/null || log_warn "旧快照清理失败: ${_old}"
             done
         fi
     done
+    _verify_setup_snapshot() {
+        local i path sum
+        for i in "${!_setup_snapshot_files[@]}"; do
+            path="${_setup_snapshot_files[i]}"
+            if [[ -L "$path" || ! -f "$path" ]] || ! sum="$(sha256sum < "$path")" \
+                    || [[ "$sum" != "${_setup_snapshot_hashes[i]}" ]]; then
+                log_err "当前配置快照缺失或校验失败，已中止重配置: $path"
+                return 1
+            fi
+        done
+    }
+    _verify_setup_snapshot || return 1
     log_info "已备份 ${saved} 个关键文件（后缀 .bak-${snapshot_id}），改配置出问题可回滚。"
 }
 
@@ -3355,7 +3396,7 @@ RESERVED = {8443, 19898, 19996, 19997, 22, 80, 443, 40000, 56195}
 _data = {}
 try:
     _st = os.lstat(sys.argv[1])
-    if stat.S_ISREG(_st.st_mode) and _st.st_size <= 16 * 1024 * 1024:
+    if stat.S_ISREG(_st.st_mode) and _st.st_size <= 8 * 1024 * 1024:
         with open(sys.argv[1], encoding='utf-8', errors='replace') as _fh:
             _data = json.load(_fh)
 except (OSError, ValueError):
@@ -3421,7 +3462,7 @@ if len(sys.argv) > 2:
     _data = {}
     try:
         _st = os.lstat(sys.argv[2])
-        if stat.S_ISREG(_st.st_mode) and _st.st_size <= 16 * 1024 * 1024:
+        if stat.S_ISREG(_st.st_mode) and _st.st_size <= 8 * 1024 * 1024:
             with open(sys.argv[2], encoding='utf-8', errors='replace') as _fh:
                 _data = json.load(_fh)
     except (OSError, ValueError):
@@ -4054,9 +4095,9 @@ NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
 
 
 @contextlib.contextmanager
-def publication_lock(dest):
+def publication_lock(dest, name='.portal-update.lock'):
     # 与 Web 门户共用一个长期存在的 inode。锁保持至新版验证或旧版恢复完毕。
-    path = dest / '.portal-update.lock'
+    path = dest / name
     if dest.is_symlink() or path.is_symlink():
         sys.exit('门户目录和更新锁不得为符号链接')
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT | NOFOLLOW, 0o600)
@@ -4169,19 +4210,26 @@ def read_port(dest):
     # O_NONBLOCK 必须在打开时指定，否则只检查 fstat 会在 FIFO 上一直等待。
     path = dest / 'portal.json'
     regular(path)
-    limit = 16 * 1024 * 1024
+    limit = 8 * 1024 * 1024
     fd = os.open(str(path), os.O_RDONLY | NOFOLLOW)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-            sys.exit('portal.json 非常规文件或超过 16 MiB 上限，保留全部旧文件')
+            sys.exit('portal.json 非常规文件或超过 8 MiB 上限，保留全部旧文件')
         with os.fdopen(fd, 'rb', closefd=False) as handle:
             raw = handle.read(limit + 1)
     finally:
         os.close(fd)
     if len(raw) > limit:
-        sys.exit('portal.json 超过 16 MiB 上限，保留全部旧文件')
+        sys.exit('portal.json 超过 8 MiB 上限，保留全部旧文件')
     port = json.loads(raw.decode('utf-8'))['port']
+    # 与门户 _strict_port 对齐，兼容旧版保存的规范数字字符串。
+    if isinstance(port, str):
+        s = port.strip()
+        if s.isascii() and s.isdigit() and 1 <= len(s) <= 5 and not s.startswith('0'):
+            port = int(s)
+    elif isinstance(port, float) and port.is_integer():
+        port = int(port)
     if type(port) is not int or not 1 <= port <= 65535:
         sys.exit('门户端口无效，保留全部旧文件')
     return port
@@ -4265,10 +4313,12 @@ def apply_bundle(dest, stage, files, download=None, refresh=False):
         result = subprocess.run(['bash', str(repair)], timeout=120)
         if result.returncode:
             raise RuntimeError('门户刷新失败' if refresh else '门户配置自愈失败')
+        # 刷新可能重新写入状态。在触碰运行中的门户前复核实际文件和端口。
+        port = read_port(dest)
         new_start_attempted = True
         if not (restart_and_verify(port, settle=True) if refresh else restart_and_verify(port)):
             raise RuntimeError('新门户启动或健康检查失败')
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         if not tx.written:
             if new_start_attempted:
                 # 无程序文件需要还原。沿用一次补救重启和探活，不停服、不复制旧文件。
@@ -4297,7 +4347,9 @@ def main(mode, destination, source, *files):
     if (mode not in ('install', 'upgrade', 'refresh') or len(files) != 6 or len(set(files)) != 6
             or any(pathlib.Path(name).name != name or not name.endswith('.py') for name in files)):
         sys.exit('门户发布参数不完整，保留全部旧文件')
-    with publication_lock(dest):
+    # 刷新由外层安装器持核心锁。独立升级也按核心、门户顺序持锁至验证或恢复结束。
+    core = publication_lock(dest, '.core-operation.lock') if mode == 'upgrade' else contextlib.nullcontext()
+    with core, publication_lock(dest):
         if mode in ('install', 'refresh'):
             apply_bundle(dest, source, files, refresh=mode == 'refresh')
         else:
@@ -4471,15 +4523,15 @@ if os.path.islink(p):
 fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
 try:
     st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 8 * 1024 * 1024:
         sys.exit(1)
     with os.fdopen(fd, 'rb') as fh:
         fd = -1
-        raw = fh.read(16 * 1024 * 1024 + 1)
+        raw = fh.read(8 * 1024 * 1024 + 1)
 finally:
     if fd >= 0:
         os.close(fd)
-if len(raw) > 16 * 1024 * 1024:
+if len(raw) > 8 * 1024 * 1024:
     sys.exit(1)
 data = json.loads(raw.decode('utf-8'))
 if not isinstance(data, dict):
@@ -4609,16 +4661,13 @@ EOUGFETCH
     declare -f traffic_stats_secret portal_write_meter_config config_tls_cert sync_cert_meta \
         _publish_selfheal_file _write_selfheal_files _enable_cert_selfheal || return 1
     cat <<'EOUGTAIL'
-        # 计量配置自愈（2026-10-08）：老装机 / 手工改过的 config.yaml 可能没有
-        # trafficStats 段，于是 usage-meter-config.json 从未生成，portal 启动即
-        # `真实计量未初始化: FileNotFoundError` —— 换模块也治不好。
-        # 这里幂等补写 trafficStats 并重建 usage-meter-config.json。
-        if [[ -f "$HY2_DIR/config.yaml" ]] && [[ ! -f "$HY2_DIR/usage-meter-config.json" ]]; then
+        # 已有计量文件也要与当前配置核对，并处理上次未生效的修复。
+        if [[ -f "$HY2_DIR/config.yaml" ]]; then
             if [[ -L "$HY2_DIR" || -L "$HY2_DIR/config.yaml" || -L "$HY2_DIR/usage-meter-config.json" ]]; then
                 echo "配置目录或目标文件不允许为符号链接，拒绝计量配置自愈" >&2
                 exit 1
             fi
-            _restart_after_meter_repair() {
+            traffic_suspended() {
                 # 停用节点只补配置；恢复节点时由正常启动流程加载。
                 if python3 -I - "$HY2_DIR/portal.json" 2>/dev/null <<'PYSUSPEND'
 import json, os, stat, sys
@@ -4628,15 +4677,15 @@ if os.path.islink(p):
 fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
 try:
     st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 8 * 1024 * 1024:
         sys.exit(1)
     with os.fdopen(fd, 'rb') as handle:
         fd = -1
-        raw = handle.read(16 * 1024 * 1024 + 1)
+        raw = handle.read(8 * 1024 * 1024 + 1)
 finally:
     if fd >= 0:
         os.close(fd)
-if len(raw) > 16 * 1024 * 1024:
+if len(raw) > 8 * 1024 * 1024:
     sys.exit(1)
 data = json.loads(raw.decode('utf-8'))
 if not isinstance(data, dict):
@@ -4651,14 +4700,11 @@ if 'suspended' not in ts or ts['suspended'] is False:
 sys.exit(1)
 PYSUSPEND
                 then
-                    echo "已补写 trafficStats 段，重启 hysteria-server 使其生效"
-                    systemctl reset-failed hysteria-server 2>/dev/null || true
-                    systemctl restart hysteria-server 2>/dev/null || true
-                else
-                    echo "已补写 trafficStats 段；节点停用或状态不可读，暂不重启 hysteria-server"
+                    return 1
                 fi
+                return 0
             }
-            portal_write_meter_config "$HY2_DIR" upgrade
+            portal_write_meter_config "$HY2_DIR" upgrade || exit 1
         fi
         # 文件写入失败中止整包升级。监控单元无法启用时保留已修复的配置并提示手工检查。
         sync_cert_meta upgrade
@@ -4810,27 +4856,42 @@ EOF
         } && chmod 644 "$_dropin_tmp" && mv -f "$_dropin_tmp" "$HY2_LOG_DROPIN" || { rm -f "$_dropin_tmp"; return 1; }
     fi
 
-    systemctl daemon-reload
+    systemctl daemon-reload || return 1
     # 重启核心前再次复核流量停用态，防止安装/重配窗口期内触发停用或熔断被绕过拉起。
     if declare -F traffic_suspended >/dev/null 2>&1 && traffic_suspended; then
+        _core_start_deferred=1
         if declare -F log_warn >/dev/null 2>&1; then
             log_warn "检测到节点处于流量超额停用状态，已完成服务单元写盘与重载，已跳过重启 hysteria-server。"
         fi
         return 0
     fi
-    systemctl enable hysteria-server >/dev/null 2>&1
+    local old_pid new_pid sockets attempt
+    old_pid="$(systemctl show -p MainPID --value hysteria-server)" &&
+        [[ "$old_pid" =~ ^(0|[1-9][0-9]*)$ ]] || { log_err "无法确认原核心进程。"; return 1; }
+    systemctl enable hysteria-server >/dev/null 2>&1 || return 1
     systemctl reset-failed hysteria-server >/dev/null 2>&1 || true
-    # 必须 || true：restart 失败时若被 set -e 直接终止，下面那段
-    # 「请看 journalctl」的提示永远到不了用户眼前（2026-10-29 修）。
-    systemctl restart hysteria-server || true
-    
-    sleep 2
-    if systemctl is-active hysteria-server >/dev/null 2>&1; then
-        log_info "Hysteria 2 服务启动成功！"
-    else
-        log_err "Hysteria 2 服务启动异常，请运行 'journalctl -u hysteria-server -e' 查看日志！"
+    if ! systemctl restart hysteria-server; then
+        log_err "核心重启失败，请运行 'journalctl -u hysteria-server -e' 查看日志！"
         return 1
     fi
+    sleep 2
+    # Type=simple 的 active 早于 UDP 就绪。端口和进程必须在同一条监听记录上匹配。
+    for attempt in 1 2 3 4 5; do
+        if systemctl is-active --quiet hysteria-server &&
+                new_pid="$(systemctl show -p MainPID --value hysteria-server)" &&
+                [[ "$new_pid" =~ ^[1-9][0-9]*$ && "$new_pid" != "$old_pid" ]] &&
+                sockets="$(ss -H -ulnp)" &&
+                awk -v p="$LISTEN_PORT" -v pid="$new_pid" '
+                    $4 ~ (":" p "$") && index($0, ",pid=" pid ",") {found=1}
+                    END {exit !found}' <<< "$sockets" &&
+                [[ "$(systemctl show -p MainPID --value hysteria-server)" == "$new_pid" ]]; then
+            log_info "Hysteria 2 服务启动成功！"
+            return 0
+        fi
+        (( attempt == 5 )) || sleep 1
+    done
+    log_err "未确认新核心监听 UDP ${LISTEN_PORT}，请运行 'journalctl -u hysteria-server -e' 查看日志！"
+    return 1
 }
 
 # 6. 显示私密信息页的访问凭据，节点数据只在认证后提供。
@@ -5460,9 +5521,15 @@ portal_ensure_py() {
 }
 
 # 计量配置 usage-meter-config.json：secret 取自本机 config.yaml 的 trafficStats。
-# 终端升级自愈用 declare -f 嵌入同一函数，只在缺少计量文件时调用。
+# 终端升级和刷新用 declare -f 嵌入同一函数，均核验已有计量文件。
 portal_write_meter_config() {
     local dest_dir="${1:-$HY2_DIR}" mode="${2:-install}" _meter_secret=""
+    local _listen="" _pending="$dest_dir/.meter-restart-pending" _meter_file="$dest_dir/usage-meter-config.json"
+    if [[ -L "$dest_dir" || -L "$_pending" || -L "$_meter_file" ||
+          ( -e "$_pending" && ! -f "$_pending" ) || ( -e "$_meter_file" && ! -f "$_meter_file" ) ]]; then
+        log_err "计量配置或待生效标记路径异常，已中止。"
+        return 1
+    fi
     # 安装可以复用先前生成的密钥。独立升级工具不能继承调用者指定的密钥。
     local _meter_repaired=0
     if [[ "$mode" == upgrade || "$mode" == refresh ]]; then
@@ -5479,11 +5546,8 @@ portal_write_meter_config() {
     # 现在改为：先尝试幂等补写 trafficStats 段；补不上就硬失败返回 1。
     _meter_secret="$(traffic_stats_secret "$HY2_CONFIG")" || return 1
     # 合法密钥也可能缺少本地监听地址，不能将其误判为需要轮换密钥。
-    if [[ -z "$_meter_secret" ]] || { [[ -f "$HY2_CONFIG" ]] && ! awk '
-        /^trafficStats:[[:space:]]*(#.*)?$/ { inside=1; next }
-        /^[^[:space:]#]/ { inside=0 }
-        inside && /^[[:space:]]+listen:[[:space:]]*[^[:space:]#]/ { found=1 }
-        END { exit !found }' "$HY2_CONFIG"; }; then
+    _listen="$(traffic_stats_secret "$HY2_CONFIG" listen)" || return 1
+    if [[ -z "$_meter_secret" || -z "$_listen" ]]; then
         log_warn "config.yaml 的 trafficStats 不完整，正在补齐真实计量配置..."
         local _meter_secret_cand="${_meter_secret:-${METER_SECRET:-}}"
         if [[ -z "$_meter_secret_cand" ]]; then
@@ -5498,7 +5562,7 @@ portal_write_meter_config() {
         # masquerade 之前；若找不到锚点则追加到末尾（hysteria 对顶层键顺序不敏感）。
         # 独立工具通过 declare -f 生成，避免把含 heredoc 的命令直接写在 if 条件里。
         {
-            HY2_METER_MODE="$mode" HY2_KEEP_METER_KEY="${_meter_secret:+1}" python3 -I - "$HY2_CONFIG" "$METER_SECRET" <<'PYEOF'
+            HY2_METER_MODE="$mode" HY2_KEEP_METER_KEY="${_meter_secret:+1}" HY2_METER_LISTEN="$_listen" python3 -I - "$HY2_CONFIG" "$METER_SECRET" <<'PYEOF'
 import os, re, stat, sys, tempfile
 path, secret = sys.argv[1], sys.argv[2]
 parent = os.path.dirname(os.path.abspath(path))
@@ -5550,7 +5614,7 @@ else:
     missing = []
     if not listen:
         missing.append(indent + 'listen: 127.0.0.1:19996\n')
-    elif re.fullmatch(r'\s+listen\s*:\s*(?:#.*)?\s*', lines[listen[0]]):
+    elif not os.environ.get('HY2_METER_LISTEN'):
         lines[listen[0]] = indent + 'listen: 127.0.0.1:19996\n'
     entry = indent + 'secret: %s\n' % secret
     keys = [i for i in range(begin, end) if re.match(r'^\s+secret\s*:', lines[i])]
@@ -5574,6 +5638,12 @@ try:
         os.fsync(wf.fileno())
     # 安装保留已有模式，升级自愈沿用私有配置权限。
     os.chmod(tmp_path, 0o600 if upgrade else stat.S_IMODE(st.st_mode))
+    if upgrade:
+        # 先登记，再发布 YAML。后续回读、JSON 写入或服务重启中断均可重试。
+        pending = os.path.join(parent, '.meter-restart-pending')
+        if not os.path.exists(pending):
+            with open(pending, 'xb') as marker:
+                os.fsync(marker.fileno())
     os.replace(tmp_path, path)
 except BaseException:
     if fd >= 0:
@@ -5590,6 +5660,7 @@ PYEOF
         } || return 1
         local _verified_secret
         _verified_secret="$(traffic_stats_secret "$HY2_CONFIG")" || return 1
+        _listen="$(traffic_stats_secret "$HY2_CONFIG" listen)" || return 1
         if [[ "$_verified_secret" != "$_meter_secret_cand" ]]; then
             log_err "回读 config.yaml 的 trafficStats.secret 与预期不一致，拒绝写入失配的 usage-meter-config.json"
             return 1
@@ -5597,7 +5668,7 @@ PYEOF
         _meter_secret="$_verified_secret"
         _meter_repaired=1
     fi
-    if [[ -z "$_meter_secret" ]]; then
+    if [[ -z "$_meter_secret" || -z "$_listen" ]]; then
         log_err "无法在 ${HY2_CONFIG} 中建立 trafficStats.secret —— 真实计量无法启用。"
         log_err "拒绝以静默降级的方式继续安装（界面会永远显示「未开始计量」）。"
         return 1
@@ -5605,29 +5676,113 @@ PYEOF
     local _meter_tmp=""
     trap 'trap - RETURN; rm -f "${_meter_tmp:-}"' RETURN
     _meter_tmp="$(umask 077; mktemp "${dest_dir}/usage-meter-config.json.tmp.XXXXXX")" || return 1
-    if ! printf '%s' "$_meter_secret" | python3 -I -c 'import json, os, sys
+    if ! printf '%s' "$_meter_secret" | python3 -I -c 'import json, os, sys, stat
 secret = sys.stdin.read()
-payload = {"hysteria": {"url": "http://127.0.0.1:19996", "secret": secret}, "reality": {"binary": "/usr/local/bin/xray", "address": "127.0.0.1:19997"}}
+payload = {}
+old = sys.argv[3]
+if sys.argv[4] in ("refresh", "upgrade") and os.path.lexists(old):
+    fd = os.open(old, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as src:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            sys.exit("计量配置必须为常规文件")
+        raw = src.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        sys.exit("计量配置超过 1 MiB 上限")
+    try:
+        current = json.loads(raw)
+        if isinstance(current, dict):
+            payload = current
+    except ValueError:
+        pass
+if not isinstance(payload.get("hysteria"), dict):
+    payload["hysteria"] = {}
+payload["hysteria"].update(url="http://" + sys.argv[2], secret=secret)
+payload.setdefault("reality", {"binary": "/usr/local/bin/xray", "address": "127.0.0.1:19997"})
+data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+if len(data) > 1024 * 1024:
+    sys.exit("生成的计量配置超过 1 MiB 上限")
 with open(sys.argv[1], "wb") as fh:
-    fh.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+    fh.write(data)
     fh.flush()
     os.fsync(fh.fileno())
-' "$_meter_tmp"; then
+' "$_meter_tmp" "$_listen" "$_meter_file" "$mode"; then
         rm -f "$_meter_tmp"
         unset _meter_secret
         return 1
     fi
-    if ! chmod 600 "$_meter_tmp" || ! mv -f "$_meter_tmp" "${dest_dir}/usage-meter-config.json"; then
-        rm -f "$_meter_tmp"
-        unset _meter_secret
-        return 1
-    fi
-    unset _meter_secret
-    if [[ "$mode" == upgrade || "$mode" == refresh ]]; then
-        if (( _meter_repaired )); then
-            _restart_after_meter_repair || return 1
+    if [[ -f "$_meter_file" ]] && cmp -s "$_meter_tmp" "$_meter_file"; then
+        chmod 600 "$_meter_file" || return 1
+    else
+        if ! chmod 600 "$_meter_tmp" || ! mv -f "$_meter_tmp" "${dest_dir}/usage-meter-config.json"; then
+            rm -f "$_meter_tmp"
+            unset _meter_secret
+            return 1
         fi
-        log_info "计量配置已生成（真实计量启用）"
+    fi
+    if [[ "$mode" == upgrade || "$mode" == refresh ]]; then
+        if [[ ! -f "$HY2_DIR/portal.json" ]] || traffic_suspended; then
+            log_warn "计量配置已写入；节点停用或状态不可读，暂不重启和验证核心。"
+            return 0
+        fi
+        # 不跟随重定向，不读取 curlrc，不经代理，密钥仅经标准输入传递给 curl。
+        _meter_ready() {
+            printf 'header = "Authorization: %s"\n' "$_meter_secret" |
+                curl -qfsS --noproxy '*' --max-time 2 --max-filesize 4194304 --config - \
+                     --write-out '\n%{http_code}' "http://${_listen}/traffic" 2>/dev/null |
+                python3 -I -c 'import json, sys
+raw, _, status = sys.stdin.buffer.read(4194304 + 5).rpartition(b"\n")
+if status != b"200" or len(raw) > 4194304:
+    sys.exit(1)
+try:
+    rows = json.loads(raw)
+except (ValueError, RecursionError):
+    sys.exit(1)
+if not isinstance(rows, dict):
+    sys.exit(1)
+for uid, row in rows.items():
+    if not uid or not isinstance(row, dict) or not any(k in row for k in ("tx", "rx")):
+        sys.exit(1)
+    if any(type(row[k]) is not int or row[k] < 0 for k in ("tx", "rx") if k in row):
+        sys.exit(1)'
+        }
+        local _active=0 _attempt
+        if systemctl is-active --quiet hysteria-server; then
+            _active=1
+        elif [[ ! -s "$_pending" ]] || ! systemctl is-failed --quiet hysteria-server; then
+            log_warn "核心未运行，未主动拉起，计量尚未验证。"
+            [[ ! -s "$_pending" ]] || return 1
+            return 0
+        fi
+        # 若恢复节点或其他操作已使配置生效，验证后消除待办，避免再次中断业务。
+        if (( _active && ! _meter_repaired )) && _meter_ready; then
+            rm -f "$_pending" || return 1
+        elif [[ -f "$_pending" ]]; then
+            if [[ ! -f "$HY2_DIR/portal.json" ]] || traffic_suspended; then
+                log_warn "节点已停用或状态不可读，计量修复留待下次验证。"
+                return 0
+            fi
+            printf 'retry\n' > "$_pending" || return 1
+            systemctl reset-failed hysteria-server 2>/dev/null || true
+            if ! systemctl restart hysteria-server; then
+                log_err "计量修复后核心重启失败，已保留待生效标记。"
+                return 1
+            fi
+            for _attempt in 1 2 3 4 5; do
+                if systemctl is-active --quiet hysteria-server && _meter_ready; then
+                    rm -f "$_pending" || return 1
+                    break
+                fi
+                sleep 1
+            done
+            if [[ -e "$_pending" ]]; then
+                log_err "核心重启后真实计量未就绪，已保留待生效标记。"
+                return 1
+            fi
+        else
+            log_err "核心运行中，但本机计量 /traffic 校验失败，请检查监听地址与密钥。"
+            return 1
+        fi
+        log_info "本机真实计量已通过验证。"
     else
         log_info "门户程序已就位: ${dest_dir}/portal.py + portal_assets.py + 计量模块"
     fi
@@ -5640,7 +5795,7 @@ with open(sys.argv[1], "wb") as fh:
 # 原值；只接受常见安全字符，含引号 / 反斜杠等会破坏后面 JSON 的值时返回空，
 # 让调用方走「补写新 secret」或硬失败。
 traffic_stats_secret() {
-    python3 -I - "$1" <<'PYSECRET' 2>/dev/null || true
+    python3 -I - "$1" "${2:-secret}" <<'PYSECRET'
 import os, re, stat, sys
 p = sys.argv[1]
 if os.path.islink(p):
@@ -5658,21 +5813,36 @@ finally:
         os.close(fd)
 if len(raw) > 4 * 1024 * 1024:
     sys.exit(1)
-in_block = False
-for line in raw.decode('utf-8', errors='replace').splitlines():
+in_block = seen = False
+value, found = '', False
+for line in raw.decode('utf-8').splitlines():
+    if re.match(r'^trafficStats\s*:', line) and (seen or not re.fullmatch(r'trafficStats:\s*(#.*)?', line)):
+        sys.exit('trafficStats 配置重复或格式不支持，拒绝自动修改')
     if re.match(r'^trafficStats:\s*(#.*)?$', line):
-        in_block = True
+        in_block = seen = True
         continue
     if not in_block or not line.strip() or line.lstrip().startswith('#'):
         continue
     if not line[:1].isspace():
-        break
-    if re.match(r'^\s+secret\s*:', line):
+        in_block = False
+        continue
+    if sys.argv[2] == 'listen' and re.match(r'^\s+listen\s*:', line):
+        if found:
+            sys.exit('trafficStats.listen 重复，拒绝自动修改')
+        found = True
+        if re.fullmatch(r"""\s+listen\s*:\s*(?:' *'|" *")?\s*(?:#.*)?""", line):
+            continue
+        m = re.fullmatch(r"""\s+listen\s*:\s*(["']?)((?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4}))\1(?:\s+#.*)?\s*""", line)
+        if not m or int(m.group(3)) > 65535:
+            sys.exit('trafficStats.listen 必须为有效的 127.0.0.1 或 [::1] 回环地址和端口')
+        value = m.group(2)
+    elif sys.argv[2] == 'secret' and re.match(r'^\s+secret\s*:', line):
         # 只接受无引号或成对引号包裹的值，行尾注释须以空白分隔。
         m = re.fullmatch(r"""\s+secret\s*:\s*(["']?)([A-Za-z0-9._~+/=-]{8,128})\1(?:\s+#.*)?\s*""", line)
-        if m:
-            print(m.group(2))
-        break
+        value = m.group(2) if m and not found else ''
+        found = True
+if value:
+    print(value)
 PYSECRET
 }
 
@@ -5840,13 +6010,6 @@ sync_cert_meta() {
 
 # 仅在整包刷新事务中调用，回调失败时由持锁的发布程序恢复原版程序。
 _refresh_live_config() {
-    _restart_after_meter_repair() {
-        if traffic_suspended; then
-            log_warn "节点已停用或状态不可读，暂不重启核心。"
-        elif systemctl is-active --quiet hysteria-server; then
-            systemctl restart hysteria-server || { log_err "计量修复后核心重启失败。"; return 1; }
-        fi
-    }
     portal_write_meter_config "$HY2_DIR" refresh || return 1
     if ! sync_cert_meta; then
         log_err "证书元数据同步失败，未刷新门户。"
@@ -5909,6 +6072,41 @@ setup_portal() {
     else
         portal_ensure_py || return 1
     fi
+    if [[ -L /etc/systemd/system/hysteria-portal.service ]]; then
+        log_err "/etc/systemd/system/hysteria-portal.service 不允许为符号链接，拒绝写入。"
+        return 1
+    fi
+    local _portal_svc_tmp="" _saved_portal="" _portal_state="" _was_running=0 _prepared=0 _starting=0
+    _finish_portal_setup() {
+        rm -f -- "${_portal_svc_tmp:-}"
+        [[ -n "$_saved_portal" ]] || return 0
+        if (( _prepared )); then
+            # 失败的新进程也可能在退出时存盘，先让它彻底退出再恢复旧数据。
+            if (( _starting )) && ! systemctl stop hysteria-portal; then
+                log_err "无法停止新门户，退出时的原数据保留在 $_saved_portal"
+                return 1
+            fi
+            local name
+            for name in portal.json portal-access.json; do
+                if [[ -f "$_saved_portal/$name" ]]; then
+                    mv -fT -- "$_saved_portal/$name" "$HY2_DIR/$name" || {
+                        log_err "门户恢复未完成，请检查 $_saved_portal"
+                        return 1
+                    }
+                else
+                    rm -f -- "$HY2_DIR/$name" || return 1
+                fi
+            done
+        fi
+        if (( _was_running )); then
+            systemctl reset-failed hysteria-portal >/dev/null 2>&1 || true
+            systemctl start hysteria-portal && systemctl is-active --quiet hysteria-portal ||
+                log_err "原门户未能恢复运行，请检查 hysteria-portal。"
+        fi
+        rm -f -- "$_saved_portal/portal.json" "$_saved_portal/portal-access.json"
+        rmdir -- "$_saved_portal"
+    }
+    trap 'trap - RETURN; _finish_portal_setup' RETURN
     # 只要求 portal.json：凭据文件缺失时 adopt 会重建一份（保留用户与
     # API Key），不能因为一个文件丢了就把整个用户表推倒重建（2026-10-30 修）。
     if [[ "${PRESERVE_PORTAL:-0}" == "1" && ! -L "$HY2_DIR/portal.json" && -f "$HY2_DIR/portal.json" ]]; then
@@ -5924,15 +6122,40 @@ setup_portal() {
         fi
         log_info "已沿用现有门户的登录凭据、API Key 与全部用户。"
     else
-        if ! python3 -E -s "$HY2_DIR/portal.py" prepare "$HY2_META_FILE" "$PORTAL_LOCAL_PORT" "$NODE_API_KEY"; then
-            log_err "初始化门户失败（portal.py prepare 返回非零），安装中止。"
-            log_err "未写入 systemd 单元，现有服务不受影响。"
+        if [[ -f "$HY2_DIR/portal.json" ]]; then
+            [[ "${PRESERVE_PORTAL:-}" == 0 ]] || { log_err "未明确选择重建，拒绝覆盖已有门户。"; return 1; }
+            _saved_portal="$(umask 077; mktemp -d "$HY2_DIR/.portal-rebuild.XXXXXX")" || return 1
+            _portal_state="$(systemctl show -p ActiveState --value hysteria-portal)" || return 1
+            case "$_portal_state" in
+                active|activating|reloading|deactivating)
+                    systemctl stop hysteria-portal || { log_err "旧门户停止失败，重建已中止。"; return 1; }
+                    [[ "$_portal_state" == deactivating ]] || _was_running=1
+                    [[ "$(systemctl show -p ActiveState --value hysteria-portal)" == inactive ]] ||
+                        { log_err "未确认旧门户已经退出，重建已中止。"; return 1; }
+                    ;;
+                inactive|failed) ;;
+                *) log_err "原门户状态不明，重建已中止。"; return 1 ;;
+            esac
+            # stop 会触发最后一次保存。保留这份更新后的用户和凭据以补偿 prepare 部分写入。
+            [[ -f "$HY2_DIR/portal.json" ]] || return 1
+            for _pf in "$HY2_DIR/portal.json" "$HY2_DIR/portal-access.json"; do
+                [[ ! -L "$_pf" ]] || return 1
+                [[ -f "$_pf" ]] || continue
+                cp -p -- "$_pf" "$_saved_portal/" || return 1
+            done
+            if declare -F traffic_suspended >/dev/null && traffic_suspended; then
+                log_err "节点已停用或状态不可读，已取消门户重建。"
+                return 1
+            fi
+            _prepared=1
+        elif [[ "${PRESERVE_PORTAL:-}" == 1 ]]; then
+            log_err "待沿用的门户数据已丢失，拒绝自动重建。"
             return 1
         fi
-    fi
-    if [[ -L /etc/systemd/system/hysteria-portal.service ]]; then
-        log_err "/etc/systemd/system/hysteria-portal.service 不允许为符号链接，拒绝写入。"
-        return 1
+        if ! python3 -E -s "$HY2_DIR/portal.py" prepare "$HY2_META_FILE" "$PORTAL_LOCAL_PORT" "$NODE_API_KEY"; then
+            log_err "初始化门户失败（portal.py prepare 返回非零），安装中止。"
+            return 1
+        fi
     fi
     for _pf in "$HY2_DIR/portal.py" "$HY2_DIR/portal.json" "$HY2_DIR/portal-access.json" "$HY2_META_FILE" "$HY2_CONFIG"; do
         if [[ ! -L "$_pf" ]]; then
@@ -5942,8 +6165,6 @@ setup_portal() {
             return 1
         fi
     done
-    local _portal_svc_tmp=""
-    trap 'trap - RETURN; rm -f -- "${_portal_svc_tmp:-}"' RETURN
     _portal_svc_tmp="$(umask 077; mktemp /etc/systemd/system/hysteria-portal.service.XXXXXX)" || return 1
     {
         cat > "$_portal_svc_tmp" <<EOF
@@ -5969,15 +6190,17 @@ EOF
     }
     # 目录 700：门户与所有配置只允许 root 访问。portal.py 本身是 644，
     # 但目录不可遍历时本机其他用户既列不出也读不到（2026-10-30 修）。
-    chmod 700 "$HY2_DIR"
-    chmod 644 "$HY2_DIR/portal.py"
-    chmod 600 "$HY2_DIR/portal.json" "$HY2_DIR/portal-access.json" "$HY2_META_FILE" "$HY2_CONFIG"
-    systemctl daemon-reload
-    systemctl enable hysteria-portal >/dev/null
+    chmod 700 "$HY2_DIR" || return 1
+    chmod 644 "$HY2_DIR/portal.py" || return 1
+    chmod 600 "$HY2_DIR/portal.json" "$HY2_DIR/portal-access.json" "$HY2_META_FILE" "$HY2_CONFIG" || return 1
+    systemctl daemon-reload || return 1
+    systemctl enable hysteria-portal >/dev/null || return 1
     systemctl reset-failed hysteria-portal >/dev/null 2>&1 || true
-    systemctl restart hysteria-portal
+    _starting=1
+    systemctl restart hysteria-portal || { log_err "信息页服务重启失败"; return 1; }
     sleep 1
     systemctl is-active --quiet hysteria-portal || { log_err "信息页服务启动失败"; return 1; }
+    _prepared=0 _was_running=0
     # 门户已经起来了，自愈单元只是兜底：启用失败给提示，不让整个安装判失败。
     setup_cert_selfheal || log_warn "证书一致性自愈单元未能启用（不影响节点使用）；证书被带外替换后请在菜单里执行「刷新信息页」。"
 }
@@ -6029,7 +6252,7 @@ _write_selfheal_files() {
 #!/usr/bin/env bash
 # 证书信任模型自愈：以 config.yaml 实际使用的证书为唯一事实来源，
 # 幂等修正 client_meta.json 的 cert_type/server_name/is_insecure/pin_sha256。
-# 无漂移时零写入、不发无谓重启。失败只记日志，不让 timer 报错刷屏。
+# 无漂移时零写入、不发无谓重启。记录日志并向 systemd 传递自愈退出码。
 #
 # ⚠️ 输出必须进 journal（不能用 >/dev/null 2>&1 全吞）：旧版 portal.py 没有
 #    selfheal 子命令时会把参数当成 serve 启动第二个门户进程，这类失败必须留痕，
@@ -6044,12 +6267,13 @@ if ! grep -q 'def selfheal(' "$HY2_DIR/portal.py" 2>/dev/null; then
     logger -t hy2-cert-selfheal "当前 portal.py 不支持 selfheal 子命令（版本过旧），请升级门户"
     exit 0
 fi
-_out="$(python3 -E -s "$HY2_DIR/portal.py" selfheal "$HY2_DIR/client_meta.json" 2>&1)"
+_rc=0
+_out="$(python3 -E -s "$HY2_DIR/portal.py" selfheal "$HY2_DIR/client_meta.json" 2>&1)" || _rc=$?
 if [[ -n "$_out" ]]; then
-    printf '%s\n' "$_out" | logger -t hy2-cert-selfheal
+    printf '%s\n' "$_out" | logger -t hy2-cert-selfheal || printf '%s\n' "$_out" >&2
 fi
 unset _out
-exit 0
+exit "$_rc"
 EOCS
 
     _publish_selfheal_file /etc/systemd/system/hy2-cert-selfheal.service 644 <<'EOCU' || return 1
@@ -7738,15 +7962,15 @@ if os.path.islink(p):
 fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
 try:
     st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_size > 16 * 1024 * 1024:
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 8 * 1024 * 1024:
         sys.exit(1)
     with os.fdopen(fd, 'rb') as fh:
         fd = -1
-        raw = fh.read(16 * 1024 * 1024 + 1)
+        raw = fh.read(8 * 1024 * 1024 + 1)
 finally:
     if fd >= 0:
         os.close(fd)
-if len(raw) > 16 * 1024 * 1024:
+if len(raw) > 8 * 1024 * 1024:
     sys.exit(1)
 data = json.loads(raw.decode('utf-8'))
 if not isinstance(data, dict):
@@ -7766,7 +7990,7 @@ PYTRAFFICSUSP
         return 0
     elif command -v jq >/dev/null 2>&1; then
         _sz="$(wc -c < "$_pj" 2>/dev/null | tr -d '[:space:]')" || return 0
-        [[ "$_sz" =~ ^[0-9]+$ && "$_sz" -le 16777216 ]] || return 0
+        [[ "$_sz" =~ ^[0-9]+$ && "$_sz" -le 8388608 ]] || return 0
         _val="$(jq -r 'if type=="object" then if (.traffic_suspend == null) then "false" elif (.traffic_suspend|type)=="object" then if ((.traffic_suspend | has("suspended") | not) or (.traffic_suspend.suspended == false)) then "false" elif (.traffic_suspend.suspended == true) then "true" else "invalid" end else "invalid" end else "invalid" end' "$_pj" 2>/dev/null)" || return 0
         [[ "$_val" == "false" ]] && return 1
         return 0
@@ -8505,7 +8729,9 @@ _run_server_setup() {
     (
         set -e
         local _setup_mode="$1" _old_listen="" _old_sub="" _old_hop=""
+        local -a _setup_snapshot_files=() _setup_snapshot_hashes=()
         local _hop_applied=0 _planned_hop="" _step_rc=0
+        local _core_start_deferred=0
         case "$_setup_mode" in install|reconfigure|cli) ;; *) exit 2 ;; esac
         # 当调用者把整个流程放进 if 或 || 时，Bash 会抑制 errexit。
         # 保留普通调用下的 set -e，并在这种上下文也传播每个步骤的返回值。
@@ -8541,8 +8767,11 @@ _run_server_setup() {
         fi
 
         require_systemd_247 || exit 1
-        _setup_step install_dependencies
+        _setup_step install_dependencies --verify-core-listener
         get_public_ip || exit 1
+        if (( ${#_setup_snapshot_files[@]} )); then
+            _verify_setup_snapshot || exit 1
+        fi
         if [[ "$_setup_mode" != reconfigure ]]; then
             _setup_step install_binary
         fi
@@ -8566,6 +8795,10 @@ _run_server_setup() {
         fi
 
         setup_systemd || _step_rc=$?
+        if (( _core_start_deferred )); then
+            log_warn "核心尚未启用，保留原端口。"
+            _step_rc=1
+        fi
         if (( _step_rc != 0 )); then
             if (( _hop_applied )); then
                 _rollback_port_hopping "$_old_listen" "$_old_hop" || true

@@ -53,7 +53,7 @@ class Upgrade(unittest.TestCase):
             proc = Path(d)
             (proc / 'self').mkdir()
             (proc / 'self/cgroup').write_text('0::/worker')
-            (proc / 'meminfo').write_text('MemAvailable: 49152 kB\nSwapFree: 1048576 kB\n')
+            (proc / 'meminfo').write_text('MemTotal: 524288 kB\nMemAvailable: 49152 kB\nSwapFree: 1048576 kB\nAnonPages: 262144 kB\n')
             base = proc / 'cg'
             worker = base / 'worker'
             worker.mkdir(parents=True)

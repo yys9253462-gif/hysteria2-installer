@@ -379,8 +379,13 @@ MAIN_GATE="$(ip route show default 2>/dev/null | awk -v iface="$MAIN_IFACE" '/^d
 MAIN_IP=""
 MAIN_CIDR=""
 if [ -n "$MAIN_IFACE" ]; then
-    MAIN_IP="$(ip -4 addr show dev "$MAIN_IFACE" scope global 2>/dev/null | awk '/inet / && !/scope (host|link)/{a=$2; sub(/\/.*/, "", a); print a; exit}' | tr -d '[:space:]')"
-    MAIN_CIDR="$(ip -4 addr show dev "$MAIN_IFACE" scope global 2>/dev/null | awk '/inet / && !/scope (host|link)/{if(index($2,"/")>0){m=$2; sub(/^.*\//, "", m); print m} else if($3=="peer" && index($4,"/")>0){m=$4; sub(/^.*\//, "", m); print m} else {print "32"}; exit}' | tr -d '[:space:]')"
+    MAIN_ADDR="$(ip -4 addr show dev "$MAIN_IFACE" scope global 2>/dev/null)" || die "无法读取网卡 $MAIN_IFACE 的地址"
+    # 新系统的 ifupdown 模板只恢复普通地址和网关，不能丢弃 peer 路由后继续清盘。
+    if printf '%s\n' "$MAIN_ADDR" | grep -Eq '(<|,)POINTOPOINT(,|>)|^[[:space:]]*inet[[:space:]]+[^[:space:]]+[[:space:]]+peer([[:space:]]|$)'; then
+        die "网卡 $MAIN_IFACE 为点对点网络（peer），无法自动恢复对端路由，已在清盘前中止。"
+    fi
+    MAIN_IP="$(printf '%s\n' "$MAIN_ADDR" | awk '/inet / && !/scope (host|link)/{a=$2; sub(/\/.*/, "", a); print a; exit}')"
+    MAIN_CIDR="$(printf '%s\n' "$MAIN_ADDR" | awk '/inet / && !/scope (host|link)/{if(index($2,"/")>0){m=$2; sub(/^.*\//, "", m); print m} else {print "32"}; exit}')"
 fi
 
 if [ -z "$MAIN_IFACE" ] || [ -z "$MAIN_IP" ] || [ -z "$MAIN_GATE" ] || [ -z "$MAIN_CIDR" ]; then

@@ -27,6 +27,7 @@ if str(ROOT / 'tests') not in sys.path:
 
 from portal_handler_fixture import bind_account_views, handler_source, with_routes  # noqa: E402
 import portal  # noqa: E402
+from cert_chain_fixture import issue_chain  # noqa: E402
 
 PORTAL_SRC = (ROOT / 'portal.py').read_text(encoding='utf-8').replace('\r\n', '\n')
 PORTAL_TREE = ast.parse(PORTAL_SRC)
@@ -1011,11 +1012,11 @@ class Batch74SecurityAndReliabilityGuardsTests(unittest.TestCase):
     # ------------------------------------------------------------------ #74-9
     @unittest.skipUnless(BASH_BIN and OPENSSL_BIN, '需要 bash 与 openssl')
     def test_74_09_fix_cert_chain_physical_path_blocks_symlink_parent_divergence(self):
-        """#74-9：fix_cert_chain.sh 统一用 cd -P/pwd -P 物理路径并复核叶公钥指纹，封死符号链接父目录分叉。"""
+        """#74-9：fix_cert_chain.sh 按物理路径复核完整链，防止符号链接父目录分叉。"""
         self.assertIn('cd -P -- "$(dirname -- "$CONFIG")" && pwd -P', FIX_CERT_SRC)
         self.assertIn('cd -P -- "$(dirname -- "$FULL")" && pwd -P', FIX_CERT_SRC)
         self.assertGreaterEqual(FIX_CERT_SRC.count('[[ ! -L "$CONFIG" && -f "$CONFIG" ]]'), 2)
-        self.assertIn('"$(leaf_pub "$FULL" || true)" != "$_want"', FIX_CERT_SRC)
+        self.assertIn('verify_chain "$FULL"', FIX_CERT_SRC)
 
         with tempfile.TemporaryDirectory(prefix='hy2-b74-fcc-') as td:
             root = Path(td)
@@ -1028,9 +1029,8 @@ class Batch74SecurityAndReliabilityGuardsTests(unittest.TestCase):
             # 生成两套不同公钥的证书：A（真链）和 B（陷阱假链）
             leaf_a = real_sub / 'leaf.cer'
             key_a = real_sub / 'leaf.key'
-            _make_self_signed_cert(leaf_a, key_a, 'real.example.com')
-            pem_a = leaf_a.read_text(encoding='utf-8')
-            (real_root / 'fullchain.cer').write_text(pem_a + '\n' + pem_a, encoding='utf-8', newline='\n')
+            chain, chain_env = issue_chain(OPENSSL_BIN, leaf_a, key_a, 'real.example.com')
+            (real_root / 'fullchain.cer').write_bytes(chain)
 
             leaf_b = trap_root / 'evil_leaf.cer'
             key_b = trap_root / 'evil_leaf.key'
@@ -1038,7 +1038,7 @@ class Batch74SecurityAndReliabilityGuardsTests(unittest.TestCase):
             pem_b = leaf_b.read_text(encoding='utf-8')
             (trap_root / 'fullchain.cer').write_text(pem_b + '\n' + pem_b, encoding='utf-8', newline='\n')
 
-            # 先在全平台实测正常相对/上级目录路径经物理规范化与叶公钥复核产出正确完整链
+            # 实测正常相对/上级目录路径经物理规范化与全链复核产出正确完整链
             cfg_plain = root / 'plain.yaml'
             cfg_plain.write_text(
                 f'tls:\n  cert: "{_to_posix(real_sub)}/leaf.cer"\n  key: "{_to_posix(real_sub)}/leaf.key"\n',
@@ -1046,6 +1046,7 @@ class Batch74SecurityAndReliabilityGuardsTests(unittest.TestCase):
             )
             r_plain = subprocess.run(
                 [BASH_BIN, _to_posix(ROOT / 'fix_cert_chain.sh'), '--dry-run', '--config', _to_posix(cfg_plain)],
+                env=chain_env,
                 cwd=str(root), stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30,
             )
@@ -1068,6 +1069,7 @@ class Batch74SecurityAndReliabilityGuardsTests(unittest.TestCase):
             )
             r = subprocess.run(
                 [BASH_BIN, _to_posix(ROOT / 'fix_cert_chain.sh'), '--dry-run', '--config', _to_posix(cfg)],
+                env=chain_env,
                 cwd=str(root), stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30,
             )

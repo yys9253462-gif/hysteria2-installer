@@ -18,8 +18,11 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(ROOT / 'tests') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'tests'))
 
 import portal  # noqa: E402
+from cert_chain_fixture import issue_chain  # noqa: E402
 
 
 def _find_bash():
@@ -116,18 +119,6 @@ def _load_module(mod_name: str, rel_path: str):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
-
-def _make_self_signed_pair(cert_path: Path, key_path: Path, cn: str = 'b68.example.com', san: str = 'DNS:b68.example.com'):
-    """用真实 openssl 生成测试叶证书与私钥。"""
-    cmd = [
-        OPENSSL_BIN, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-        '-keyout', str(key_path), '-out', str(cert_path), '-days', '30',
-        '-subj', f'/CN={cn}', '-addext', f'subjectAltName={san}',
-    ]
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=25)
-    if r.returncode != 0:
-        raise AssertionError(f'生成测试证书失败: {r.stderr}')
 
 
 class Batch68SecurityAndReliabilityGuardsTests(unittest.TestCase):
@@ -275,17 +266,16 @@ class Batch68SecurityAndReliabilityGuardsTests(unittest.TestCase):
             arch_dir.mkdir(parents=True)
             leaf_path = cert_dir / 'leaf.cer'
             key_path = cert_dir / 'leaf.key'
-            _make_self_signed_pair(leaf_path, key_path)
-            leaf_pem = leaf_path.read_text(encoding='utf-8')
+            chain, chain_env = issue_chain(OPENSSL_BIN, leaf_path, key_path)
             full_target = arch_dir / 'fullchain1.pem'
-            full_target.write_text(leaf_pem + '\n' + leaf_pem, encoding='utf-8', newline='\n')
+            full_target.write_bytes(chain)
             full_link = cert_dir / 'fullchain.pem'
             used_symlink = False
             if os.name != 'nt':
                 os.symlink('../../archive/fullchain1.pem', full_link)
                 used_symlink = True
             else:
-                full_link.write_text(leaf_pem + '\n' + leaf_pem, encoding='utf-8', newline='\n')
+                full_link.write_bytes(chain)
 
             rel_cfg = hyst / 'config.yaml'
             rel_cfg.write_text(
@@ -298,6 +288,7 @@ class Batch68SecurityAndReliabilityGuardsTests(unittest.TestCase):
             )
             r_dry = subprocess.run(
                 [BASH_BIN, _to_posix_path(ROOT / 'fix_cert_chain.sh'), '--dry-run', '--config', 'hysteria/config.yaml'],
+                env=chain_env,
                 cwd=str(root),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -318,9 +309,10 @@ class Batch68SecurityAndReliabilityGuardsTests(unittest.TestCase):
 
             # 3) 上级目录 $DIR/../fullchain.cer 命中时也不得保留未规范化的 ..
             full_link.unlink()
-            (hyst / 'fullchain.cer').write_text(leaf_pem + '\n' + leaf_pem, encoding='utf-8', newline='\n')
+            (hyst / 'fullchain.cer').write_bytes(chain)
             r_parent = subprocess.run(
                 [BASH_BIN, _to_posix_path(ROOT / 'fix_cert_chain.sh'), '--dry-run', '--config', 'hysteria/config.yaml'],
+                env=chain_env,
                 cwd=str(root),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
