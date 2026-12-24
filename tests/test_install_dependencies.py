@@ -222,6 +222,90 @@ class InstallDependenciesTests(unittest.TestCase):
             for line in calls.splitlines():
                 self.assertIn('-o DPkg::Lock::Timeout=300', line)
 
+    def test_apt_reads_symlink_os_release_and_adds_main_mirror_when_only_security_left(self):
+        """真实 Debian 12 的 /etc/os-release 是符号链接，且 DVD 模板常只剩 security 源缺主源，必须都能自动补齐。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            apt_etc = root / 'apt'
+            (apt_etc / 'sources.list.d').mkdir(parents=True)
+            src_list = apt_etc / 'sources.list'
+            src_list.write_text(
+                'deb cdrom:[Debian GNU/Linux 12.1.0 _Bookworm_ - Official amd64 DVD Binary-1]/ bookworm main non-free-firmware\n'
+                'deb http://security.debian.org/debian-security bookworm-security main non-free-firmware\n',
+                encoding='utf-8',
+            )
+            real_rel = root / 'usr_lib_os_release'
+            real_rel.write_text('ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n', encoding='utf-8')
+            os_rel = root / 'os-release'
+            try:
+                os_rel.symlink_to(real_rel)
+            except OSError:
+                # 某些无权限 Windows 环境创建 symlink 失败时，仍可在 Linux 测试机上真跑符号链接
+                os_rel.write_text(real_rel.read_text(encoding='utf-8'), encoding='utf-8')
+            inst_dir = root / 'inst'
+            inst_dir.mkdir()
+            script = '\n'.join([
+                'INST=%s' % inst_dir.as_posix(),
+                'export HY2_APT_ETC_DIR=%s' % apt_etc.as_posix(),
+                'export HY2_OS_RELEASE_FILE=%s' % os_rel.as_posix(),
+                'log_step() { :; }', 'log_warn() { echo "WARN $*"; }', 'log_err() { echo "ERR $*"; }',
+                # 只有存在非 security 的 bookworm 主源时才能找到 jq
+                'apt-get() {',
+                '  if ! grep -Eq "^[[:space:]]*deb[[:space:]].*http://deb\\.debian\\.org/debian[[:space:]]+bookworm" "$HY2_APT_ETC_DIR/sources.list.d/"*.list 2>/dev/null; then',
+                '    echo "E: Unable to locate package jq" >&2',
+                '    return 100',
+                '  fi',
+                '  [[ " $* " == *" install "* ]] || return 0',
+                '  local p; for p in "$@"; do [[ "$p" == -* || "$p" == install || "$p" == DPkg::* ]] || touch "$INST/$p"; done',
+                '}',
+                'command() { if [[ "$1" == -v ]]; then case "$2" in apt-get) return 0;; dnf|yum|apk) return 1;; '
+                '*) [[ -e "$INST/$2" ]]; return;; esac; fi; builtin command "$@"; }',
+                fn('install_dependencies'),
+                'install_dependencies; echo "RC=$?"',
+            ])
+            res = run_bash(script)
+            out = res.stdout + res.stderr
+            self.assertIn('RC=0', out, out)
+            self.assertTrue((apt_etc / 'sources.list.d' / 'hy2-default-mirror.list').exists())
+            self.assertTrue((inst_dir / 'jq').exists())
+
+    def test_apt_falls_back_to_cn_mirror_when_official_cdn_unreachable(self):
+        """官方 CDN 不可达时，兜底逻辑自动切换阿里云国内镜像源装齐 jq。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            apt_etc = root / 'apt'
+            (apt_etc / 'sources.list.d').mkdir(parents=True)
+            (apt_etc / 'sources.list').write_text('deb http://deb.debian.org/debian bookworm main\n', encoding='utf-8')
+            os_rel = root / 'os-release'
+            os_rel.write_text('ID=debian\nVERSION_CODENAME=bookworm\n', encoding='utf-8')
+            inst_dir = root / 'inst'
+            inst_dir.mkdir()
+            script = '\n'.join([
+                'INST=%s' % inst_dir.as_posix(),
+                'export HY2_APT_ETC_DIR=%s' % apt_etc.as_posix(),
+                'export HY2_OS_RELEASE_FILE=%s' % os_rel.as_posix(),
+                'log_step() { :; }', 'log_warn() { echo "WARN $*"; }', 'log_err() { echo "ERR $*"; }',
+                'apt-get() {',
+                '  local a src=""',
+                '  for a in "$@"; do [[ "$a" == -oDir::Etc::sourcelist=* ]] && src="${a#-oDir::Etc::sourcelist=}"; done',
+                '  if [[ -z "$src" ]] || ! grep -q "mirrors.aliyun.com" "$src" 2>/dev/null; then',
+                '    echo "E: Unable to locate package jq" >&2',
+                '    return 100',
+                '  fi',
+                '  [[ " $* " == *" install "* ]] || return 0',
+                '  local p; for p in "$@"; do [[ "$p" == -* || "$p" == install || "$p" == DPkg::* ]] || touch "$INST/$p"; done',
+                '}',
+                'command() { if [[ "$1" == -v ]]; then case "$2" in apt-get) return 0;; dnf|yum|apk) return 1;; '
+                '*) [[ -e "$INST/$2" ]]; return;; esac; fi; builtin command "$@"; }',
+                fn('install_dependencies'),
+                'install_dependencies; echo "RC=$?"',
+            ])
+            res = run_bash(script)
+            out = res.stdout + res.stderr
+            self.assertIn('RC=0', out, out)
+            self.assertIn('阿里云国内镜像源', out)
+            self.assertTrue((inst_dir / 'jq').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -948,10 +948,12 @@ install_dependencies() {
     # 安装随即中止；apt 遇到缺包同样整批拒绝。
     local _pm=() _pkg
     local _apt_wait=() _apt_lock_busy=0 _apt_etc="${HY2_APT_ETC_DIR:-/etc/apt}" _os_release="${HY2_OS_RELEASE_FILE:-/etc/os-release}"
-    local _apt_os_id="" _apt_codename="" _apt_default_mirror=""
+    local _apt_os_id="" _apt_codename="" _apt_default_mirror="" _apt_cn_mirror=""
     if command -v apt-get >/dev/null 2>&1; then
         # 解析发行版代号并预生成对应官方在线镜像源（供空源自动补源与第三方坏源兜底共用）。
-        if [[ -r "$_os_release" && ! -L "$_os_release" ]]; then
+        # 注意：标准 Debian/Ubuntu 中 /etc/os-release 本身是指向 ../usr/lib/os-release 的官方符号链接，
+        # 只读场景必须允许跟随符号链接（-f -r），不能用 ! -L 误拦截。
+        if [[ -f "$_os_release" && -r "$_os_release" ]]; then
             _apt_os_id=$(awk -F= '$1=="ID"{gsub(/["'\''[:space:]]/,"",$2); print tolower($2); exit}' "$_os_release" 2>/dev/null) || _apt_os_id=""
             _apt_codename=$(awk -F= '$1=="VERSION_CODENAME"{gsub(/["'\''[:space:]]/,"",$2); print tolower($2); exit}' "$_os_release" 2>/dev/null) || _apt_codename=""
             if [[ -z "$_apt_codename" ]]; then
@@ -973,16 +975,21 @@ install_dependencies() {
                     debian)
                         if [[ "$_apt_codename" == "buster" ]]; then
                             _apt_default_mirror=$(printf 'deb http://archive.debian.org/debian buster main contrib non-free\ndeb http://archive.debian.org/debian-security buster/updates main contrib non-free\n')
+                            _apt_cn_mirror=$(printf 'deb http://mirrors.aliyun.com/debian-archive/debian buster main contrib non-free\ndeb http://mirrors.aliyun.com/debian-archive/debian-security buster/updates main contrib non-free\n')
                         elif [[ "$_apt_codename" == "bullseye" ]]; then
                             _apt_default_mirror=$(printf 'deb http://deb.debian.org/debian bullseye main contrib non-free\ndeb http://deb.debian.org/debian bullseye-updates main contrib non-free\ndeb http://security.debian.org/debian-security bullseye-security main contrib non-free\n')
+                            _apt_cn_mirror=$(printf 'deb http://mirrors.aliyun.com/debian bullseye main contrib non-free\ndeb http://mirrors.aliyun.com/debian bullseye-updates main contrib non-free\ndeb http://mirrors.aliyun.com/debian-security bullseye-security main contrib non-free\n')
                         elif [[ "$_apt_codename" == "sid" ]]; then
                             _apt_default_mirror=$(printf 'deb http://deb.debian.org/debian sid main contrib non-free non-free-firmware\n')
+                            _apt_cn_mirror=$(printf 'deb http://mirrors.aliyun.com/debian sid main contrib non-free non-free-firmware\n')
                         else
                             _apt_default_mirror=$(printf 'deb http://deb.debian.org/debian %s main contrib non-free non-free-firmware\ndeb http://deb.debian.org/debian %s-updates main contrib non-free non-free-firmware\ndeb http://security.debian.org/debian-security %s-security main contrib non-free non-free-firmware\n' "$_apt_codename" "$_apt_codename" "$_apt_codename")
+                            _apt_cn_mirror=$(printf 'deb http://mirrors.aliyun.com/debian %s main contrib non-free non-free-firmware\ndeb http://mirrors.aliyun.com/debian %s-updates main contrib non-free non-free-firmware\ndeb http://mirrors.aliyun.com/debian-security %s-security main contrib non-free non-free-firmware\n' "$_apt_codename" "$_apt_codename" "$_apt_codename")
                         fi
                         ;;
                     ubuntu)
                         _apt_default_mirror=$(printf 'deb http://archive.ubuntu.com/ubuntu %s main restricted universe multiverse\ndeb http://archive.ubuntu.com/ubuntu %s-updates main restricted universe multiverse\ndeb http://security.ubuntu.com/ubuntu %s-security main restricted universe multiverse\n' "$_apt_codename" "$_apt_codename" "$_apt_codename")
+                        _apt_cn_mirror=$(printf 'deb http://mirrors.aliyun.com/ubuntu %s main restricted universe multiverse\ndeb http://mirrors.aliyun.com/ubuntu %s-updates main restricted universe multiverse\ndeb http://mirrors.aliyun.com/ubuntu %s-security main restricted universe multiverse\n' "$_apt_codename" "$_apt_codename" "$_apt_codename")
                         ;;
                 esac
             fi
@@ -990,7 +997,8 @@ install_dependencies() {
 
         # 2026-12-24 修复：Debian/Ubuntu DVD ISO 模板机常在 sources.list 或 *.sources 残留 cdrom:// 光盘源，
         # 导致 apt-get update 直接报错（does not have a Release file）中止更新、jq 等关键依赖装不上。
-        # 自动备份并禁用 cdrom:// 源；若禁用后整机没有任何在线网络源，则按发行版自动补齐官方网络源。
+        # 自动备份并禁用 cdrom:// 源；若禁用后整机缺少有效在线主发行源（含仅剩 security 源的 DVD 模板机），
+        # 则按发行版自动补齐官方在线主源。
         if [[ -d "$_apt_etc" && -w "$_apt_etc" ]]; then
             local _src_file _tmp_src
             for _src_file in "$_apt_etc/sources.list" "$_apt_etc/sources.list.d/"*.list; do
@@ -1062,11 +1070,19 @@ install_dependencies() {
                 fi
             done
 
-            # 检测是否还存在至少一条有效的在线 http(s):// 软件源；若全空则自动补充官方在线源。
+            # 检测是否还存在至少一条有效的在线主发行源（排除仅剩 debian-security / ubuntu-security 的 DVD 模板机）。
             local _has_online_repo=0
             for _src_file in "$_apt_etc/sources.list" "$_apt_etc/sources.list.d/"*.list; do
                 [[ -f "$_src_file" && ! -L "$_src_file" && -r "$_src_file" ]] || continue
-                if grep -Eq '^[[:space:]]*deb[[:space:]].*https?://' "$_src_file" 2>/dev/null; then
+                if awk '
+                    /^[[:space:]]*#/ { next }
+                    /^[[:space:]]*deb[[:space:]].*https?:\/\// {
+                        low = tolower($0)
+                        if (low ~ /debian-security/ || low ~ /[[:space:]][a-z0-9-]+-security([[:space:]]|$)/ || low ~ /[[:space:]][a-z0-9-]+\/updates([[:space:]]|$)/) next
+                        found = 1
+                    }
+                    END { exit(found ? 0 : 1) }
+                ' "$_src_file" 2>/dev/null; then
                     _has_online_repo=1
                     break
                 fi
@@ -1077,14 +1093,19 @@ install_dependencies() {
                     if awk '
                         BEGIN { RS=""; found=0 }
                         {
-                            has_http=0; disabled=0
+                            has_http=0; disabled=0; only_sec=0
                             n=split($0, lines, "\n")
                             for (i=1; i<=n; i++) {
                                 if (lines[i] ~ /^[[:space:]]*#/) continue
-                                if (lines[i] ~ /^[[:space:]]*URIs:[[:space:]].*https?:\/\//) has_http=1
-                                if (tolower(lines[i]) ~ /^[[:space:]]*enabled:[[:space:]]*(no|false|0)[[:space:]]*$/) disabled=1
+                                low = tolower(lines[i])
+                                if (lines[i] ~ /^[[:space:]]*URIs:[[:space:]].*https?:\/\//) {
+                                    has_http=1
+                                    if (low ~ /debian-security/) only_sec=1
+                                }
+                                if (low ~ /^[[:space:]]*suites:[[:space:]]*[a-z0-9-]+-security[[:space:]]*$/) only_sec=1
+                                if (low ~ /^[[:space:]]*enabled:[[:space:]]*(no|false|0)[[:space:]]*$/) disabled=1
                             }
-                            if (has_http && !disabled) found=1
+                            if (has_http && !disabled && !only_sec) found=1
                         }
                         END { exit(found ? 0 : 1) }
                     ' "$_src_file" 2>/dev/null; then
@@ -1099,9 +1120,9 @@ install_dependencies() {
                 mkdir -p "$_mirror_dir" 2>/dev/null || true
                 _mirror_file="${_mirror_dir}/hy2-default-mirror.list"
                 if [[ -d "$_mirror_dir" && -w "$_mirror_dir" && ! -L "$_mirror_file" ]]; then
-                    printf '# 自动生成的官方在线镜像源（因原系统缺少有效在线源）\n%s\n' "$_apt_default_mirror" > "$_mirror_file"
+                    printf '# 自动生成的官方在线镜像源（因原系统缺少有效在线主源）\n%s\n' "$_apt_default_mirror" > "$_mirror_file"
                     chmod 644 "$_mirror_file" 2>/dev/null || true
-                    log_warn "未检测到有效在线 APT 软件源，已自动补充 ${_apt_os_id} (${_apt_codename}) 官方镜像源：${_mirror_file}"
+                    log_warn "未检测到有效在线 APT 主软件源，已自动补充 ${_apt_os_id} (${_apt_codename}) 官方镜像源：${_mirror_file}"
                 fi
             fi
         fi
@@ -1109,7 +1130,7 @@ install_dependencies() {
         # 等 dpkg 锁而不是立刻失败（2026-11-12 修）：新开的 Debian / Ubuntu 云主机开机后
         # unattended-upgrades 常占着锁，旧实现立刻报 Could not get lock，jq 装不上，
         # 随后以「关键依赖缺失」中止，看不出真正原因。apt 1.9.11 以前的版本忽略此选项。
-        _apt_wait=(-o DPkg::Lock::Timeout=300 -oAcquire::Retries=3)
+        _apt_wait=(-o DPkg::Lock::Timeout=300 -oAcquire::Retries=3 -oAcquire::http::Timeout=15 -oAcquire::https::Timeout=15)
         local _apt_upd_err=""
         _apt_upd_err=$(DEBIAN_FRONTEND=noninteractive apt-get "${_apt_wait[@]}" update -qq 2>&1) || {
             [[ -n "$_apt_upd_err" ]] && printf '%s\n' "$_apt_upd_err" >&2
@@ -1135,26 +1156,36 @@ install_dependencies() {
         log_warn "未识别的包管理器，请确认已安装 curl, wget, jq, openssl, iptables"
     fi
 
-    # 若 apt 环境仍有关键依赖缺失且并非 dpkg 锁占死（如第三方失效源拖垮了 update/install），
-    # 自动用临时纯净官方源列表（不改动用户原有第三方源）做一次无损兜底安装。
+    # 若 apt 环境仍有关键依赖缺失且并非 dpkg 锁占死（如第三方失效源拖垮、原源仅含 security、或国内线路连官方 CDN 失败），
+    # 依次尝试临时纯净官方源与国内公共镜像源（不改动用户原有第三方源）无损兜底安装。
     if [[ "${_pm[0]:-}" == apt-get && $_apt_lock_busy -eq 0 && -n "$_apt_default_mirror" ]]; then
-        local _fallback_missing=() _fbin
-        for _fbin in curl jq openssl python3; do
-            command -v "$_fbin" >/dev/null 2>&1 || _fallback_missing+=("$_fbin")
-        done
-        if (( ${#_fallback_missing[@]} > 0 )); then
+        local _fb_idx _fb_name _fb_content
+        for _fb_idx in 1 2; do
+            local _fallback_missing=() _fbin
+            for _fbin in curl jq openssl python3; do
+                command -v "$_fbin" >/dev/null 2>&1 || _fallback_missing+=("$_fbin")
+            done
+            (( ${#_fallback_missing[@]} == 0 )) && break
+            if (( _fb_idx == 1 )); then
+                _fb_name="官方纯净镜像源"
+                _fb_content="$_apt_default_mirror"
+            else
+                [[ -n "$_apt_cn_mirror" ]] || break
+                _fb_name="阿里云国内镜像源"
+                _fb_content="$_apt_cn_mirror"
+            fi
             local _fb_list=""
             _fb_list=$(mktemp /tmp/hy2-apt-fallback.XXXXXX.list 2>/dev/null) || _fb_list=""
             if [[ -n "$_fb_list" ]]; then
-                printf '%s\n' "$_apt_default_mirror" > "$_fb_list"
-                log_warn "常规软件源未能装齐关键依赖 (${_fallback_missing[*]})，正在使用临时纯净官方源重试..."
+                printf '%s\n' "$_fb_content" > "$_fb_list"
+                log_warn "常规软件源未能装齐关键依赖 (${_fallback_missing[*]})，正在使用临时${_fb_name}重试..."
                 local _fb_opts=("-oDir::Etc::sourcelist=${_fb_list}" "-oDir::Etc::sourceparts=-")
                 DEBIAN_FRONTEND=noninteractive apt-get "${_apt_wait[@]}" "${_fb_opts[@]}" update -qq || true
                 DEBIAN_FRONTEND=noninteractive apt-get "${_apt_wait[@]}" "${_fb_opts[@]}" install -y -qq "${_fallback_missing[@]}" \
                     || for _pkg in "${_fallback_missing[@]}"; do DEBIAN_FRONTEND=noninteractive apt-get "${_apt_wait[@]}" "${_fb_opts[@]}" install -y -qq "$_pkg" || true; done
                 rm -f "$_fb_list"
             fi
-        fi
+        done
     fi
 
     # ⚠️ 安装后必须逐个校验（2026-10-09 修）：
