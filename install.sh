@@ -947,12 +947,176 @@ install_dependencies() {
     # 不存在（RHEL / Alma / Rocky 没开 EPEL 时的 qrencode）整批一个都不装，jq 也跟着缺，
     # 安装随即中止；apt 遇到缺包同样整批拒绝。
     local _pm=() _pkg
+    local _apt_wait=() _apt_lock_busy=0 _apt_etc="${HY2_APT_ETC_DIR:-/etc/apt}" _os_release="${HY2_OS_RELEASE_FILE:-/etc/os-release}"
+    local _apt_os_id="" _apt_codename="" _apt_default_mirror=""
     if command -v apt-get >/dev/null 2>&1; then
+        # 解析发行版代号并预生成对应官方在线镜像源（供空源自动补源与第三方坏源兜底共用）。
+        if [[ -r "$_os_release" && ! -L "$_os_release" ]]; then
+            _apt_os_id=$(awk -F= '$1=="ID"{gsub(/["'\''[:space:]]/,"",$2); print tolower($2); exit}' "$_os_release" 2>/dev/null) || _apt_os_id=""
+            _apt_codename=$(awk -F= '$1=="VERSION_CODENAME"{gsub(/["'\''[:space:]]/,"",$2); print tolower($2); exit}' "$_os_release" 2>/dev/null) || _apt_codename=""
+            if [[ -z "$_apt_codename" ]]; then
+                local _apt_ver_id=""
+                _apt_ver_id=$(awk -F= '$1=="VERSION_ID"{gsub(/["'\''[:space:]]/,"",$2); print $2; exit}' "$_os_release" 2>/dev/null) || _apt_ver_id=""
+                case "${_apt_os_id}:${_apt_ver_id}" in
+                    debian:13|debian:13.*) _apt_codename="trixie" ;;
+                    debian:12|debian:12.*) _apt_codename="bookworm" ;;
+                    debian:11|debian:11.*) _apt_codename="bullseye" ;;
+                    debian:10|debian:10.*) _apt_codename="buster" ;;
+                    ubuntu:24.04) _apt_codename="noble" ;;
+                    ubuntu:22.04) _apt_codename="jammy" ;;
+                    ubuntu:20.04) _apt_codename="focal" ;;
+                esac
+            fi
+            [[ "$_apt_codename" =~ ^[a-z0-9-]+$ ]] || _apt_codename=""
+            if [[ -n "$_apt_os_id" && -n "$_apt_codename" ]]; then
+                case "$_apt_os_id" in
+                    debian)
+                        if [[ "$_apt_codename" == "buster" ]]; then
+                            _apt_default_mirror=$(printf 'deb http://archive.debian.org/debian buster main contrib non-free\ndeb http://archive.debian.org/debian-security buster/updates main contrib non-free\n')
+                        elif [[ "$_apt_codename" == "bullseye" ]]; then
+                            _apt_default_mirror=$(printf 'deb http://deb.debian.org/debian bullseye main contrib non-free\ndeb http://deb.debian.org/debian bullseye-updates main contrib non-free\ndeb http://security.debian.org/debian-security bullseye-security main contrib non-free\n')
+                        elif [[ "$_apt_codename" == "sid" ]]; then
+                            _apt_default_mirror=$(printf 'deb http://deb.debian.org/debian sid main contrib non-free non-free-firmware\n')
+                        else
+                            _apt_default_mirror=$(printf 'deb http://deb.debian.org/debian %s main contrib non-free non-free-firmware\ndeb http://deb.debian.org/debian %s-updates main contrib non-free non-free-firmware\ndeb http://security.debian.org/debian-security %s-security main contrib non-free non-free-firmware\n' "$_apt_codename" "$_apt_codename" "$_apt_codename")
+                        fi
+                        ;;
+                    ubuntu)
+                        _apt_default_mirror=$(printf 'deb http://archive.ubuntu.com/ubuntu %s main restricted universe multiverse\ndeb http://archive.ubuntu.com/ubuntu %s-updates main restricted universe multiverse\ndeb http://security.ubuntu.com/ubuntu %s-security main restricted universe multiverse\n' "$_apt_codename" "$_apt_codename" "$_apt_codename")
+                        ;;
+                esac
+            fi
+        fi
+
+        # 2026-12-24 修复：Debian/Ubuntu DVD ISO 模板机常在 sources.list 或 *.sources 残留 cdrom:// 光盘源，
+        # 导致 apt-get update 直接报错（does not have a Release file）中止更新、jq 等关键依赖装不上。
+        # 自动备份并禁用 cdrom:// 源；若禁用后整机没有任何在线网络源，则按发行版自动补齐官方网络源。
+        if [[ -d "$_apt_etc" && -w "$_apt_etc" ]]; then
+            local _src_file _tmp_src
+            for _src_file in "$_apt_etc/sources.list" "$_apt_etc/sources.list.d/"*.list; do
+                [[ -f "$_src_file" && ! -L "$_src_file" && -r "$_src_file" && -w "$_src_file" ]] || continue
+                if grep -Eq '^[[:space:]]*deb(-src)?[[:space:]].*cdrom:' "$_src_file" 2>/dev/null; then
+                    [[ -e "${_src_file}.hy2-cdrom.bak" ]] || cp -p "$_src_file" "${_src_file}.hy2-cdrom.bak" 2>/dev/null || true
+                    _tmp_src=$(mktemp "${_src_file}.hy2tmp.XXXXXX" 2>/dev/null) || _tmp_src=""
+                    if [[ -n "$_tmp_src" ]]; then
+                        if awk '/^[[:space:]]*deb(-src)?[[:space:]].*cdrom:/ { print "# [hy2-auto-disabled cdrom] " $0; next } { print }' "$_src_file" > "$_tmp_src"; then
+                            chmod 644 "$_tmp_src" 2>/dev/null || true
+                            mv -f "$_tmp_src" "$_src_file"
+                            log_warn "检测到残留光盘源 (cdrom://)，已自动禁用：${_src_file}"
+                        else
+                            rm -f "$_tmp_src"
+                        fi
+                    fi
+                fi
+            done
+
+            for _src_file in "$_apt_etc/sources.list.d/"*.sources; do
+                [[ -f "$_src_file" && ! -L "$_src_file" && -r "$_src_file" && -w "$_src_file" ]] || continue
+                if awk '
+                    BEGIN { RS=""; found=0 }
+                    {
+                        has_cdrom=0; disabled=0
+                        n=split($0, lines, "\n")
+                        for (i=1; i<=n; i++) {
+                            if (lines[i] ~ /^[[:space:]]*#/) continue
+                            if (lines[i] ~ /^[[:space:]]*URIs:[[:space:]].*cdrom:/) has_cdrom=1
+                            if (tolower(lines[i]) ~ /^[[:space:]]*enabled:[[:space:]]*(no|false|0)[[:space:]]*$/) disabled=1
+                        }
+                        if (has_cdrom && !disabled) found=1
+                    }
+                    END { exit(found ? 0 : 1) }
+                ' "$_src_file" 2>/dev/null; then
+                    [[ -e "${_src_file}.hy2-cdrom.bak" ]] || cp -p "$_src_file" "${_src_file}.hy2-cdrom.bak" 2>/dev/null || true
+                    _tmp_src=$(mktemp "${_src_file}.hy2tmp.XXXXXX" 2>/dev/null) || _tmp_src=""
+                    if [[ -n "$_tmp_src" ]]; then
+                        if awk '
+                            BEGIN { RS=""; ORS="\n\n" }
+                            {
+                                has_cdrom=0; has_enabled=0
+                                n=split($0, lines, "\n")
+                                for (i=1; i<=n; i++) {
+                                    if (lines[i] ~ /^[[:space:]]*#/) continue
+                                    if (lines[i] ~ /^[[:space:]]*URIs:[[:space:]].*cdrom:/) has_cdrom=1
+                                }
+                                if (!has_cdrom) { print $0; next }
+                                out=""
+                                for (i=1; i<=n; i++) {
+                                    line=lines[i]
+                                    if (tolower(line) ~ /^[[:space:]]*enabled:[[:space:]]*/) {
+                                        line="Enabled: no"
+                                        has_enabled=1
+                                    }
+                                    out = (i==1 ? line : out "\n" line)
+                                }
+                                if (!has_enabled) out = out "\nEnabled: no"
+                                print out
+                            }
+                        ' "$_src_file" > "$_tmp_src"; then
+                            chmod 644 "$_tmp_src" 2>/dev/null || true
+                            mv -f "$_tmp_src" "$_src_file"
+                            log_warn "检测到残留 DEB822 光盘源 (cdrom://)，已自动禁用：${_src_file}"
+                        else
+                            rm -f "$_tmp_src"
+                        fi
+                    fi
+                fi
+            done
+
+            # 检测是否还存在至少一条有效的在线 http(s):// 软件源；若全空则自动补充官方在线源。
+            local _has_online_repo=0
+            for _src_file in "$_apt_etc/sources.list" "$_apt_etc/sources.list.d/"*.list; do
+                [[ -f "$_src_file" && ! -L "$_src_file" && -r "$_src_file" ]] || continue
+                if grep -Eq '^[[:space:]]*deb[[:space:]].*https?://' "$_src_file" 2>/dev/null; then
+                    _has_online_repo=1
+                    break
+                fi
+            done
+            if (( _has_online_repo == 0 )); then
+                for _src_file in "$_apt_etc/sources.list.d/"*.sources; do
+                    [[ -f "$_src_file" && ! -L "$_src_file" && -r "$_src_file" ]] || continue
+                    if awk '
+                        BEGIN { RS=""; found=0 }
+                        {
+                            has_http=0; disabled=0
+                            n=split($0, lines, "\n")
+                            for (i=1; i<=n; i++) {
+                                if (lines[i] ~ /^[[:space:]]*#/) continue
+                                if (lines[i] ~ /^[[:space:]]*URIs:[[:space:]].*https?:\/\//) has_http=1
+                                if (tolower(lines[i]) ~ /^[[:space:]]*enabled:[[:space:]]*(no|false|0)[[:space:]]*$/) disabled=1
+                            }
+                            if (has_http && !disabled) found=1
+                        }
+                        END { exit(found ? 0 : 1) }
+                    ' "$_src_file" 2>/dev/null; then
+                        _has_online_repo=1
+                        break
+                    fi
+                done
+            fi
+
+            if (( _has_online_repo == 0 )) && [[ -n "$_apt_default_mirror" ]]; then
+                local _mirror_dir="$_apt_etc/sources.list.d" _mirror_file=""
+                mkdir -p "$_mirror_dir" 2>/dev/null || true
+                _mirror_file="${_mirror_dir}/hy2-default-mirror.list"
+                if [[ -d "$_mirror_dir" && -w "$_mirror_dir" && ! -L "$_mirror_file" ]]; then
+                    printf '# 自动生成的官方在线镜像源（因原系统缺少有效在线源）\n%s\n' "$_apt_default_mirror" > "$_mirror_file"
+                    chmod 644 "$_mirror_file" 2>/dev/null || true
+                    log_warn "未检测到有效在线 APT 软件源，已自动补充 ${_apt_os_id} (${_apt_codename}) 官方镜像源：${_mirror_file}"
+                fi
+            fi
+        fi
+
         # 等 dpkg 锁而不是立刻失败（2026-11-12 修）：新开的 Debian / Ubuntu 云主机开机后
         # unattended-upgrades 常占着锁，旧实现立刻报 Could not get lock，jq 装不上，
         # 随后以「关键依赖缺失」中止，看不出真正原因。apt 1.9.11 以前的版本忽略此选项。
-        local _apt_wait=(-o DPkg::Lock::Timeout=300)
-        apt-get "${_apt_wait[@]}" update -qq || true
+        _apt_wait=(-o DPkg::Lock::Timeout=300 -oAcquire::Retries=3)
+        local _apt_upd_err=""
+        _apt_upd_err=$(DEBIAN_FRONTEND=noninteractive apt-get "${_apt_wait[@]}" update -qq 2>&1) || {
+            [[ -n "$_apt_upd_err" ]] && printf '%s\n' "$_apt_upd_err" >&2
+            [[ "$_apt_upd_err" == *"Could not get lock"* ]] && _apt_lock_busy=1
+            true
+        }
+        # 直接调用 apt-get（调用处传入 DEBIAN_FRONTEND=noninteractive），保持对测试打桩的兼容。
         _pm=(apt-get "${_apt_wait[@]}" install -y -qq)
     elif command -v dnf >/dev/null 2>&1; then
         _pm=(dnf install -y)
@@ -962,12 +1126,35 @@ install_dependencies() {
         _pm=(apk add --no-cache)
     fi
     if (( ${#_pm[@]} > 0 )); then
-        "${_pm[@]}" curl jq openssl ca-certificates python3 tar             || for _pkg in curl jq openssl ca-certificates python3 tar; do "${_pm[@]}" "$_pkg" || true; done
+        DEBIAN_FRONTEND=noninteractive "${_pm[@]}" curl jq openssl ca-certificates python3 tar \
+            || for _pkg in curl jq openssl ca-certificates python3 tar; do DEBIAN_FRONTEND=noninteractive "${_pm[@]}" "$_pkg" || true; done
         for _pkg in wget iptables qrencode $([[ "${_pm[0]}" == apk ]] && echo bash); do
-            "${_pm[@]}" "$_pkg" >/dev/null 2>&1 || true
+            DEBIAN_FRONTEND=noninteractive "${_pm[@]}" "$_pkg" >/dev/null 2>&1 || true
         done
     else
         log_warn "未识别的包管理器，请确认已安装 curl, wget, jq, openssl, iptables"
+    fi
+
+    # 若 apt 环境仍有关键依赖缺失且并非 dpkg 锁占死（如第三方失效源拖垮了 update/install），
+    # 自动用临时纯净官方源列表（不改动用户原有第三方源）做一次无损兜底安装。
+    if [[ "${_pm[0]:-}" == apt-get && $_apt_lock_busy -eq 0 && -n "$_apt_default_mirror" ]]; then
+        local _fallback_missing=() _fbin
+        for _fbin in curl jq openssl python3; do
+            command -v "$_fbin" >/dev/null 2>&1 || _fallback_missing+=("$_fbin")
+        done
+        if (( ${#_fallback_missing[@]} > 0 )); then
+            local _fb_list=""
+            _fb_list=$(mktemp /tmp/hy2-apt-fallback.XXXXXX.list 2>/dev/null) || _fb_list=""
+            if [[ -n "$_fb_list" ]]; then
+                printf '%s\n' "$_apt_default_mirror" > "$_fb_list"
+                log_warn "常规软件源未能装齐关键依赖 (${_fallback_missing[*]})，正在使用临时纯净官方源重试..."
+                local _fb_opts=("-oDir::Etc::sourcelist=${_fb_list}" "-oDir::Etc::sourceparts=-")
+                DEBIAN_FRONTEND=noninteractive apt-get "${_apt_wait[@]}" "${_fb_opts[@]}" update -qq || true
+                DEBIAN_FRONTEND=noninteractive apt-get "${_apt_wait[@]}" "${_fb_opts[@]}" install -y -qq "${_fallback_missing[@]}" \
+                    || for _pkg in "${_fallback_missing[@]}"; do DEBIAN_FRONTEND=noninteractive apt-get "${_apt_wait[@]}" "${_fb_opts[@]}" install -y -qq "$_pkg" || true; done
+                rm -f "$_fb_list"
+            fi
+        fi
     fi
 
     # ⚠️ 安装后必须逐个校验（2026-10-09 修）：
