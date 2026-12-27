@@ -55,6 +55,8 @@ HY2_CERT_TYPE=3 HY2_DOMAIN=hy2.example.com HY2_EMAIL=me@example.com bash install
 | `HY2_LOG_LEVEL` | Hysteria 日志级别：`debug` / `info`（默认）/ `warn` / `error` |
 | `HY2_ALLOW_CUSTOM_CORE_REPLACE` | `1` 允许用官方核心覆盖当前的定制核心（默认拒绝，避免丢掉定制补丁） |
 | `HY2_NODE_MODE` | 只接受留空或 `2`（商城版）；单机私密模式已移除 |
+| `HY2_APT_ETC_DIR` | 依赖安装时扫描/禁用光盘源与补全镜像源所用的 APT 配置目录，默认 `/etc/apt`（常规环境留空即可，亦用于自定义目录或离线测试） |
+| `HY2_OS_RELEASE_FILE` | 依赖安装时识别 Debian / Ubuntu 发行版与代号所读取的系统信息文件，默认 `/etc/os-release`（常规环境留空即可，亦用于自定义路径或离线测试） |
 
 ### 用域名申请证书
 
