@@ -173,7 +173,7 @@ assert(alerts.includes('rejected'), 'failure should be reported');
 assert.strictEqual(btnAddAwgPeer.disabled,false, 'button should be restored');
 })().catch(e=>{console.error(e);process.exitCode=1});
 '''
-        result = subprocess.run([NODE, '-e', harness + code + checks], capture_output=True,
+        result = subprocess.run([NODE, '-'], input=harness + code + checks, capture_output=True,
                                 text=True, encoding='utf-8')
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -544,7 +544,7 @@ const doUpgrade = () => {};
   }
 })().catch(e => {console.error(e); process.exitCode = 1;});
 '''
-        result = subprocess.run([NODE, '-e', harness + code + checks], capture_output=True,
+        result = subprocess.run([NODE, '-'], input=harness + code + checks, capture_output=True,
                                 text=True, encoding='utf-8')
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -600,7 +600,7 @@ const setTimeout = () => {};
   assert.strictEqual(elements['vmess-path-val'].textContent, '/AbCdEf123456');
 })().catch(e => {console.error(e); process.exitCode = 1;});
 '''
-        result = subprocess.run([NODE, '-e', harness + code + checks], capture_output=True,
+        result = subprocess.run([NODE, '-'], input=harness + code + checks, capture_output=True,
                                 text=True, encoding='utf-8')
         self.assertEqual(result.returncode, 0, result.stderr)
 

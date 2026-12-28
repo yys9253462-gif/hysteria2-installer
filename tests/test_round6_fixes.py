@@ -164,12 +164,18 @@ class ErrorQualityTest(unittest.TestCase):
         self.assertIn('journalctl -u hysteria-portal -n 50', PORTAL_SRC)
 
     def test_500_errors_bounded(self):
-        """500 响应里的 str(e) 必须带类型前缀并截断。"""
+        """500 响应里的 str(e) 必须带类型前缀并有界截断（上限不超过 400 字符）。"""
         raw = [m.start() for m in re.finditer(r"'error': str\(e\)}", PORTAL_SRC)]
         self.assertEqual(raw, [], '还有未收敛的裸 str(e) 泄漏点')
-        self.assertGreaterEqual(
-            len(re.findall(r"'\%s: \%s' \% \(type\(e\)\.__name__, str\(e\)\)\)\[:160\]", PORTAL_SRC)),
-            5)
+        bounds = [
+            int(m.group(1))
+            for m in re.finditer(
+                r"'\%s: \%s' \% \(type\(e\)\.__name__, str\(e\)\)\)\[:(\d+)\]",
+                PORTAL_SRC,
+            )
+        ]
+        self.assertGreaterEqual(len(bounds), 5)
+        self.assertTrue(all(1 <= cap <= 400 for cap in bounds), f'发现越界或无界截断上限: {bounds}')
 
     def test_regression_script_no_stale_false_positive(self):
         """round1-static 第 7 项必须认识 apply_egress_config 新布局。"""

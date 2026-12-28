@@ -129,9 +129,11 @@ jobs:
         #   1. 三源都不可达时必须明确报错并中止（且不留半成品文件）
         #   2. 语法不合法的内容必须被拒绝
         #   3. 正常路径能取到并通过 Python 语法校验
-        # 注入工作流只读令牌，避免多租户共享执行机出口触发匿名接口每小时 60 次限流。
+        # 注入工作流只读令牌与当前分支引用（同仓 PR 测当前分支，跨仓 fork PR 回退 main），
+        # 既避免多租户共享出口触发匿名接口每小时 60 次限流，又避免 PR 改清单时测非所改。
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PORTAL_FETCH_BRANCH: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref || 'main') || github.ref_name }}
         run: bash tests/portal-py-fetch-smoke.sh
 
       - name: ACME 端口占用检测（已有反代时也能签证书）

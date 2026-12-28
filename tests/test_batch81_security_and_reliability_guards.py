@@ -54,7 +54,10 @@ class Batch81Portal294SecurityHardeningTests(unittest.TestCase):
         self.assertEqual(len(portal.PRIVATE_REJECT_RULES), 22)
         self.assertIn('64:ff9b:1::/48', portal.PRIVATE_REJECT_RULES)
         self.assertIn('::ffff:198.18.0.0/111', portal.PRIVATE_REJECT_RULES)
-        self.assertEqual(list(portal.PRIVATE_REJECT_RULES), list(portal.XRAY_PRIVATE_REJECT_IPS))
+        expected_xray_ips = [c for c in portal.PRIVATE_REJECT_RULES if not c.lower().startswith('::ffff:')]
+        self.assertEqual(len(expected_xray_ips), 14)
+        self.assertEqual(list(portal.XRAY_PRIVATE_REJECT_IPS), expected_xray_ips)
+        self.assertFalse(any(c.lower().startswith('::ffff:') for c in portal.XRAY_PRIVATE_REJECT_IPS))
 
         nets = [ipaddress.ip_network(c, strict=True) for c in portal.PRIVATE_REJECT_RULES]
         for dangerous in (

@@ -433,9 +433,16 @@ class Batch70SecurityAndReliabilityGuardsTests(unittest.TestCase):
         ))
         for cidr in expected_new:
             self.assertIn(f'reject({cidr})', hy2_acl)
-            self.assertIn(cidr, xray_ips)
+            if cidr.lower().startswith('::ffff:'):
+                # Xray 路由解析器会将 ::ffff:a.b.c.d 规约为 4 字节 IPv4 地址（合法掩码上限 32），
+                # 传入 /104~/112 会触发退出码 23 拒载，须剔除并依赖 IPv4 网段与内核自动规约拦截。
+                self.assertNotIn(cidr, xray_ips)
+            else:
+                self.assertIn(cidr, xray_ips)
             self.assertIn(cidr, anytls_cidrs)
             self.assertIn(cidr, tuic_cidrs)
+        self.assertEqual(len(xray_ips), 14)
+        self.assertEqual(xray_ips, set(portal.XRAY_PRIVATE_REJECT_IPS))
         self.assertIn("list(PRIVATE_REJECT_RULES) + ['localhost', '*.localhost']", PORTAL_SRC)
 
     # ------------------------------------------------------------------ #70-4
@@ -779,8 +786,8 @@ class Batch70SecurityAndReliabilityGuardsTests(unittest.TestCase):
             if re.search(r'\bcurl\s+-[A-Za-z]*L[A-Za-z]*\b', line):
                 curl_l_lines.append((idx, s))
 
-        # 安装器和生成工具共享提交与清单读取，重复的两条 curl 已合并。
-        self.assertEqual(len(curl_l_lines), 25, f'AWG 复用门户的元数据请求后，远端加密 curl -L 共 25 处，实际 {len(curl_l_lines)} 处')
+        # 安装器和生成工具共享提交与清单读取，加上独立抽出的 hy2_resolve_latest_tag 两处远端请求，共 27 处。
+        self.assertEqual(len(curl_l_lines), 27, f'远端加密 curl -L 应为 27 处，实际 {len(curl_l_lines)} 处')
         for idx, s in curl_l_lines:
             self.assertIn("--proto '=https'", s, f'第 {idx} 行缺少 --proto \'=https\': {s}')
             self.assertIn("--proto-redir '=https'", s, f'第 {idx} 行缺少 --proto-redir \'=https\': {s}')

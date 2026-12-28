@@ -461,9 +461,14 @@ detect_wan_iface() {
 # 只读 ss 的监听表，不用 socket bind 探测（2026-11-03 修，见 AGENTS.md：某些环境
 # 下 bind 会卡住）。ss 拿不到监听表时直接失败，不猜。
 pick_port() {
-    local hy2_port="${1:-}" tuic_port="${2:-}" hop_range="${3:-}" listening port
-    if [[ -z "$tuic_port" && -n "${HY2_PORTAL_FILE:-}" && ! -L "$HY2_PORTAL_FILE" && -f "$HY2_PORTAL_FILE" ]] && command -v jq >/dev/null 2>&1; then
-        tuic_port="$(jq -r 'if type=="object" and (.tuic_config | type)=="object" then (.tuic_config.port // empty | tostring) else empty end' "$HY2_PORTAL_FILE" 2>/dev/null || true)"
+    local hy2_port="${1:-}" tuic_port="${2:-}" hop_range="${3:-}" xhttp_h3_port="${4:-}" listening port
+    if [[ -n "${HY2_PORTAL_FILE:-}" && ! -L "$HY2_PORTAL_FILE" && -f "$HY2_PORTAL_FILE" ]] && command -v jq >/dev/null 2>&1; then
+        if [[ -z "$tuic_port" ]]; then
+            tuic_port="$(jq -r 'if type=="object" and (.tuic_config | type)=="object" then (.tuic_config.port // empty | tostring) else empty end' "$HY2_PORTAL_FILE" 2>/dev/null || true)"
+        fi
+        if [[ -z "$xhttp_h3_port" ]]; then
+            xhttp_h3_port="$(jq -r 'if type=="object" and (.xhttp_config | type)=="object" and (.xhttp_config.enabled != false) and ((.xhttp_config.security // "tls") == "tls") and (((.xhttp_config.http_version // "both") == "both") or ((.xhttp_config.http_version // "") == "h3")) then (.xhttp_config.port // empty | tostring) else empty end' "$HY2_PORTAL_FILE" 2>/dev/null || true)"
+        fi
     fi
     if [[ -z "$hop_range" && -n "${HY2_CLIENT_META_FILE:-}" && ! -L "$HY2_CLIENT_META_FILE" && -f "$HY2_CLIENT_META_FILE" ]] && command -v jq >/dev/null 2>&1; then
         hop_range="$(jq -r 'if type=="object" then (.hop_port_range // empty | tostring) else empty end' "$HY2_CLIENT_META_FILE" 2>/dev/null || true)"
@@ -472,7 +477,7 @@ pick_port() {
     port="$(printf '%s
 ' "$listening" | python3 -I -c '
 import re, secrets, sys
-raw_lo, raw_hi, hy2, tuic, hop_raw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+raw_lo, raw_hi, hy2, tuic, hop_raw, xhttp_h3 = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
 if not (raw_lo.isascii() and raw_lo.isdigit() and len(raw_lo) <= 5 and not raw_lo.startswith("0")):
     raise SystemExit("bad-port-range")
 if not (raw_hi.isascii() and raw_hi.isdigit() and len(raw_hi) <= 5 and not raw_hi.startswith("0")):
@@ -489,7 +494,7 @@ for line in sys.stdin:
             p = int(tail)
             if 1 <= p <= 65535:
                 used.add(p)
-for raw_p in (hy2, tuic):
+for raw_p in (hy2, tuic, xhttp_h3):
     if raw_p.isascii() and raw_p.isdigit() and len(raw_p) <= 5 and not raw_p.startswith("0"):
         p = int(raw_p)
         if 1 <= p <= 65535:
@@ -507,7 +512,7 @@ free = [
 if not free:
     raise SystemExit("no-free-udp-port")
 print(free[secrets.randbelow(len(free))])
-' "$AWG_PORT_MIN" "$AWG_PORT_MAX" "$hy2_port" "$tuic_port" "$hop_range")" || true
+' "$AWG_PORT_MIN" "$AWG_PORT_MAX" "$hy2_port" "$tuic_port" "$hop_range" "$xhttp_h3_port")" || true
     [[ -n "$port" ]] || return 1
     echo "$port"
 }
@@ -539,19 +544,34 @@ validate_port() {
 endpoint_has_port() {
     # 已带端口的形式：host:port 或 [v6]:port。用于渲染时避免拼两次。
     local ep="$1"
-    [[ "$ep" =~ ^\[[0-9A-Fa-f:.]+\]:[0-9]+$ ]] || [[ "$ep" =~ ^[A-Za-z0-9_.-]+:[0-9]+$ ]]
+    ( export LC_ALL=C; [[ "$ep" =~ ^\[[0-9A-Fa-f:.]+\]:[0-9]+$ ]] || [[ "$ep" =~ ^[A-Za-z0-9_.-]+:[0-9]+$ ]] )
 }
 
 validate_endpoint() {
     local ep="$1" port="" host=""
+    # 放行合法裸 IPv6（不带方括号与端口）；渲染客户端配置时由 render_client_config 自动补方括号。
+    if ( export LC_ALL=C; [[ "$ep" =~ ^[0-9A-Fa-f:.]+$ ]] ) && [[ "$ep" == *:*:* ]]; then
+        python3 -I -c 'import ipaddress,sys; ipaddress.IPv6Address(sys.argv[1])' "$ep" 2>/dev/null \
+            && return 0
+        log_err "连接地址不是有效的 IPv6 地址: ${ep}"
+        return 1
+    fi
+    local _saved_lc="${LC_ALL-}" _had_lc=0 _ep_ok=0
+    [[ -v LC_ALL ]] && _had_lc=1
+    LC_ALL=C
     if [[ "$ep" =~ ^[A-Za-z0-9_.-]+(:([0-9]{1,5}))?$ ]] || [[ "$ep" =~ ^\[[0-9A-Fa-f:.]+\](:([0-9]{1,5}))?$ ]]; then
         port="${BASH_REMATCH[2]}"
+        _ep_ok=1
+    fi
+    if (( _had_lc )); then LC_ALL="$_saved_lc"; else unset LC_ALL; fi
+    if (( _ep_ok )); then
         # 形状对了还得真是个主机（2026-11-04 修）：旧规则放过 "..."、"-"、"[:]"、"[1.2.3.4]"，
         # 写进客户端配置后永远握不上手，管理员却看到成功。
         host="${ep%:"$port"}"; [[ -n "$port" ]] || host="$ep"
         if [[ "$host" == \[*\] ]]; then
             host="${host#[}"; host="${host%]}"
-            python3 -I -c 'import ipaddress,sys; sys.exit(0 if ipaddress.ip_address(sys.argv[1]).version == 6 else 1)'                 "$host" 2>/dev/null || { log_err "方括号里必须是 IPv6 地址: ${ep}"; return 1; }
+            python3 -I -c 'import ipaddress,sys; sys.exit(0 if ipaddress.ip_address(sys.argv[1]).version == 6 else 1)' \
+                "$host" 2>/dev/null || { log_err "方括号里必须是 IPv6 地址: ${ep}"; return 1; }
         elif (( ${#host} > 253 )) || ! ( export LC_ALL=C; [[ "$host" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] ); then
             log_err "连接地址不是有效的域名或 IPv4: ${ep}"
             return 1
@@ -1251,7 +1271,7 @@ revoke_firewall() {
     esac
     local _hy2_meta="$HY2_CLIENT_META_FILE"
     local _hy2_portal="$HY2_PORTAL_FILE"
-    local _hy2_p="" _tuic_p=""
+    local _hy2_p="" _tuic_p="" _xhttp_h3_p=""
     if command -v jq >/dev/null 2>&1; then
         if [[ ! -L "$_hy2_meta" && -f "$_hy2_meta" ]]; then
             _hy2_p="$(jq -r '.listen_port // empty' "$_hy2_meta" 2>/dev/null || true)"
@@ -1271,6 +1291,15 @@ revoke_firewall() {
                     log_warn "跳过收回防火墙端口 ${port}/udp（正被 TUIC 协议占用）"
                 else
                     echo "[WARN] 跳过收回防火墙端口 ${port}/udp（正被 TUIC 协议占用）" >&2
+                fi
+                return 0
+            fi
+            _xhttp_h3_p="$(jq -r 'if (.xhttp_config | type) == "object" and (.xhttp_config.enabled != false) and ((.xhttp_config.security // "tls") == "tls") and (((.xhttp_config.http_version // "both") == "both") or ((.xhttp_config.http_version // "") == "h3")) then (.xhttp_config.port // empty) else empty end' "$_hy2_portal" 2>/dev/null || true)"
+            if [[ "$_xhttp_h3_p" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$_xhttp_h3_p == _pnum )); then
+                if declare -F log_warn >/dev/null 2>&1; then
+                    log_warn "跳过收回防火墙端口 ${port}/udp（正被 VLESS-XHTTP HTTP/3 协议占用）"
+                else
+                    echo "[WARN] 跳过收回防火墙端口 ${port}/udp（正被 VLESS-XHTTP HTTP/3 协议占用）" >&2
                 fi
                 return 0
             fi
@@ -1747,8 +1776,14 @@ cmd_install() {
             # `--port` 后面缺值时于 `set -u` 下抛 `$2: unbound variable`，
             # 而面板把这些 stderr 原样回给用户 —— 看到的是 shell 内部报错，
             # 完全看不出是自己少填了一个值。
-            --line)        need_value "$1" "$#" 2 && line="$2"; shift 2 ;;
-            --port)        need_value "$1" "$#" 2 && port="$2"; shift 2 ;;
+            --line)
+                need_value "$1" "$#" 2
+                [[ -n "$2" ]] || die "--line 不能为空（应为 2 或 3）"
+                line="$2"; shift 2 ;;
+            --port)
+                need_value "$1" "$#" 2
+                [[ -n "$2" ]] || die "--port 不能为空（须为 1-65535 整数）"
+                port="$2"; shift 2 ;;
             --endpoint)    need_value "$1" "$#" 2 && endpoint="$2"; shift 2 ;;
             --client)      need_value "$1" "$#" 2 && client="$2"; shift 2 ;;
             --server-name) need_value "$1" "$#" 2 && server_name="$2"; shift 2 ;;
@@ -1800,8 +1835,8 @@ cmd_install() {
         log_warn "如需更换协议线，原有客户端配置会失效，必须重新导出。"
     fi
 
-    # 端口（同时避让 Hysteria2 主监听端口、自定义跳跃区间及 TUIC 端口）
-    local hy2_port="" hy2_hop_range="" tuic_port="" _hop_lo="" _hop_hi=""
+    # 端口（同时避让 Hysteria2 主监听端口、自定义跳跃区间、TUIC 端口及 VLESS-XHTTP HTTP/3 UDP 端口）
+    local hy2_port="" hy2_hop_range="" tuic_port="" xhttp_h3_port="" _hop_lo="" _hop_hi=""
     if [[ "$HY2_CLIENT_META_FILE" == "/etc/hysteria/client_meta.json" ]]; then
         if [[ ! -L /etc/hysteria/client_meta.json && -f /etc/hysteria/client_meta.json ]]; then
             hy2_port="$(jq -r '.listen_port // empty' /etc/hysteria/client_meta.json 2>/dev/null || true)"
@@ -1813,13 +1848,14 @@ cmd_install() {
     fi
     if [[ -n "${HY2_PORTAL_FILE:-}" && ! -L "$HY2_PORTAL_FILE" && -f "$HY2_PORTAL_FILE" ]]; then
         tuic_port="$(jq -r 'if type=="object" and (.tuic_config | type)=="object" then (.tuic_config.port // empty | tostring) else empty end' "$HY2_PORTAL_FILE" 2>/dev/null || true)"
+        xhttp_h3_port="$(jq -r 'if type=="object" and (.xhttp_config | type)=="object" and (.xhttp_config.enabled != false) and ((.xhttp_config.security // "tls") == "tls") and (((.xhttp_config.http_version // "both") == "both") or ((.xhttp_config.http_version // "") == "h3")) then (.xhttp_config.port // empty | tostring) else empty end' "$HY2_PORTAL_FILE" 2>/dev/null || true)"
     fi
     if [[ -z "$port" ]]; then
         if [[ "$existing" == "1" ]]; then
             port="$(meta_get port)"
         fi
         if [[ -z "$port" ]]; then
-            port="$(pick_port "$hy2_port" "$tuic_port" "$hy2_hop_range")" || die "无法找到空闲的 UDP 端口（${AWG_PORT_MIN}-${AWG_PORT_MAX}）"
+            port="$(pick_port "$hy2_port" "$tuic_port" "$hy2_hop_range" "$xhttp_h3_port")" || die "无法找到空闲的 UDP 端口（${AWG_PORT_MIN}-${AWG_PORT_MAX}）"
             log_info "自动选择监听端口: ${port}"
         fi
     fi
@@ -1829,6 +1865,9 @@ cmd_install() {
     fi
     if [[ "$tuic_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port == 10#$tuic_port )); then
         die "端口 ${port} 已被 TUIC 监听端口占用，请更换其它 UDP 端口"
+    fi
+    if [[ "$xhttp_h3_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port == 10#$xhttp_h3_port )); then
+        die "端口 ${port} 已被 VLESS-XHTTP (HTTP/3) 监听端口占用，请更换其它 UDP 端口"
     fi
     if [[ "$hy2_hop_range" =~ ^[[:space:]]*([1-9][0-9]{0,4})[[:space:]]*[-:][[:space:]]*([1-9][0-9]{0,4})[[:space:]]*$ ]]; then
         _hop_lo="${BASH_REMATCH[1]}"
@@ -1967,12 +2006,19 @@ cmd_install() {
     awg_transaction_finish
     trap awg_transaction_on_exit EXIT
 
-    # 首个客户端
-    local ep
+    # 首个客户端：仅在显式传 --client，或未传且当前有效客户端数为 0 时自动创建默认 client1
+    local ep _existing_peers=0
     if [[ -z "$client" ]]; then
-        client="client1"
+        if [[ ! -L "$AWG_PEERS_FILE" && -f "$AWG_PEERS_FILE" ]]; then
+            _existing_peers="$(jq -r '[(.peers // []) | if type=="array" then .[] else empty end | select(type=="object")] | length' "$AWG_PEERS_FILE" 2>/dev/null || echo 0)"
+            [[ "$_existing_peers" =~ ^[0-9]+$ ]] || _existing_peers=0
+        fi
+        if (( _existing_peers == 0 )); then
+            client="client1"
+        fi
     fi
     ep="${endpoint:-$(meta_get endpoint)}"
+    if [[ -n "$client" ]]; then
     if ! peer_exists "$client"; then
         if [[ -n "$ep" ]]; then
             log_step "创建首个客户端: ${client}"
@@ -1985,6 +2031,7 @@ cmd_install() {
             log_warn "未提供客户端连接地址（Endpoint），已跳过首个客户端创建。"
             log_warn "请手动执行: hy2-awgctl peer-add ${client} --endpoint <域名或公网IP>"
         fi
+    fi
     fi
 
     awg_transaction_finish
@@ -2096,8 +2143,8 @@ cmd_uninstall() {
     fi
     if [[ -z "$clean_awg_dir" \
         || "$clean_awg_dir" == *"/./"* || "$clean_awg_dir" == *"/." \
-        || "$clean_awg_dir" == *"/../"* || "$clean_awg_dir" == *"/.." \
-        || ( ! "$clean_awg_dir" =~ ^/[^/]+/[^/]+ && ! "$clean_awg_dir" =~ ^[A-Za-z]:/[^/]+/[^/]+ ) ]]; then
+        || "$clean_awg_dir" == *"/../"* || "$clean_awg_dir" == *"/.." ]] \
+        || { [[ ! "$clean_awg_dir" =~ ^/[^/]+/[^/]+ ]] && ! ( export LC_ALL=C; [[ "$clean_awg_dir" =~ ^[A-Za-z]:/[^/]+/[^/]+ ]] ); }; then
         die "AWG_DIR 路径不安全（${AWG_DIR:-<empty>}），已拒绝删除目录。"
     fi
     case "$clean_awg_dir" in
@@ -2191,6 +2238,7 @@ cmd_update() {
                 if [[ $# -lt 2 ]]; then
                     die "--line 缺少取值（应为 2 或 3）"
                 fi
+                [[ -n "$2" ]] || die "--line 不能为空（应为 2 或 3）"
                 line="$2"; shift 2 ;;
             *) die "update 未知参数: $1" ;;
         esac
@@ -2230,9 +2278,9 @@ cmd_update() {
     meta_set arch "$arch"
 
     if [[ "$old_line" != "$line" ]]; then
-        # 跨协议线切换：参数体系不同，必须重新生成混淆参数并让客户端重新导入
+        # 跨协议线切换：协议线参数体系不同（3.x 需要头部保护密钥且 S1~S4>=12，2.x 不含头部保护密钥），客户端配置必须重新导入
         log_warn "协议线由 AWG ${old_line}.x 切换为 AWG ${line}.x"
-        log_warn "参数体系不同，将重新生成混淆参数 —— 所有已发放的客户端配置都会失效！"
+        log_warn "协议线参数体系不同（3.x 含头部保护密钥且要求 S1~S4>=12，必要时将重新生成混淆参数）—— 所有已发放的客户端配置都会失效！"
         meta_set line "$line"
         if [[ "$line" == "3" ]]; then
             # 3.x 要求 S1~S4 全部 >= 12，任一项非法或低于 12 必须重生成全部混淆参数
@@ -2433,27 +2481,50 @@ main() {
     local cmd="${1:-}"
     [[ $# -gt 0 ]] && shift || true
 
-    # Report malformed arguments before checking optional host dependencies.
+    # 统一在申请文件锁与检查宿主依赖之前完成参数合法性预检。
     case "$cmd" in
         install)
-            local pending=0 option
+            local pending="" option
             for option in "$@"; do
-                if [[ "$pending" == 1 ]]; then pending=0; continue; fi
+                if [[ -n "$pending" ]]; then
+                    if [[ ( "$pending" == "--line" || "$pending" == "--port" ) && -z "$option" ]]; then
+                        die "${pending} 不能为空"
+                    fi
+                    pending=""
+                    continue
+                fi
                 case "$option" in
-                    --line|--port|--endpoint|--client|--server-name) pending=1 ;;
-                    --*) ;;
+                    --line|--port|--endpoint|--client|--server-name) pending="$option" ;;
                     *) die "install 未知参数: $option" ;;
                 esac
             done
-            [[ "$pending" == 0 ]] || die "install 选项缺少取值"
+            [[ -z "$pending" ]] || die "${pending} 缺少取值"
             ;;
         update)
             local expect_value=0 arg
             for arg in "$@"; do
-                if [[ "$expect_value" == 1 ]]; then expect_value=0; continue; fi
-                if [[ "$arg" == --line ]]; then expect_value=1; fi
+                if [[ "$expect_value" == 1 ]]; then
+                    [[ -n "$arg" ]] || die "--line 不能为空（应为 2 或 3）"
+                    expect_value=0; continue
+                fi
+                case "$arg" in
+                    --line) expect_value=1 ;;
+                    *) die "update 未知参数: $arg" ;;
+                esac
             done
             [[ "$expect_value" == 0 ]] || die "--line 缺少取值（应为 2 或 3）"
+            ;;
+        uninstall)
+            local arg
+            for arg in "$@"; do
+                case "$arg" in
+                    --keep-binaries) ;;
+                    *) die "uninstall 未知参数: $arg" ;;
+                esac
+            done
+            ;;
+        resync)
+            [[ $# -eq 0 ]] || die "resync 不接受多余参数: $1"
             ;;
         peer-add)
             parse_name_endpoint "$@"

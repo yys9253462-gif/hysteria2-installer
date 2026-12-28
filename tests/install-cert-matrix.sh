@@ -49,8 +49,9 @@ extract_fn() {
 
 for fn in port_owner detect_webserver_squatting find_cert_in_webserver \
           pem_cert_count _cert_key_usable _accept_cert_pair _cert_matches_domain _nginx_cert_candidates \
-          is_valid_domain is_valid_email \
-          setup_cert_via_dns_api generate_self_signed_cert setup_acme_certificate; do
+          is_valid_domain is_valid_email resolve_domain_ips verify_domain_resolves_to_this_host \
+          setup_cert_via_dns_api generate_self_signed_cert setup_acme_certificate \
+          select_local_certificate setup_certificates; do
     _f="$(extract_fn "$fn")"
     if [[ -z "$_f" ]]; then
         echo "❌ 未能从 install.sh 提取到函数 $fn（脚本结构变了？）" >&2
@@ -199,23 +200,28 @@ echo " 验收标准：证书自洽 + 配对 + 链完整 + insecure 正确 + SNI 
 echo "═══════════════════════════════════════════════════════"
 
 echo
-echo "【场景 1】有域名、端口状态未知 → 决策不得静默产生自签"
+echo "【场景 1】有域名、无有效解析且无人值守 → 必须明确中止，绝不得静默产生自签"
 new_scenario
 HY2_DOMAIN="hy2-test.example.com"
 HY2_CERT_TYPE="3"
-ACME_EMAIL="a@example.com"
+HY2_EMAIL="a@example.com"
 export PUBLIC_IP="1.2.3.4"
-# 子进程隔离：setup_acme_certificate 读一堆 HY2_* 变量，留在主 shell 会串味
+# 子进程隔离：在子壳内记录真实退出码与落地状态，避免父壳读到空变量造成假绿。
+# 同时固定 DNS 解析为无记录，保证离线/在线行为一致。
 rc1=0
-( setup_acme_certificate </dev/null >/dev/null 2>&1 ) || rc1=$?
-if [[ $rc1 -eq 0 && "${CERT_TYPE:-}" == "acme" ]]; then
-    ok "场景1: 决策=acme（DNS 通过时才会真正签发）"
-elif [[ "${CERT_TYPE:-}" == "self_signed" ]]; then
-    # DNS 不指向本机 ⇒ 用户不同意就中止；同意才回落自签。这是安全的。
-    verify_cert_artifact "场景1" "self_signed" "www.bing.com"
-    verify_insecure_flag "场景1" "self_signed"
+(
+    resolve_domain_ips() { return 1; }
+    _rc=0
+    setup_acme_certificate </dev/null >/dev/null 2>&1 || _rc=$?
+    printf 'RC=%d\nCERT_TYPE=%s\nCERT_FILE=%s\n' "$_rc" "${CERT_TYPE:-}" "${CERT_FILE:-}" > "$SCEN_DIR/scen1.state"
+    exit "$_rc"
+) || rc1=$?
+_s1_type="$(awk -F= '$1=="CERT_TYPE"{print $2}' "$SCEN_DIR/scen1.state" 2>/dev/null || true)"
+_s1_file="$(awk -F= '$1=="CERT_FILE"{print $2}' "$SCEN_DIR/scen1.state" 2>/dev/null || true)"
+if [[ $rc1 -ne 0 && "$_s1_type" != "self_signed" && -z "$_s1_file" && ! -e "$HY2_CERT_DIR/server.crt" && ! -e "$HY2_CERT_DIR/server.key" ]]; then
+    ok "场景1: 无人值守下已明确中止（rc=${rc1}），未静默退回或落地自签证书"
 else
-    ok "场景1: 中止或等待输入，未错误地静默产生证书（CERT_TYPE=${CERT_TYPE:-未设}）"
+    bad "场景1: 🔴 预期非零中止且无自签产物，实际 rc=${rc1} CERT_TYPE=${_s1_type:-空} CERT_FILE=${_s1_file:-空}"
 fi
 
 echo
@@ -327,11 +333,19 @@ verify_insecure_flag "场景4" "self_signed"
 verify_real_handshake "场景4" 21432
 
 echo
-echo "【场景 5】用户传了坏路径 → 必须回落自签且不中断"
+echo "【场景 5】用户传了坏路径 → 真调 setup_certificates 必须回落自签且不中断"
 new_scenario
-[[ ! -f "/nonexistent/fullchain.pem" ]] || bad "场景5: 测试前提错误"
-generate_self_signed_cert >/dev/null 2>&1
+[[ ! -f "/nonexistent/fullchain.pem" && ! -f "/nonexistent/privkey.pem" ]] || bad "场景5: 测试前提错误"
+HY2_CERT_TYPE="2"
+rc5=0
+setup_certificates <<< $'/nonexistent/fullchain.pem\n/nonexistent/privkey.pem' >/dev/null 2>&1 || rc5=$?
+if [[ $rc5 -eq 0 && "${CERT_TYPE:-}" == "self_signed" ]]; then
+    ok "场景5: setup_certificates 收到不存在路径后正常回落自签（rc=0）"
+else
+    bad "场景5: 期望 rc=0 且 CERT_TYPE=self_signed，实际 rc=${rc5} CERT_TYPE=${CERT_TYPE:-空}"
+fi
 verify_cert_artifact "场景5" "self_signed" "www.bing.com"
+verify_insecure_flag "场景5" "self_signed"
 
 echo
 echo "【场景 6】🔴 端口探测失败绝不能被当成空闲（否则会走上必然失败的签发）"

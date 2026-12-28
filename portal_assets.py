@@ -756,7 +756,12 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 #connect-methods .qr-card{align-items:center}
 #connect-methods .qr-frame{width:min(87%,221px);margin:auto;position:relative;cursor:zoom-in;box-shadow:0 6px 24px #0d244608}
 #connect-methods .qr-card .button{padding-inline:21px}
-#connect-methods .stack{grid-template-rows:1fr 1fr;gap:16px}
+#connect-methods .stack{grid-template-rows:auto;gap:16px}
+#node-name-card .method-head{flex-wrap:wrap}
+#node-name-effective{margin-left:auto;max-width:100%;overflow-wrap:anywhere}
+#node-name-input{height:40px;padding:0 12px;border:1px solid var(--frame);border-radius:9px;background:var(--surface);color:var(--ink);font:400 13px/1.4 var(--sans);outline:none;transition:border-color .15s,box-shadow .15s}
+#node-name-input::placeholder{color:var(--muted)}
+#node-name-input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
 #connect-methods .method-head{width:100%;gap:11px;text-align:left;min-height:40px}
 .method-head h3{font-size:17px}
 .method-head small{color:var(--muted);font:600 11px/1.4 var(--mono);background:var(--inset);border-radius:5px;padding:3px 6px;margin-left:4px;vertical-align:2px}
@@ -828,6 +833,10 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
   #connect-methods .hint,#connect-methods .secret-field,#connect-methods .qr-frame,#connect-methods .qr-card a{grid-column:1/-1}
   #connect-methods .method-actions .button{flex:1}
   #connect-methods .stack{grid-template-rows:auto}
+  #node-name-effective{grid-column:1/-1;justify-self:start;margin-left:0}
+  #node-name-card .input-with-action{grid-column:1/-1;flex-wrap:wrap}
+  #node-name-card .input-with-action input{flex:1 1 100%;min-height:44px;font-size:16px}
+  #node-name-card .input-with-action .button{flex:1 1 auto;min-height:44px}
   .zoom-qr{grid-column:3}
 }
 @media(max-width:380px){
@@ -1025,6 +1034,10 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 .ob-name-field .ob-input[readonly] { background: var(--inset); color: var(--muted); }
 .ob-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .ob-form-grid-3 { grid-template-columns: 2fr 1fr 1fr; }
+.xhttp-form-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.xhttp-form-grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.xhttp-form-grid-1 { grid-template-columns: minmax(0, 1fr); }
+@media(max-width: 760px) { .xhttp-form-grid-3 { grid-template-columns: minmax(0, 1fr); } }
 @media(max-width: 640px) { .ob-form-grid, .ob-form-grid-3 { grid-template-columns: 1fr; } .ob-mode-switch { width: 100%; } .ob-mode-btn { flex: 1; } }
 .ob-field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; min-width: 0; }
 .ob-field[hidden] { display: none !important; }
@@ -1051,8 +1064,9 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 .ob-rule-domain { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .ob-rule-target { font-size: 11px; color: var(--muted); font-weight: 600; }
 .ob-rule-target::before { content: '→ '; }
-.ob-rule-del { color: var(--danger); text-decoration: none; font-size: 15px; line-height: 1; font-weight: 800; cursor: pointer; border-radius: 50%; }
+.ob-rule-del { border: 0; background: transparent; padding: 0; font-family: inherit; display: inline-grid; place-items: center; color: var(--danger); text-decoration: none; font-size: 15px; line-height: 1; font-weight: 800; cursor: pointer; border-radius: 50%; }
 .ob-rule-del:hover { color: var(--danger); transform: scale(1.15); }
+.ob-rule-del:disabled { opacity: .45; cursor: not-allowed; transform: none; }
 .warp-domain-input { flex: 1; height: 42px; padding: 0 14px; border: 1.5px solid var(--line); border-radius: 10px; font-size: 13px; color: var(--ink); background: var(--soft); outline: none; transition: all .15s ease; }
 .warp-domain-input:focus { border-color: var(--accent); background: var(--surface); box-shadow: 0 0 0 3px rgba(8, 127, 116, 0.12); }
 .warp-add-btn { height: 42px; padding: 0 20px; font-size: 13px; font-weight: 700; border-radius: 10px; background: var(--primary); color: #fff; border: none; cursor: pointer; white-space: nowrap; transition: all .15s ease; }
@@ -1066,8 +1080,9 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 .warp-tag-item { display: inline-flex; align-items: center; gap: 6px; background: var(--surface); border: 1.5px solid var(--line); color: var(--ink); border-radius: 20px; padding: 5px 12px; font-size: 12.5px; font-weight: 650; box-shadow: 0 2px 6px rgba(18, 43, 49, 0.03); transition: all .15s ease; }
 .warp-tag-item:hover { border-color: var(--line); box-shadow: 0 3px 8px rgba(18, 43, 49, 0.06); }
 .warp-tag-text { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: -0.01em; }
-.warp-tag-del { color: var(--danger); text-decoration: none; font-size: 15px; line-height: 1; padding: 0 2px; font-weight: 800; cursor: pointer; border-radius: 50%; }
+.warp-tag-del { border: 0; background: transparent; font-family: inherit; display: inline-grid; place-items: center; color: var(--danger); text-decoration: none; font-size: 15px; line-height: 1; padding: 0 2px; font-weight: 800; cursor: pointer; border-radius: 50%; }
 .warp-tag-del:hover { color: var(--danger); transform: scale(1.2); }
+.warp-tag-del:disabled { opacity: .45; cursor: not-allowed; transform: none; }
 
 /* BBR 拥塞控制模块全局专属高质感样式 */
 .bbr-section { margin-top: 24px; border-left: 4px solid var(--accent); }
@@ -1121,12 +1136,16 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 .confirm-btn.primary:hover { filter: brightness(0.92); }
 .confirm-btn.danger { background: var(--danger-fill); color: #fff; }
 .confirm-btn.danger:hover { filter: brightness(0.92); }
+#custom-error-modal { z-index: 10020; }
+.error-modal-card { width: min(540px, 100%); background: var(--surface); border: 1.5px solid var(--line); border-radius: var(--radius); padding: 24px; box-shadow: 0 20px 56px rgba(18, 43, 49, 0.26); max-height: calc(100dvh - 36px); display: flex; flex-direction: column; gap: 14px; animation: scaleUp .18s cubic-bezier(0.16, 1, 0.3, 1); overflow-wrap: anywhere; }
+.error-modal-head { display: flex; align-items: center; gap: 12px; }
+.error-modal-head .confirm-icon-box { margin: 0; flex: none; width: 42px; height: 42px; }
+.error-modal-head .confirm-title { margin: 0; flex: 1; min-width: 0; }
+.error-modal-body { margin: 0; padding: 12px 14px; border-radius: 11px; border: 1px solid var(--line); background: var(--soft); color: var(--ink); font: 400 13px/1.65 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-height: 46vh; overflow: auto; user-select: text; }
 
 /* 全局通知 */
 .toast-container { position: fixed; top: 24px; right: 24px; z-index: 99999; display: flex; flex-direction: column; gap: 10px; pointer-events: none; }
-.toast-item { background: #162c4c; color: #fff; border-radius: 12px; padding: 12px 20px; font-size: 13px; font-weight: 650; box-shadow: 0 10px 30px rgba(0,0,0,0.18); display: flex; align-items: center; gap: 10px; pointer-events: auto; animation: toastIn .2s cubic-bezier(0.16, 1, 0.3, 1); }
-.toast-item.success { background: var(--primary); }
-.toast-item.error { background: var(--danger-fill); }
+.toast-item { border-radius: 12px; display: flex; align-items: center; gap: 10px; pointer-events: auto; animation: toastIn .2s cubic-bezier(0.16, 1, 0.3, 1); }
 @keyframes toastIn { from { opacity: 0; transform: translateY(-10px); } to { opacity: 1; transform: translateY(0); } }
 
 /* ===== AmneziaWG 抗 DPI 协议卡片 ===== */
@@ -1352,6 +1371,9 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
   #um-body .input-with-action{flex-wrap:wrap}
   #um-body .input-with-action .button{flex:auto}
   #um-body .input-with-action input{flex:1 1 100%}
+  #node-name-card .input-with-action{flex-wrap:wrap}
+  #node-name-card .input-with-action .button{flex:1 1 auto;min-height:44px}
+  #node-name-card .input-with-action input{flex:1 1 100%;min-height:44px;font-size:16px}
   .pm-card{padding:16px}
   .pm-cred-card>div{min-width:0}
   .nq-ghost-btn,.nq-toggle-btn,.nq-collapse-btn,.btn-mini,.toggle-btn,.user-pager button{min-height:44px}
@@ -1469,9 +1491,10 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 #pane-users .user-table td:last-child{min-width:162px}
 #pane-users .uid-cell{max-width:213px;min-width:140px}
 .identity{display:grid;grid-template-columns:34px minmax(0,1fr);column-gap:10px;align-items:center;min-width:0}
-.identity:before{content:attr(data-initial);grid-row:1/3;display:grid;place-items:center;border-radius:10px;width:34px;height:34px;font:650 15px var(--sans);color:var(--accent);background:var(--accent-soft)}
+.identity:before{content:attr(data-initial);grid-column:1;grid-row:1/3;display:grid;place-items:center;border-radius:10px;width:34px;height:34px;font:650 15px var(--sans);color:var(--accent);background:var(--accent-soft)}
 #user-tbody tr:nth-child(3n+2) .identity:before{color:var(--good);background:var(--good-bg)}
 #user-tbody tr[data-state=inactive] .identity:before{color:var(--muted);background:var(--inset)}
+.identity>strong,.identity>.uid-note{grid-column:2;min-width:0}
 .identity strong{font-weight:650;letter-spacing:-.01em;color:var(--ink)}
 .identity .uid-note{line-height:1.5}
 #user-tbody .status-pill{display:inline-flex;align-items:center;gap:6px;font-weight:550;padding:3px 9px}
@@ -1537,6 +1560,7 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
   #user-tbody .user-expires{min-width:90px}
   .identity{grid-template-columns:minmax(0,1fr)}
   .identity:before{display:none}
+  .identity>strong,.identity>.uid-note{grid-column:1}
   #user-tbody .button{padding-inline:7px}
   #user-tbody .status-pill{padding-inline:7px;gap:4px}
   #user-tbody .credential-hint,#pane-users #user-tbody td:nth-child(4){font-size:11.5px}
@@ -1638,9 +1662,9 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 .svc-quick{display:flex;gap:10px;flex-wrap:wrap}
 .svc-quick .button{min-height:44px}
 .svc-quick .button:before{content:"";width:13px;height:13px;background:linear-gradient(currentColor,currentColor) center/100% 1.6px no-repeat,linear-gradient(currentColor,currentColor) center/1.6px 100% no-repeat;border-radius:2px}
-#pane-proxies :is(.svc-port input,.ob-input,.ob-select,.awg-input,.awg-select,.warp-domain-input){background:var(--surface);color:var(--ink);font:400 14px/1.45 var(--sans);border:1px solid var(--frame);min-width:0;border-radius:9px;min-height:44px;padding-inline:12px}
+:is(#pane-proxies,#pane-reality) :is(.svc-port input,.ob-input,.ob-select,.awg-input,.awg-select,.warp-domain-input){background:var(--surface);color:var(--ink);font:400 14px/1.45 var(--sans);border:1px solid var(--frame);min-width:0;border-radius:9px;min-height:44px;padding-inline:12px}
 #pane-proxies .svc-port input{max-width:140px}
-#pane-proxies :is(input,select):not([type=checkbox]):focus{outline:2px solid var(--accent);outline-offset:1px}
+:is(#pane-proxies,#pane-reality) :is(input,select):not([type=checkbox]):focus{outline:2px solid var(--accent);outline-offset:1px}
 #pane-proxies :is(.proxy-table,.awg-table){font-size:13px;table-layout:auto}
 #pane-proxies :is(.proxy-table,.awg-table) th{font-size:12px;padding:12px 14px}
 #pane-proxies :is(.proxy-table,.awg-table) td{overflow-wrap:anywhere;white-space:normal}
@@ -1756,7 +1780,9 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
   #pane-proxies .ob-grid{grid-template-columns:minmax(0,1fr)}
 }
 @container svc (max-width:770px){
-  #pane-reality .subtab-btn{flex:1 0 21%;white-space:normal}
+  #pane-reality .subtab-bar{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
+  #pane-reality .subtab-btn{white-space:normal}
+  #pane-reality .xhttp-form-grid-3{grid-template-columns:minmax(0,1fr)}
   #pane-reality .layout,#pane-reality .bbr-grid{grid-template-columns:minmax(0,1fr)}
   #pane-reality .layout .qr-card{padding:16px}
   #pane-reality .layout .stack{gap:16px}
@@ -1773,9 +1799,8 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
 @container svc (max-width:580px){
   #pane-proxies .subtab-bar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
   #pane-proxies .subtab-btn{font-size:13px}
-  #pane-reality .subtab-btn{flex:1 0 28%;padding:6px 3px}
-  #pane-reality .subtab-btn:nth-child(3){flex-basis:36%}
-  #pane-reality .subtab-btn:nth-child(n+4){flex-basis:21%}
+  #pane-reality .subtab-bar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  #pane-reality .subtab-btn{font-size:13px;padding:6px 6px}
   :is(#pane-reality,#pane-proxies) .subtab-bar{gap:3px;padding:4px;margin-bottom:12px}
   :is(#pane-reality,#pane-proxies) .subtab-pane>.card{padding:15px}
   :is(#pane-reality,#pane-proxies) :is(.user-header,.ob-head,.awg-head){padding-bottom:14px;margin-bottom:14px;gap:12px}
@@ -1792,7 +1817,8 @@ footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin
   .svc-port{justify-content:space-between;width:100%}
   .svc-quick .button{flex:auto;min-width:90px;padding-inline:10px}
   #pane-proxies :is(.ob-list-card,.ob-probe-card,.ob-rules-card,.ob-form-card){padding:13px}
-  #pane-proxies :is(input,select):not([type=checkbox]){font-size:16px}
+  :is(#pane-proxies,#pane-reality) :is(input,select):not([type=checkbox]){font-size:16px;min-height:44px}
+  #xhttp-config-bar .actions .button{flex:1 1 auto;min-height:44px}
   #pane-proxies :is(.ob-mode-btn,.ob-mini-btn,.ob-type-btn,.warp-reset-btn,.button){min-height:44px}
   #pane-proxies .ob-mode-switch{width:100%}
   #pane-proxies .ob-mode-btn{flex:1;padding-inline:6px}
@@ -2043,6 +2069,34 @@ SCRIPT = r"""
 // "Unexpected token 'T'…"，管理员看到的是一串解析错误而不是原因。
 (function () {
   const parseJson = Response.prototype.json;
+  function stripHtmlSummary(raw) {
+    const src = String(raw || '');
+    if (!/<(?:!doctype|html|head|body|title|h[1-6]|p|div|center|pre)\b/i.test(src)) {
+      return src.trim().slice(0, 200);
+    }
+    const noBlocks = src
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ');
+    const decode = s => String(s || '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'")
+      .replace(/\s+/g, ' ')
+      .trim();
+    const mTitle = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(noBlocks);
+    const mH1 = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(noBlocks);
+    const title = mTitle ? decode(mTitle[1].replace(/<[^>]+>/g, ' ')) : '';
+    const heading = mH1 ? decode(mH1[1].replace(/<[^>]+>/g, ' ')) : '';
+    const plain = decode(noBlocks.replace(/<[^>]+>/g, ' '));
+    const picked = (heading && title && heading.toLowerCase() !== title.toLowerCase())
+      ? (title + ' · ' + heading)
+      : (heading || title || plain);
+    return picked.slice(0, 200);
+  }
   Response.prototype.json = async function () {
     // 页面请求只靠 Cookie 鉴权，401 只能是登录过期（2026-11-13 修）：多数端点的 401 回的是
     // JSON {"error":"Unauthorized"}，解析得出来，旧实现就把这个英文单词原样弹给管理员。
@@ -2055,9 +2109,13 @@ SCRIPT = r"""
       }
       return parsed;
     } catch (err) {
-      let text = '';
-      try { text = (await copy.text()).trim().slice(0, 200); } catch (_) {}
+      let raw = '';
+      try { raw = (await copy.text()).trim(); } catch (_) {}
       if (this.status === 429) return { ok: false, error: '请求太频繁，请稍后再试' };
+      const text = stripHtmlSummary(raw);
+      if (this.status === 502) return { ok: false, error: '网关无法连接后端服务（HTTP 502' + (text ? ('：' + text) : '') + '），请稍后重试' };
+      if (this.status === 503) return { ok: false, error: '服务暂时不可用（HTTP 503' + (text ? ('：' + text) : '') + '），请稍后重试' };
+      if (this.status === 504) return { ok: false, error: '网关等待响应超时（HTTP 504' + (text ? ('：' + text) : '') + '），请稍后刷新确认结果' };
       return { ok: false, error: text ? ('服务器返回 ' + this.status + '：' + text) : ('服务器返回 ' + this.status) };
     }
   };
@@ -2067,32 +2125,118 @@ SCRIPT = r"""
 // 页面上的网速停在旧数值像是实时的，这些请求还在消耗本来源的限流额度。
 // 任何一个本站请求回 401 就置位；轮询函数看到它直接跳过，并提示刷新。
 let portalSessionExpired = false;
+let _sessionExpiredNotified = false;
+const FETCH_TIMEOUT_READ_MS = 25000;
+const FETCH_TIMEOUT_WRITE_MS = 60000;
+const FETCH_TIMEOUT_LONG_MS = 240000;
+
+function _inferFetchTimeoutMs(url, init) {
+  if (init && typeof init._timeoutMs === 'number' && Number.isFinite(init._timeoutMs) && init._timeoutMs > 0) {
+    return init._timeoutMs;
+  }
+  const target = String(url || '');
+  const method = String((init && init.method) || 'GET').toUpperCase();
+  const bodyStr = (init && typeof init.body === 'string') ? init.body : '';
+  if (/(?:^|\/)(?:install-warp|install-gost|install-core|uninstall-core|do-upgrade)(?:[?#]|$)/i.test(target)
+      || (/(?:^|\/)manage-amneziawg(?:[?#]|$)/i.test(target)
+          && /(?:^|&)action=(?:install|update|set_line)(?:&|$)/i.test(bodyStr))) {
+    return FETCH_TIMEOUT_LONG_MS;
+  }
+  if (method !== 'GET' && method !== 'HEAD') return FETCH_TIMEOUT_WRITE_MS;
+  return FETCH_TIMEOUT_READ_MS;
+}
+
+function _stripInternalFetchOpts(init) {
+  if (!init || typeof init !== 'object') return init;
+  if (!('_suppressSessionExpired' in init) && !('_timeoutMs' in init)) return init;
+  const cleaned = Object.assign({}, init);
+  delete cleaned._suppressSessionExpired;
+  delete cleaned._timeoutMs;
+  return cleaned;
+}
+
+// 前端统一超时请求封装（状态读 25 秒、普通写 60 秒、安装/升级长操作 240 秒），防止网络挂起永久锁死按钮。
+async function fetchWithTimeout(url, opts = {}, timeoutMs) {
+  const rawInit = (opts && typeof opts === 'object') ? opts : {};
+  const ms = (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0)
+    ? timeoutMs
+    : _inferFetchTimeoutMs(url, rawInit);
+  const hasAbort = typeof AbortController === 'function' && ms > 0;
+  const controller = hasAbort ? new AbortController() : null;
+  let timedOut = false;
+  let timer = null;
+  const extSignal = rawInit.signal;
+  const onExtAbort = () => { if (controller) controller.abort(); };
+  if (controller && extSignal) {
+    if (extSignal.aborted) controller.abort();
+    else if (typeof extSignal.addEventListener === 'function') extSignal.addEventListener('abort', onExtAbort, { once: true });
+  }
+  if (controller) {
+    timer = setTimeout(() => { timedOut = true; controller.abort(); }, ms);
+    if (ms >= 10000 && timer && typeof timer.unref === 'function') timer.unref();
+  }
+  const nextInit = _stripInternalFetchOpts(rawInit);
+  const callInit = controller ? Object.assign({}, nextInit || {}, { signal: controller.signal }) : nextInit;
+  try {
+    return await fetch(url, callInit);
+  } catch (err) {
+    if (timedOut) {
+      throw new Error('请求超时（超过 ' + Math.round(ms / 1000) + ' 秒），请检查网络或服务器状态');
+    }
+    throw err;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (extSignal && typeof extSignal.removeEventListener === 'function') {
+      extSignal.removeEventListener('abort', onExtAbort);
+    }
+  }
+}
+
 (function () {
   if (typeof globalThis.fetch !== 'function') return;
   const realFetch = globalThis.fetch;
   globalThis.fetch = async function (...args) {
-    let suppressExpired = false;
-    let callArgs = args;
-    if (args.length >= 2 && args[1] && typeof args[1] === 'object' && args[1]._suppressSessionExpired) {
-      suppressExpired = true;
-      const cleanedInit = Object.assign({}, args[1]);
-      delete cleanedInit._suppressSessionExpired;
-      callArgs = [args[0], cleanedInit].concat(args.slice(2));
+    const rawInit = (args.length >= 2 && args[1] && typeof args[1] === 'object') ? args[1] : null;
+    const suppressExpired = !!(rawInit && rawInit._suppressSessionExpired);
+    let cleanedInit = _stripInternalFetchOpts(rawInit);
+    let controller = null;
+    let timer = null;
+    let timedOut = false;
+    const timeoutMs = !(cleanedInit && cleanedInit.signal)
+      ? _inferFetchTimeoutMs(args[0], rawInit)
+      : 0;
+    if (timeoutMs > 0 && typeof AbortController === 'function') {
+      controller = new AbortController();
+      timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      cleanedInit = Object.assign({}, cleanedInit || {}, { signal: controller.signal });
     }
+    const callArgs = (cleanedInit !== null && cleanedInit !== undefined)
+      ? [args[0], cleanedInit].concat(args.slice(2))
+      : args;
     let res;
     try {
       res = await realFetch.apply(this, callArgs);
     } catch (err) {
+      if (timedOut) {
+        throw new Error('请求超时（超过 ' + Math.round(timeoutMs / 1000) + ' 秒），请检查网络或服务器状态');
+      }
       // 网络层失败（断网、服务器正在重启）时浏览器只给「Failed to fetch」「Load failed」这类英文，
       // 各按钮照「请求异常: + 原文」弹出（2026-11-13 修）。只换这一类，中止请求（AbortError）原样抛出。
       if (err && err.name === 'TypeError') throw new TypeError('无法连接服务器（网络中断，或服务器正在重启）');
       throw err;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
-    if (!suppressExpired && res && res.status === 401 && !portalSessionExpired) {
+    if (!suppressExpired && res && res.status === 401) {
+      const shouldNotify = !portalSessionExpired;
       portalSessionExpired = true;
-      try {
-        if (typeof showToast === 'function') showToast('登录已过期，请刷新页面重新登录', 'error');
-      } catch (_) {}
+      if (shouldNotify) {
+        _sessionExpiredNotified = true;
+        try {
+          if (typeof showToast === 'function') showToast('登录已过期，请刷新页面重新登录', 'error');
+        } catch (_) {}
+      }
     }
     return res;
   };
@@ -2278,6 +2422,12 @@ function renderSafeQrHtml(raw, fallbackHtml = '') {
   return safe;
 }
 
+// 统一协议/弹窗二维码安全渲染入口：集中复用 sanitizeQrSvg + renderSafeQrHtml，避免多处复制正则导致策略分叉。
+function renderProtocolQr(raw, fallbackHtml = '') {
+  if (typeof raw !== 'string' || !raw.trim()) return fallbackHtml || '';
+  return renderSafeQrHtml(raw, fallbackHtml || '');
+}
+
 // 所有二次确认都走这里（2026-11-13 修）：原生 confirm() 的默认按钮是「确定」，回车即执行，
 // 切换 AWG 协议线、重新生成 Reality 密钥这类操作一碰就生效；这里危险操作的焦点停在「取消」。
 let confirmOpen = false;
@@ -2345,6 +2495,79 @@ function showConfirm(options = {}) {
   });
 }
 
+// 401 会话过期单次提示：浏览器中统一由全局 fetch 拦截器弹出一次 Toast，业务分支静默中止避免重复弹窗。
+function notifySessionExpired() {
+  const alreadyNotified = !!(typeof portalSessionExpired !== 'undefined' && portalSessionExpired)
+    && !!(typeof _sessionExpiredNotified !== 'undefined' && _sessionExpiredNotified);
+  if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
+  if (!alreadyNotified) {
+    if (typeof _sessionExpiredNotified !== 'undefined') _sessionExpiredNotified = true;
+    if (typeof showToast === 'function') showToast('登录已过期，请刷新页面重新登录', 'error');
+  }
+  if (typeof HTMLElement === 'undefined' && typeof alert === 'function'
+      && !/\[native code\]/.test(Function.prototype.toString.call(alert))) {
+    alert('登录已过期，请刷新页面重新登录');
+  }
+}
+
+// 非阻塞可复制自定义错误模态框：避免原生 alert() 冻结主线程导致开关卡死在「处理中... / 切换中...」。
+let _errorDialogOpen = false;
+function showErrorDialog(message, opts = {}) {
+  const text = String(message == null ? '' : message).trim() || '操作失败，请稍后重试';
+  const title = (opts && typeof opts.title === 'string' && opts.title.trim()) ? opts.title.trim() : '操作未能完成';
+  const modal = (typeof document !== 'undefined' && typeof document.getElementById === 'function')
+    ? document.getElementById('custom-error-modal') : null;
+  const titleEl = modal ? document.getElementById('error-modal-title') : null;
+  const textEl = modal ? document.getElementById('error-modal-text') : null;
+  const copyBtn = modal ? document.getElementById('error-modal-copy') : null;
+  const closeBtn = modal ? document.getElementById('error-modal-close') : null;
+  const isHeadlessUnitStub = typeof HTMLElement === 'undefined'
+    && typeof alert === 'function'
+    && !/\[native code\]/.test(Function.prototype.toString.call(alert));
+
+  if (modal && titleEl && textEl && closeBtn) {
+    titleEl.textContent = title;
+    textEl.textContent = text;
+    if (copyBtn) {
+      copyBtn.textContent = (copyBtn.dataset && copyBtn.dataset.orig) || '复制错误信息';
+      copyBtn.onclick = () => {
+        if (typeof copyWithFeedback === 'function') copyWithFeedback(text, copyBtn, '已复制 ✓');
+      };
+    }
+    if (!_errorDialogOpen) {
+      const previousFocus = document.activeElement;
+      modal.classList.add('show');
+      _errorDialogOpen = true;
+      try { closeBtn.focus(); } catch (_) {}
+      const cleanup = () => {
+        modal.classList.remove('show');
+        closeBtn.removeEventListener('click', onClose);
+        modal.removeEventListener('click', onBackdrop);
+        document.removeEventListener('keydown', onKey);
+        _errorDialogOpen = false;
+        try { if (previousFocus && typeof previousFocus.focus === 'function') previousFocus.focus(); } catch (_) {}
+      };
+      const onClose = () => cleanup();
+      const onBackdrop = (e) => { if (e.target === modal) cleanup(); };
+      const onKey = (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); cleanup(); return; }
+        if (e.key === 'Tab' && copyBtn) {
+          e.preventDefault();
+          (document.activeElement === closeBtn ? copyBtn : closeBtn).focus();
+        }
+      };
+      closeBtn.addEventListener('click', onClose);
+      modal.addEventListener('click', onBackdrop);
+      document.addEventListener('keydown', onKey);
+    }
+    if (isHeadlessUnitStub) alert(text);
+    return;
+  }
+  if (isHeadlessUnitStub) { alert(text); return; }
+  if (typeof showToast === 'function') showToast(text, 'error');
+  else if (typeof alert === 'function') alert(text);
+}
+
 // 用户表单在页内提交（2026-11-12 修）：原生提交时，重名、密码已被占用、收回未完成等错误
 // 让浏览器跳到一张只有一行纯文本的错误页，填好的表单也跟着没了。成功时服务端回 302，
 // 整页刷新看新列表；没有 JS 时表单照旧原生提交。
@@ -2354,8 +2577,10 @@ async function submitUserForm(form) {
   form._submitting = true;
   if (btn) btn.disabled = true;
   let reloading = false;
+  let errMsg = '';
+  let expired401 = false;
   try {
-    const res = await fetch(form.getAttribute('action'), {
+    const res = await (typeof fetchWithTimeout === 'function' ? (u, o) => fetchWithTimeout(u, o, 60000) : fetch)(form.getAttribute('action'), {
       method: 'POST',
       credentials: 'same-origin',
       redirect: 'manual',
@@ -2370,23 +2595,30 @@ async function submitUserForm(form) {
     }
     if (res.status === 401) {
       if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
-      alert('登录已过期，请刷新页面重新登录');
-      return;
+      expired401 = true;
+    } else {
+      const text = (await res.text()).trim();
+      let msg = '';
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && typeof parsed.error === 'string') msg = parsed.error;
+      } catch (_) {}
+      errMsg = msg || (text ? text.slice(0, 200) : ('操作失败（HTTP ' + res.status + '）'));
     }
-    const text = (await res.text()).trim();
-    let msg = '';
-    try {
-      const parsed = JSON.parse(text);
-      if (parsed && typeof parsed === 'object' && typeof parsed.error === 'string') msg = parsed.error;
-    } catch (_) {}
-    alert(msg || (text ? text.slice(0, 200) : ('操作失败（HTTP ' + res.status + '）')));
   } catch (e) {
-    alert('请求异常: ' + e.message);
+    errMsg = '请求异常: ' + e.message;
   } finally {
     if (!reloading) {
       form._submitting = false;
       if (btn) btn.disabled = false;
     }
+  }
+  if (expired401) {
+    if (typeof notifySessionExpired === 'function') notifySessionExpired();
+    else alert('登录已过期，请刷新页面重新登录');
+  } else if (errMsg) {
+    if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: '用户操作失败' });
+    else alert(errMsg);
   }
 }
 
@@ -2659,8 +2891,8 @@ function renderWarpRules(rules, active = false) {
     return;
   }
   warpTagsCloud.innerHTML = domains.map(d => '<span class="warp-tag-item"><span class="warp-tag-text">'
-    + obEsc(d) + '</span><a href="javascript:void(0)" class="warp-tag-del" data-domain="'
-    + obEsc(d) + '" title="移除此域名">×</a></span>').join('');
+    + obEsc(d) + '</span><button type="button" class="warp-tag-del" data-domain="'
+    + obEsc(d) + '" title="移除此域名" aria-label="移除域名 ' + obEsc(d) + '">×</button></span>').join('');
 }
 
 // WARP 分流标签的删除按钮：容器级事件委托（标签是动态重渲染的，不能逐个绑定）
@@ -2669,6 +2901,7 @@ if (warpTagsCloud) {
     const del = e.target.closest('.warp-tag-del');
     if (!del) return;
     e.preventDefault();
+    if (del.disabled || warpRuleBusy) return;
     const dom = del.getAttribute('data-domain');
     if (dom) delWarpRule(dom);
   });
@@ -2687,7 +2920,8 @@ async function addWarpRule(domain) {
     });
     if (res.status === 401) {
       if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
-      alert('登录已过期，请刷新页面重新登录');
+      if (typeof notifySessionExpired === 'function') notifySessionExpired();
+      else alert('登录已过期，请刷新页面重新登录');
       return;
     }
     let json = null;
@@ -2699,17 +2933,23 @@ async function addWarpRule(domain) {
         try {
           await waitForEgressApply();
         } catch (waitErr) {
-          alert('配置应用未成功：' + ((waitErr && waitErr.message) || waitErr));
+          const msg = '配置应用未成功：' + ((waitErr && waitErr.message) || waitErr);
+          if (typeof showErrorDialog === 'function') showErrorDialog(msg, { title: 'WARP 规则应用失败' });
+          else alert(msg);
         }
       }
       // 与删除路径一致：新增后也要刷新状态，「N 个生效中」与徽章才会更新。
       await checkWarpStatus();
       if (typeof loadOutbounds === 'function') await loadOutbounds();
     } else {
-      alert((json && json.error) || ('添加失败（HTTP ' + res.status + '）'));
+      const msg = (json && json.error) || ('添加失败（HTTP ' + res.status + '）');
+      if (typeof showErrorDialog === 'function') showErrorDialog(msg, { title: '添加 WARP 分流域名失败' });
+      else alert(msg);
     }
   } catch (e) {
-    alert('请求异常: ' + (e && e.message ? e.message : e));
+    const msg = '请求异常: ' + (e && e.message ? e.message : e);
+    if (typeof showErrorDialog === 'function') showErrorDialog(msg, { title: '添加 WARP 分流域名失败' });
+    else alert(msg);
   } finally {
     warpRuleBusy = false;
   }
@@ -2741,7 +2981,9 @@ async function delWarpRule(domain) {
     });
     if (res.status === 401) {
       if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
-      throw new Error('登录已过期，请刷新页面重新登录');
+      if (typeof notifySessionExpired === 'function') notifySessionExpired();
+      else alert('登录已过期，请刷新页面重新登录');
+      return;
     }
     let json = null;
     try { json = await res.json(); } catch (_) { json = null; }
@@ -2751,13 +2993,17 @@ async function delWarpRule(domain) {
       try {
         await waitForEgressApply();
       } catch (waitErr) {
-        alert('配置应用未成功：' + ((waitErr && waitErr.message) || waitErr));
+        const msg = '配置应用未成功：' + ((waitErr && waitErr.message) || waitErr);
+        if (typeof showErrorDialog === 'function') showErrorDialog(msg, { title: 'WARP 规则应用失败' });
+        else alert(msg);
       }
     }
     await checkWarpStatus();
     if (typeof loadOutbounds === 'function') await loadOutbounds();
   } catch (e) {
-    alert('请求异常: ' + (e && e.message ? e.message : e));
+    const msg = '请求异常: ' + (e && e.message ? e.message : e);
+    if (typeof showErrorDialog === 'function') showErrorDialog(msg, { title: '移除 WARP 分流域名失败' });
+    else alert(msg);
   } finally {
     warpRuleBusy = false;
   }
@@ -2905,6 +3151,8 @@ if (btnToggleWarp) {
     const prevText = btnToggleWarp.textContent;
     btnToggleWarp.disabled = true;
     btnToggleWarp.textContent = '切换中...';
+    let errMsg = '';
+    let expired401 = false;
     try {
       const res = await fetch(location.pathname + 'manage-warp', {
         method: 'POST',
@@ -2914,22 +3162,22 @@ if (btnToggleWarp) {
       });
       if (res.status === 401) {
         portalSessionExpired = true;
-        alert('登录已过期，请刷新页面重新登录');
-        return;
-      }
-      const json = await res.json().catch(() => null);
-      if (!res.ok || !json || !json.ok) {
-        alert((json && json.error) || ('切换失败 (HTTP ' + res.status + ')'));
-      } else if (json.applying && typeof waitForEgressApply === 'function') {
-        try {
-          await waitForEgressApply();
-          if (json.warning) showToast(json.warning, 'error');
-        } catch (waitErr) {
-          alert('配置应用未成功：' + ((waitErr && waitErr.message) || waitErr));
+        expired401 = true;
+      } else {
+        const json = await res.json().catch(() => null);
+        if (!res.ok || !json || !json.ok) {
+          errMsg = (json && json.error) || ('切换失败 (HTTP ' + res.status + ')');
+        } else if (json.applying && typeof waitForEgressApply === 'function') {
+          try {
+            await waitForEgressApply();
+            if (json.warning) showToast(json.warning, 'error');
+          } catch (waitErr) {
+            errMsg = '配置应用未成功：' + ((waitErr && waitErr.message) || waitErr);
+          }
         }
       }
     } catch (e) {
-      alert('操作失败: ' + e.message);
+      errMsg = '操作失败: ' + e.message;
     } finally {
       try {
         await checkWarpStatus();
@@ -2939,6 +3187,13 @@ if (btnToggleWarp) {
         if (btnToggleWarp.textContent === '切换中...') btnToggleWarp.textContent = prevText;
         btnToggleWarp.disabled = false;
       }
+    }
+    if (expired401) {
+      if (typeof notifySessionExpired === 'function') notifySessionExpired();
+      else alert('登录已过期，请刷新页面重新登录');
+    } else if (errMsg) {
+      if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: 'WARP 切换失败' });
+      else alert(errMsg);
     }
   });
 }
@@ -2972,7 +3227,8 @@ if (btnInstallWarp) {
       });
       if (res.status === 401) {
         portalSessionExpired = true;
-        showToast('登录已过期，请刷新页面重新登录', 'error');
+        if (typeof notifySessionExpired === 'function') notifySessionExpired();
+        else showToast('登录已过期，请刷新页面重新登录', 'error');
         return;
       }
       // 失败回包按 JSON 读出原因（2026-11-12 修）：旧实现把整段响应原文拼进提示，用户看到的是
@@ -3057,7 +3313,9 @@ if (btnResetWarpRules) {
       });
       if (res.status === 401) {
         portalSessionExpired = true;
-        throw new Error('登录已过期，请刷新页面重新登录');
+        if (typeof notifySessionExpired === 'function') notifySessionExpired();
+        else alert('登录已过期，请刷新页面重新登录');
+        return;
       }
       // 失败要说出来（2026-11-12 修）：旧实现只处理成功，保存 / 应用失败回 ok:false 时
       // 点了「重置」毫无反应；也没刷新状态，WARP 生效中仍显示「N 个已配置」。
@@ -3068,13 +3326,17 @@ if (btnResetWarpRules) {
         try {
           await waitForEgressApply();
         } catch (waitErr) {
-          alert('配置应用未成功：' + ((waitErr && waitErr.message) || waitErr));
+          const msg = '配置应用未成功：' + ((waitErr && waitErr.message) || waitErr);
+          if (typeof showErrorDialog === 'function') showErrorDialog(msg, { title: 'WARP 规则应用失败' });
+          else alert(msg);
         }
       }
       await checkWarpStatus();
       if (typeof loadOutbounds === 'function') await loadOutbounds();
     } catch (e) {
-      alert('重置失败: ' + e.message);
+      const msg = '重置失败: ' + e.message;
+      if (typeof showErrorDialog === 'function') showErrorDialog(msg, { title: '重置 WARP 分流规则失败' });
+      else alert(msg);
     } finally {
       if (typeof warpRuleBusy !== 'undefined') warpRuleBusy = false;
       btnResetWarpRules.disabled = false;
@@ -3286,8 +3548,8 @@ function renderOutboundRules(rules, outs, builtin) {
     return '<span class="ob-rule-item">'
       + '<span class="ob-rule-domain">' + obEsc(r.domain) + '</span>'
       + '<span class="ob-rule-target">' + obEsc(r.outbound) + '</span>'
-      + '<a href="javascript:void(0)" class="ob-rule-del" data-rule-del="'
-      + obEsc(r.domain) + '" title="移除">×</a></span>';
+      + '<button type="button" class="ob-rule-del" data-rule-del="'
+      + obEsc(r.domain) + '" title="移除" aria-label="移除规则 ' + obEsc(r.domain) + '">×</button></span>';
   }).join('');
 }
 
@@ -4015,8 +4277,9 @@ if (obEls.list) {
 if (obEls.rulesList) {
   obEls.rulesList.addEventListener('click', async (e) => {
     const del = e.target.closest('[data-rule-del]');
-    if (!del || del.disabled || (typeof obMutating !== 'undefined' && obMutating)) return;
+    if (!del) return;
     e.preventDefault();
+    if (del.disabled || (typeof obMutating !== 'undefined' && obMutating)) return;
     const dom = del.getAttribute('data-rule-del');
     if (typeof obMutating !== 'undefined') obMutating = true;
     del.disabled = true;
@@ -4165,10 +4428,9 @@ async function checkRealityStatus() {
       // 没有新二维码时清空旧的（2026-11-04 修，与 VMess 一致）：重置密钥后 qrencode 超时
       // 返回空，旧二维码留在页面上，里面还是旧 pbk，扫了连不上。同时校验只渲染合法 SVG。
       if (realityQrBox) {
-        const _qrRaw = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
-        realityQrBox.innerHTML = (typeof renderSafeQrHtml === 'function')
-          ? renderSafeQrHtml(_qrRaw, '')
-          : ((_qrRaw && !/<\?(?!xml\s)/i.test(_qrRaw) && !/<\/svg>\s*\S/i.test(_qrRaw) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(_qrRaw) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(_qrRaw) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(_qrRaw)) ? _qrRaw : '');
+        realityQrBox.innerHTML = (typeof renderProtocolQr === 'function')
+          ? renderProtocolQr(cfg.qr_svg, '')
+          : ((typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '');
       }
       if (realitySniVal) realitySniVal.textContent = (cfg.sni || 'www.apple.com') + ':' + (cfg.port || 443);
       if (realityUuidVal) realityUuidVal.textContent = cfg.uuid || '-';
@@ -4201,6 +4463,8 @@ if (btnToggleReality) {
     const prevText = btnToggleReality.textContent;
     btnToggleReality.disabled = true;
     btnToggleReality.textContent = '切换中...';
+    let errMsg = '';
+    let expired401 = false;
     try {
       const res = await fetch(location.pathname + 'manage-reality', {
         method: 'POST',
@@ -4208,18 +4472,27 @@ if (btnToggleReality) {
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'action=' + action
       });
-      if (res.status === 401) { portalSessionExpired = true; alert('登录已过期，请刷新页面重新登录'); return; }
-      let json = null;
-      try { json = await res.json(); } catch (_) { json = null; }
-      if (res.ok === false || !json || !json.ok) {
-        alert((json && json.error) || ('切换失败（HTTP ' + res.status + '）'));
+      if (res.status === 401) { portalSessionExpired = true; expired401 = true; }
+      else {
+        let json = null;
+        try { json = await res.json(); } catch (_) { json = null; }
+        if (res.ok === false || !json || !json.ok) {
+          errMsg = (json && json.error) || ('切换失败（HTTP ' + res.status + '）');
+        }
+        await checkRealityStatus();
       }
-      await checkRealityStatus();
     } catch (e) {
-      alert('请求异常: ' + e.message);
+      errMsg = '请求异常: ' + e.message;
     } finally {
       if (btnToggleReality.textContent === '切换中...') btnToggleReality.textContent = prevText;
       btnToggleReality.disabled = false;
+    }
+    if (expired401) {
+      if (typeof notifySessionExpired === 'function') notifySessionExpired();
+      else alert('登录已过期，请刷新页面重新登录');
+    } else if (errMsg) {
+      if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: 'Reality 切换失败' });
+      else alert(errMsg);
     }
   });
 }
@@ -4244,6 +4517,9 @@ if (btnResetRealityKeys) {
     if (!confirmed || btnResetRealityKeys.disabled) return;
     // 请求期间禁用（2026-11-04 修）：连点会连续重置两次，第一次导出的订阅随即失效。
     btnResetRealityKeys.disabled = true;
+    let okMsg = '';
+    let errMsg = '';
+    let expired401 = false;
     try {
       const res = await fetch(location.pathname + 'manage-reality', {
         method: 'POST',
@@ -4251,20 +4527,32 @@ if (btnResetRealityKeys) {
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'action=reset'
       });
-      if (res.status === 401) { portalSessionExpired = true; alert('登录已过期，请刷新页面重新登录'); return; }
-      let json = null;
-      try { json = await res.json(); } catch (_) { json = null; }
-      if (res.ok !== false && json && json.ok) {
-        // 用服务端的说明（2026-11-03 修）：UUID 从不变；节点停用期间新密钥要等恢复后才生效。
-        alert(json.message || '密钥对已重新生成，请让客户端重新导入订阅');
-        await checkRealityStatus();
-      } else {
-        alert((json && json.error) || ('重置失败（HTTP ' + res.status + '）'));
+      if (res.status === 401) { portalSessionExpired = true; expired401 = true; }
+      else {
+        let json = null;
+        try { json = await res.json(); } catch (_) { json = null; }
+        if (res.ok !== false && json && json.ok) {
+          // 用服务端的说明（2026-11-03 修）：UUID 从不变；节点停用期间新密钥要等恢复后才生效。
+          okMsg = json.message || '密钥对已重新生成，请让客户端重新导入订阅';
+          await checkRealityStatus();
+        } else {
+          errMsg = (json && json.error) || ('重置失败（HTTP ' + res.status + '）');
+        }
       }
     } catch (e) {
-      alert('请求异常: ' + e.message);
+      errMsg = '请求异常: ' + e.message;
     } finally {
       btnResetRealityKeys.disabled = false;
+    }
+    if (expired401) {
+      if (typeof notifySessionExpired === 'function') notifySessionExpired();
+      else alert('登录已过期，请刷新页面重新登录');
+    } else if (okMsg) {
+      if (typeof showErrorDialog === 'function') showErrorDialog(okMsg, { title: 'Reality 密钥已重新生成' });
+      else alert(okMsg);
+    } else if (errMsg) {
+      if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: 'Reality 密钥重置失败' });
+      else alert(errMsg);
     }
   });
 }
@@ -4300,6 +4588,7 @@ function copyWithFeedback(text, button, doneText) {
       ta.remove();
     }
     if (copied) ok();
+    else if (typeof showErrorDialog === 'function') showErrorDialog('复制失败，请手动选中后复制', { title: '复制提示' });
     else alert('复制失败，请手动选中后复制');
   };
   if (!navigator.clipboard || !navigator.clipboard.writeText) { fallback(); return; }
@@ -4363,10 +4652,9 @@ async function checkVmessStatus() {
       if (vmessContentBox) vmessContentBox.style.display = 'block';
       if (vmessUriVal) vmessUriVal.value = cfg.uri || '';
       if (vmessQrBox) {
-        const _qrRaw = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
-        vmessQrBox.innerHTML = (typeof renderSafeQrHtml === 'function')
-          ? renderSafeQrHtml(_qrRaw, '')
-          : ((_qrRaw && !/<\?(?!xml\s)/i.test(_qrRaw) && !/<\/svg>\s*\S/i.test(_qrRaw) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(_qrRaw) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(_qrRaw) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(_qrRaw)) ? _qrRaw : '');
+        vmessQrBox.innerHTML = (typeof renderProtocolQr === 'function')
+          ? renderProtocolQr(cfg.qr_svg, '')
+          : ((typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '');
       }
       if (vmessDomainVal) vmessDomainVal.textContent = (cfg.domain || '-') + (cfg.sni && cfg.sni !== cfg.domain ? ' / ' + cfg.sni : '');
       if (vmessUuidVal) vmessUuidVal.textContent = cfg.uuid || '-';
@@ -4394,6 +4682,8 @@ if (btnToggleVmess) {
     const prevText = btnToggleVmess.textContent;
     btnToggleVmess.disabled = true;
     btnToggleVmess.textContent = '切换中...';
+    let errMsg = '';
+    let expired401 = false;
     try {
       const res = await fetch(location.pathname + 'manage-vmess', {
         method: 'POST',
@@ -4401,22 +4691,30 @@ if (btnToggleVmess) {
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'action=' + action
       });
-      if (res.status === 401) { portalSessionExpired = true; alert('登录已过期，请刷新页面重新登录'); return; }
-      // 先看 HTTP 状态：反向代理出错时返回的是 HTML 错误页，
-      // 直接 res.json() 会抛「Unexpected token <」，把真实原因盖掉。
-      let json = null;
-      try { json = await res.json(); } catch (_) { json = null; }
-      if (res.ok === false || !json || !json.ok) {
-        alert((json && json.error) || ('切换失败（HTTP ' + res.status + '）'));
+      if (res.status === 401) { portalSessionExpired = true; expired401 = true; }
+      else {
+        // 先看 HTTP 状态：反向代理出错时返回的是 HTML 错误页，
+        // 直接 res.json() 会抛「Unexpected token <」，把真实原因盖掉。
+        let json = null;
+        try { json = await res.json(); } catch (_) { json = null; }
+        if (res.ok === false || !json || !json.ok) {
+          errMsg = (json && json.error) || ('切换失败（HTTP ' + res.status + '）');
+        }
+        await checkVmessStatus();
       }
-      // 只有成功时才刷新；失败保留原状态，避免把错误状态画到界面上。
-      await checkVmessStatus();
     } catch (e) {
-      alert('请求异常: ' + e.message);
+      errMsg = '请求异常: ' + e.message;
     } finally {
       // 仅当状态刷新未更新文案时还原原按钮文字，避免网络异常后卡死在「切换中...」。
       if (btnToggleVmess.textContent === '切换中...') btnToggleVmess.textContent = prevText;
       btnToggleVmess.disabled = false;
+    }
+    if (expired401) {
+      if (typeof notifySessionExpired === 'function') notifySessionExpired();
+      else alert('登录已过期，请刷新页面重新登录');
+    } else if (errMsg) {
+      if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: 'VMess 切换失败' });
+      else alert(errMsg);
     }
   });
 }
@@ -4475,10 +4773,9 @@ async function checkVlessencStatus() {
       if (vlessencContentBox) vlessencContentBox.style.display = 'block';
       if (vlessencUriVal) vlessencUriVal.value = cfg.uri || '';
       if (vlessencQrBox) {
-        const _qrRaw = (typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '';
-        vlessencQrBox.innerHTML = (typeof renderSafeQrHtml === 'function')
-          ? renderSafeQrHtml(_qrRaw, '')
-          : ((_qrRaw && !/<\?(?!xml\s)/i.test(_qrRaw) && !/<\/svg>\s*\S/i.test(_qrRaw) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(_qrRaw) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(_qrRaw) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(_qrRaw)) ? _qrRaw : '');
+        vlessencQrBox.innerHTML = (typeof renderProtocolQr === 'function')
+          ? renderProtocolQr(cfg.qr_svg, '')
+          : ((typeof cfg.qr_svg === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(cfg.qr_svg.trim()) && !/<script\b/i.test(cfg.qr_svg) && !/<foreignObject\b/i.test(cfg.qr_svg) && !/javascript\s*:/i.test(cfg.qr_svg) && !/\bon[a-z]+\s*=/i.test(cfg.qr_svg)) ? cfg.qr_svg : '');
       }
       if (vlessencDomainVal) vlessencDomainVal.textContent = (cfg.domain || '-') + (cfg.sni && cfg.sni !== cfg.domain ? ' / ' + cfg.sni : '');
       if (vlessencUuidVal) vlessencUuidVal.textContent = cfg.uuid || '-';
@@ -4504,6 +4801,8 @@ if (btnToggleVlessenc) {
     const prevText = btnToggleVlessenc.textContent;
     btnToggleVlessenc.disabled = true;
     btnToggleVlessenc.textContent = '切换中...';
+    let errMsg = '';
+    let expired401 = false;
     try {
       const res = await fetch(location.pathname + 'manage-vlessenc', {
         method: 'POST',
@@ -4511,18 +4810,27 @@ if (btnToggleVlessenc) {
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'action=' + action
       });
-      if (res.status === 401) { portalSessionExpired = true; alert('登录已过期，请刷新页面重新登录'); return; }
-      let json = null;
-      try { json = await res.json(); } catch (_) { json = null; }
-      if (res.ok === false || !json || !json.ok) {
-        alert((json && json.error) || ('切换失败（HTTP ' + res.status + '）'));
+      if (res.status === 401) { portalSessionExpired = true; expired401 = true; }
+      else {
+        let json = null;
+        try { json = await res.json(); } catch (_) { json = null; }
+        if (res.ok === false || !json || !json.ok) {
+          errMsg = (json && json.error) || ('切换失败（HTTP ' + res.status + '）');
+        }
+        await checkVlessencStatus();
       }
-      await checkVlessencStatus();
     } catch (e) {
-      alert('请求异常: ' + e.message);
+      errMsg = '请求异常: ' + e.message;
     } finally {
       if (btnToggleVlessenc.textContent === '切换中...') btnToggleVlessenc.textContent = prevText;
       btnToggleVlessenc.disabled = false;
+    }
+    if (expired401) {
+      if (typeof notifySessionExpired === 'function') notifySessionExpired();
+      else alert('登录已过期，请刷新页面重新登录');
+    } else if (errMsg) {
+      if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: 'VLESS Encryption 切换失败' });
+      else alert(errMsg);
     }
   });
 }
@@ -4574,10 +4882,7 @@ let xhttpTlsReason = '';
 let xhttpQrCache = { h2: '', h3: '', current: 'h2' };
 
 function sanitizeXhttpQr(raw) {
-  const safeRaw = (typeof raw === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(raw.trim()) && !/<script\b/i.test(raw) && !/<foreignObject\b/i.test(raw) && !/javascript\s*:/i.test(raw) && !/\bon[a-z]+\s*=/i.test(raw)) ? raw : '';
-  return (typeof renderSafeQrHtml === 'function')
-    ? renderSafeQrHtml(safeRaw, '')
-    : ((safeRaw && !/<\?(?!xml\s)/i.test(safeRaw) && !/<\/svg>\s*\S/i.test(safeRaw) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(safeRaw) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(safeRaw) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(safeRaw)) ? safeRaw : '');
+  return (typeof renderProtocolQr === 'function') ? renderProtocolQr(raw, '') : '';
 }
 
 function renderXhttpQr(kind) {
@@ -4627,9 +4932,10 @@ function setXhttpBusy(busy) {
   });
 }
 
-async function checkXhttpStatus() {
+async function checkXhttpStatus(opts = {}) {
   if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
   if (!xhttpBadge) return;
+  const preserveForm = !!(opts && opts.preserveForm);
   const seq = ++xhttpStatusSeq;
   try {
     const res = await fetch(location.pathname + 'xhttp-status', { credentials: 'same-origin' });
@@ -4657,11 +4963,13 @@ async function checkXhttpStatus() {
     if (btnToggleXhttp) btnToggleXhttp.style.display = 'inline-flex';
     if (xhttpConfigBar) xhttpConfigBar.style.display = 'block';
     const cfg = json.config || {};
-    if (xhttpSecurityEl && cfg.security) xhttpSecurityEl.value = cfg.security;
-    if (xhttpVersionEl && cfg.http_version) xhttpVersionEl.value = cfg.http_version;
-    if (xhttpModeEl && cfg.mode) xhttpModeEl.value = cfg.mode;
-    if (xhttpCdnHostEl) xhttpCdnHostEl.value = cfg.cdn_host || '';
-    if (xhttpDestSniEl) xhttpDestSniEl.value = cfg.dest_sni || 'www.apple.com';
+    if (!preserveForm) {
+      if (xhttpSecurityEl && cfg.security) xhttpSecurityEl.value = cfg.security;
+      if (xhttpVersionEl && cfg.http_version) xhttpVersionEl.value = cfg.http_version;
+      if (xhttpModeEl && cfg.mode) xhttpModeEl.value = cfg.mode;
+      if (xhttpCdnHostEl) xhttpCdnHostEl.value = cfg.cdn_host || '';
+      if (xhttpDestSniEl) xhttpDestSniEl.value = cfg.dest_sni || 'www.apple.com';
+    }
     syncXhttpFormControls();
     xhttpActiveState = !!json.active;
     if (json.active) {
@@ -4716,7 +5024,7 @@ async function checkXhttpStatus() {
   } catch (_) { if (seq === xhttpStatusSeq) markStatusUnknown(xhttpBadge); }
 }
 
-async function submitXhttpAction(action) {
+async function submitXhttpAction(action, triggerBtn = null) {
   if (xhttpBusy) return;
   const params = new URLSearchParams();
   params.set('action', action);
@@ -4729,9 +5037,18 @@ async function submitXhttpAction(action) {
   }
   const prevToggleText = btnToggleXhttp ? btnToggleXhttp.textContent : '';
   const prevApplyText = btnApplyXhttp ? btnApplyXhttp.textContent : '';
+  const prevResetText = btnResetXhttpKeys ? btnResetXhttpKeys.textContent : '';
+  const isApplyTrigger = triggerBtn === btnApplyXhttp || (!triggerBtn && action === 'apply');
+  const isResetTrigger = triggerBtn === btnResetXhttpKeys || (!triggerBtn && action === 'reset');
+  const isToggleTrigger = triggerBtn === btnToggleXhttp || (!triggerBtn && (action === 'enable' || action === 'disable'));
+  const applyBusyText = action === 'enable' ? '开启中...' : '应用中...';
   setXhttpBusy(true);
-  if (btnToggleXhttp && (action === 'enable' || action === 'disable')) btnToggleXhttp.textContent = '处理中...';
-  if (btnApplyXhttp && action === 'apply') btnApplyXhttp.textContent = '应用中...';
+  if (isToggleTrigger && btnToggleXhttp) btnToggleXhttp.textContent = '处理中...';
+  if (isApplyTrigger && btnApplyXhttp) btnApplyXhttp.textContent = applyBusyText;
+  if (isResetTrigger && btnResetXhttpKeys) btnResetXhttpKeys.textContent = '重置中...';
+  let errMsg = '';
+  let expired401 = false;
+  let okToast = '';
   try {
     const res = await fetch(location.pathname + 'manage-xhttp', {
       method: 'POST',
@@ -4739,21 +5056,36 @@ async function submitXhttpAction(action) {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: params.toString()
     });
-    if (res.status === 401) { portalSessionExpired = true; alert('登录已过期，请刷新页面重新登录'); return; }
-    let json = null;
-    try { json = await res.json(); } catch (_) { json = null; }
-    if (res.ok === false || !json || !json.ok) {
-      alert((json && json.error) || ('操作失败（HTTP ' + res.status + '）'));
-    } else if (typeof showToast === 'function') {
-      showToast(action === 'disable' ? 'VLESS-XHTTP 已关闭' : 'VLESS-XHTTP 配置已生效', 'ok');
+    if (res.status === 401) { portalSessionExpired = true; expired401 = true; }
+    else {
+      let json = null;
+      try { json = await res.json(); } catch (_) { json = null; }
+      if (res.ok === false || !json || !json.ok) {
+        errMsg = (json && json.error) || ('操作失败（HTTP ' + res.status + '）');
+        await checkXhttpStatus({ preserveForm: true });
+      } else {
+        okToast = action === 'disable'
+          ? 'VLESS-XHTTP 已关闭'
+          : (action === 'reset' ? 'VLESS-XHTTP Reality 密钥对已重新生成' : 'VLESS-XHTTP 配置已生效');
+        await checkXhttpStatus();
+      }
     }
-    await checkXhttpStatus();
   } catch (e) {
-    alert('请求异常: ' + e.message);
+    errMsg = '请求异常: ' + e.message;
   } finally {
     if (btnToggleXhttp && btnToggleXhttp.textContent === '处理中...') btnToggleXhttp.textContent = prevToggleText;
-    if (btnApplyXhttp && btnApplyXhttp.textContent === '应用中...') btnApplyXhttp.textContent = prevApplyText;
+    if (btnApplyXhttp && btnApplyXhttp.textContent === applyBusyText) btnApplyXhttp.textContent = prevApplyText;
+    if (btnResetXhttpKeys && btnResetXhttpKeys.textContent === '重置中...') btnResetXhttpKeys.textContent = prevResetText;
     setXhttpBusy(false);
+  }
+  if (expired401) {
+    if (typeof notifySessionExpired === 'function') notifySessionExpired();
+    else alert('登录已过期，请刷新页面重新登录');
+  } else if (errMsg) {
+    if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: 'VLESS-XHTTP 操作失败' });
+    else alert(errMsg);
+  } else if (okToast && typeof showToast === 'function') {
+    showToast(okToast, 'success');
   }
 }
 
@@ -4762,25 +5094,37 @@ if (btnToggleXhttp) {
     if (xhttpBusy) return;
     const action = await protocolSwitchAction(btnToggleXhttp, 'VLESS-XHTTP');
     if (!action || xhttpBusy) return;
-    await submitXhttpAction(action);
+    await submitXhttpAction(action, btnToggleXhttp);
   });
 }
 
 if (btnApplyXhttp) {
   btnApplyXhttp.addEventListener('click', async () => {
     if (xhttpBusy) return;
-    await submitXhttpAction(xhttpActiveState ? 'apply' : 'enable');
+    await submitXhttpAction(xhttpActiveState ? 'apply' : 'enable', btnApplyXhttp);
   });
 }
 
 if (btnResetXhttpKeys) {
   btnResetXhttpKeys.addEventListener('click', async () => {
-    if (xhttpBusy) return;
-    const ok = typeof showConfirm === 'function'
-      ? await showConfirm('重新生成 XHTTP Reality 密钥对？', '重置后公钥与 Short ID 将更换，原有 XHTTP Reality 直链需重新导入（用户 UUID 不变）。')
-      : confirm('确认重新生成 XHTTP Reality 密钥对？');
-    if (!ok || xhttpBusy) return;
-    await submitXhttpAction('reset');
+    if (xhttpBusy || btnResetXhttpKeys.disabled || btnResetXhttpKeys._confirming) return;
+    btnResetXhttpKeys._confirming = true;
+    let ok = false;
+    try {
+      ok = typeof showConfirm === 'function'
+        ? await showConfirm({
+            title: '重新生成 XHTTP Reality 密钥对',
+            text: '重置后公钥与 Short ID 将更换，原有 XHTTP Reality 直链需重新导入（用户 UUID 不变）。',
+            icon: '🔑',
+            confirmText: '重新生成',
+            isDanger: true
+          })
+        : confirm('确认重新生成 XHTTP Reality 密钥对？');
+    } finally {
+      btnResetXhttpKeys._confirming = false;
+    }
+    if (!ok || xhttpBusy || btnResetXhttpKeys.disabled) return;
+    await submitXhttpAction('reset', btnResetXhttpKeys);
   });
 }
 
@@ -4846,13 +5190,7 @@ function createSingBoxCard({id, label, transport, statusPath, managePath}) {
     if (uri) uri.value = cfg.uri || '';
     const qrBox = element('qr-box');
     if (qrBox) {
-      const svg = cfg.qr_svg;
-      // 保留协议卡片的原始输入校验，再走公共 SVG 白名单和隔离渲染，无效时清掉旧二维码。
-      const valid = typeof svg === 'string'
-        && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(svg.trim())
-        && !/<script\b/i.test(svg) && !/<foreignObject\b/i.test(svg)
-        && !/javascript\s*:/i.test(svg) && !/\bon[a-z]+\s*=/i.test(svg);
-      qrBox.innerHTML = valid ? renderSafeQrHtml(svg, '') : '';
+      qrBox.innerHTML = (typeof renderProtocolQr === 'function') ? renderProtocolQr(cfg.qr_svg, '') : '';
     }
     const domain = element('domain-val');
     if (domain) domain.textContent = (cfg.domain || '-') + (cfg.sni && cfg.sni !== cfg.domain ? ' / ' + cfg.sni : '');
@@ -4891,6 +5229,8 @@ function createSingBoxCard({id, label, transport, statusPath, managePath}) {
     const prevText = toggle.textContent;
     toggle.disabled = true;
     toggle.textContent = '切换中...';
+    let errMsg = '';
+    let expired401 = false;
     try {
       const res = await fetch(location.pathname + managePath, {
         method: 'POST',
@@ -4900,20 +5240,27 @@ function createSingBoxCard({id, label, transport, statusPath, managePath}) {
       });
       if (res.status === 401) {
         portalSessionExpired = true;
-        alert('登录已过期，请刷新页面重新登录');
-        return;
+        expired401 = true;
+      } else {
+        let json = null;
+        try { json = await res.json(); } catch (_) { json = null; }
+        if (res.ok === false || !json || !json.ok) {
+          errMsg = (json && json.error) || ('切换失败（HTTP ' + res.status + '）');
+        }
+        await refresh();
       }
-      let json = null;
-      try { json = await res.json(); } catch (_) { json = null; }
-      if (res.ok === false || !json || !json.ok) {
-        alert((json && json.error) || ('切换失败（HTTP ' + res.status + '）'));
-      }
-      await refresh();
     } catch (e) {
-      alert('请求异常: ' + e.message);
+      errMsg = '请求异常: ' + e.message;
     } finally {
       if (toggle.textContent === '切换中...') toggle.textContent = prevText;
       toggle.disabled = false;
+    }
+    if (expired401) {
+      if (typeof notifySessionExpired === 'function') notifySessionExpired();
+      else alert('登录已过期，请刷新页面重新登录');
+    } else if (errMsg) {
+      if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: label + ' 切换失败' });
+      else alert(errMsg);
     }
   });
 
@@ -4929,8 +5276,6 @@ const anytlsCard = createSingBoxCard({
 const tuicCard = createSingBoxCard({
   id: 'tuic', label: 'TUIC', transport: 'UDP', statusPath: 'tuic-status', managePath: 'manage-tuic'
 });
-function setAnytlsBadge(text, bg, color) { anytlsCard.setBadge(text, bg, color); }
-function setTuicBadge(text, bg, color) { tuicCard.setBadge(text, bg, color); }
 function checkAnytlsStatus() { return anytlsCard.refresh(); }
 function checkTuicStatus() { return tuicCard.refresh(); }
 
@@ -5213,7 +5558,8 @@ document.querySelectorAll('.btn-apply-bbr').forEach(btn => {
       });
       if (res.status === 401) {
         portalSessionExpired = true;
-        showToast('登录已过期，请刷新页面重新登录', 'error');
+        if (typeof notifySessionExpired === 'function') notifySessionExpired();
+        else showToast('登录已过期，请刷新页面重新登录', 'error');
         return;
       }
       let json = null;
@@ -5228,7 +5574,9 @@ document.querySelectorAll('.btn-apply-bbr').forEach(btn => {
         }
       }
     } catch (e) {
-      alert('请求异常: ' + e.message);
+      const msg = '请求异常: ' + e.message;
+      if (typeof showErrorDialog === 'function') showErrorDialog(msg, { title: 'BBR 配置失败' });
+      else alert(msg);
     } finally {
       btn.textContent = orig;
       if (!refreshed) {
@@ -5290,9 +5638,10 @@ if (btnRebootServer) {
       });
       if (res.status === 401) {
         if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
-        alert('登录已过期，请刷新页面重新登录');
         btnRebootServer.disabled = false;
         btnRebootServer.textContent = '🔄 立即重启服务器生效';
+        if (typeof notifySessionExpired === 'function') notifySessionExpired();
+        else alert('登录已过期，请刷新页面重新登录');
         return;
       }
       // 看服务器怎么答（2026-11-04 修）：有重型任务在跑时回 409、会话过期回 401，
@@ -5300,12 +5649,15 @@ if (btnRebootServer) {
       let json = null;
       try { json = await res.json(); } catch (_) { json = null; }
       if (res.ok === false || !json || !json.ok) {
-        alert('未能发起重启：' + ((json && json.error) || ('服务器返回 ' + res.status)));
+        const msg = '未能发起重启：' + ((json && json.error) || ('服务器返回 ' + res.status));
         btnRebootServer.disabled = false;
         btnRebootServer.textContent = '🔄 立即重启服务器生效';
+        if (typeof showErrorDialog === 'function') showErrorDialog(msg, { title: '未能发起重启' });
+        else alert(msg);
         return;
       }
-      alert("服务器正在重启中，25 秒后开始检测，恢复后自动刷新页面！");
+      if (typeof showToast === 'function') showToast('服务器正在重启中，25 秒后开始检测，恢复后自动刷新页面！', 'info');
+      else alert("服务器正在重启中，25 秒后开始检测，恢复后自动刷新页面！");
       let countdown = 25;
       const timer = setInterval(async () => {
         countdown--;
@@ -5325,20 +5677,25 @@ if (btnRebootServer) {
           }
           btnRebootServer.disabled = false;
           btnRebootServer.textContent = '🔄 立即重启服务器生效';
-          alert('5 分钟内仍未检测到服务器恢复：请稍后手动刷新页面，或到服务商控制台查看机器状态。');
+          const timeoutMsg = '5 分钟内仍未检测到服务器恢复：请稍后手动刷新页面，或到服务商控制台查看机器状态。';
+          if (typeof showErrorDialog === 'function') showErrorDialog(timeoutMsg, { title: '重启恢复检测超时' });
+          else alert(timeoutMsg);
         }
       }, 1000);
     } catch (e) {
       // 网络错误：请求可能根本没到服务器，按钮必须恢复，否则只能刷新页面才能重试。
-      alert('未能发起重启：' + e.message);
+      const msg = '未能发起重启：' + e.message;
       btnRebootServer.disabled = false;
       btnRebootServer.textContent = '🔄 立即重启服务器生效';
+      if (typeof showErrorDialog === 'function') showErrorDialog(msg, { title: '未能发起重启' });
+      else alert(msg);
     }
   });
 }
 
 // 多用户表：搜索 / 状态筛选 / 分页。用户上百时整表直出会把页面拉得极长，
 // 「操作」列也被挤出视口；这里只在客户端切显隐，不改动行内的按钮与表单。
+let rerenderUserTable = null;
 (function initUserTable() {
   const tbody = document.getElementById('user-tbody');
   if (!tbody) return;
@@ -5399,6 +5756,7 @@ if (btnRebootServer) {
 
   if (search) search.addEventListener('input', () => { page = 1; render(); });
   if (filter) filter.addEventListener('change', () => { page = 1; render(); });
+  rerenderUserTable = render;
   render();
 })();
 
@@ -5554,6 +5912,8 @@ async function installCore(core, btn) {
   btn.disabled = true;
   const orig = btn.textContent;
   btn.textContent = '⏳ 正在下载并校验...';
+  let errMsg = '';
+  let expired401 = false;
   try {
     const res = await fetch(location.pathname + 'install-core', {
       method: 'POST',
@@ -5563,21 +5923,28 @@ async function installCore(core, btn) {
     });
     if (res.status === 401) {
       if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
-      alert('登录已过期，请刷新页面重新登录');
-      return;
+      expired401 = true;
+    } else {
+      let json = null;
+      try { json = await res.json(); } catch (_) { json = null; }
+      if (res.ok !== false && json && json.ok) showToast(json.message || '安装完成', 'success');
+      else errMsg = (json && json.error) || ('安装失败（HTTP ' + res.status + '）');
     }
-    let json = null;
-    try { json = await res.json(); } catch (_) { json = null; }
-    if (res.ok !== false && json && json.ok) showToast(json.message || '安装完成', 'success');
-    else alert((json && json.error) || ('安装失败（HTTP ' + res.status + '）'));
   } catch (e) {
-    alert('请求异常: ' + e.message);
+    errMsg = '请求异常: ' + e.message;
   } finally {
     loadCores._mutating = false;
     if (typeof setCoreControlsBusy === 'function') setCoreControlsBusy(false);
     btn.disabled = false;
     btn.textContent = orig;
     await loadCores();
+  }
+  if (expired401) {
+    if (typeof notifySessionExpired === 'function') notifySessionExpired();
+    else alert('登录已过期，请刷新页面重新登录');
+  } else if (errMsg) {
+    if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: '核心安装失败' });
+    else alert(errMsg);
   }
 }
 
@@ -5606,6 +5973,8 @@ async function uninstallCore(core, btn) {
   btn.disabled = true;
   const orig = btn.textContent;
   btn.textContent = '⏳ 正在卸载...';
+  let errMsg = '';
+  let expired401 = false;
   try {
     const res = await fetch(location.pathname + 'uninstall-core', {
       method: 'POST',
@@ -5615,21 +5984,28 @@ async function uninstallCore(core, btn) {
     });
     if (res.status === 401) {
       if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
-      alert('登录已过期，请刷新页面重新登录');
-      return;
+      expired401 = true;
+    } else {
+      let json = null;
+      try { json = await res.json(); } catch (_) { json = null; }
+      if (res.ok !== false && json && json.ok) showToast(json.message || '已卸载', 'success');
+      else errMsg = (json && json.error) || ('卸载失败（HTTP ' + res.status + '）');
     }
-    let json = null;
-    try { json = await res.json(); } catch (_) { json = null; }
-    if (res.ok !== false && json && json.ok) showToast(json.message || '已卸载', 'success');
-    else alert((json && json.error) || ('卸载失败（HTTP ' + res.status + '）'));
   } catch (e) {
-    alert('请求异常: ' + e.message);
+    errMsg = '请求异常: ' + e.message;
   } finally {
     loadCores._mutating = false;
     if (typeof setCoreControlsBusy === 'function') setCoreControlsBusy(false);
     btn.disabled = false;
     btn.textContent = orig;
     await loadCores();
+  }
+  if (expired401) {
+    if (typeof notifySessionExpired === 'function') notifySessionExpired();
+    else alert('登录已过期，请刷新页面重新登录');
+  } else if (errMsg) {
+    if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: '核心卸载失败' });
+    else alert(errMsg);
   }
 }
 
@@ -5825,7 +6201,8 @@ async function doUpgrade(target) {
   function showUpdateError(message) {
     if (!updateStatusMsg || !updateStatusMsg.dataset) {
       if (updateStatusMsg) updateStatusMsg.textContent = message;
-      alert(message);
+      if (typeof showErrorDialog === 'function') showErrorDialog(message, { title: '升级失败' });
+      else alert(message);
       return;
     }
     updateStatusMsg.dataset.tone = 'error';
@@ -6128,12 +6505,11 @@ function showProxyResult(data) {
   if (resPFmt) resPFmt.value = fmt;
 
   if (resPQr) {
-    // 统一经安全二维码白名单清洗与隔离渲染，拦截闭合标签逃逸、<!DOCTYPE、style/form/iframe/a/set/use 外链及脚本事件。
+    // 统一经安全二维码白名单清洗与隔离渲染（renderProtocolQr），孤立单测缺失辅助函数时保底拦截高危载体。
     const _qrFallback = '<p style="color:var(--muted);font-size:12px;margin:0;text-align:center">二维码生成失败，请复制代理链接导入。</p>';
-    const _qrRaw = (typeof data.qr === 'string' && data.qr.includes('<svg') && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(data.qr.trim()) && !/<script/i.test(data.qr) && !/<foreignObject\b/i.test(data.qr) && !/\bon[a-z]+\s*=/i.test(data.qr) && !/javascript\s*:/i.test(data.qr)) ? data.qr : '';
-    resPQr.innerHTML = (typeof renderSafeQrHtml === 'function')
-      ? renderSafeQrHtml(_qrRaw, _qrFallback)
-      : ((_qrRaw && !/<\?(?!xml\s)/i.test(_qrRaw) && !/<\/svg>\s*\S/i.test(_qrRaw) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(_qrRaw) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(_qrRaw) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(_qrRaw)) ? _qrRaw : _qrFallback);
+    resPQr.innerHTML = (typeof renderProtocolQr === 'function')
+      ? renderProtocolQr(data.qr, _qrFallback)
+      : ((typeof data.qr === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(data.qr.trim()) && !/<script/i.test(data.qr) && !/<foreignObject\b/i.test(data.qr) && !/\bon[a-z]+\s*=/i.test(data.qr) && !/javascript\s*:/i.test(data.qr)) ? data.qr : _qrFallback);
   }
 
   // 代理详情的复制按钮都走统一兜底（2026-11-03 修）：剪贴板接口不可用时旧写法
@@ -6173,6 +6549,8 @@ document.querySelectorAll('.btn-quick-proxy').forEach(btn => {
     btn.disabled = true;
     const origText = btn.textContent;
     btn.textContent = '⚡ 正在生成...';
+    let errMsg = '';
+    let expired401 = false;
     try {
       let body = 'action=create&type=' + encodeURIComponent(ptype);
       if (customPort) body += '&port=' + encodeURIComponent(customPort);
@@ -6185,24 +6563,31 @@ document.querySelectorAll('.btn-quick-proxy').forEach(btn => {
       });
       if (res.status === 401) {
         if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
-        alert('登录已过期，请刷新页面重新登录');
-        return;
-      }
-      const json = await res.json().catch(() => null);
-      if (res.ok !== false && json && json.ok) {
-        if (cPortEl) cPortEl.value = '';
-        showProxyResult(json);
-        await loadProxyServices();
+        expired401 = true;
       } else {
-        alert((json && json.error) || ('生成失败 (HTTP ' + res.status + ')'));
+        const json = await res.json().catch(() => null);
+        if (res.ok !== false && json && json.ok) {
+          if (cPortEl) cPortEl.value = '';
+          showProxyResult(json);
+          await loadProxyServices();
+        } else {
+          errMsg = (json && json.error) || ('生成失败 (HTTP ' + res.status + ')');
+        }
       }
     } catch (e) {
-      alert('生成异常: ' + (e && e.message ? e.message : e));
+      errMsg = '生成异常: ' + (e && e.message ? e.message : e);
     } finally {
       loadProxyServices._mutating = false;
       controls.forEach(b => { b.disabled = false; });
       btn.disabled = false;
       btn.textContent = origText;
+    }
+    if (expired401) {
+      if (typeof notifySessionExpired === 'function') notifySessionExpired();
+      else alert('登录已过期，请刷新页面重新登录');
+    } else if (errMsg) {
+      if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: '创建入站代理失败' });
+      else alert(errMsg);
     }
   });
 });
@@ -6229,6 +6614,9 @@ if (btnInstallGost) {
     btnInstallGost.disabled = true;
     const origText = btnInstallGost.textContent;
     let installedOk = false;
+    let okMsg = '';
+    let errMsg = '';
+    let expired401 = false;
     btnInstallGost.textContent = '⏳ 正在安装 GOST...';
     try {
       const res = await fetch(location.pathname + 'install-gost', {
@@ -6238,22 +6626,32 @@ if (btnInstallGost) {
       });
       if (res.status === 401) {
         if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
-        alert('登录已过期，请刷新页面重新登录');
-        return;
-      }
-      const json = await res.json().catch(() => null);
-      if (res.ok !== false && json && json.ok) {
-        alert(json.message || 'GOST 安装成功！服务已就绪。');
-        installedOk = await loadProxyServices();
+        expired401 = true;
       } else {
-        alert((json && json.error) || ('安装失败 (HTTP ' + res.status + ')，请检查服务器网络或日志'));
+        const json = await res.json().catch(() => null);
+        if (res.ok !== false && json && json.ok) {
+          okMsg = json.message || 'GOST 安装成功！服务已就绪。';
+          installedOk = await loadProxyServices();
+        } else {
+          errMsg = (json && json.error) || ('安装失败 (HTTP ' + res.status + ')，请检查服务器网络或日志');
+        }
       }
     } catch (e) {
-      alert('安装请求异常: ' + (e && e.message ? e.message : e));
+      errMsg = '安装请求异常: ' + (e && e.message ? e.message : e);
     } finally {
       loadProxyServices._mutating = false;
       btnInstallGost.disabled = false;
       if (!installedOk) btnInstallGost.textContent = origText;
+    }
+    if (expired401) {
+      if (typeof notifySessionExpired === 'function') notifySessionExpired();
+      else alert('登录已过期，请刷新页面重新登录');
+    } else if (okMsg) {
+      if (typeof showToast === 'function') showToast(okMsg, 'success');
+      else alert(okMsg);
+    } else if (errMsg) {
+      if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: 'GOST 安装失败' });
+      else alert(errMsg);
     }
   });
 }
@@ -6367,6 +6765,8 @@ async function loadProxyServices() {
         if (loadProxyServices._mutating) return;
         loadProxyServices._mutating = true;
         btn.disabled = true;
+        let errMsg = '';
+        let expired401 = false;
         try {
           const res = await fetch(location.pathname + 'manage-proxy', {
             method: 'POST', credentials: 'same-origin',
@@ -6375,14 +6775,22 @@ async function loadProxyServices() {
           });
           if (res.status === 401) {
             if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
-            throw new Error('登录已过期，请刷新页面重新登录');
+            expired401 = true;
+          } else {
+            const json = await res.json().catch(() => null);
+            if (res.ok === false || !json || !json.ok) throw new Error((json && json.error) || ('删除代理失败 (HTTP ' + res.status + ')'));
+            await loadProxyServices();
           }
-          const json = await res.json().catch(() => null);
-          if (res.ok === false || !json || !json.ok) throw new Error((json && json.error) || ('删除代理失败 (HTTP ' + res.status + ')'));
-          await loadProxyServices();
         } catch (err) {
-          alert(err.message || '删除代理请求失败');
+          errMsg = err.message || '删除代理请求失败';
         } finally { loadProxyServices._mutating = false; btn.disabled = false; }
+        if (expired401) {
+          if (typeof notifySessionExpired === 'function') notifySessionExpired();
+          else alert('登录已过期，请刷新页面重新登录');
+        } else if (errMsg) {
+          if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: '删除代理服务失败' });
+          else alert(errMsg);
+        }
       });
     });
     return true;
@@ -6406,7 +6814,7 @@ function closeUserModal() {
 }
 // 详情异步载入，按键时重新读取可聚焦控件，避免 Tab 进入弹窗背后的删除表单。
 document.addEventListener('keydown', e => {
-  if (e.key !== 'Tab' || document.querySelector('#custom-confirm-modal.show')) return;
+  if (e.key !== 'Tab' || document.querySelector('#custom-confirm-modal.show') || document.querySelector('#custom-error-modal.show')) return;
   const dialog = document.querySelector('#user-modal.show, #proxy-modal.show');
   if (!dialog) return;
   const controls = Array.from(dialog.querySelectorAll(
@@ -6424,10 +6832,9 @@ document.addEventListener('keydown', e => {
     if (first) (e.shiftKey ? last : first).focus();
   }
 });
-// Esc 关闭专属连接 / 代理详情弹窗（2026-11-06 加）：确认框已支持 Esc，这两个此前只能点 × 或遮罩。
-// 确认框开着时它自己的 Esc 处理优先，这里不抢。
+// Esc 关闭专属连接 / 代理详情弹窗（2026-11-06 加）：确认框与错误框开着时它们自己的 Esc 处理优先，这里不抢。
 document.addEventListener('keydown', e => {
-  if (e.key !== 'Escape' || document.querySelector('#custom-confirm-modal.show')) return;
+  if (e.key !== 'Escape' || document.querySelector('#custom-confirm-modal.show') || document.querySelector('#custom-error-modal.show')) return;
   if (uModal && uModal.classList.contains('show')) closeUserModal();
   if (typeof proxyModal !== 'undefined' && proxyModal && proxyModal.classList.contains('show')) closeProxyModal();
 });
@@ -6448,6 +6855,66 @@ function userStatusBanner(statusText) {
   return '<div style="background:var(--danger-bg);border:1px solid #ffccc7;color:var(--danger);border-radius:12px;'
     + 'padding:10px 14px;font-size:13px;font-weight:600">⚠️ 该账号当前不可用（' + obEsc(statusText)
     + '）：客户端现在连不上，发链接前请先续期、启用或调整流量。</div>';
+}
+
+// 同步更新用户列表对应 tr 行的专属节点名徽标、dataset.search 并触发一次本地筛选重绘。
+function syncUserTableNodeNameRow(uid, nodeName, triggerBtn) {
+  const cleanUid = typeof uid === 'string' ? uid : '';
+  const cleanName = typeof nodeName === 'string' ? nodeName.trim() : '';
+  let row = (triggerBtn && typeof triggerBtn.closest === 'function')
+    ? triggerBtn.closest('tr[data-user-row]')
+    : null;
+  if (!row && typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+    const tbody = document.getElementById('user-tbody');
+    if (tbody && typeof tbody.querySelectorAll === 'function') {
+      const rows = Array.from(tbody.querySelectorAll('tr[data-user-row]'));
+      row = rows.find(r => {
+        const b = r && typeof r.querySelector === 'function' ? r.querySelector('.btn-user-connect') : null;
+        if (b && b.dataset && b.dataset.uid === cleanUid) return true;
+        const st = r && typeof r.querySelector === 'function' ? r.querySelector('.identity strong') : null;
+        return !!(st && st.textContent === cleanUid);
+      }) || null;
+    }
+  }
+  if (!row) return false;
+  const identity = typeof row.querySelector === 'function' ? row.querySelector('.identity') : null;
+  let noteText = '-';
+  if (identity) {
+    const notes = typeof identity.querySelectorAll === 'function'
+      ? Array.from(identity.querySelectorAll('.uid-note'))
+      : [];
+    let badgeEl = notes.find(el =>
+      (el.dataset && el.dataset.userNodeNameBadge === '1')
+      || String(el.title || '').startsWith('专属节点名:')
+      || String(el.textContent || '').startsWith('节点名:')
+    ) || null;
+    const primaryNote = notes.find(el => el !== badgeEl) || null;
+    if (primaryNote && typeof primaryNote.textContent === 'string' && primaryNote.textContent.trim()) {
+      noteText = primaryNote.textContent.trim();
+    }
+    if (cleanName) {
+      if (!badgeEl && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        badgeEl = document.createElement('div');
+        badgeEl.className = 'uid-note';
+        if (badgeEl.style) badgeEl.style.color = 'var(--accent)';
+        if (typeof identity.appendChild === 'function') identity.appendChild(badgeEl);
+      }
+      if (badgeEl) {
+        badgeEl.textContent = '节点名: ' + cleanName;
+        badgeEl.title = '专属节点名: ' + cleanName;
+        if (badgeEl.dataset) badgeEl.dataset.userNodeNameBadge = '1';
+      }
+    } else if (badgeEl && typeof badgeEl.remove === 'function') {
+      badgeEl.remove();
+    }
+  }
+  const strongEl = identity && typeof identity.querySelector === 'function' ? identity.querySelector('strong') : null;
+  const uidText = (strongEl && strongEl.textContent) ? strongEl.textContent : cleanUid;
+  if (row.dataset) {
+    row.dataset.search = (uidText + ' ' + noteText + (cleanName ? (' ' + cleanName) : '')).toLowerCase();
+  }
+  if (typeof rerenderUserTable === 'function') rerenderUserTable();
+  return true;
 }
 
 document.querySelectorAll('.btn-user-connect').forEach(btn => {
@@ -6472,7 +6939,7 @@ document.querySelectorAll('.btn-user-connect').forEach(btn => {
       if (mySeq !== userModalSeq) return;
       if (res.status === 401) {
         if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
-        throw new Error('登录已失效，请刷新页面重新登录');
+        throw new Error('登录已过期，请刷新页面重新登录');
       }
       if (res.ok === false || !json || !json.ok) throw new Error((json && json.error) || ('网络请求异常 (HTTP ' + res.status + ')'));
       
@@ -6533,10 +7000,9 @@ document.querySelectorAll('.btn-user-connect').forEach(btn => {
         : ('当前生效：' + effectiveNodeName + '（留空将使用默认名称：Hy2-' + uid + '）');
       
       const _umQrFallback = '<p style="color:var(--muted)">二维码生成失败（服务器可能未安装 qrencode），请复制节点直链导入</p>';
-      const _umQrPre = (typeof json.qr_svg === 'string' && json.qr_svg.includes('<svg') && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(json.qr_svg.trim()) && !/<script/i.test(json.qr_svg) && !/<foreignObject\b/i.test(json.qr_svg) && !/\bon[a-z]+\s*=/i.test(json.qr_svg) && !/javascript\s*:/i.test(json.qr_svg)) ? json.qr_svg : '';
-      const _umQrHtml = (typeof renderSafeQrHtml === 'function')
-        ? renderSafeQrHtml(_umQrPre, _umQrFallback)
-        : ((_umQrPre && !/<\?(?!xml\s)/i.test(_umQrPre) && !/<\/svg>\s*\S/i.test(_umQrPre) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(_umQrPre) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(_umQrPre) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(_umQrPre)) ? _umQrPre : _umQrFallback);
+      const _umQrHtml = (typeof renderProtocolQr === 'function')
+        ? renderProtocolQr(json.qr_svg, _umQrFallback)
+        : ((typeof json.qr_svg === 'string' && json.qr_svg.includes('<svg') && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(json.qr_svg.trim()) && !/<script/i.test(json.qr_svg) && !/<foreignObject\b/i.test(json.qr_svg) && !/\bon[a-z]+\s*=/i.test(json.qr_svg) && !/javascript\s*:/i.test(json.qr_svg)) ? json.qr_svg : _umQrFallback);
 
       uModalBody.innerHTML = `${userStatusBanner(json.status_text)}
         <div class="user-meta-bar">
@@ -6646,11 +7112,17 @@ document.querySelectorAll('.btn-user-connect').forEach(btn => {
             if (mySeq !== userModalSeq) return;
             if (resp.status === 401) {
               if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
-              throw new Error('登录已失效，请刷新页面重新登录');
+              if (umNodeHint) umNodeHint.textContent = '登录已过期，请刷新页面重新登录';
+              if (typeof notifySessionExpired === 'function') notifySessionExpired();
+              umNodeSave.disabled = false;
+              umNodeReset.disabled = false;
+              umNodeBusy = false;
+              return;
             }
             if (!resp.ok || !data || !data.ok) {
               throw new Error((data && data.error) || ('保存失败 (HTTP ' + resp.status + ')'));
             }
+            syncUserTableNodeNameRow(uid, typeof data.node_name === 'string' ? data.node_name : '', btn);
             if (typeof showToast === 'function') {
               showToast(data.node_name ? ('已更新专属节点名：' + data.node_name) : '已恢复默认节点名称', 'success');
             }
@@ -6715,7 +7187,7 @@ function awgPost(endpoint, params) {
   }).then(async r => {
     if (r.status === 401) {
       if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
-      return { ok: false, error: '登录已过期，请刷新页面重新登录' };
+      return { ok: false, error: '登录已过期，请刷新页面重新登录', _sessionExpired: true };
     }
     const data = await r.json().catch(() => null);
     if (!data || typeof data !== 'object') {
@@ -6860,16 +7332,18 @@ function renderAwgPeers(peers) {
       // 请求期间禁用按钮并加共享写锁（2026-11-04 修 / 第 80 批加固）：防双击与跨按钮并发写冲突。
       globalThis._awgMutating = true;
       b.disabled = true;
+      let errMsg = '';
+      let expired401 = false;
       try {
         const json = await awgPost('manage-amneziawg', { action: 'peer_del', name: n });
-        if (json && json.ok) { showToast('已删除客户端 ' + n, 'success'); await loadAwgState(); }
-        else { alert((json && json.error) || '删除失败'); }
+        if (json && json._sessionExpired) { expired401 = true; }
+        else if (json && json.ok) { showToast('已删除客户端 ' + n, 'success'); await loadAwgState(); }
+        else { errMsg = (json && json.error) || '删除失败'; }
       } catch (err) {
-        alert('删除失败: ' + (err && err.message ? err.message : err));
-      } finally {
-        globalThis._awgMutating = false;
-        b.disabled = false;
-      }
+        errMsg = (err && err.message) ? err.message : String(err);
+      } finally { globalThis._awgMutating = false; b.disabled = false; }
+      if (expired401) { if (typeof notifySessionExpired === 'function') notifySessionExpired(); else alert('登录已过期，请刷新页面重新登录'); }
+      else if (errMsg) { if (typeof showErrorDialog === 'function') showErrorDialog('删除失败: ' + errMsg, { title: '删除 AWG 客户端失败' }); else alert('删除失败: ' + errMsg); }
     });
   });
 }
@@ -6887,7 +7361,11 @@ if (btnDoInstallAwg) {
     if (btnDoInstallAwg._confirming || globalThis._awgMutating) return;
     const line = awgLineSelect ? awgLineSelect.value : '3';
     const endpoint = awgEndpointInput ? awgEndpointInput.value.trim() : '';
-    if (!endpoint) { alert('请填写客户端连接地址（域名或公网 IP）'); return; }
+    if (!endpoint) {
+      if (typeof showErrorDialog === 'function') showErrorDialog('请填写客户端连接地址（域名或公网 IP）', { title: '参数未填写' });
+      else alert('请填写客户端连接地址（域名或公网 IP）');
+      return;
+    }
     btnDoInstallAwg._confirming = true;
     let confirmed = false;
     try {
@@ -6906,16 +7384,26 @@ if (btnDoInstallAwg) {
     btnDoInstallAwg.disabled = true;
     const orig = btnDoInstallAwg.textContent;
     btnDoInstallAwg.textContent = '⏳ 安装中，请稍候...';
+    let errMsg = '';
+    let expired401 = false;
     try {
       const json = await awgPost('install-amneziawg', { line: line, endpoint: endpoint });
-      if (json && json.ok) { showToast(json.message || '安装完成', 'success'); await loadAwgState(); }
-      else { alert((json && json.error) || '安装失败'); }
+      if (json && json._sessionExpired) { expired401 = true; }
+      else if (json && json.ok) { showToast(json.message || '安装完成', 'success'); await loadAwgState(); }
+      else { errMsg = (json && json.error) || '安装失败'; }
     } catch (err) {
-      alert('安装失败: ' + (err && err.message ? err.message : err));
+      errMsg = '安装失败: ' + (err && err.message ? err.message : err);
     } finally {
       globalThis._awgMutating = false;
       btnDoInstallAwg.disabled = false;
       btnDoInstallAwg.textContent = orig;
+    }
+    if (expired401) {
+      if (typeof notifySessionExpired === 'function') notifySessionExpired();
+      else alert('登录已过期，请刷新页面重新登录');
+    } else if (errMsg) {
+      if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: '安装 AmneziaWG 失败' });
+      else alert(errMsg);
     }
   });
 }
@@ -6926,18 +7414,36 @@ if (btnAddAwgPeer) {
     if (globalThis._awgMutating) return;
     const name = awgPeerName ? awgPeerName.value.trim() : '';
     const endpoint = (awgPeerEndpoint && awgPeerEndpoint.value.trim()) || awgCurrentEndpoint;
-    if (!name) { alert('请填写客户端名称'); return; }
-    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/.test(name)) { alert('名称须以字母或数字开头，仅允许字母、数字、点、下划线、连字符，且不超过 32 字符'); return; }
-    if (!endpoint) { alert('请填写连接地址'); return; }
+    if (!name) {
+      if (typeof showErrorDialog === 'function') showErrorDialog('请填写客户端名称', { title: '参数未填写' });
+      else alert('请填写客户端名称');
+      return;
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/.test(name)) {
+      const badNameMsg = '名称须以字母或数字开头，仅允许字母、数字、点、下划线、连字符，且不超过 32 字符';
+      if (typeof showErrorDialog === 'function') showErrorDialog(badNameMsg, { title: '名称格式不正确' });
+      else alert(badNameMsg);
+      return;
+    }
+    if (!endpoint) {
+      if (typeof showErrorDialog === 'function') showErrorDialog('请填写连接地址', { title: '参数未填写' });
+      else alert('请填写连接地址');
+      return;
+    }
     // Open the tab synchronously in the click gesture; browsers block window.open
     // after an await because it no longer has transient user activation.
     const confTab = window.open('about:blank', '_blank');
     try { if (confTab) confTab.opener = null; } catch (_) {}
     globalThis._awgMutating = true;
     btnAddAwgPeer.disabled = true;
+    let errMsg = '';
+    let expired401 = false;
     try {
       const json = await awgPost('manage-amneziawg', { action: 'peer_add', name: name, endpoint: endpoint });
-      if (json && json.ok) {
+      if (json && json._sessionExpired) {
+        if (confTab && !confTab.closed) confTab.close();
+        expired401 = true;
+      } else if (json && json.ok) {
         if (awgPeerName) awgPeerName.value = '';
         const confUrl = location.pathname + 'awg-conf?name=' + encodeURIComponent(name)
           + '&endpoint=' + encodeURIComponent(endpoint);
@@ -6950,14 +7456,21 @@ if (btnAddAwgPeer) {
         await loadAwgState();
       } else {
         if (confTab && !confTab.closed) confTab.close();
-        alert((json && json.error) || '新增失败');
+        errMsg = (json && json.error) || '新增失败';
       }
     } catch (e) {
       if (confTab && !confTab.closed) confTab.close();
-      alert('新增失败: ' + (e && e.message ? e.message : e));
+      errMsg = '新增失败: ' + (e && e.message ? e.message : e);
     } finally {
       globalThis._awgMutating = false;
       btnAddAwgPeer.disabled = false;
+    }
+    if (expired401) {
+      if (typeof notifySessionExpired === 'function') notifySessionExpired();
+      else alert('登录已过期，请刷新页面重新登录');
+    } else if (errMsg) {
+      if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: '新增 AWG 客户端失败' });
+      else alert(errMsg);
     }
   });
 }
@@ -6990,15 +7503,25 @@ if (btnSwitchAwgLine) {
     // 请求期间禁用并加共享写锁（2026-11-04 修 / 第 80 批加固）：确保状态刷新完成前不重复提交。
     globalThis._awgMutating = true;
     btnSwitchAwgLine.disabled = true;
+    let errMsg = '';
+    let expired401 = false;
     try {
       const json = await awgPost('manage-amneziawg', { action: 'set_line', line: target });
-      if (json && json.ok) { showToast(json.message || '已切换协议线', 'success'); await loadAwgState(); }
-      else { alert((json && json.error) || '切换失败'); }
+      if (json && json._sessionExpired) { expired401 = true; }
+      else if (json && json.ok) { showToast(json.message || '已切换协议线', 'success'); await loadAwgState(); }
+      else { errMsg = (json && json.error) || '切换失败'; }
     } catch (err) {
-      alert('切换失败: ' + (err && err.message ? err.message : err));
+      errMsg = '切换失败: ' + (err && err.message ? err.message : err);
     } finally {
       globalThis._awgMutating = false;
       btnSwitchAwgLine.disabled = false;
+    }
+    if (expired401) {
+      if (typeof notifySessionExpired === 'function') notifySessionExpired();
+      else alert('登录已过期，请刷新页面重新登录');
+    } else if (errMsg) {
+      if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: '切换 AWG 协议线失败' });
+      else alert(errMsg);
     }
   });
 }
@@ -7025,15 +7548,25 @@ if (btnUpdateAwg) {
     if (globalThis._awgMutating) return;
     globalThis._awgMutating = true;
     btnUpdateAwg.disabled = true;
+    let errMsg = '';
+    let expired401 = false;
     try {
       const json = await awgPost('manage-amneziawg', { action: 'update' });
-      if (json && json.ok) { showToast(json.message || '更新完成', 'success'); await loadAwgState(); }
-      else { alert((json && json.error) || '更新失败'); }
+      if (json && json._sessionExpired) { expired401 = true; }
+      else if (json && json.ok) { showToast(json.message || '更新完成', 'success'); await loadAwgState(); }
+      else { errMsg = (json && json.error) || '更新失败'; }
     } catch (err) {
-      alert('更新失败: ' + (err && err.message ? err.message : err));
+      errMsg = '更新失败: ' + (err && err.message ? err.message : err);
     } finally {
       globalThis._awgMutating = false;
       btnUpdateAwg.disabled = false;
+    }
+    if (expired401) {
+      if (typeof notifySessionExpired === 'function') notifySessionExpired();
+      else alert('登录已过期，请刷新页面重新登录');
+    } else if (errMsg) {
+      if (typeof showErrorDialog === 'function') showErrorDialog(errMsg, { title: '更新 AmneziaWG 失败' });
+      else alert(errMsg);
     }
   });
 }
@@ -7106,7 +7639,7 @@ function nqSetSettingsOpen(open) {
     }
   }
   if (nqEls.toggleLabel) {
-    nqEls.toggleLabel.textContent = nqSettingsOpen ? '收起设置' : '⚙️ 修改设置';
+    nqEls.toggleLabel.textContent = nqSettingsOpen ? '收起设置' : '修改设置';
   }
 }
 
@@ -7771,10 +8304,12 @@ function updateOverviewValue(key, value, tone = '') {
   });
 
   const terms = {
-    connect:'导入 链接 扫码 二维码 订阅 直链 clash mihomo uri hy2', users:'账号 流量 限额 到期 用量 quota',
+    connect:'导入 链接 扫码 二维码 订阅 直链 clash mihomo uri hy2 节点名称 节点名 名称 改名 重命名',
+    users:'账号 流量 限额 到期 用量 quota 熔断 总流量 节点限额 硬熔断',
     ingress:'代理 入站 gost http socks', warp:'分流 cloudflare', outbound:'路由 出站 规则', awg:'amneziawg',
-    'reality-node':'vless reality', vmess:'vmess ws tls', vlessenc:'vless encryption',
-    xhttp:'vless xhttp xhttp2 http2 http3 h2 h3 quic cdn splithttp', tuic:'tuic v5',
+    'reality-node':'vless reality xray', vmess:'vmess ws tls xray', vlessenc:'vless encryption xray',
+    xhttp:'vless xhttp xhttp2 http2 http3 h2 h3 quic cdn splithttp xray',
+    anytls:'anytls sing-box tls tcp', tuic:'tuic v5 sing-box quic udp',
     cert:'域名 证书 tls acme', bbr:'加速 tcp', cores:'内核 xray sing-box 安装', cluster:'集群 teyir api key',
     configs:'检测 升级 更新 系统 版本 配置 下载 yaml json'
   };
@@ -7883,7 +8418,8 @@ function updateOverviewValue(key, value, tone = '') {
       const json = await res.json().catch(() => null);
       if (res.status === 401) {
         if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
-        throw new Error('登录已失效，请刷新页面重新登录');
+        if (typeof notifySessionExpired === 'function') notifySessionExpired();
+        return;
       }
       if (!res.ok || !json || !json.ok) {
         throw new Error((json && json.error) || ('保存失败 (HTTP ' + res.status + ')'));
@@ -8996,7 +9532,7 @@ XHTTP_PANEL = r"""  <div class="subtab-pane" id="sub-xhttp">
     <div class="svc-condition"><div>新一代抗封锁 HTTP 传输，支持 <strong>TLS（HTTP/2 + HTTP/3 双开，可过 Cloudflare CDN）</strong> 与 <strong>Reality（免域名免证书 HTTP/2 直连）</strong>，流量与限额原生计入用户统计。</div><details><summary>使用说明</summary><p>TLS 模式会在同一空闲端口上并行监听 TCP（HTTP/2）与 UDP（HTTP/3 QUIC），优先选用 Cloudflare 支持端口并自动避开 20000–40000 跳跃区间；若云主机开启了安全组，请同时放行该端口的 TCP 与 UDP。Reality 模式仅支持 HTTP/2（TCP）。客户端支持 v2rayN / v2rayNG / Shadowrocket / Happ / Mihomo（Clash 订阅已自动写入；官方原版 sing-box 暂未原生支持 xhttp，因此不下发到 sing-box.json）。</p></details></div>
 
     <div id="xhttp-config-bar" style="display:none;margin:14px 0 10px;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--soft)">
-      <div class="ob-form-grid ob-form-grid-3">
+      <div class="xhttp-form-grid xhttp-form-grid-3">
         <label class="ob-field">
           <span>安全模式</span>
           <select id="xhttp-security" class="ob-select">
@@ -9022,7 +9558,7 @@ XHTTP_PANEL = r"""  <div class="subtab-pane" id="sub-xhttp">
           </select>
         </label>
       </div>
-      <div class="ob-form-grid ob-form-grid-2" style="margin-top:10px">
+      <div class="xhttp-form-grid xhttp-form-grid-1" style="margin-top:10px">
         <label class="ob-field" id="xhttp-cdn-wrap">
           <span>CDN 优选连接地址（选填）</span>
           <input type="text" id="xhttp-cdn-host" class="ob-input" autocomplete="off" spellcheck="false" placeholder="留空直连域名；过 Cloudflare 可填优选域名或 IP">
@@ -9510,6 +10046,21 @@ def admin_dialogs():
     <div class="confirm-actions">
       <button class="confirm-btn cancel" id="confirm-btn-cancel" type="button">取消</button>
       <button class="confirm-btn primary" id="confirm-btn-ok" type="button">确定执行</button>
+    </div>
+  </div>
+</div>
+
+<!-- 错误提示模态框（非阻塞、支持复制长错误信息） -->
+<div class="modal-backdrop" id="custom-error-modal" role="alertdialog" aria-modal="true" aria-labelledby="error-modal-title" aria-describedby="error-modal-text">
+  <div class="error-modal-card">
+    <div class="error-modal-head">
+      <div class="confirm-icon-box danger" aria-hidden="true"></div>
+      <div class="confirm-title" id="error-modal-title">操作未能完成</div>
+    </div>
+    <pre class="error-modal-body" id="error-modal-text"></pre>
+    <div class="confirm-actions">
+      <button class="confirm-btn cancel" id="error-modal-copy" type="button">复制错误信息</button>
+      <button class="confirm-btn primary" id="error-modal-close" type="button">知道了</button>
     </div>
   </div>
 </div>

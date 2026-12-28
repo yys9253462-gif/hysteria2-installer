@@ -49,7 +49,8 @@ extract_fn() {
 }
 
 for fn in port_owner detect_webserver_squatting find_cert_in_webserver \
-          pem_cert_count _cert_key_usable _accept_cert_pair _nginx_cert_candidates; do
+          pem_cert_count _cert_key_usable _accept_cert_pair _nginx_cert_candidates \
+          is_valid_domain is_valid_email setup_acme_certificate; do
     _f="$(extract_fn "$fn")"
     if [[ -z "$_f" ]]; then
         echo "❌ 未能从 install.sh 提取到函数 $fn（脚本结构变了？）" >&2
@@ -195,7 +196,7 @@ rm -rf "$_probe"
 
 echo
 echo "=== 5) 🔴 端口被占时 setup_acme_certificate 必须绕开内置 ACME ==="
-_src="$(sed -n '/^setup_acme_certificate() {/,/^}/p' "$INSTALL_SH")"
+_src="$(extract_fn setup_acme_certificate)"
 if grep -q 'detect_webserver_squatting' <<<"$_src"; then
     ok "setup_acme_certificate 内含端口占用预检"
 else
@@ -209,18 +210,46 @@ if [[ -n "$_pre_line" && -n "$_dns_line" && "$_pre_line" -lt "$_dns_line" ]]; th
 else
     bad "端口预检位置不对（pre=${_pre_line:-无} dns=${_dns_line:-无}）"
 fi
-# 复用成功后必须设SNI 为真实域名，且 insecure=false
-if grep -q 'SERVER_NAME="\$SERVER_NAME"' <<<"$_src" && grep -q 'IS_INSECURE="false"' <<<"$_src"; then
-    ok "复用证书时 SNI 设为真实域名且 insecure=false"
+# 行为断言：端口被占且反代已有目标域名完整证书链时，真实运行 setup_acme_certificate，
+# 必须复用证书并将 SERVER_NAME 设为真实域名（绝不残留 www.bing.com）且 IS_INSECURE=false。
+_reuse_dir="$(mktemp -d)"
+_reuse_chain="$_reuse_dir/acme-v02.example.org-dir/hy2-reuse.example.com"
+mkdir -p "$_reuse_chain"
+openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$_reuse_chain/hy2-reuse.example.com.key" \
+    -out "$_reuse_chain/leaf.pem" -days 30 -subj "/CN=hy2-reuse.example.com" >/dev/null 2>&1
+cat "$_reuse_chain/leaf.pem" "$_reuse_chain/leaf.pem" > "$_reuse_chain/hy2-reuse.example.com.crt"
+rm -f "$_reuse_chain/leaf.pem"
+_reuse_rc=0
+(
+    YELLOW=""; PLAIN=""
+    log_info() { :; }; log_warn() { :; }; log_err() { :; }; log_step() { :; }
+    detect_webserver_squatting() { ACRE_PORT_BLOCKER="TCP 80 (caddy)"; return 0; }
+    port_owner() { echo "caddy"; }
+    export CADDY_CERT_ROOT="$_reuse_dir"
+    SERVER_NAME="www.bing.com"
+    IS_INSECURE="true"
+    CERT_TYPE="self_signed"
+    HY2_DOMAIN="hy2-reuse.example.com"
+    HY2_EMAIL="admin@example.com"
+    setup_acme_certificate </dev/null >/dev/null 2>&1
+    _rc=$?
+    printf '%s|%s|%s|%s|%s\n' "$_rc" "${CERT_TYPE:-}" "${SERVER_NAME:-}" "${IS_INSECURE:-}" "${CERT_FILE:-}" > "$_reuse_dir/out"
+    exit "$_rc"
+) || _reuse_rc=$?
+IFS='|' read -r _r_rc _r_type _r_sni _r_insec _r_cert < "$_reuse_dir/out" 2>/dev/null || true
+if [[ "$_reuse_rc" == "0" && "$_r_type" == "custom" && "$_r_sni" == "hy2-reuse.example.com" && "$_r_insec" == "false" && "$_r_cert" == "$_reuse_chain/hy2-reuse.example.com.crt" ]]; then
+    ok "复用证书时 SNI 设为真实域名（${_r_sni}）且 insecure=false"
 else
-    bad "复用分支未正确设置 SNI / IS_INSECURE（客户端仍会要求跳过校验）"
+    bad "复用分支行为异常（rc=${_reuse_rc} type=${_r_type:-空} sni=${_r_sni:-空} insec=${_r_insec:-空} cert=${_r_cert:-空}）"
 fi
+rm -rf "$_reuse_dir"
 
 echo
 echo "=== 6) 🔴 复用失败后不得滑回内置 ACME（必须走 DNS API 兜底）==="
 # 背景：端口被占时内置 ACME 必然失败。早期实现签发失败后直接继续往下走
 # 内置 ACME，白白浪费一轮，末尾报错还会把用户引向"检查网络"的错误方向。
-_acme_src="$(sed -n '/^setup_acme_certificate() {/,/^}/p' "$INSTALL_SH")"
+_acme_src="$(extract_fn setup_acme_certificate)"
 if grep -qE '继续尝试内置 ACME|大概率失败' <<<"$_acme_src"; then
     bad "复用失败后仍在提示「继续尝试内置 ACME」—— 明知必然失败还去试"
 else

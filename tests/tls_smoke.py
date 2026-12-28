@@ -48,13 +48,18 @@ with tempfile.TemporaryDirectory() as directory:
             data = json.loads((root/'portal.json').read_text())
             auth = 'Basic ' + base64.b64encode((access['username']+':'+access['password']).encode()).decode()
             for endpoint in ['', 'qr.svg', 'clash.yaml', 'sing-box.json']:
-                for headers, expected in [({}, 401), ({'Authorization': auth}, 200)]:
+                anon_expected = 200 if endpoint == '' else 401
+                for headers, expected in [({}, anon_expected), ({'Authorization': auth}, 200)]:
                     conn = http.client.HTTPSConnection('127.0.0.1', tls, context=ssl._create_unverified_context(), timeout=3)
                     conn.request('GET', '/'+data['token']+'/'+endpoint, headers=headers)
                     response = conn.getresponse()
-                    assert response.status == expected, (endpoint, response.status)
+                    assert response.status == expected, (endpoint, response.status, expected)
                     assert response.getheader('Cache-Control') == 'no-store'
-                    response.read()
+                    body = response.read().decode('utf-8', errors='replace')
+                    if endpoint == '' and not headers:
+                        assert '<form' in body, '匿名首页应返回登录页表单'
+                        assert access['password'] not in body, '匿名登录页不得泄露门户密码'
+                        assert data['api_key'] not in body, '匿名登录页不得泄露 API Key'
                     conn.close()
             print('PASS: real Hysteria HTTPS + Salamander + authenticated page/QR/subscriptions')
         except Exception:

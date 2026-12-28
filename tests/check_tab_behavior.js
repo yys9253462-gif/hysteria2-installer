@@ -1,9 +1,33 @@
 // Executes the real switchTab/switchSubtab code from the rendered page against a
 // minimal DOM built from the actual markup, to verify group/tab behaviour.
 const fs = require('fs');
-const html = fs.readFileSync('portal-preview.html', 'utf8');
-const script = fs.readFileSync('portal-script.js', 'utf8');
+const path = require('path');
+const { execFileSync } = require('child_process');
 const assert = require('assert');
+
+function loadMarkupAndScript() {
+  if (fs.existsSync('portal-preview.html') && fs.existsSync('portal-script.js')) {
+    return {
+      html: fs.readFileSync('portal-preview.html', 'utf8'),
+      script: fs.readFileSync('portal-script.js', 'utf8'),
+    };
+  }
+  const repoRoot = path.resolve(__dirname, '..');
+  const py = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const raw = execFileSync(py, ['-c', [
+    'import json, sys',
+    'sys.path.insert(0, sys.argv[1])',
+    'import portal',
+    'meta = {"public_ip":"1.2.3.4","server_name":"h.example.com","subscription_port":8443,',
+    '        "listen_port":443,"hop_port_range":"20000-40000","auth_password":"p",',
+    '        "obfs_password":"","cert_type":"acme","is_insecure":False,"pin_sha256":""}',
+    'page = portal.page_html(meta, "hysteria2://x@h:1/", "#s", "{}", "{}", users={}, api_key="k", token="t", session_secret="s")',
+    'print(json.dumps({"html": page, "script": portal.SCRIPT}))',
+  ].join('\n'), repoRoot], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
+  return JSON.parse(raw);
+}
+
+const { html, script } = loadMarkupAndScript();
 
 const start = script.indexOf('function switchSubtab');
 const end = script.indexOf('function genRandom');
@@ -27,6 +51,8 @@ function el(tag, attrs = {}) {
   if (attrs.id) byId[attrs.id] = node;
   node.appendChild = c => { c.parent = node; node._children.push(c); return c; };
   node.addEventListener = () => {};
+  node.setAttribute = (k, v) => { node.attrs[k] = String(v); };
+  node.removeAttribute = k => { delete node.attrs[k]; };
   node.closest = node.closest || null;
   node.querySelector = sel => {
     const all = node.querySelectorAll(sel);
@@ -35,8 +61,13 @@ function el(tag, attrs = {}) {
   node.querySelectorAll = sel => {
     let out = [];
     for (const c of node._children) {
-      if (sel.startsWith('[data-subtab=') && c.dataset.subtab) out.push(c);
-      else if (sel.startsWith('[data-tab=') && c.dataset.tab) out.push(c);
+      if (sel.startsWith('[data-subtab="')) {
+        const want = sel.slice('[data-subtab="'.length, -2);
+        if (c.dataset.subtab === want) out.push(c);
+      } else if (sel.startsWith('[data-tab="')) {
+        const want = sel.slice('[data-tab="'.length, -2);
+        if (c.dataset.tab === want) out.push(c);
+      } else if (sel === '[data-tab]' && c.dataset.tab) out.push(c);
       else if (sel === '.subtab-btn' && c._classes.has('subtab-btn')) out.push(c);
       else if (sel === '.subtab-pane' && c._classes.has('subtab-pane')) out.push(c);
       else if (sel === '.tab-btn' && c._classes.has('tab-btn')) out.push(c);
@@ -76,14 +107,9 @@ for (const m of html.matchAll(/class="tab-btn([^"]*)" data-tab="([a-z]+)"/g)) {
   tabbar.appendChild(b);
 }
 // subtab buttons + panes, attached to their owning pane by document order
-const marks = [];
-for (const m of html.matchAll(/data-subtab="([a-z-]+)"|id="sub-([a-z-]+)"/g)) {
-  marks.push({ sub: m[1], pane: m[2] });
-}
-const paneOrder = panes.map(p => 'pane-' + p[2]);
 let currentPane = null;
 for (const m of html.matchAll(/<div class="tab-pane[^"]*" id="pane-([a-z]+)">|data-subtab="([a-z-]+)"|<div class="subtab-pane([^"]*)" id="sub-([a-z-]+)">/g)) {
-  if (m[1]) { currentPane = doc.querySelector('#none') || all.find(p => p.attrs.id === 'pane-' + m[1]); }
+  if (m[1]) { currentPane = all.find(p => p.attrs.id === 'pane-' + m[1]); }
   else if (m[2]) { const b = el('button', { 'data-subtab': m[2], class: '' }); b.classList.add('subtab-btn'); currentPane.appendChild(b); }
   else if (m[4]) { const p = el('div', { class: m[3], id: 'sub-' + m[4] }); p.classList.add('subtab-pane'); if (m[3].includes('active')) p.classList.add('active'); currentPane.appendChild(p); }
 }
@@ -95,16 +121,18 @@ for (const p of all) {
 
 // --- globals the code expects -------------------------------------------
 const document = {
+  body: el('body'),
   getElementById: id => byId[id] || null,
   querySelectorAll: sel => doc.querySelectorAll(sel),
   querySelector: sel => doc.querySelector(sel),
 };
+const window = { scrollTo() {} };
 const history = { state: null, replaceState(_a, _b, url) { this.state = url; } };
 const location = { hash: '' };
 
-const fn = new Function('document', 'history', 'location',
+const fn = new Function('document', 'window', 'history', 'location',
   tabCode + '\nreturn {switchTab, switchSubtab};');
-const { switchTab, switchSubtab } = fn(document, history, location);
+const { switchTab, switchSubtab } = fn(document, window, history, location);
 
 // --- assertions ----------------------------------------------------------
 const pane = id => document.getElementById('pane-' + id);
@@ -116,6 +144,10 @@ assert.deepStrictEqual(activeSub('reality'), ['sub-reality-node'], 'default subt
 switchTab('proxies', 'awg');
 assert.deepStrictEqual(activeSub('proxies'), ['sub-awg'], 'awg subtab should be sole active');
 assert(history.state === '#proxies/awg', 'hash should record subtab: ' + history.state);
+
+switchTab('reality', 'xhttp');
+assert.deepStrictEqual(activeSub('reality'), ['sub-xhttp'], 'xhttp subtab should be sole active');
+assert(history.state === '#reality/xhttp', 'hash should record xhttp subtab: ' + history.state);
 
 switchTab('reality');
 assert.deepStrictEqual(activeSub('reality'), ['sub-reality-node'], 're-entering group resets to first subtab');
@@ -129,10 +161,6 @@ assert(history.state === '#users', 'panes without subtabs use plain hash: ' + hi
 switchSubtab('reality', 'cert');
 assert.deepStrictEqual(activeSub('reality'), ['sub-cert']);
 
-// every service lives in exactly one subtab
-for (const id of ['proxy-tbody', 'btn-toggle-warp', 'ob-list', 'awg-peer-tbody']) {
-  const owner = all.find(p => p.attrs.id.startsWith('pane-') && p._children.length > 0);
-}
 const counts = all.map(p => [p.attrs.id, p.querySelectorAll('.subtab-pane').length]).filter(x => x[1]);
-assert.deepStrictEqual(counts, [['pane-proxies', 4], ['pane-reality', 3]], 'subtab counts: ' + JSON.stringify(counts));
-console.log('OK: tab/subtab behaviour verified (proxies=4, reality=3)');
+assert.deepStrictEqual(counts, [['pane-proxies', 4], ['pane-reality', 8]], 'subtab counts: ' + JSON.stringify(counts));
+console.log('OK: tab/subtab behaviour verified (proxies=4, reality=8)');

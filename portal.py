@@ -439,8 +439,8 @@ _QR_SVG_LEADING_PROLOG_RE = re.compile(
 )
 
 
-def _normalize_qr_svg(raw, max_bytes=2 * 1024 * 1024):
-    """规范化二维码矢量图：先剥离合法前导标准声明与注释，再经严格白名单解析校验根标签与处理指令。"""
+def _strip_qr_svg_prolog(raw, max_bytes=2 * 1024 * 1024):
+    """解码并剥离二维码矢量图前导 XML 声明与注释，校验大小、文档类型、处理指令与 <svg 根标签。"""
     if isinstance(raw, bytes):
         if not raw or len(raw) > max_bytes:
             return ''
@@ -459,7 +459,13 @@ def _normalize_qr_svg(raw, max_bytes=2 * 1024 * 1024):
         return ''
     if not re.match(r'^<svg(?:\s|>|/)', cleaned, re.IGNORECASE):
         return ''
-    if not _is_safe_svg_payload(cleaned, max_bytes=max_bytes):
+    return cleaned
+
+
+def _normalize_qr_svg(raw, max_bytes=2 * 1024 * 1024):
+    """规范化二维码矢量图：先剥离合法前导标准声明与注释，再经严格白名单解析校验根标签与处理指令。"""
+    cleaned = _strip_qr_svg_prolog(raw, max_bytes=max_bytes)
+    if not cleaned or not _is_safe_svg_payload(cleaned, max_bytes=max_bytes):
         return ''
     return cleaned
 
@@ -505,8 +511,11 @@ def api_error_text(exc):
     持有者不需要也不该看到 /etc/hysteria 下的文件布局；完整原文写进门户日志。
     """
     if type(exc) is RuntimeError:
-        return str(exc)[:300]
-    print('[portal] api error: %s: %s' % (type(exc).__name__, str(exc)[:300]), file=sys.stderr)
+        msg = str(exc)
+        return (msg[:100] + ' ... ' + msg[-195:]) if len(msg) > 300 else msg
+    raw_msg = str(exc)
+    log_msg = (raw_msg[:100] + ' ... ' + raw_msg[-195:]) if len(raw_msg) > 300 else raw_msg
+    print('[portal] api error: %s: %s' % (type(exc).__name__, log_msg), file=sys.stderr)
     return type(exc).__name__
 
 
@@ -1411,7 +1420,11 @@ PRIVATE_REJECT_RULES = [
 #
 # 规则用 routing.rules 的 ip 匹配（不是 domain）：即使客户端不做 DNS 解析、
 # 直接连 IP 也能挡住。block 出站排在 freedom 之前，且是 blackhole。
-XRAY_PRIVATE_REJECT_IPS = [c for c in PRIVATE_REJECT_RULES]
+# Xray 路由器地址解析器会将 ::ffff:a.b.c.d 规约为 4 字节 IPv4 地址（合法掩码上限 32），
+# 若传入 ::ffff:127.0.0.0/104 等映射网段会导致真实 `xray run -test` 退出码 23 拒载；
+# 真机阳性对照证实保留其余 14 条（8 条 IPv4 + 6 条纯 IPv6）仍可完整拦截 ::ffff:127.0.0.1 等映射目标，
+# 同时保持 PRIVATE_REJECT_RULES 22 条原样服务 Hysteria2 / sing-box / GOST。
+XRAY_PRIVATE_REJECT_IPS = [c for c in PRIVATE_REJECT_RULES if not c.lower().startswith('::ffff:')]
 # GOST 代理同样不能当跳板进内网 / 云元数据 / 本机门户与计量端口（2026-11-03 修）。
 # GOST 的 bypass 匹配的是请求里的目标地址，不做解析后检查：解析到内网的域名
 # 仍能穿过，这一点弱于 Xray 的 IPIfNonMatch，SE 实测确认。
@@ -2117,11 +2130,11 @@ def _normalize_ip_literal(raw_val):
 
 
 def _extract_web_source_ip(headers, client_ip=''):
-    """提取门户网页请求真实客户端地址：仅当转发头末跳精确等于可信外层网关（默认 172.19.0.7）时采信网关透传头。"""
+    """提取门户网页请求真实客户端地址：仅当运维显式配置 PORTAL_TRUSTED_CADDY_IP 且转发头末跳精确匹配时采信网关透传头。"""
     if headers is None:
         return client_ip
     hop = _last_forwarded_header_item(headers, 'X-Forwarded-For')
-    trusted_proxy = _normalize_ip_literal(os.environ.get('PORTAL_TRUSTED_CADDY_IP', '172.19.0.7'))
+    trusted_proxy = _normalize_ip_literal(os.environ.get('PORTAL_TRUSTED_CADDY_IP', ''))
     hop_norm = _normalize_ip_literal(hop)
     if trusted_proxy and hop_norm == trusted_proxy:
         caddy_ip = _normalize_ip_literal(_last_forwarded_header_item(headers, 'X-Caddy-Client-IP'))
@@ -3866,7 +3879,150 @@ def _unit_failure_hint(unit, lines=6):
         tail = [line.strip() for line in (out.stdout or '').splitlines() if line.strip()]
     except Exception:
         return ''
-    return ('：' + ' | '.join(line[:140] for line in tail[-3:])) if tail else ''
+    return ('：' + ' | '.join(
+        (line[:40] + '...' + line[-140:]) if len(line) > 180 else line
+        for line in tail[-3:]
+    )) if tail else ''
+
+
+_XRAY_BANNER_VER_RE = re.compile(r'^Xray\s+\d', re.IGNORECASE)
+_XRAY_ERR_KEYWORDS = (
+    'failed', 'error', 'invalid', 'conflict', 'cannot', 'not found',
+    'fatal', 'panic', 'unknown', 'denied', 'already in use', 'broken',
+)
+
+
+def _summarize_xray_error(stderr='', stdout='', max_len=240):
+    """提取子进程报错核心摘要：按换行拼接标准错与标准输出、剥离 Xray 两行横幅、优先错误末行并保留末尾至少 240 字符。"""
+    def _to_text(val):
+        if isinstance(val, bytes):
+            return val.decode('utf-8', errors='replace')
+        return val if isinstance(val, str) else ''
+
+    parts = [p for p in (_to_text(stderr).strip(), _to_text(stdout).strip()) if p]
+    if not parts:
+        return ''
+    raw_lines = [ln.strip() for ln in '\n'.join(parts).splitlines() if ln.strip()]
+    if not raw_lines:
+        return ''
+    filtered = [
+        ln for ln in raw_lines
+        if not _XRAY_BANNER_VER_RE.match(ln)
+        and 'a unified platform for anti-censorship' not in ln.lower()
+    ]
+    lines = filtered or raw_lines
+
+    def _clip_tail(line):
+        if len(line) <= max_len + 43:
+            return line
+        return line[:40] + '...' + line[-max_len:]
+
+    for ln in reversed(lines):
+        low = ln.lower()
+        if any(kw in low for kw in _XRAY_ERR_KEYWORDS):
+            return _clip_tail(ln)
+    return ' | '.join(_clip_tail(ln) for ln in lines[-3:])
+
+
+class _DetailedCalledProcessError(subprocess.CalledProcessError):
+    """保留 CalledProcessError 类型与属性，同时在字符串展示中附带真实 stderr/stdout 尾因与服务日志提示。"""
+
+    def __init__(self, exc, detail=''):
+        super().__init__(exc.returncode, exc.cmd, output=getattr(exc, 'output', None),
+                         stderr=getattr(exc, 'stderr', None))
+        self.detail = detail
+
+    def __str__(self):
+        base = super().__str__()
+        return f'{base}：{self.detail}' if self.detail else base
+
+
+def _wrap_called_process_error(exc, *, service=''):
+    """为 CalledProcessError 附加去横幅后的真实标准错/输出末尾 240 字符；服务重启失败时补充 journal 尾部。"""
+    if not isinstance(exc, subprocess.CalledProcessError):
+        return exc
+    detail = _summarize_xray_error(getattr(exc, 'stderr', ''), getattr(exc, 'output', ''), max_len=240)
+    cmd = exc.cmd if isinstance(exc.cmd, (list, tuple)) else ()
+    if service and len(cmd) >= 2 and str(cmd[0]) == 'systemctl' and str(cmd[1]) in ('restart', 'start', 'is-active'):
+        hint = _unit_failure_hint(service)
+        if hint:
+            hint_body = hint.lstrip('：: ')
+            if hint_body and hint_body not in detail:
+                detail = f'{detail} | {hint_body}' if detail else hint_body
+    if not detail:
+        return exc
+    return _DetailedCalledProcessError(exc, detail)
+
+
+class _RouteConflictError(RuntimeError):
+    """协议管理路由状态冲突（如停用态或非 Reality 模式下执行重置），外层映射为 HTTP 409。"""
+
+
+_meter_xray_mod_cache_lock = threading.Lock()
+_meter_xray_mod_cache = {}
+_DEFAULT_SPEC_FROM_FILE_LOCATION = importlib.util.spec_from_file_location
+
+
+def _load_meter_xray_module(path, mod_name='portal_stats_cfg'):
+    """按解析路径与 (st_mtime_ns, st_size) 缓存动态加载的 usage-meter-xray-config 模块，避免重复 exec_module。"""
+    p = Path(path)
+    try:
+        resolved = str(p.resolve())
+        st = p.lstat()
+        sig = (resolved, st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    # 若测试打桩替换了 spec_from_file_location，不走缓存以确保桩行为生效。
+    use_cache = (sig is not None and importlib.util.spec_from_file_location is _DEFAULT_SPEC_FROM_FILE_LOCATION)
+    if use_cache:
+        with _meter_xray_mod_cache_lock:
+            cached = _meter_xray_mod_cache.get(sig)
+            if cached is not None:
+                return cached
+    spec = importlib.util.spec_from_file_location(mod_name, p)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    if use_cache:
+        with _meter_xray_mod_cache_lock:
+            if len(_meter_xray_mod_cache) >= 8:
+                _meter_xray_mod_cache.clear()
+            _meter_xray_mod_cache[sig] = mod
+    return mod
+
+
+_portal_disk_ver_cache_lock = threading.Lock()
+_portal_disk_ver_cache = {'sig': None, 'ver': PORTAL_VERSION}
+
+
+def _read_portal_disk_version(file_path=None):
+    """按 (路径, st_mtime_ns, st_size) 缓存读取磁盘上 portal.py 的 PORTAL_VERSION，文件未变免逐行重扫。"""
+    p = Path(file_path if file_path is not None else __file__)
+    try:
+        st = p.lstat()
+        sig = (str(p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return PORTAL_VERSION
+    with _portal_disk_ver_cache_lock:
+        if _portal_disk_ver_cache.get('sig') == sig:
+            return _portal_disk_ver_cache.get('ver', PORTAL_VERSION)
+    ver = PORTAL_VERSION
+    try:
+        with p.open(encoding='utf-8', errors='replace') as ver_fp:
+            for line in ver_fp:
+                if line.startswith('PORTAL_VERSION'):
+                    rhs = line.split('=', 1)[1].split('#', 1)[0].strip()
+                    parsed_ver = rhs.strip('"\'')
+                    if parsed_ver:
+                        ver = parsed_ver
+                    break
+    except Exception:
+        ver = PORTAL_VERSION
+    with _portal_disk_ver_cache_lock:
+        _portal_disk_ver_cache['sig'] = sig
+        _portal_disk_ver_cache['ver'] = ver
+    return ver
 
 
 def _atomic_write_text(path, text, *, mode):
@@ -3992,10 +4148,27 @@ def apply_xray_config_transaction(config, config_path='/etc/hysteria/xray.json',
             # ⚠️ 用 getattr 兜一层：capture_output 在个别代理/桩实现下只给
             # returncode，缺属性时绝不能把「预检失败」变成 AttributeError
             # （那样报错反而更看不懂，真因也一起丢了）。
-            raw = (getattr(test, 'stderr', '') or '') + (getattr(test, 'stdout', '') or '')
-            tail = [line for line in raw.strip().splitlines() if line.strip()][-3:]
-            raise RuntimeError('Xray 配置预检失败，原配置未更改' +
-                               ('：' + ' | '.join(line[:160] for line in tail) if tail else ''))
+            _err_raw = getattr(test, 'stderr', '') or ''
+            _out_raw = getattr(test, 'stdout', '') or ''
+            _summarizer = globals().get('_summarize_xray_error')
+            if callable(_summarizer):
+                detail = _summarizer(_err_raw, _out_raw, max_len=240)
+            else:
+                _parts = [p for p in (str(_err_raw).strip(), str(_out_raw).strip()) if p]
+                _raw_lines = [ln.strip() for ln in '\n'.join(_parts).splitlines() if ln.strip()]
+                _flt = [
+                    ln for ln in _raw_lines
+                    if not (ln[:5].lower() == 'xray ' and ln[5:6].isdigit())
+                    and 'a unified platform for anti-censorship' not in ln.lower()
+                ]
+                _lines = _flt or _raw_lines
+                _chosen = next(
+                    (ln for ln in reversed(_lines)
+                     if any(kw in ln.lower() for kw in ('failed', 'error', 'invalid', 'conflict', 'cannot', 'not found', 'fatal'))),
+                    ' | '.join(_lines[-3:]) if _lines else '',
+                )
+                detail = (_chosen[:40] + '...' + _chosen[-240:]) if len(_chosen) > 283 else _chosen
+            raise RuntimeError('Xray 配置预检失败，原配置未更改' + ('：' + detail if detail else ''))
         if restart is None:
             # 停用单个入站时，以预检结束后的状态为准。探测失败或仍在切换中，
             # 不得把未知当作停机，导致磁盘已经删掉入站而运行进程仍接受连接。
@@ -5384,7 +5557,7 @@ def _cert_key_candidates(cert_file):
 
 
 def cert_key_matches(cert_file, key_file):
-    """证书与私钥是否成对：比较二者的公钥指纹。"""
+    """证书与私钥是否成对：直接用标准库 hashlib.sha256 比对二者公钥指纹，省去 2 次 openssl 子进程。"""
     cert_str = str(cert_file) if isinstance(cert_file, (str, os.PathLike)) else ''
     key_str = str(key_file) if isinstance(key_file, (str, os.PathLike)) else ''
     for item in (cert_str, key_str):
@@ -5393,25 +5566,19 @@ def cert_key_matches(cert_file, key_file):
     try:
         pub = subprocess.run(['openssl', 'x509', '-in', cert_str, '-noout', '-pubkey'],
                              capture_output=True, timeout=5)
-        if pub.returncode != 0 or not (pub.stdout or b'').strip():
-            return False
-        pub_digest = subprocess.run(['openssl', 'sha256'], input=pub.stdout,
-                                    capture_output=True, timeout=5)
-        if pub_digest.returncode != 0:
+        pub_bytes = pub.stdout if isinstance(pub.stdout, bytes) else (pub.stdout or '').encode('utf-8', errors='replace')
+        if pub.returncode != 0 or not pub_bytes.strip():
             return False
         prv = subprocess.run(['openssl', 'pkey', '-in', key_str, '-pubout'],
                              capture_output=True, timeout=5)
-        if prv.returncode != 0 or not (prv.stdout or b'').strip():
-            return False
-        prv_digest = subprocess.run(['openssl', 'sha256'], input=prv.stdout,
-                                    capture_output=True, timeout=5)
-        if prv_digest.returncode != 0:
+        prv_bytes = prv.stdout if isinstance(prv.stdout, bytes) else (prv.stdout or '').encode('utf-8', errors='replace')
+        if prv.returncode != 0 or not prv_bytes.strip():
             return False
     except Exception:
         return False
-    a = pub_digest.stdout.split()[-1].lower() if pub_digest.stdout.split() else b''
-    b = prv_digest.stdout.split()[-1].lower() if prv_digest.stdout.split() else b''
-    _empty_sha = b'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+    a = hashlib.sha256(pub_bytes).hexdigest()
+    b = hashlib.sha256(prv_bytes).hexdigest()
+    _empty_sha = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
     return bool(a) and a != _empty_sha and a == b
 
 
@@ -7625,7 +7792,12 @@ def apply_anytls_config(config, config_path, restart=True, run=subprocess.run,
             run(['systemctl', 'restart', service], capture_output=True, timeout=15, check=True)
             run(['systemctl', 'is-active', '--quiet', service],
                 capture_output=True, timeout=5, check=True)
-    except Exception:
+    except Exception as exc:
+        wrapped_exc = exc
+        if isinstance(exc, subprocess.CalledProcessError):
+            _wrap_cpe = globals().get('_wrap_called_process_error')
+            if callable(_wrap_cpe):
+                wrapped_exc = _wrap_cpe(exc, service=service)
         if replaced:
             try:
                 if original is None:
@@ -7642,9 +7814,13 @@ def apply_anytls_config(config, config_path, restart=True, run=subprocess.run,
                         _log_ignored('anytls_rollback_reset_failed', rf_exc)
                     run(['systemctl', 'restart', service], capture_output=True, timeout=15, check=True)
                 except Exception as rollback_exc:
+                    _wrap_rb = globals().get('_wrap_called_process_error')
+                    _rb_disp = _wrap_rb(rollback_exc, service=service) if callable(_wrap_rb) else rollback_exc
                     raise RuntimeError(
                         '%s restart failed and the previous config was restored, but its service could not be restarted: %s'
-                        % (service, rollback_exc)) from rollback_exc
+                        % (service, _rb_disp)) from rollback_exc
+        if wrapped_exc is not exc:
+            raise wrapped_exc from exc
         raise
     finally:
         try:
@@ -8601,9 +8777,23 @@ def xhttp_clients(data):
             continue
         clients.append({'id': reality_uuid_for_user(uid), 'email': uid})
     if not clients:
-        clients = [{'id': str(uuid.uuid5(uuid.NAMESPACE_URL, 'hy2-portal-xhttp-placeholder')),
-                    'email': 'placeholder'}]
+        # 对齐 Reality / VMess / VLESS-Enc：空用户表使用随机 v4 占位 UUID，
+        # 绝不暴露全局固定公开凭据；由 _stable_xray_clients 原位复用保稳避免重复重启。
+        clients = [{'id': str(uuid.uuid4()), 'email': 'placeholder'}]
     return clients
+
+
+def _clean_reality_key(value):
+    """清洗 X25519 Reality 公钥/私钥标量：按 _REALITY_KEY_RE 放行合法 Base64 字符（含 / 与 =）。"""
+    if not isinstance(value, str):
+        return ''
+    s = value.strip()
+    if not s:
+        return ''
+    key_re = globals().get('_REALITY_KEY_RE')
+    if key_re is not None:
+        return s if key_re.match(s) else ''
+    return s if re.fullmatch(r'[A-Za-z0-9_=+/-]{1,128}', s) else ''
 
 
 def _xhttp_public_params(xcfg):
@@ -8635,7 +8825,12 @@ def _xhttp_public_params(xcfg):
             out['cdn_host'] = cdn
     else:
         dest_sni = _clean_host_scalar(xcfg.get('dest_sni'))
-        pbk = _clean_host_scalar(xcfg.get('public_key'))
+        _key_clean = globals().get('_clean_reality_key')
+        pbk = _key_clean(xcfg.get('public_key')) if callable(_key_clean) else (
+            xcfg.get('public_key').strip()
+            if isinstance(xcfg.get('public_key'), str) and _REALITY_KEY_RE.match(xcfg.get('public_key').strip())
+            else ''
+        )
         sid = _clean_host_scalar(xcfg.get('short_id'))
         if dest_sni:
             out['dest_sni'] = dest_sni
@@ -8701,7 +8896,12 @@ def xhttp_uri_for_user(xcfg, user_id, public_ip, label=None, variant=None):
     # Reality + XHTTP（仅 HTTP/2）
     host = _clean_host_scalar(public_ip)
     dest_sni = _clean_host_scalar(xcfg.get('dest_sni'))
-    pbk = _clean_host_scalar(xcfg.get('public_key'))
+    _key_clean = globals().get('_clean_reality_key')
+    pbk = _key_clean(xcfg.get('public_key')) if callable(_key_clean) else (
+        xcfg.get('public_key').strip()
+        if isinstance(xcfg.get('public_key'), str) and _REALITY_KEY_RE.match(xcfg.get('public_key').strip())
+        else ''
+    )
     sid = _clean_host_scalar(xcfg.get('short_id'))
     if not (host and dest_sni and pbk and sid):
         return ''
@@ -9627,6 +9827,10 @@ def protocol_port_in_use(port, proto, data, xray_config=None, exclude_key=None):
         if isinstance(section, dict) and section.get('enabled') is False:
             continue
         if isinstance(section, dict) and (key not in ('anytls_config', 'tuic_config') or section.get('enabled')):
+            if key in ('reality_config', 'vmess_config', 'vlessenc_config', 'anytls_config') and proto == 'udp':
+                continue
+            if key == 'tuic_config' and proto == 'tcp':
+                continue
             if key == 'xhttp_config':
                 h2_on, h3_on = _xhttp_effective_versions(section)
                 if (proto == 'tcp' and not h2_on) or (proto == 'udp' and not h3_on):
@@ -9653,8 +9857,8 @@ def protocol_port_in_use(port, proto, data, xray_config=None, exclude_key=None):
                                XHTTP_H3_INBOUND_TAG: 'xhttp_config'}[tag]
                 if section_key != exclude_key:
                     return True
-    for service, cfg_key in ((ANYTLS_SERVICE, 'anytls_config'), (TUIC_SERVICE, 'tuic_config')):
-        if exclude_key == cfg_key:
+    for service, cfg_key, svc_proto in ((ANYTLS_SERVICE, 'anytls_config', 'tcp'), (TUIC_SERVICE, 'tuic_config', 'udp')):
+        if exclude_key == cfg_key or proto != svc_proto:
             continue
         config_path = Path('/etc/hysteria') / (ANYTLS_CONFIG_NAME if service == ANYTLS_SERVICE else TUIC_CONFIG_NAME)
         if _systemd_state(service) == 'active' and (config_path.is_symlink() or config_path.exists()):
@@ -10022,7 +10226,12 @@ def _apply_xray_access_snapshot_locked(root, xj, snapshot, blocked, cfg_path, me
         if not epoch:raise RuntimeError('missing Reality runtime epoch')
         _ACCESS_APPLIED[str(root)]=(signature,epoch)
         return True
-    except Exception:
+    except Exception as exc:
+        wrapped_exc = exc
+        if isinstance(exc, subprocess.CalledProcessError):
+            _wrap_cpe = globals().get('_wrap_called_process_error')
+            if callable(_wrap_cpe):
+                wrapped_exc = _wrap_cpe(exc, service='xray')
         if replaced:
             restored=False
             try:
@@ -10037,6 +10246,8 @@ def _apply_xray_access_snapshot_locked(root, xj, snapshot, blocked, cfg_path, me
                     subprocess.run(['systemctl','restart','xray'],capture_output=True,timeout=12)
                 except (OSError, subprocess.SubprocessError) as rb_exc:
                     _log_ignored('xray_access_rollback', rb_exc)
+        if wrapped_exc is not exc:
+            raise wrapped_exc from exc
         raise
     finally:
         try:
@@ -10186,11 +10397,17 @@ def apply_xray_config_with_meter(config, config_path, meter_cfg_path, portal_dir
             if not 1 <= stats_port <= 65535:
                 raise ValueError('统计接口端口越界')
             stats_path = Path(portal_dir) / 'usage-meter-xray-config-20261007-v1.py'
-            spec = importlib.util.spec_from_file_location('portal_stats_cfg', stats_path)
-            if spec is None or spec.loader is None:
-                raise RuntimeError('无法加载计量配置模块')
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            _loader = globals().get('_load_meter_xray_module')
+            if callable(_loader):
+                mod = _loader(stats_path, 'portal_stats_cfg')
+                if mod is None:
+                    raise RuntimeError('无法加载计量配置模块')
+            else:
+                spec = importlib.util.spec_from_file_location('portal_stats_cfg', stats_path)
+                if spec is None or spec.loader is None:
+                    raise RuntimeError('无法加载计量配置模块')
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
             config = mod.add_stats(config, stats_port)
     config = add_private_network_guard(config)
     # ⚠️ 必须用模块级 `_unit_suspended`，不能直接调 `unit_suspended`。
@@ -10300,14 +10517,18 @@ def _reality_public_params(rcfg):
     return out
 
 
-def managed_inbound_active(config, tag):
-    """托管入站必须有已安装核心和运行证据，磁盘残留配置不代表在线。"""
+def managed_inbound_active(config, tag, *, xray_state=None, tcp_ports=None, udp_ports=None, listen_probe_ok=None):
+    """托管入站必须有已安装核心和对应协议层的运行监听证据，磁盘残留配置不代表在线。
+
+    支持透传复用 xray_state / tcp_ports / udp_ports / listen_probe_ok，消除高频接口的重复子进程派生；
+    XHTTP_H3_INBOUND_TAG 仅核验 UDP 监听表，其余 Xray 入站仅核验 TCP 监听表。
+    """
     if not Path('/usr/local/bin/xray').is_file():
         return False
     idx, inbound = managed_inbound_index(config, tag)
     if idx < 0:
         return False
-    state = _systemd_state('xray')
+    state = _systemd_state('xray') if xray_state is None else xray_state
     if state and state != 'active':
         return False
     # 已运行服务仍需对应端口监听；非 systemd 环境同样沿用只读探测。
@@ -10315,46 +10536,44 @@ def managed_inbound_active(config, tag):
         port = int(inbound.get('port', 0))
     except (TypeError, ValueError):
         return False
-    listening = _listening_ports()
+    h3_tag = globals().get('XHTTP_H3_INBOUND_TAG', 'vless-xhttp-h3-in')
+    is_udp = (tag == h3_tag)
+    if is_udp and udp_ports is not None:
+        target_ports = udp_ports
+        probe_ok = True if listen_probe_ok is None else bool(listen_probe_ok)
+    elif (not is_udp) and tcp_ports is not None:
+        target_ports = tcp_ports
+        probe_ok = True if listen_probe_ok is None else bool(listen_probe_ok)
+    else:
+        _lp_cur = globals().get('_listening_ports')
+        _lp_def = globals().get('_DEFAULT_LISTENING_PORTS')
+        _by_proto = globals().get('_listening_ports_by_proto_detail')
+        if _lp_cur is _lp_def and callable(_by_proto):
+            _tcp, _udp, _ok = _by_proto()
+            globals()['_LISTEN_PROBE_OK'] = _ok
+            target_ports = _udp if is_udp else _tcp
+            probe_ok = _ok
+        else:
+            target_ports = _listening_ports()
+            probe_ok = globals().get('_LISTEN_PROBE_OK', True)
     # ss 完全不可用时无法证实端口，但服务是 active（或环境里没有 systemd，
     # state 为空）且配置里有该入站 —— 宁可继续下发节点，
     # 也不能把「探测不了」当成「没在运行」。
-    if globals().get('_LISTEN_PROBE_OK', True) is False and state in ('active', ''):
+    if probe_ok is False and state in ('active', ''):
         return True
-    return port in listening
+    return port in target_ports
 
 
-def _listening_ports():
-    """读出「当前已被监听」的 TCP/UDP 端口集合。
+def _listening_ports_by_proto_detail():
+    """分协议层探测内核监听表，返回 (tcp_ports, udp_ports, ok)。
 
-    ⚠️ 为什么用 `ss` 而不是 `socket.bind()` 探测（2026-10-04 遵循既有教训）：
-    本文件里 gost 那段代码明确记着一条血泪——
-        「BUGFIX: 不再用 socket bind 做端口探测 (在某些环境会卡住)」
-    所以这里沿用同一条路线：**只读地看内核里已有的监听表**，不主动 bind。
-    好处是不卡、无副作用、也不需要 root 之外的任何能力。
-
-    返回 set；`ss` 不可用或输出异常时返回**空集**——
-    调用方据此退回到「只避开内置黑名单」，而不是直接失败。
-    （宁可少避开一个端口，也不该让整个 Reality 配置生成不出来。）
+    区分 TCP 与 UDP 端口集，避免 XHTTP H2/H3 同端口下跨层误判活跃态或选口冲突；
+    ok 表示至少有一个 ss 调用成功，用于区分「空监听」与「ss 不可用」。
     """
-    ports, ok = _listening_ports_detail()
-    # 记录本次探测是否真的成功：调用方据此区分「没有端口在监听」与
-    # 「ss 不可用读不到」。用模块级变量而不是改返回值，保持既有调用方不变。
-    global _LISTEN_PROBE_OK
-    _LISTEN_PROBE_OK = ok
-    return ports
-
-
-def _listening_ports_detail():
-    """返回 (端口集合, 是否至少有一个 ss 调用成功)。
-
-    区分「真的没有端口在监听」与「ss 不可用读不到」很重要：
-    前者应当如实反映，后者如果当成空集，会让订阅生成把**所有** Xray 协议
-    判成未运行、静默只下发 Hy2（2026-10-29 修）。
-    """
-    ports = set()
+    tcp_ports = set()
+    udp_ports = set()
     ok = False
-    for flag in ('-lntH', '-lunH'):
+    for flag, bucket in (('-lntH', tcp_ports), ('-lunH', udp_ports)):
         try:
             result = subprocess.run(['ss', flag], capture_output=True, text=True,
                                     encoding='utf-8', errors='replace', timeout=5)
@@ -10375,8 +10594,105 @@ def _listening_ports_detail():
             if tail.isascii() and tail.isdigit():
                 port_num = int(tail)
                 if 1 <= port_num <= 65535:
-                    ports.add(port_num)
-    return ports, ok
+                    bucket.add(port_num)
+    return tcp_ports, udp_ports, ok
+
+
+def _listening_ports_by_proto():
+    """返回分协议层监听端口二元组 (tcp_ports, udp_ports)，并同步更新 _LISTEN_PROBE_OK。"""
+    tcp_ports, udp_ports, ok = _listening_ports_by_proto_detail()
+    global _LISTEN_PROBE_OK
+    _LISTEN_PROBE_OK = ok
+    return tcp_ports, udp_ports
+
+
+def _listening_ports():
+    """读出「当前已被监听」的 TCP/UDP 端口并集（保持既有调用与单测兼容）。"""
+    ports, ok = _listening_ports_detail()
+    # 记录本次探测是否真的成功：调用方据此区分「没有端口在监听」与
+    # 「ss 不可用读不到」。用模块级变量而不是改返回值，保持既有调用方不变。
+    global _LISTEN_PROBE_OK
+    _LISTEN_PROBE_OK = ok
+    return ports
+
+
+_DEFAULT_LISTENING_PORTS = _listening_ports
+
+
+def _listening_ports_detail():
+    """返回 (TCP/UDP 端口并集, 是否至少有一个 ss 调用成功)。
+
+    区分「真的没有端口在监听」与「ss 不可用读不到」很重要：
+    前者应当如实反映，后者如果当成空集，会让订阅生成把**所有** Xray 协议
+    判成未运行、静默只下发 Hy2（2026-10-29 修）。
+    """
+    tcp_ports, udp_ports, ok = _listening_ports_by_proto_detail()
+    return (tcp_ports | udp_ports), ok
+
+
+def _probe_listen_snapshot():
+    """单次探测监听快照，返回 (tcp_ports, udp_ports, probe_ok)，兼容测试对 _listening_ports 打桩。"""
+    _lp_cur = globals().get('_listening_ports')
+    _lp_def = globals().get('_DEFAULT_LISTENING_PORTS')
+    _by_proto = globals().get('_listening_ports_by_proto_detail')
+    if _lp_cur is _lp_def and callable(_by_proto):
+        tcp_ports, udp_ports, ok = _by_proto()
+        globals()['_LISTEN_PROBE_OK'] = ok
+        return tcp_ports, udp_ports, ok
+    flat = _listening_ports()
+    return flat, flat, globals().get('_LISTEN_PROBE_OK', True)
+
+
+def _managed_inbound_active_with_snap(cfg, tag, xray_state, tcp_ports, udp_ports, probe_ok, *, fn=None):
+    """调用 managed_inbound_active 并透传快照；若单测将其打桩为 2 参函数则自动降级。"""
+    checker = fn if callable(fn) else managed_inbound_active
+    try:
+        return checker(
+            cfg, tag,
+            xray_state=xray_state, tcp_ports=tcp_ports, udp_ports=udp_ports, listen_probe_ok=probe_ok,
+        )
+    except TypeError:
+        return checker(cfg, tag)
+
+
+def _collect_xray_probe_snapshot(xray_path='/etc/hysteria/xray.json'):
+    """单次读取 xray.json、查询 xray 服务状态并探测 TCP/UDP 监听表，供多协议复用。"""
+    cfg = _read_xray_json(xray_path)
+    if cfg is None:
+        return {'xray_cfg': None, 'xray_state': None, 'tcp_ports': None, 'udp_ports': None, 'listen_probe_ok': None}
+    state = _systemd_state('xray')
+    tcp_ports, udp_ports, ok = _probe_listen_snapshot()
+    return {
+        'xray_cfg': cfg,
+        'xray_state': state,
+        'tcp_ports': tcp_ports,
+        'udp_ports': udp_ports,
+        'listen_probe_ok': ok,
+    }
+
+
+def _call_active_xray_with_snap(fn, snap):
+    """透传单次 xray 快照给 _active_*_config；遇单测 0 参桩自动无参回落。"""
+    if not callable(fn):
+        return None
+    if isinstance(snap, dict):
+        try:
+            return fn(**snap)
+        except TypeError:
+            return fn()
+    return fn()
+
+
+def _active_xray_protocols_bundle(reality_fn, vmess_fn, vlessenc_fn, xhttp_fn=None,
+                                  xray_path='/etc/hysteria/xray.json'):
+    """单次读取 xray.json 与监听快照并采集四个 Xray 协议的激活配置。"""
+    snap = _collect_xray_probe_snapshot(xray_path)
+    return {
+        'reality': _call_active_xray_with_snap(reality_fn, snap),
+        'vmess': _call_active_xray_with_snap(vmess_fn, snap),
+        'vlessenc': _call_active_xray_with_snap(vlessenc_fn, snap),
+        'xhttp': _call_active_xray_with_snap(xhttp_fn, snap) if callable(xhttp_fn) else None,
+    }
 
 
 # Reality 自动选端口时**永不使用**的端口。
@@ -10505,13 +10821,24 @@ def _pick_reality_port(preferred=None, extra_blocked=None, default=None, own_act
                '当前监听 %s）' % (_REALITY_PORT_CANDIDATES, sorted(listening)[:12]))
 
 
-# XHTTP 候选端口：优先 Cloudflare 支持的 HTTPS 端口（全部在 20000 以下，天然避开 Hy2 UDP 跳跃段）
-_XHTTP_PORT_CANDIDATES = [2096, 2053, 2083, 2087, 8443, 9443, 5443, 8444]
+# XHTTP 候选端口：优先 Cloudflare 支持的 HTTPS 端口（全部在 20000 以下，天然避开 Hy2 UDP 跳跃段；
+# 8443 在 _REALITY_RESERVED_PORTS 中保留给订阅端口，不列入新选口候选表）
+_XHTTP_PORT_CANDIDATES = [2096, 2053, 2083, 2087, 9443, 5443, 8444]
 
 
-def _pick_xhttp_port(preferred=None, extra_blocked=None, need_udp=False, hop_range=None, own_active=False):
-    """挑一个 XHTTP 端口：启用 HTTP/3（UDP）时强制避让 20000-40000 及自定义跳跃区间。"""
-    listening = _listening_ports()
+def _pick_xhttp_port(preferred=None, extra_blocked=None, need_udp=False, hop_range=None, own_active=False,
+                     *, need_tcp=True, own_tcp_active=None, own_udp_active=None):
+    """挑一个 XHTTP 端口：分别独立核验新增 TCP/UDP 监听占用，启用 HTTP/3（UDP）时强制避让 20000-40000 及自定义跳跃区间。"""
+    _lp_cur = globals().get('_listening_ports')
+    _lp_def = globals().get('_DEFAULT_LISTENING_PORTS')
+    _by_proto = globals().get('_listening_ports_by_proto')
+    if _lp_cur is _lp_def and callable(_by_proto):
+        tcp_listening, udp_listening = _by_proto()
+    else:
+        flat = _listening_ports()
+        tcp_listening, udp_listening = flat, flat
+    tcp_own = bool(own_active) if own_tcp_active is None else bool(own_tcp_active)
+    udp_own = bool(own_active) if own_udp_active is None else bool(own_udp_active)
     reserved = set(_REALITY_RESERVED_PORTS)
     blocked = set()
     for p in (extra_blocked or ()):
@@ -10538,11 +10865,14 @@ def _pick_xhttp_port(preferred=None, extra_blocked=None, need_udp=False, hop_ran
             return False
         if need_udp and _in_hop(p):
             return False
-        if p == pref and own_active:
-            return True
         if p in reserved and p != pref:
             return False
-        return p not in listening
+        # 分别独立核验新增协议层是否被外部占用：例如仅开 H2 切双开时必须检查 UDP 未被占用，绝不因 H2 活跃而跳过 UDP 检测。
+        if need_tcp and not (p == pref and tcp_own) and (p in tcp_listening):
+            return False
+        if need_udp and not (p == pref and udp_own) and (p in udp_listening):
+            return False
+        return True
 
     if pref and usable(pref):
         return pref, '沿用已配置端口 %d（空闲）' % pref
@@ -10593,7 +10923,10 @@ def reality_client_params(rcfg):
 
 _HOST_FORBIDDEN_CHARS = frozenset('@/?#&=%\\\'"<>[],;!')
 _WS_PATH_FORBIDDEN_CHARS = frozenset('?#\\\'"')
-_RESERVED_SUB_NODE_NAMES = frozenset({'proxy', 'direct', 'reject', 'dns-out', 'block'})
+_RESERVED_SUB_NODE_NAMES = frozenset({
+    'proxy', 'direct', 'reject', 'dns-out', 'block',
+    'global', 'compatible', 'pass', 'reject-drop',
+})
 MAX_CUSTOM_NODE_NAME_LEN = 64
 
 
@@ -11028,7 +11361,12 @@ def artifacts(m, auth_override=None, name_override=None, reality=None, user_id=N
                            'xhttp-opts': {'path': x_path, 'mode': x_mode, 'host': x_sni}}))
         elif x_port and x_sec == 'reality' and x_h2:
             x_sni = _clean_host_scalar(xhttp.get('dest_sni'))
-            x_pbk = _clean_host_scalar(xhttp.get('public_key'))
+            _key_clean = globals().get('_clean_reality_key')
+            x_pbk = _key_clean(xhttp.get('public_key')) if callable(_key_clean) else (
+                xhttp.get('public_key').strip()
+                if isinstance(xhttp.get('public_key'), str) and _REALITY_KEY_RE.match(xhttp.get('public_key').strip())
+                else ''
+            )
             x_sid = _clean_host_scalar(xhttp.get('short_id'))
             if public_ip and x_sni and x_pbk and x_sid:
                 xhttp_proxies.append(dict(
@@ -11193,10 +11531,10 @@ def prepare(meta_path, port, node_api_key=None):
     try:
         qr = subprocess.run(['qrencode', '-t', 'SVG', '-o', '-'], input=uri.encode(),
                             capture_output=True, timeout=20)
-        qr_norm = (_normalize_qr_svg(qr.stdout)
+        _qr_pre = (_strip_qr_svg_prolog(qr.stdout)
                    if (qr.returncode == 0 and qr.stdout
-                       and b'<script' not in qr.stdout.lower()
-                       and _is_safe_svg_payload(qr.stdout)) else '')
+                       and b'<script' not in qr.stdout.lower()) else '')
+        qr_norm = _qr_pre if (_qr_pre and _is_safe_svg_payload(_qr_pre)) else ''
         qr_svg = qr_norm.encode('utf-8')
     except Exception:
         qr_svg = b''
@@ -11281,9 +11619,10 @@ def _render_qr_svg_cached(payload, timeout=10, acquire_timeout=0.2, log_tag='qr_
         _run = run_fn if callable(run_fn) else subprocess.run
         qr = _run(['qrencode', '-t', 'SVG', '-o', '-'],
                   input=text.encode('utf-8'), capture_output=True, timeout=timeout)
-        if qr.returncode == 0 and qr.stdout and _is_safe_svg_payload(qr.stdout):
-            cleaned = _normalize_qr_svg(qr.stdout)
-            if cleaned:
+        if qr.returncode == 0 and qr.stdout:
+            _strip_prolog = globals().get('_strip_qr_svg_prolog')
+            cleaned = _strip_prolog(qr.stdout) if callable(_strip_prolog) else _normalize_qr_svg(qr.stdout)
+            if cleaned and (not callable(_strip_prolog) or _is_safe_svg_payload(cleaned)):
                 with _qr_svg_cache_lock:
                     _qr_svg_cache[cache_key] = cleaned
                     _qr_svg_cache.move_to_end(cache_key)
@@ -14205,13 +14544,16 @@ def _make_user_create_routes(
             vlessenc_uri = vlessenc_uri_for_user(
                 ecfg_active, user_id, public_ip,
                 label=resolve_protocol_label(m, 'VLESS-Enc', f"Teyir-VLESS-Enc-{user_id}", user=record)) if ecfg_active else ''
+            _xh_h2, _xh_h3 = (_xhttp_effective_versions(xcfg_active) if xcfg_active else (False, False))
+            _xh_h2_suf = 'XHTTP-H2' if _xh_h3 else 'XHTTP'
             xhttp_uri = xhttp_uri_for_user(
                 xcfg_active, user_id, public_ip,
-                label=resolve_protocol_label(m, 'XHTTP', f"Teyir-XHTTP-{user_id}", user=record)) if xcfg_active else ''
+                label=resolve_protocol_label(m, _xh_h2_suf, f"Teyir-{_xh_h2_suf}-{user_id}", user=record),
+                variant='h2') if (xcfg_active and _xh_h2) else ''
             xhttp_h3_uri = xhttp_uri_for_user(
                 xcfg_active, user_id, public_ip,
                 label=resolve_protocol_label(m, 'XHTTP-H3', f"Teyir-XHTTP-H3-{user_id}", user=record),
-                variant='h3') if xcfg_active else ''
+                variant='h3') if (xcfg_active and _xh_h3) else ''
             anytls_uri = anytls_uri_for_user(
                 acfg_active, user_id,
                 label=resolve_protocol_label(m, 'AnyTLS', f"Teyir-AnyTLS-{user_id}", user=record)) if acfg_active else ''
@@ -14414,9 +14756,11 @@ def _make_user_change_routes(
                         with data_lock:
                             data['_pending_revocations'] = sorted(pending_revocations(data) | {user_id})
                         return self.reply_json(503, {'ok': False, 'error': 'Pending revocation clear save failed; retry required'})
-            # 即使同值也重试权威同步；不得因上次写入已落盘而吞掉重载失败。
+            # 仅修改自定义订阅节点名称（纯元数据变更）无需触发核心配置同步重载，避免核心短暂维护期误返 503；
+            # 其它属性变更或空属性重试仍走权威同步，绝不吞掉重载失败。
             page_ok = durability_uncertain or _refresh_user_page(regenerate_page)
-            if not self._sync_reality_clients():
+            _only_node_name = bool(changes) and set(changes) == {'node_name'}
+            if not _only_node_name and not self._sync_reality_clients():
                 return self.reply_json(503, {'ok': False, 'error': 'Reality sync failed; retry required'})
             if durability_uncertain:
                 return self.reply_json(503, {'ok': False,
@@ -15277,14 +15621,6 @@ def _make_subscription_routes(
                 return self.reply(503, share_unavailable_html(
                     '节点元信息缺失或损坏，请联系管理员检查 client_meta.json').encode('utf-8'),
                     'text/html; charset=utf-8')
-            # 🔴 2026-10-31：这个分享页要跑 qrencode：Hy2 一张（10 秒超时），2026-11-13 起每个
-            # 备用协议再各一张（5 秒超时，最多 5 张），最坏约 35 秒；
-            # 而默认连接死线 30 秒、且并发受 BoundedSemaphore(8) 限制。
-            # 低配机 + 多人同时打开分享页时会在 30 秒整被 watch_deadlines
-            # 掐断，用户看到 "Empty reply from server"，日志只有 BrokenPipe。
-            # 与其它带子进程的端点一致：先续期再干活。
-            if hasattr(self, '_extend_deadline'):
-                self._extend_deadline(60)
             # 密码缺失/被改坏时不能生成链接：空密码会拼出
             # `hysteria2://@host`，客户端导入即失败，页面却显示成功。
             pwd = u_copy.get('password')
@@ -15292,16 +15628,24 @@ def _make_subscription_routes(
                 return self.reply(503, share_unavailable_html(
                     '该账号的密码为空或已损坏，请联系管理员重置密码').encode('utf-8'),
                     'text/html; charset=utf-8')
+            # 分享页需执行协议探测与 qrencode（最坏约 35 秒），在子进程与二维码生成前先续期死线。
+            if hasattr(self, '_extend_deadline'):
+                self._extend_deadline(60)
             try:
                 _xhttp_cfg_fn = _active_xhttp_config
             except NameError:
                 _xhttp_cfg_fn = None
-            protocols = dict(
-                reality=_active_reality_config(), vmess=_active_vmess_config(),
-                vlessenc=_active_vlessenc_config(),
-                xhttp=(_xhttp_cfg_fn() if callable(_xhttp_cfg_fn) else None),
-                anytls=_served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE),
-                tuic=_served_singbox_config(_active_tuic_config(), TUIC_SERVICE))
+            _bundle_fn = globals().get('_active_xray_protocols_bundle')
+            protocols = (
+                _bundle_fn(_active_reality_config, _active_vmess_config, _active_vlessenc_config, _xhttp_cfg_fn)
+                if callable(_bundle_fn) else {
+                    'reality': _active_reality_config(), 'vmess': _active_vmess_config(),
+                    'vlessenc': _active_vlessenc_config(),
+                    'xhttp': _xhttp_cfg_fn() if callable(_xhttp_cfg_fn) else None,
+                }
+            )
+            protocols['anytls'] = _served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE)
+            protocols['tuic'] = _served_singbox_config(_active_tuic_config(), TUIC_SERVICE)
             resolved_name, has_custom_name = resolve_node_name(m, user=u_copy, default_name=f"Hy2-{target_uid}")
             uri, clash_yaml, sing_json = artifacts(
                 m, auth_override=pwd, name_override=resolved_name, user_id=target_uid, **protocols)
@@ -15384,12 +15728,17 @@ def _make_subscription_routes(
                 _xhttp_cfg_fn = _active_xhttp_config
             except NameError:
                 _xhttp_cfg_fn = None
-            protocols = dict(
-                reality=_active_reality_config(), vmess=_active_vmess_config(),
-                vlessenc=_active_vlessenc_config(),
-                xhttp=(_xhttp_cfg_fn() if callable(_xhttp_cfg_fn) else None),
-                anytls=_served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE),
-                tuic=_served_singbox_config(_active_tuic_config(), TUIC_SERVICE))
+            _bundle_fn = globals().get('_active_xray_protocols_bundle')
+            protocols = (
+                _bundle_fn(_active_reality_config, _active_vmess_config, _active_vlessenc_config, _xhttp_cfg_fn)
+                if callable(_bundle_fn) else {
+                    'reality': _active_reality_config(), 'vmess': _active_vmess_config(),
+                    'vlessenc': _active_vlessenc_config(),
+                    'xhttp': _xhttp_cfg_fn() if callable(_xhttp_cfg_fn) else None,
+                }
+            )
+            protocols['anytls'] = _served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE)
+            protocols['tuic'] = _served_singbox_config(_active_tuic_config(), TUIC_SERVICE)
             resolved_name, has_custom_name = resolve_node_name(m, user=u_copy, default_name=f"Hy2-{target_uid}")
             uri, clash_yaml, sing_json = artifacts(
                 m, auth_override=pwd, name_override=resolved_name, user_id=target_uid, **protocols)
@@ -15599,29 +15948,36 @@ def _make_node_info_routes(
 
             mp = Path(meta_path)
             with _meta_lock:
+                if mp.parent.is_symlink() or mp.is_symlink():
+                    return self.reply_json(503, {'ok': False, 'error': '拒绝通过符号链接写入节点元信息'})
+                if not mp.is_file():
+                    return self.reply_json(503, {'ok': False, 'error': '节点元信息文件不存在'})
+                _fl_fn = globals().get('portal_state_file_lock')
+                _fl_ctx = _fl_fn(mp.parent) if callable(_fl_fn) else contextlib.nullcontext()
                 try:
-                    if mp.parent.is_symlink() or mp.is_symlink():
-                        return self.reply_json(503, {'ok': False, 'error': '拒绝通过符号链接写入节点元信息'})
-                    if not mp.is_file():
-                        return self.reply_json(503, {'ok': False, 'error': '节点元信息文件不存在'})
-                    if mp.lstat().st_size > 1024 * 1024:
-                        return self.reply_json(503, {'ok': False, 'error': '节点元信息文件异常过大，拒绝覆写'})
-                    raw_meta = mp.read_bytes().decode('utf-8')
-                    m = json.loads(raw_meta)
+                    with _fl_ctx:
+                        if mp.parent.is_symlink() or mp.is_symlink():
+                            return self.reply_json(503, {'ok': False, 'error': '拒绝通过符号链接写入节点元信息'})
+                        if not mp.is_file():
+                            return self.reply_json(503, {'ok': False, 'error': '节点元信息文件不存在'})
+                        if mp.lstat().st_size > 1024 * 1024:
+                            return self.reply_json(503, {'ok': False, 'error': '节点元信息文件异常过大，拒绝覆写'})
+                        raw_meta = mp.read_bytes().decode('utf-8')
+                        m = json.loads(raw_meta)
+                        if not isinstance(m, dict) or not (_clean_host_scalar(m.get('server_name')) or _clean_host_scalar(m.get('public_ip'))):
+                            return self.reply_json(503, {'ok': False, 'error': '节点元信息缺失或损坏，拒绝覆写'})
+                        if clean_nn:
+                            m['node_name'] = clean_nn
+                        else:
+                            m.pop('node_name', None)
+                        try:
+                            atomic_write_private(mp, json.dumps(m, ensure_ascii=False, indent=2, allow_nan=False).encode('utf-8'))
+                        except AtomicWriteDurabilityError:
+                            return self.reply_json(503, {'ok': False, 'error': '节点名称已写入但磁盘同步不确定，请刷新确认'})
+                        except Exception:
+                            return self.reply_json(503, {'ok': False, 'error': '保存节点名称失败，请检查磁盘权限与空间'})
                 except Exception:
                     return self.reply_json(503, {'ok': False, 'error': '读取节点元信息失败，请检查 client_meta.json'})
-                if not isinstance(m, dict) or not (_clean_host_scalar(m.get('server_name')) or _clean_host_scalar(m.get('public_ip'))):
-                    return self.reply_json(503, {'ok': False, 'error': '节点元信息缺失或损坏，拒绝覆写'})
-                if clean_nn:
-                    m['node_name'] = clean_nn
-                else:
-                    m.pop('node_name', None)
-                try:
-                    atomic_write_private(mp, json.dumps(m, ensure_ascii=False, indent=2, allow_nan=False).encode('utf-8'))
-                except AtomicWriteDurabilityError:
-                    return self.reply_json(503, {'ok': False, 'error': '节点名称已写入但磁盘同步不确定，请刷新确认'})
-                except Exception:
-                    return self.reply_json(503, {'ok': False, 'error': '保存节点名称失败，请检查磁盘权限与空间'})
 
             if callable(regenerate_page):
                 if not _refresh_user_page(regenerate_page):
@@ -15674,6 +16030,7 @@ def _make_node_info_routes(
                 }
             # 协议是否真的在服务，以 xray.json 里有没有托管入站为准 ——
             # data 里的配置是「上次生成成功」的残留，停用后仍在。
+            # 单次读 xray.json、单次取 xray 服务状态与分协议监听快照，复用于全部 5 个入站核验。
             try:
                 _xp = Path('/etc/hysteria/xray.json')
                 _xst = _xp.lstat()
@@ -15682,11 +16039,22 @@ def _make_node_info_routes(
                 _xcfg = json.loads(_xp.read_bytes().decode('utf-8', errors='replace'))
                 if not isinstance(_xcfg, dict):
                     raise ValueError('xray.json 顶层非对象')
-                d_snap['vmess_inbound'] = managed_inbound_active(_xcfg, VMESS_INBOUND_TAG)
-                d_snap['reality_inbound'] = managed_inbound_active(_xcfg, REALITY_INBOUND_TAG)
-                d_snap['vlessenc_inbound'] = managed_inbound_active(_xcfg, VLESSENC_INBOUND_TAG)
-                d_snap['xhttp_h2_inbound'] = managed_inbound_active(_xcfg, XHTTP_INBOUND_TAG)
-                d_snap['xhttp_h3_inbound'] = managed_inbound_active(_xcfg, XHTTP_H3_INBOUND_TAG)
+                _probe_fn = globals().get('_probe_listen_snapshot')
+                _check_snap = globals().get('_managed_inbound_active_with_snap')
+                if callable(_probe_fn) and callable(_check_snap):
+                    _xr_st = _systemd_state('xray')
+                    _tcp_p, _udp_p, _lp_ok = _probe_fn()
+                    d_snap['vmess_inbound'] = _check_snap(_xcfg, VMESS_INBOUND_TAG, _xr_st, _tcp_p, _udp_p, _lp_ok, fn=managed_inbound_active)
+                    d_snap['reality_inbound'] = _check_snap(_xcfg, REALITY_INBOUND_TAG, _xr_st, _tcp_p, _udp_p, _lp_ok, fn=managed_inbound_active)
+                    d_snap['vlessenc_inbound'] = _check_snap(_xcfg, VLESSENC_INBOUND_TAG, _xr_st, _tcp_p, _udp_p, _lp_ok, fn=managed_inbound_active)
+                    d_snap['xhttp_h2_inbound'] = _check_snap(_xcfg, XHTTP_INBOUND_TAG, _xr_st, _tcp_p, _udp_p, _lp_ok, fn=managed_inbound_active)
+                    d_snap['xhttp_h3_inbound'] = _check_snap(_xcfg, XHTTP_H3_INBOUND_TAG, _xr_st, _tcp_p, _udp_p, _lp_ok, fn=managed_inbound_active)
+                else:
+                    d_snap['vmess_inbound'] = managed_inbound_active(_xcfg, VMESS_INBOUND_TAG)
+                    d_snap['reality_inbound'] = managed_inbound_active(_xcfg, REALITY_INBOUND_TAG)
+                    d_snap['vlessenc_inbound'] = managed_inbound_active(_xcfg, VLESSENC_INBOUND_TAG)
+                    d_snap['xhttp_h2_inbound'] = managed_inbound_active(_xcfg, XHTTP_INBOUND_TAG)
+                    d_snap['xhttp_h3_inbound'] = managed_inbound_active(_xcfg, XHTTP_H3_INBOUND_TAG)
             except Exception:
                 d_snap['vmess_inbound'] = False
                 d_snap['reality_inbound'] = False
@@ -15754,20 +16122,23 @@ def _make_node_info_routes(
             _hop_tuple = clean_hop_range(m.get('hop_port_range'))
             _hop_text = ('%d-%d' % _hop_tuple) if _hop_tuple else ''
 
-            # 节点门户自身版本：流式扫描 __file__ 命中 PORTAL_VERSION 即停，
-            # 避免旧版 [:80] 截断漏掉定义及整文件读入内存；不可读时回落模块常量。
-            portal_version = PORTAL_VERSION
-            try:
-                with Path(__file__).open(encoding='utf-8', errors='replace') as _ver_fp:
-                    for line in _ver_fp:
-                        if line.startswith('PORTAL_VERSION'):
-                            rhs = line.split('=', 1)[1].split('#', 1)[0].strip()
-                            parsed_ver = rhs.strip('"\'')
-                            if parsed_ver:
-                                portal_version = parsed_ver
-                            break
-            except Exception:
+            # 节点门户自身版本：按文件 mtime/size 缓存扫描结果，避免每次 /capabilities 重扫源码。
+            _disk_ver_fn = globals().get('_read_portal_disk_version')
+            if callable(_disk_ver_fn):
+                portal_version = _disk_ver_fn(__file__)
+            else:
                 portal_version = PORTAL_VERSION
+                try:
+                    with Path(__file__).open(encoding='utf-8', errors='replace') as _ver_fp:
+                        for line in _ver_fp:
+                            if line.startswith('PORTAL_VERSION'):
+                                rhs = line.split('=', 1)[1].split('#', 1)[0].strip()
+                                parsed_ver = rhs.strip('"\'')
+                                if parsed_ver:
+                                    portal_version = parsed_ver
+                                break
+                except Exception:
+                    portal_version = PORTAL_VERSION
 
             # 端口一律经 _valid_port（2026-11-03 修）：任何一个协议段的端口被改坏成
             # 字符串，旧写法 int() 抛异常，整个 capabilities 回 500，控制台看不到这台节点。
@@ -16486,12 +16857,20 @@ def _make_upgrade_routes(
                             or not isinstance(cfg.get('address'), str) or not cfg['address'].strip()):
                         return self.reply_json(500, {'ok': False,
                             'error': 'usage-meter-config.json 缺少有效的 reality 配置（binary/address）'})
-                    spec = importlib.util.spec_from_file_location('reality_online_config', Path(__file__).parent / 'usage-meter-xray-config-20261007-v1.py')
-                    if spec is None or spec.loader is None:
-                        return self.reply_json(500, {'ok': False,
-                            'error': '缺少计量配置模块 usage-meter-xray-config-20261007-v1.py'})
-                    module = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(module)
+                    _online_mod_path = Path(__file__).parent / 'usage-meter-xray-config-20261007-v1.py'
+                    _mod_loader = globals().get('_load_meter_xray_module')
+                    if callable(_mod_loader):
+                        module = _mod_loader(_online_mod_path, 'reality_online_config')
+                        if module is None:
+                            return self.reply_json(500, {'ok': False,
+                                'error': '缺少计量配置模块 usage-meter-xray-config-20261007-v1.py'})
+                    else:
+                        spec = importlib.util.spec_from_file_location('reality_online_config', _online_mod_path)
+                        if spec is None or spec.loader is None:
+                            return self.reply_json(500, {'ok': False,
+                                'error': '缺少计量配置模块 usage-meter-xray-config-20261007-v1.py'})
+                        module = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(module)
                     try:
                         with _try_core_operation(core_operation_lock), core_operation_file_lock(), reality_apply_lock:
                             _require_owned_xray_unit()
@@ -16743,7 +17122,7 @@ def _make_core_admin_routes(
                  'version': version_of('/usr/local/bin/hysteria', ['version'], r'Version:\s*v?([\w.\-]+)'),
                  'service': 'hysteria-server', 'installable': False,
                  'manage': 'configs', 'note': '主协议核心，升级请在「系统与版本」'},
-                {'id': 'xray', 'name': 'Xray-core', 'used_by': ['VLESS-Reality', 'VMess', 'VLESS Encryption'],
+                {'id': 'xray', 'name': 'Xray-core', 'used_by': ['VLESS-Reality', 'VMess', 'VLESS Encryption', 'VLESS-XHTTP'],
                  'version': version_of('/usr/local/bin/xray', ['version'], r'Xray\s+v?([\w.\-]+)'),
                  'service': 'xray', 'installable': True, 'manage': 'reality/reality-node'},
                 {'id': 'sing-box', 'name': 'sing-box', 'used_by': ['AnyTLS', 'TUIC'],
@@ -17997,10 +18376,29 @@ def _make_amnezia_routes(
                         with data_lock:
                             tuic_cfg = config_section(data, 'tuic_config')
                             tuic_port = _valid_port(tuic_cfg.get('port')) if tuic_cfg.get('enabled') else 0
+                            xhttp_cfg = config_section(data, 'xhttp_config')
+                            xhttp_h3_port = (
+                                _valid_port(xhttp_cfg.get('port'))
+                                if (xhttp_cfg.get('enabled') and _xhttp_effective_versions(xhttp_cfg)[1])
+                                else 0
+                            )
                     except NameError:
                         tuic_port = 0
+                        xhttp_h3_port = 0
                     if tuic_port and port_num == tuic_port:
                         return self.reply_json(400, {'ok': False, 'error': f'端口 {port_num} 已被 TUIC 协议占用，请更换其它 UDP 端口'})
+                    if xhttp_h3_port and port_num == xhttp_h3_port:
+                        return self.reply_json(400, {'ok': False, 'error': f'端口 {port_num} 已被 VLESS-XHTTP (HTTP/3) 占用，请更换其它 UDP 端口'})
+                    # 同步核验运行态 xray.json 中的 XHTTP HTTP/3 UDP 入站，防止磁盘状态与运行态短暂偏差时撞口。
+                    try:
+                        _awg_xcfg = _read_xray_json(Path('/etc/hysteria/xray.json'))
+                        if isinstance(_awg_xcfg, dict):
+                            _, _h3_ib = managed_inbound_index(_awg_xcfg, XHTTP_H3_INBOUND_TAG)
+                            _h3_disk_port = _valid_port(_h3_ib.get('port')) if isinstance(_h3_ib, dict) else 0
+                            if _h3_disk_port and port_num == _h3_disk_port:
+                                return self.reply_json(400, {'ok': False, 'error': f'端口 {port_num} 已被 VLESS-XHTTP (HTTP/3) 占用，请更换其它 UDP 端口'})
+                    except Exception:
+                        pass
                 if unit_suspended(AWG_SVC_NAME):
                     return self.reply_json(409, {'ok': False, 'error': '节点因流量超额停用中，请在控制台恢复节点后再安装 AmneziaWG'})
                 # 安装要下载控制脚本与校验两个二进制（总超时 420 秒），先申请重型死线槽再联网。
@@ -19626,9 +20024,11 @@ def _make_egress_routes(
 
 def _make_reality_config_routes(
     *, accounts, data, data_lock, save_data, portal_path, meta_path, unit_suspended,
-    close_protocol_port, reality_apply_lock,
+    close_protocol_port, reality_apply_lock, traffic_suspend_lock=None,
 ):
     """生成与应用 Reality 配置，沿用本节点的 Xray 写锁。"""
+    if traffic_suspend_lock is None:
+        traffic_suspend_lock = threading.RLock()
     class RealityConfigRoutes:
         def _generate_and_apply_reality(self, restart=True, force=False, refuse_if_suspended=False):
             """生成（或刷新）Reality 的服务端配置。
@@ -19746,8 +20146,11 @@ def _make_reality_config_routes(
                     'dest_sni': dest_sni, 'port': listen_port, 'enabled': True,
                 }
                 new_rcfg['uuid'] = reality_uuid_for_user(MASTER_USER_ID)
+                _rpl_fn = globals().get('resolve_protocol_label')
+                _r_lbl = (_rpl_fn(m, 'Reality', 'Teyir-VLESS-Reality')
+                          if callable(_rpl_fn) else 'Teyir-VLESS-Reality')
                 new_rcfg['uri'] = reality_uri_for_user(new_rcfg, MASTER_USER_ID, public_ip,
-                                                       label='Teyir-VLESS-Reality')
+                                                       label=_r_lbl)
 
                 _, _prev_in = (managed_inbound_index(previous_xray, REALITY_INBOUND_TAG)
                                if previous_xray is not None else (-1, None))
@@ -19818,11 +20221,17 @@ def _make_reality_config_routes(
                             if not _stats_port:
                                 raise ValueError('统计接口端口不合法')
                             _stats_path = Path(__file__).parent / 'usage-meter-xray-config-20261007-v1.py'
-                            _stats_spec = importlib.util.spec_from_file_location('portal_stats_cfg', _stats_path)
-                            if _stats_spec is None or _stats_spec.loader is None:
-                                raise RuntimeError('无法加载计量配置模块')
-                            _stats_mod = importlib.util.module_from_spec(_stats_spec)
-                            _stats_spec.loader.exec_module(_stats_mod)
+                            _mod_loader = globals().get('_load_meter_xray_module')
+                            if callable(_mod_loader):
+                                _stats_mod = _mod_loader(_stats_path, 'portal_stats_cfg')
+                                if _stats_mod is None:
+                                    raise RuntimeError('无法加载计量配置模块')
+                            else:
+                                _stats_spec = importlib.util.spec_from_file_location('portal_stats_cfg', _stats_path)
+                                if _stats_spec is None or _stats_spec.loader is None:
+                                    raise RuntimeError('无法加载计量配置模块')
+                                _stats_mod = importlib.util.module_from_spec(_stats_spec)
+                                _stats_spec.loader.exec_module(_stats_mod)
                             xray_json = _stats_mod.add_stats(xray_json, _stats_port)
                     # 统一补内网 / 云元数据拦截（Reality 入站同样适用）。
                     xray_json = add_private_network_guard(xray_json)
@@ -19858,11 +20267,11 @@ def _make_reality_config_routes(
                                         rollback_cfg, config_path=str(xray_path),
                                         binary='/usr/local/bin/xray', restart=False, enable=False)
                     raise
-            # 先放行新端口再回收旧端口：避免放行新端口失败时旧端口已被提前关闭导致节点失联。
-            if not firewall_port(new_rcfg.get('port'), 'tcp', open_=True):
-                raise RuntimeError('Reality 已配置，但防火墙放行端口失败')
-            if old_port and old_port != new_rcfg.get('port'):
-                close_protocol_port(old_port, 'tcp', 'reality_config')
+                # 在协议写锁内先放行新端口再回收旧端口：杜绝换口释放锁后与并发重开同端口竞态误封。
+                if not firewall_port(new_rcfg.get('port'), 'tcp', open_=True):
+                    raise RuntimeError('Reality 已配置，但防火墙放行端口失败')
+                if old_port and old_port != new_rcfg.get('port'):
+                    close_protocol_port(old_port, 'tcp', 'reality_config')
             return desired_inbound['settings']['clients']
 
     return RealityConfigRoutes
@@ -19870,9 +20279,11 @@ def _make_reality_config_routes(
 
 def _make_reality_routes(
     *, accounts, data, data_lock, save_data, regenerate_page, unit_suspended, close_protocol_port,
-    reality_apply_lock,
+    reality_apply_lock, traffic_suspend_lock=None,
 ):
     """Xray 安装与 Reality 启停、重置。"""
+    if traffic_suspend_lock is None:
+        traffic_suspend_lock = threading.RLock()
     class RealityRoutes:
         def _h_post_install_xray(self, prefix):
             """POST /install-xray 的处理逻辑（从 do_POST 机械搬移而来）。"""
@@ -19895,28 +20306,33 @@ def _make_reality_routes(
                             return self.reply_json(409, {'ok': False, 'error': '另一个核心操作正在进行，请稍后再试'})
                         raise
                     try:
-                        if unit_suspended('xray'):
-                            raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再安装并启用 Reality')
-                        if xray_unit_foreign():
-                            return self.reply_json(409, {'ok': False, 'error': XRAY_FOREIGN_ERROR})
-                        ok, msg = install_xray_binary()
-                        if not ok:
-                            return self.reply_json(500, {'ok': False, 'error': msg})
-                        binary_replaced = True
+                        try:
+                            _ts_lock = traffic_suspend_lock
+                        except NameError:
+                            _ts_lock = contextlib.nullcontext()
+                        with _ts_lock:
+                            if unit_suspended('xray'):
+                                raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再安装并启用 Reality')
+                            if xray_unit_foreign():
+                                return self.reply_json(409, {'ok': False, 'error': XRAY_FOREIGN_ERROR})
+                            ok, msg = install_xray_binary()
+                            if not ok:
+                                return self.reply_json(500, {'ok': False, 'error': msg})
+                            binary_replaced = True
 
-                        # 下载二进制耗时较长，写入服务单元与配置前必须在锁内再次复核停用态。
-                        if unit_suspended('xray'):
-                            raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再安装并启用 Reality')
-                        write_xray_unit()
-                        enable_result = subprocess.run(
-                            ['systemctl', 'enable', 'xray'], capture_output=True,
-                            text=True, errors='replace', timeout=30)
-                        if enable_result.returncode != 0:
-                            return self.reply_json(500, {'ok': False, 'error':
-                                'Xray 已安装，但开机自启设置失败：%s' %
-                                ((enable_result.stderr or '').strip()[-300:] or
-                                 'systemctl enable xray exited with %d' % enable_result.returncode)})
-                        self._generate_and_apply_reality(True, refuse_if_suspended=True)
+                            # 下载二进制耗时较长，写入服务单元与配置前必须在锁内再次复核停用态。
+                            if unit_suspended('xray'):
+                                raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再安装并启用 Reality')
+                            write_xray_unit()
+                            enable_result = subprocess.run(
+                                ['systemctl', 'enable', 'xray'], capture_output=True,
+                                text=True, errors='replace', timeout=30)
+                            if enable_result.returncode != 0:
+                                return self.reply_json(500, {'ok': False, 'error':
+                                    'Xray 已安装，但开机自启设置失败：%s' %
+                                    ((enable_result.stderr or '').strip()[-300:] or
+                                     'systemctl enable xray exited with %d' % enable_result.returncode)})
+                            self._generate_and_apply_reality(True, refuse_if_suspended=True)
                         if not self._sync_reality_clients(core_lock_fd=core_lock_fd):
                             return self.reply_json(503, {'ok': False,
                                 'error': 'Reality client synchronization failed; retry required'})
@@ -19994,8 +20410,10 @@ def _make_reality_routes(
                         return self.reply_json(200, {'ok': True, 'active': True, 'message': 'Reality 已经开启'})
                     if action == 'disable':
                         old_reality_port = 0
-                        # 将配置移除、更新 data['reality_config']、save_data() 及异常回滚整体纳入三把锁作用域，
-                        # 严守 data_lock 绝不包住 save_data()，且回滚仅按最新准入名单恢复本协议入站。
+                        port_closed = True
+                        # 将配置移除、更新 data['reality_config']、save_data()、异常回滚及旧端口回收整体纳入锁作用域，
+                        # 严守 data_lock 绝不包住 save_data()，避免释放锁后并发重开同端口被误封；
+                        # set_traffic_suspension 同持 reality_apply_lock 实现与整机停服互斥。
                         with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
                             _require_owned_xray_unit()
                             current = _read_xray_json(xray_path, strict=True)
@@ -20042,17 +20460,22 @@ def _make_reality_routes(
                                             else:
                                                 data.pop('reality_config', None)
                                     raise
+                            port_closed = not old_reality_port or close_protocol_port(
+                                old_reality_port, 'tcp', 'reality_config')
                         # 停用后重建连接页与订阅缓存，避免订阅中残留已关闭的 Reality 节点。
                         regenerate_page()
                         new_active = False
-                        if old_reality_port and not close_protocol_port(
-                                old_reality_port, 'tcp', 'reality_config'):
+                        if not port_closed:
                             return self.reply_json(500, {'ok': False, 'error':
                                 'Reality 已关闭，但旧端口防火墙规则未能回收'})
                     else:
                         if unit_suspended('xray'):
                             return self.reply_json(409, {'ok': False, 'error': '节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动'})
-                        with core_operation_lock, core_operation_file_lock():
+                        try:
+                            _ts_lock = traffic_suspend_lock
+                        except NameError:
+                            _ts_lock = contextlib.nullcontext()
+                        with core_operation_lock, core_operation_file_lock(), _ts_lock:
                             _require_owned_xray_unit()
                             if unit_suspended('xray'):
                                 raise _UnitSuspendedError('节点因流量超额停用中，Reality 将在控制台恢复节点时自动启动')
@@ -20085,7 +20508,11 @@ def _make_reality_routes(
                     # 入锁后严格复核 xray.json 防止与并发 disable 交错复活已停用入站（严禁在锁内发响应）。
                     _reset_still_active = False
                     _reset_read_err = ''
-                    with core_operation_lock, core_operation_file_lock():
+                    try:
+                        _ts_lock = traffic_suspend_lock
+                    except NameError:
+                        _ts_lock = contextlib.nullcontext()
+                    with core_operation_lock, core_operation_file_lock(), _ts_lock:
                         _require_owned_xray_unit()
                         try:
                             cfg_locked = _read_xray_json(xray_path, strict=True)
@@ -20116,20 +20543,37 @@ def _make_reality_routes(
 
                 return self.reply_json(400, {'ok': False, 'error': '未知的 Reality 操作类型，请刷新页面后重试'})
             except (_UnitSuspendedError, _ForeignUnitError) as e:
-                return self.reply_json(409, {'ok': False, 'error': str(e)[:160]})
+                return self.reply_json(409, {'ok': False, 'error': str(e)[:400]})
             except AtomicWriteDurabilityError as e:
-                return self.reply_json(503, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
+                return self.reply_json(503, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:400]})
             except Exception as e:
-                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:160]})
+                return self.reply_json(500, {'ok': False, 'error': ('%s: %s' % (type(e).__name__, str(e)))[:400]})
 
     return RealityRoutes
 
 
+_xhttp_tls_probe_cache_lock = threading.Lock()
+_xhttp_tls_probe_cache = collections.OrderedDict()
+_XHTTP_TLS_PROBE_TTL_SECONDS = 30.0
+_XHTTP_TLS_PROBE_CACHE_MAX = 32
+
+
+def _stat_sig_follow(path):
+    """返回文件跟随符号链接后的 (st_mtime_ns, st_size, st_ino) 签名，不存在或不可读返回 None。"""
+    try:
+        st = os.stat(str(path))
+        return (st.st_mtime_ns, st.st_size, getattr(st, 'st_ino', 0))
+    except OSError:
+        return None
+
+
 def _make_xray_tls_config_routes(
     *, accounts, data, data_lock, save_data, portal_path, meta_path, regenerate_page, unit_suspended,
-    close_protocol_port, reality_apply_lock,
+    close_protocol_port, reality_apply_lock, traffic_suspend_lock=None,
 ):
     """证书复用与 VMess、VLESS Encryption 入站配置。"""
+    if traffic_suspend_lock is None:
+        traffic_suspend_lock = threading.RLock()
     class XrayTLSConfigRoutes:
         def _vmess_certificate(self, domain, protocol='VMess'):
             """挑一张**能对外出示**的证书给 TLS 协议用，返回 (cert, key, sni)。
@@ -20247,8 +20691,9 @@ def _make_xray_tls_config_routes(
             if not Path('/usr/local/bin/xray').exists():
                 raise RuntimeError('Xray 核心未安装')
             # 核心锁必须先于协议锁，避免与撤销路径形成反向锁序；
-            # 将读 old / 读 xray.json / 选口 / 生成或复用 ws_path / 写配置 / save_data() 与异常回滚
-            # 整体纳入三锁作用域（严守 data_lock 仅短暂包裹内存读写，绝不包磁盘或子进程）。
+            # 将读 old / 读 xray.json / 选口 / 生成或复用 ws_path / 写配置 / save_data() / 异常回滚与端口切换
+            # 整体纳入锁作用域（严守 data_lock 仅短暂包裹内存读写，绝不包磁盘或子进程）；
+            # set_traffic_suspension 同样持 reality_apply_lock 保证与整机停服互斥且无死锁。
             with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
                 _require_owned_xray_unit()
                 try:
@@ -20317,8 +20762,10 @@ def _make_xray_tls_config_routes(
                     Path(__file__).parent)
                 new_cfg = {'enabled': True, 'port': listen_port, 'domain': domain, 'sni': sni,
                            'ws_path': ws_path, 'uuid': vmess_uuid_for_user(MASTER_USER_ID)}
+                _rpl_fn = globals().get('resolve_protocol_label')
+                _v_lbl = _rpl_fn(m, 'VMess', 'VMess-WS-' + domain) if callable(_rpl_fn) else ('VMess-WS-' + domain)
                 new_cfg['uri'] = vmess_uri_for_user(new_cfg, MASTER_USER_ID, public_ip,
-                                                    label='VMess-WS-' + domain)
+                                                    label=_v_lbl)
                 with data_lock:
                     old_state = data.get('vmess_config')
                     data['vmess_config'] = new_cfg
@@ -20351,16 +20798,15 @@ def _make_xray_tls_config_routes(
                             else:
                                 data['vmess_config'] = old_state
                     raise
+                if not firewall_port(listen_port, 'tcp', open_=True):
+                    raise RuntimeError('VMess 配置已保存，但防火墙放行端口失败')
+                # 换了端口在锁内收回旧端口放行规则，防止出锁后并发重开同端口被误封。
+                _old_port = _valid_port(old.get('port'))
+                if _old_port and _old_port != listen_port:
+                    close_protocol_port(_old_port, 'tcp', 'vmess_config')
             # 启用后重建页面：连接页的 Clash/sing-box 文本与二维码要立刻
             # 包含新协议，否则要手动刷新页面才看得到（2026-10-29 修）。
             regenerate_page()
-            if not firewall_port(listen_port, 'tcp', open_=True):
-                raise RuntimeError('VMess 配置已保存，但防火墙放行端口失败')
-            # 换了端口要收回旧端口的放行规则，与 Reality 一致（2026-11-03 修）：旧实现只放行
-            # 新端口，旧端口的入站规则一直留着，之后别的服务监听在那里就直接暴露在公网。
-            _old_port = _valid_port(old.get('port'))
-            if _old_port and _old_port != listen_port:
-                close_protocol_port(_old_port, 'tcp', 'vmess_config')
             return new_cfg
 
         def _apply_vlessenc_enable(self):
@@ -20380,8 +20826,9 @@ def _make_xray_tls_config_routes(
             xray_path = Path('/etc/hysteria/xray.json')
             if not Path('/usr/local/bin/xray').exists():
                 raise RuntimeError('Xray 核心未安装')
-            # 读 old / 读 xray.json / 选口 / 生成或复用后量子密钥对 / 读-改-写与 save_data() / 回滚
-            # 统一纳入三锁作用域，防止并发启用撞口或互相覆写已下发密钥。
+            # 读 old / 读 xray.json / 选口 / 生成或复用后量子密钥对 / 读-改-写与 save_data() / 回滚与换口关口
+            # 统一纳入锁作用域，防止并发启用撞口或互相覆写已下发密钥；
+            # set_traffic_suspension 同样持 reality_apply_lock 保证与整机停服互斥且无死锁。
             with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
                 _require_owned_xray_unit()
                 try:
@@ -20455,8 +20902,10 @@ def _make_xray_tls_config_routes(
                     Path(__file__).parent)
                 new_cfg = {'enabled': True, 'port': listen_port, 'domain': domain, 'sni': sni,
                            'decryption': decryption, 'encryption': encryption}
+                _rpl_fn = globals().get('resolve_protocol_label')
+                _e_lbl = _rpl_fn(m, 'VLESS-Enc', 'VLESS-Enc-' + domain) if callable(_rpl_fn) else ('VLESS-Enc-' + domain)
                 new_cfg['uri'] = vlessenc_uri_for_user(new_cfg, MASTER_USER_ID, public_ip,
-                                                       label='VLESS-Enc-' + domain)
+                                                       label=_e_lbl)
                 with data_lock:
                     old_state = data.get('vlessenc_config')
                     data['vlessenc_config'] = new_cfg
@@ -20489,16 +20938,15 @@ def _make_xray_tls_config_routes(
                             else:
                                 data['vlessenc_config'] = old_state
                     raise
+                if not firewall_port(listen_port, 'tcp', open_=True):
+                    raise RuntimeError('VLESS Encryption 配置已保存，但防火墙放行端口失败')
+                # 换了端口在锁内收回旧端口放行规则，防止出锁后并发重开同端口被误封。
+                _old_port = _valid_port(old.get('port'))
+                if _old_port and _old_port != listen_port:
+                    close_protocol_port(_old_port, 'tcp', 'vlessenc_config')
             # 启用后重建页面：连接页的 Clash/sing-box 文本与二维码要立刻
             # 包含新协议，否则要手动刷新页面才看得到（2026-10-29 修）。
             regenerate_page()
-            if not firewall_port(listen_port, 'tcp', open_=True):
-                raise RuntimeError('VLESS Encryption 配置已保存，但防火墙放行端口失败')
-            # 换了端口要收回旧端口的放行规则，与 Reality 一致（2026-11-03 修）：旧实现只放行
-            # 新端口，旧端口的入站规则一直留着，之后别的服务监听在那里就直接暴露在公网。
-            _old_port = _valid_port(old.get('port'))
-            if _old_port and _old_port != listen_port:
-                close_protocol_port(_old_port, 'tcp', 'vlessenc_config')
             return new_cfg
 
         def _xhttp_path(self):
@@ -20510,7 +20958,7 @@ def _make_xray_tls_config_routes(
             return '/' + secrets.token_urlsafe(18).replace('=', '')
 
         def _xhttp_tls_probe(self, m=None):
-            """只读检测本节点是否满足 XHTTP TLS 模式条件（绑定域名 + 可信完整证书链）。"""
+            """只读检测本节点是否满足 XHTTP TLS 模式条件（绑定域名 + 可信完整证书链），带 30 秒 mtime 缓存。"""
             try:
                 meta = m if isinstance(m, dict) else read_meta_file(meta_path)
             except Exception:
@@ -20519,14 +20967,53 @@ def _make_xray_tls_config_routes(
             domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
             if not domain or not _is_dns_name(domain):
                 return False, '', '当前节点未绑定域名（仅可直接使用 Reality 模式；配置域名证书后可切 TLS 支持 HTTP/3 与 CDN）'
+            _stat_fn = globals().get('_stat_sig_follow')
+            _cache_lock = globals().get('_xhttp_tls_probe_cache_lock')
+            _cache = globals().get('_xhttp_tls_probe_cache')
+            _ttl = globals().get('_XHTTP_TLS_PROBE_TTL_SECONDS', 30.0)
+            _cmax = globals().get('_XHTTP_TLS_PROBE_CACHE_MAX', 32)
+            _fn_obj = getattr(self, '_vmess_certificate', None)
+            _fn_id = id(getattr(_fn_obj, '__func__', _fn_obj))
+            _cfg_sig = _stat_fn('/etc/hysteria/config.yaml') if callable(_stat_fn) else None
+            _now = time.monotonic()
+            if callable(_stat_fn) and _cache_lock is not None and _cache is not None:
+                _ckey = (_fn_id, domain)
+                with _cache_lock:
+                    _entry = _cache.get(_ckey)
+                    if _entry is not None and 0 <= _now - _entry['ts'] < _ttl and _entry['cfg_sig'] == _cfg_sig:
+                        _cp_sig = _stat_fn(_entry['cert_path']) if _entry['cert_path'] else None
+                        _kp_sig = _stat_fn(_entry['key_path']) if _entry['key_path'] else None
+                        if _cp_sig is not None and _cp_sig == _entry['cert_sig'] and _kp_sig is not None and _kp_sig == _entry['key_sig']:
+                            _cache.move_to_end(_ckey)
+                            return _entry['result']
             try:
-                self._vmess_certificate(domain, 'XHTTP')
-                return True, domain, ''
+                _cert_f, _key_f, _ = self._vmess_certificate(domain, 'XHTTP')
+                _res = (True, domain, '')
+                if callable(_stat_fn) and _cache_lock is not None and _cache is not None:
+                    _cp_sig = _stat_fn(_cert_f)
+                    _kp_sig = _stat_fn(_key_f)
+                    if _cp_sig is not None and _kp_sig is not None:
+                        _ckey = (_fn_id, domain)
+                        with _cache_lock:
+                            _cache[_ckey] = {
+                                'ts': _now,
+                                'cfg_sig': _cfg_sig,
+                                'cert_path': str(_cert_f),
+                                'cert_sig': _cp_sig,
+                                'key_path': str(_key_f),
+                                'key_sig': _kp_sig,
+                                'result': _res,
+                            }
+                            _cache.move_to_end(_ckey)
+                            while len(_cache) > _cmax:
+                                _cache.popitem(last=False)
+                return _res
             except Exception as exc:
                 return False, domain, str(exc)
 
         def _apply_xhttp_enable(self, security=None, http_version=None, mode=None,
-                                cdn_host=None, dest_sni=None, force_keys=False):
+                                cdn_host=None, dest_sni=None, force_keys=False,
+                                *, require_active=False, require_reality=False):
             """启用或热更新 VLESS-XHTTP（支持 TLS H2+H3 双入站与 Reality H2 直连）。"""
             if not Path('/usr/local/bin/xray').exists():
                 raise RuntimeError('Xray 核心未安装')
@@ -20586,11 +21073,14 @@ def _make_xray_tls_config_routes(
                     clean_cdn_host = cand_cdn.strip('[]')
 
             clean_dest_sni = _clean_host_scalar(old_preview.get('dest_sni')) or 'www.apple.com'
-            if dest_sni is not None and isinstance(dest_sni, str) and dest_sni.strip():
-                cand_sni = dest_sni.strip()
-                if not _REALITY_SNI_RE.match(cand_sni):
-                    raise ValueError('Reality 伪装目标域名格式不合法（示例：www.apple.com）')
-                clean_dest_sni = cand_sni
+            if dest_sni is not None:
+                raw_dsni = dest_sni.strip() if isinstance(dest_sni, str) else ''
+                if not raw_dsni:
+                    clean_dest_sni = 'www.apple.com'
+                else:
+                    if not _REALITY_SNI_RE.match(raw_dsni):
+                        raise ValueError('Reality 伪装目标域名格式不合法（示例：www.apple.com）')
+                    clean_dest_sni = raw_dsni
 
             if sec == 'tls':
                 if not domain or not _is_dns_name(domain):
@@ -20640,17 +21130,37 @@ def _make_xray_tls_config_routes(
                                    if original_config is not None else (-1, None))
                 prev_h2 = copy.deepcopy(_prev_h2_raw) if isinstance(_prev_h2_raw, dict) else None
                 prev_h3 = copy.deepcopy(_prev_h3_raw) if isinstance(_prev_h3_raw, dict) else None
+                _conflict_cls = globals().get('_RouteConflictError') or RuntimeError
+                if require_reality:
+                    _locked_sec = ((prev_h2.get('streamSettings') or {}).get('security')
+                                   if isinstance(prev_h2, dict) else '') or ''
+                    if not (isinstance(prev_h2, dict) and str(_locked_sec).strip().lower() == 'reality'):
+                        raise _conflict_cls('仅 XHTTP 处于已开启的 Reality 模式时支持重置密钥')
+                elif require_active and prev_h2 is None and prev_h3 is None:
+                    raise _conflict_cls('XHTTP 当前未开启；请先开启 XHTTP，再修改参数')
                 old_tcp_port = _valid_port(prev_h2.get('port')) if prev_h2 else 0
                 old_udp_port = _valid_port(prev_h3.get('port')) if prev_h3 else 0
 
                 blocked = managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='xhttp_config', keep_disabled=True)
-                listen_port, reason = _pick_xhttp_port(
-                    preferred=old.get('port'),
-                    extra_blocked=blocked,
-                    need_udp=need_h3,
-                    hop_range=m.get('hop_port_range'),
-                    own_active=bool(prev_h2 or prev_h3),
-                )
+                try:
+                    listen_port, reason = _pick_xhttp_port(
+                        preferred=old.get('port'),
+                        extra_blocked=blocked,
+                        need_udp=need_h3,
+                        hop_range=m.get('hop_port_range'),
+                        own_active=bool(prev_h2 or prev_h3),
+                        need_tcp=need_h2,
+                        own_tcp_active=bool(prev_h2),
+                        own_udp_active=bool(prev_h3),
+                    )
+                except TypeError:
+                    listen_port, reason = _pick_xhttp_port(
+                        preferred=old.get('port'),
+                        extra_blocked=blocked,
+                        need_udp=need_h3,
+                        hop_range=m.get('hop_port_range'),
+                        own_active=bool(prev_h2 or prev_h3),
+                    )
                 if not listen_port:
                     raise RuntimeError(reason)
 
@@ -20768,11 +21278,17 @@ def _make_xray_tls_config_routes(
                     'short_id': short_id,
                 }
                 base_lbl = ('XHTTP-' + (domain or public_ip or 'node'))
+                _rpl_fn = globals().get('resolve_protocol_label')
+                _h2_suf = 'XHTTP-H2' if need_h3 else 'XHTTP'
+                _h2_lbl = (_rpl_fn(m, _h2_suf, (base_lbl + '-H2' if need_h3 else base_lbl))
+                           if callable(_rpl_fn) else (base_lbl + '-H2' if need_h3 else base_lbl))
+                _h3_lbl = (_rpl_fn(m, 'XHTTP-H3', base_lbl + '-H3')
+                           if callable(_rpl_fn) else (base_lbl + '-H3'))
                 h2_uri = xhttp_uri_for_user(new_cfg, MASTER_USER_ID, public_ip,
-                                            label=(base_lbl + '-H2' if need_h3 else base_lbl),
+                                            label=_h2_lbl,
                                             variant='h2') if need_h2 else ''
                 h3_uri = xhttp_uri_for_user(new_cfg, MASTER_USER_ID, public_ip,
-                                            label=base_lbl + '-H3',
+                                            label=_h3_lbl,
                                             variant='h3') if need_h3 else ''
                 new_cfg['h2_uri'] = h2_uri
                 new_cfg['h3_uri'] = h3_uri
@@ -20818,17 +21334,17 @@ def _make_xray_tls_config_routes(
                             else:
                                 data['xhttp_config'] = old_state
                     raise
+                # 放行新端口与回收旧/关闭的传输层端口全部留在三锁内，防止并发重开同端口竞态误封。
+                if need_h2 and not firewall_port(listen_port, 'tcp', open_=True):
+                    raise RuntimeError('XHTTP 配置已保存，但 TCP 防火墙放行端口失败')
+                if need_h3 and not firewall_port(listen_port, 'udp', open_=True):
+                    raise RuntimeError('XHTTP 配置已保存，但 UDP（HTTP/3）防火墙放行端口失败')
+                if old_tcp_port and (old_tcp_port != listen_port or not need_h2):
+                    close_protocol_port(old_tcp_port, 'tcp', None)
+                if old_udp_port and (old_udp_port != listen_port or not need_h3):
+                    close_protocol_port(old_udp_port, 'udp', None)
 
             regenerate_page()
-            if need_h2 and not firewall_port(listen_port, 'tcp', open_=True):
-                raise RuntimeError('XHTTP 配置已保存，但 TCP 防火墙放行端口失败')
-            if need_h3 and not firewall_port(listen_port, 'udp', open_=True):
-                raise RuntimeError('XHTTP 配置已保存，但 UDP（HTTP/3）防火墙放行端口失败')
-            # 换端口或关闭某传输协议时，及时回收旧放行规则
-            if old_tcp_port and (old_tcp_port != listen_port or not need_h2):
-                close_protocol_port(old_tcp_port, 'tcp', None)
-            if old_udp_port and (old_udp_port != listen_port or not need_h3):
-                close_protocol_port(old_udp_port, 'udp', None)
             return new_cfg
 
     return XrayTLSConfigRoutes
@@ -20836,9 +21352,11 @@ def _make_xray_tls_config_routes(
 
 def _make_xray_tls_routes(
     *, accounts, data, data_lock, save_data, regenerate_page, unit_suspended, close_protocol_port,
-    reality_apply_lock,
+    reality_apply_lock, traffic_suspend_lock=None,
 ):
     """VMess 与 VLESS Encryption 请求分发和按标签停用。"""
+    if traffic_suspend_lock is None:
+        traffic_suspend_lock = threading.RLock()
     class XrayTLSRoutes:
         def _h_post_manage_vmess(self, prefix):
             return self._route_manage_xray_tls('vmess')
@@ -20854,7 +21372,7 @@ def _make_xray_tls_routes(
                 body, code, message = _read_admin_body(self)
                 if code is not None:
                     return self.reply_json(code, {'ok': False, 'error': message})
-                form = parse_qs(body)
+                form = parse_qs(body, keep_blank_values=True)
                 action = (form.get('action', ['toggle'])[0] or 'toggle').strip().lower()
                 if action not in ('toggle', 'enable', 'disable', 'apply', 'reset'):
                     return self.reply_json(400, {'ok': False, 'error': '未知的 XHTTP 操作类型，请刷新页面后重试'})
@@ -20875,6 +21393,16 @@ def _make_xray_tls_routes(
                 )
                 if action == 'toggle':
                     action = 'disable' if enabled else 'enable'
+                if action == 'apply' and not enabled:
+                    return self.reply_json(409, {'ok': False, 'error':
+                        'XHTTP 当前未开启；请先开启 XHTTP，再修改参数'})
+                if action == 'reset':
+                    _, _h2_cur = managed_inbound_index(config, XHTTP_INBOUND_TAG) if isinstance(config, dict) else (-1, None)
+                    _h2_sec = ((_h2_cur.get('streamSettings') or {}).get('security')
+                               if isinstance(_h2_cur, dict) else '') or ''
+                    if not (isinstance(_h2_cur, dict) and str(_h2_sec).strip().lower() == 'reality'):
+                        return self.reply_json(409, {'ok': False, 'error':
+                            '仅 XHTTP 处于已开启的 Reality 模式时支持重置密钥'})
                 if action in ('enable', 'apply', 'reset'):
                     if unit_suspended('xray'):
                         return self.reply_json(409, {'ok': False, 'error':
@@ -20887,14 +21415,26 @@ def _make_xray_tls_routes(
                     if action == 'reset':
                         security = 'reality'
                         http_version = 'h2'
-                    cfg = self._apply_xhttp_enable(
-                        security=security,
-                        http_version=http_version,
-                        mode=mode,
-                        cdn_host=cdn_host,
-                        dest_sni=dest_sni,
-                        force_keys=(action == 'reset'),
-                    )
+                    try:
+                        cfg = self._apply_xhttp_enable(
+                            security=security,
+                            http_version=http_version,
+                            mode=mode,
+                            cdn_host=cdn_host,
+                            dest_sni=dest_sni,
+                            force_keys=(action == 'reset'),
+                            require_active=(action == 'apply'),
+                            require_reality=(action == 'reset'),
+                        )
+                    except TypeError:
+                        cfg = self._apply_xhttp_enable(
+                            security=security,
+                            http_version=http_version,
+                            mode=mode,
+                            cdn_host=cdn_host,
+                            dest_sni=dest_sni,
+                            force_keys=(action == 'reset'),
+                        )
                     return self.reply_json(200, {
                         'ok': True,
                         'active': True,
@@ -20908,13 +21448,17 @@ def _make_xray_tls_routes(
                     })
                 if not enabled:
                     return self.reply_json(200, {'ok': True, 'active': False, 'message': 'XHTTP 本来就没有启用'})
-                closed_tcp, closed_udp = self._route_disable_xhttp(xray_path)
+                disable_res = self._route_disable_xhttp(xray_path)
+                if isinstance(disable_res, tuple) and len(disable_res) == 3:
+                    closed_tcp, closed_udp, fw_ok = disable_res
+                else:
+                    closed_tcp, closed_udp = disable_res
+                    fw_ok = True
+                    if closed_tcp and not close_protocol_port(closed_tcp, 'tcp', 'xhttp_config'):
+                        fw_ok = False
+                    if closed_udp and not close_protocol_port(closed_udp, 'udp', 'xhttp_config'):
+                        fw_ok = False
                 regenerate_page()
-                fw_ok = True
-                if closed_tcp and not close_protocol_port(closed_tcp, 'tcp', 'xhttp_config'):
-                    fw_ok = False
-                if closed_udp and not close_protocol_port(closed_udp, 'udp', 'xhttp_config'):
-                    fw_ok = False
                 if not fw_ok:
                     return self.reply_json(500, {'ok': False, 'active': False,
                         'error': 'XHTTP 已停用，但部分端口防火墙规则未能回收'})
@@ -20926,10 +21470,13 @@ def _make_xray_tls_routes(
             except AtomicWriteDurabilityError as exc:
                 return self.reply_json(503, {'ok': False, 'error': str(exc)})
             except Exception as exc:
+                _conflict_cls = globals().get('_RouteConflictError')
+                if _conflict_cls is not None and isinstance(exc, _conflict_cls):
+                    return self.reply_json(409, {'ok': False, 'error': str(exc)})
                 return self.reply_json(500, {'ok': False, 'error': str(exc)})
 
         def _route_disable_xhttp(self, xray_path):
-            """同时移除 XHTTP 的 H2 与 H3 托管入站并安全重载 Xray，失败双入站原子回滚。"""
+            """同时移除 XHTTP 的 H2 与 H3 托管入站并安全重载 Xray，锁内完成关口防并发重开误封，失败双入站原子回滚。"""
             with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
                 _require_owned_xray_unit()
                 current = _read_xray_json(xray_path, strict=True)
@@ -20987,7 +21534,12 @@ def _make_xray_tls_routes(
                                 else:
                                     data.pop('xhttp_config', None)
                         raise
-            return closed_tcp, closed_udp
+                fw_ok = True
+                if closed_tcp and not close_protocol_port(closed_tcp, 'tcp', 'xhttp_config'):
+                    fw_ok = False
+                if closed_udp and not close_protocol_port(closed_udp, 'udp', 'xhttp_config'):
+                    fw_ok = False
+            return closed_tcp, closed_udp, fw_ok
 
         def _route_manage_xray_tls(self, protocol):
             """VMess 和 VLESS Encryption 共用请求校验与停用流程，各自处理启用。"""
@@ -21030,9 +21582,14 @@ def _make_xray_tls_routes(
                                                  'message': f'{label} 本来就没有启用'})
                 config_key = protocol + '_config'
                 make_clients = vmess_clients if is_vmess else vlessenc_clients
-                closed_port = self._route_disable_xray_tls(xray_path, config, tag, config_key, make_clients)
+                dis_res = self._route_disable_xray_tls(xray_path, config, tag, config_key, make_clients)
+                if isinstance(dis_res, tuple) and len(dis_res) == 2:
+                    closed_port, port_closed = dis_res
+                else:
+                    closed_port = dis_res
+                    port_closed = (not closed_port) or bool(close_protocol_port(closed_port, 'tcp', config_key))
                 regenerate_page()
-                if closed_port and not close_protocol_port(closed_port, 'tcp', config_key):
+                if closed_port and not port_closed:
                     return self.reply_json(500, {'ok': False, 'active': False,
                         'error': f'{label} 已停用，但端口防火墙规则未能回收'})
                 return self.reply_json(200, {'ok': True, 'active': False})
@@ -21044,7 +21601,7 @@ def _make_xray_tls_routes(
                 return self.reply_json(500, {'ok': False, 'error': str(exc)})
 
         def _route_disable_xray_tls(self, xray_path, config, tag, config_key, make_clients):
-            """只移除本协议入站并重载共享 Xray。停机期间只写配置，避免重新拉起服务。"""
+            """只移除本协议入站并重载共享 Xray，在锁内回收防火墙端口防并发重开误封；停机期间只写配置。"""
             with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
                 _require_owned_xray_unit()
                 current = _read_xray_json(xray_path, strict=True)
@@ -21091,7 +21648,8 @@ def _make_xray_tls_routes(
                                 else:
                                     data.pop(config_key, None)
                         raise
-            return closed_port
+                port_closed = (not closed_port) or bool(close_protocol_port(closed_port, 'tcp', config_key))
+            return closed_port, port_closed
 
     return XrayTLSRoutes
 
@@ -21102,15 +21660,27 @@ def _make_xray_status_routes(
     """读取四种托管协议的状态，不持有账户或配置写入接口。"""
     class XrayStatusRoutes:
         def _h_get_xhttp_status(self, subpath):
-            """GET /xhttp-status —— 分别核验 H2 与 H3 实际入站并返回双直链与双二维码。"""
+            """GET /xhttp-status —— 单次读 xray.json 与监听快照核验 H2/H3 活跃态，按最新节点名动态生成直链。"""
             if not self.is_authenticated():
                 return _reject_admin_request(self)
             self._extend_deadline(30)
             installed = Path('/usr/local/bin/xray').exists()
             xray_path = Path('/etc/hysteria/xray.json')
             cfg_disk = _read_xray_json(xray_path)
-            h2_active = cfg_disk is not None and managed_inbound_active(cfg_disk, XHTTP_INBOUND_TAG)
-            h3_active = cfg_disk is not None and managed_inbound_active(cfg_disk, XHTTP_H3_INBOUND_TAG)
+            if cfg_disk is not None:
+                _probe_fn = globals().get('_probe_listen_snapshot')
+                _check_snap = globals().get('_managed_inbound_active_with_snap')
+                if callable(_probe_fn) and callable(_check_snap):
+                    _xr_st = _systemd_state('xray')
+                    _tcp_p, _udp_p, _lp_ok = _probe_fn()
+                    h2_active = _check_snap(cfg_disk, XHTTP_INBOUND_TAG, _xr_st, _tcp_p, _udp_p, _lp_ok, fn=managed_inbound_active)
+                    h3_active = _check_snap(cfg_disk, XHTTP_H3_INBOUND_TAG, _xr_st, _tcp_p, _udp_p, _lp_ok, fn=managed_inbound_active)
+                else:
+                    h2_active = managed_inbound_active(cfg_disk, XHTTP_INBOUND_TAG)
+                    h3_active = managed_inbound_active(cfg_disk, XHTTP_H3_INBOUND_TAG)
+            else:
+                h2_active = False
+                h3_active = False
             active = h2_active or h3_active
             with data_lock:
                 _x = data.get('xhttp_config')
@@ -21120,11 +21690,19 @@ def _make_xray_status_routes(
                 if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
                 else default
             )
+            try:
+                _mp = meta_path
+            except NameError:
+                _mp = None
+            _read_meta = globals().get('read_meta_file')
+            _meta_now = _read_meta(_mp) if (_mp is not None and callable(_read_meta)) else {}
+            if not isinstance(_meta_now, dict):
+                _meta_now = {}
             tls_ready = False
             tls_domain = ''
             tls_reason = ''
-            if meta_path is not None and hasattr(self, '_xhttp_tls_probe'):
-                tls_ready, tls_domain, tls_reason = self._xhttp_tls_probe()
+            if _mp is not None and hasattr(self, '_xhttp_tls_probe'):
+                tls_ready, tls_domain, tls_reason = self._xhttp_tls_probe(_meta_now if _meta_now else None)
             sec = _clean_text(xcfg.get('security')).lower()
             if sec not in XHTTP_SECURITY_MODES:
                 sec = 'tls' if tls_ready else 'reality'
@@ -21134,8 +21712,28 @@ def _make_xray_status_routes(
             xm = _clean_text(xcfg.get('mode'), 'auto').lower()
             if xm not in XHTTP_TRANSFER_MODES:
                 xm = 'auto'
-            h2_uri = _clean_text(xcfg.get('h2_uri')) if h2_active else ''
-            h3_uri = _clean_text(xcfg.get('h3_uri')) if h3_active else ''
+            _dyn_h2 = ''
+            _dyn_h3 = ''
+            if active:
+                _pub_fn = globals().get('_resolve_node_public_host')
+                _pub_ip = _pub_fn(_meta_now) if callable(_pub_fn) else ''
+                _rpl_fn = globals().get('resolve_protocol_label')
+                _xuri_fn = globals().get('xhttp_uri_for_user')
+                _dom_hint = _clean_text(xcfg.get('domain')) or tls_domain
+                _base_lbl = 'XHTTP-' + (_dom_hint or _pub_ip or 'node')
+                _xcfg_eff = dict(xcfg, security=sec, http_version=hv, mode=xm,
+                                 h2_active=h2_active, h3_active=h3_active)
+                if callable(_xuri_fn):
+                    if h2_active:
+                        _h2_suf = 'XHTTP-H2' if h3_active else 'XHTTP'
+                        _h2_legacy = (_base_lbl + '-H2') if h3_active else _base_lbl
+                        _h2_lbl = _rpl_fn(_meta_now, _h2_suf, _h2_legacy) if callable(_rpl_fn) else _h2_legacy
+                        _dyn_h2 = _clean_text(_xuri_fn(_xcfg_eff, MASTER_USER_ID, _pub_ip, label=_h2_lbl, variant='h2'))
+                    if h3_active:
+                        _h3_lbl = _rpl_fn(_meta_now, 'XHTTP-H3', _base_lbl + '-H3') if callable(_rpl_fn) else (_base_lbl + '-H3')
+                        _dyn_h3 = _clean_text(_xuri_fn(_xcfg_eff, MASTER_USER_ID, _pub_ip, label=_h3_lbl, variant='h3'))
+            h2_uri = (_dyn_h2 or _clean_text(xcfg.get('h2_uri'))) if h2_active else ''
+            h3_uri = (_dyn_h3 or _clean_text(xcfg.get('h3_uri'))) if h3_active else ''
             main_uri = h2_uri or h3_uri or (_clean_text(xcfg.get('uri')) if active else '')
             h2_qr_svg = ''
             h3_qr_svg = ''
@@ -21177,7 +21775,7 @@ def _make_xray_status_routes(
             })
 
         def _h_get_vmess_status(self, subpath):
-            """GET /vmess-status —— 状态以**实际入站**为准，不看 data 里的残留配置。"""
+            """GET /vmess-status —— 状态以**实际入站**为准，直链按最新节点名动态生成。"""
             if not self.is_authenticated():
                 return _reject_admin_request(self)
             self._extend_deadline(30)
@@ -21196,7 +21794,28 @@ def _make_xray_status_routes(
                 else ''
             )
             qr_svg = ''
-            _uri = _clean_text(vcfg.get('uri'))
+            _dyn_uri = ''
+            if active:
+                try:
+                    _mp = meta_path
+                except NameError:
+                    _mp = None
+                _read_meta = globals().get('read_meta_file')
+                _meta_now = _read_meta(_mp) if (_mp is not None and callable(_read_meta)) else {}
+                _meta_now = _meta_now if isinstance(_meta_now, dict) else {}
+                _vuri_fn = globals().get('vmess_uri_for_user')
+                _pub_fn = globals().get('_resolve_node_public_host')
+                _rpl_fn = globals().get('resolve_protocol_label')
+                _v_dom = _clean_text(vcfg.get('domain'))
+                if callable(_vuri_fn) and _v_dom and _valid_port(vcfg.get('port')):
+                    _pub_ip = _pub_fn(_meta_now) if callable(_pub_fn) else ''
+                    _v_legacy = 'VMess-WS-' + _v_dom
+                    _v_lbl = _rpl_fn(_meta_now, 'VMess', _v_legacy) if callable(_rpl_fn) else _v_legacy
+                    try:
+                        _dyn_uri = _clean_text(_vuri_fn(vcfg, MASTER_USER_ID, _pub_ip, label=_v_lbl))
+                    except Exception:
+                        _dyn_uri = ''
+            _uri = _dyn_uri or _clean_text(vcfg.get('uri'))
             if active and _uri:
                 qr_svg, _ = _render_qr_svg_cached(
                     _uri, timeout=3, acquire_timeout=0.2, log_tag='vmess_qr', run_fn=subprocess.run)
@@ -21214,7 +21833,7 @@ def _make_xray_status_routes(
             })
 
         def _h_get_vlessenc_status(self, subpath):
-            """GET /vlessenc-status —— 与 VMess 一致，以实际入站为准。"""
+            """GET /vlessenc-status —— 与 VMess 一致，以实际入站为准并按最新节点名动态生成直链。"""
             if not self.is_authenticated():
                 return _reject_admin_request(self)
             self._extend_deadline(30)
@@ -21232,7 +21851,28 @@ def _make_xray_status_routes(
                 else ''
             )
             qr_svg = ''
-            _euri = _clean_text(ecfg.get('uri'))
+            _dyn_euri = ''
+            if active:
+                try:
+                    _mp = meta_path
+                except NameError:
+                    _mp = None
+                _read_meta = globals().get('read_meta_file')
+                _meta_now = _read_meta(_mp) if (_mp is not None and callable(_read_meta)) else {}
+                _meta_now = _meta_now if isinstance(_meta_now, dict) else {}
+                _euri_fn = globals().get('vlessenc_uri_for_user')
+                _pub_fn = globals().get('_resolve_node_public_host')
+                _rpl_fn = globals().get('resolve_protocol_label')
+                if callable(_euri_fn):
+                    _pub_ip = _pub_fn(_meta_now) if callable(_pub_fn) else ''
+                    _e_dom = _clean_text(ecfg.get('domain')) or _clean_text(_meta_now.get('server_name'))
+                    _e_legacy = 'VLESS-Enc-' + _e_dom if _e_dom else 'VLESS-Enc'
+                    _e_lbl = _rpl_fn(_meta_now, 'VLESS-Enc', _e_legacy) if callable(_rpl_fn) else _e_legacy
+                    try:
+                        _dyn_euri = _clean_text(_euri_fn(ecfg, MASTER_USER_ID, _pub_ip, label=_e_lbl))
+                    except Exception:
+                        _dyn_euri = ''
+            _euri = _dyn_euri or _clean_text(ecfg.get('uri'))
             if active and _euri:
                 qr_svg, _ = _render_qr_svg_cached(
                     _euri, timeout=3, acquire_timeout=0.2, log_tag='vlessenc_qr', run_fn=subprocess.run)
@@ -21249,20 +21889,11 @@ def _make_xray_status_routes(
             })
 
         def _h_get_reality_status(self, subpath):
-            """GET /reality-status 的处理逻辑（从 do_GET 机械搬移而来）。"""
+            """GET /reality-status 的处理逻辑（按最新节点名动态生成管理员直链与二维码）。"""
             if not self.is_authenticated():
                 return _reject_admin_request(self)
-            # 🔴 2026-10-31：本端点在**认证之后**跑 `qrencode` 子进程（超时 3 秒）。
-            # 默认连接死线只有 30 秒，本不该被误杀；但 qrencode 在多租户/低配机上
-            # 偶发卡满 3 秒，叠加同时进行的其它慢端点（BoundedSemaphore(8) 限制
-            # 并发），排队后仍可能越过死线 → 用户看到 "Empty reply from server"。
-            # 与其它带子进程的端点保持一致，先把自己的死线抬到覆盖它。
             self._extend_deadline(30)
             is_installed = Path('/usr/local/bin/xray').exists()
-            # 判据必须是「Reality 入站是否存在」，不能只看 Xray 进程：
-            # VMess 上线后，只开 VMess 的节点上 Xray 同样是 active，
-            # 按进程判断会让 Reality 卡片显示「运行中」，而用户拿到的
-            # Reality 链接根本连不上（2026-10-24 接入 VMess 时暴露）。
             is_active = False
             if is_installed:
                 _rcfg_disk = _read_xray_json(Path('/etc/hysteria/xray.json'))
@@ -21277,7 +21908,26 @@ def _make_xray_status_routes(
                 else default
             )
             qr_svg = ''
-            _ruri = _clean_text(rcfg.get('uri'))
+            _dyn_ruri = ''
+            if is_active:
+                try:
+                    _mp = meta_path
+                except NameError:
+                    _mp = None
+                _read_meta = globals().get('read_meta_file')
+                _meta_now = _read_meta(_mp) if (_mp is not None and callable(_read_meta)) else {}
+                _meta_now = _meta_now if isinstance(_meta_now, dict) else {}
+                _ruri_fn = globals().get('reality_uri_for_user')
+                _pub_fn = globals().get('_resolve_node_public_host')
+                _rpl_fn = globals().get('resolve_protocol_label')
+                if callable(_ruri_fn):
+                    _pub_ip = _pub_fn(_meta_now) if callable(_pub_fn) else ''
+                    _r_lbl = _rpl_fn(_meta_now, 'Reality', 'Teyir-VLESS-Reality') if callable(_rpl_fn) else 'Teyir-VLESS-Reality'
+                    try:
+                        _dyn_ruri = _clean_text(_ruri_fn(rcfg, MASTER_USER_ID, _pub_ip, label=_r_lbl))
+                    except Exception:
+                        _dyn_ruri = ''
+            _ruri = _dyn_ruri or _clean_text(rcfg.get('uri'))
             if is_active and _ruri:
                 qr_svg, _ = _render_qr_svg_cached(
                     _ruri, timeout=3, acquire_timeout=0.2, log_tag='reality_qr', run_fn=subprocess.run)
@@ -21305,29 +21955,32 @@ def _make_xray_status_routes(
 
 def _make_xray_routes(
     *, accounts, data, data_lock, save_data, portal_path, meta_path, regenerate_page, unit_suspended,
-    close_protocol_port, reality_apply_lock,
+    close_protocol_port, reality_apply_lock, traffic_suspend_lock=None,
 ):
     """共享 Xray 进程的托管入站和协议状态。"""
     RealityConfigRoutes = _make_reality_config_routes(
         accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
         portal_path=portal_path, meta_path=meta_path, unit_suspended=unit_suspended,
         close_protocol_port=close_protocol_port, reality_apply_lock=reality_apply_lock,
+        traffic_suspend_lock=traffic_suspend_lock,
     )
     RealityRoutes = _make_reality_routes(
         accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
         regenerate_page=regenerate_page, unit_suspended=unit_suspended,
         close_protocol_port=close_protocol_port, reality_apply_lock=reality_apply_lock,
+        traffic_suspend_lock=traffic_suspend_lock,
     )
     XrayTLSConfigRoutes = _make_xray_tls_config_routes(
         accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
         portal_path=portal_path, meta_path=meta_path, regenerate_page=regenerate_page,
         unit_suspended=unit_suspended, close_protocol_port=close_protocol_port,
-        reality_apply_lock=reality_apply_lock,
+        reality_apply_lock=reality_apply_lock, traffic_suspend_lock=traffic_suspend_lock,
     )
     XrayTLSRoutes = _make_xray_tls_routes(
         accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
         regenerate_page=regenerate_page, unit_suspended=unit_suspended,
         close_protocol_port=close_protocol_port, reality_apply_lock=reality_apply_lock,
+        traffic_suspend_lock=traffic_suspend_lock,
     )
     XrayStatusRoutes = _make_xray_status_routes(
         data=data, data_lock=data_lock, meta_path=meta_path,
@@ -21521,12 +22174,21 @@ def _make_singbox_routes(
                     _tuic_susp = False
                 if _tuic_susp:
                     raise _UnitSuspendedError('节点因流量超额停用中，请在控制台恢复节点后再启用 TUIC')
-                # 在协议锁内深拷贝旧配置与保留端口快照，防止锁外读旧值污染选口与回滚。
+                # 在协议锁内深拷贝旧配置与保留端口快照，并对齐 AnyTLS 读取 xray.json 避让 XHTTP H3 UDP 端口。
                 with data_lock:
                     previous_cfg = copy.deepcopy(config_section(data, 'tuic_config'))
                     old = previous_cfg
                     _data_now = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
-                blocked = managed_reserved_ports(m, _data_now, exclude_key='tuic_config', keep_disabled=True)
+                try:
+                    _xp_cfg = Path('/etc/hysteria/xray.json')
+                    if _xp_cfg.exists() and not _xp_cfg.is_symlink() and _xp_cfg.is_file() and _xp_cfg.lstat().st_size <= 4 * 1024 * 1024:
+                        _parsed_xcfg = json.loads(_xp_cfg.read_bytes().decode('utf-8', errors='replace'))
+                        _cfg_now = _parsed_xcfg if isinstance(_parsed_xcfg, dict) else None
+                    else:
+                        _cfg_now = None
+                except (OSError, ValueError):
+                    _cfg_now = None
+                blocked = managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='tuic_config', keep_disabled=True)
                 _hop_range = clean_hop_range(m.get('hop_port_range'))
                 if _hop_range is not None:
                     listen_port = pick_tuic_port(
@@ -21679,9 +22341,13 @@ def _make_singbox_routes(
                         _require_owned_singbox_units(service)
                         cfg = self._apply_tuic_enable() if is_tuic else self._apply_anytls_enable()
                     make_uri = tuic_uri_for_user if is_tuic else anytls_uri_for_user
+                    _read_meta = globals().get('read_meta_file')
+                    _rpl_fn = globals().get('resolve_protocol_label')
+                    _meta_sb = _read_meta(meta_path) if callable(_read_meta) else {}
+                    _sb_lbl = (_rpl_fn(_meta_sb, label, label + '-' + cfg['domain'])
+                               if callable(_rpl_fn) else (label + '-' + cfg['domain']))
                     return self.reply_json(200, {'ok': True, 'active': True, 'port': cfg['port'],
-                                                 'uri': make_uri(cfg, MASTER_USER_ID,
-                                                                            label=label + '-' + cfg['domain'])})
+                                                 'uri': make_uri(cfg, MASTER_USER_ID, label=_sb_lbl)})
                 if not enabled:
                     return self.reply_json(200, {'ok': True, 'active': False,
                                                  'message': f'{label} 本来就没有启用'})
@@ -21770,8 +22436,17 @@ def _make_singbox_routes(
             version = _singbox_version()
             domain = _clean_text(cfg.get('domain'))
             try:
+                _mp_sb = meta_path
+            except NameError:
+                _mp_sb = None
+            _read_meta = globals().get('read_meta_file')
+            _rpl_fn = globals().get('resolve_protocol_label')
+            _meta_sb = _read_meta(_mp_sb) if (_mp_sb is not None and callable(_read_meta)) else {}
+            _sb_lbl = (_rpl_fn(_meta_sb, label, label + '-' + domain)
+                       if callable(_rpl_fn) else (label + '-' + domain))
+            try:
                 uri = _clean_text((tuic_uri_for_user if is_tuic else anytls_uri_for_user)(
-                    cfg, MASTER_USER_ID, label=label + '-' + domain
+                    cfg, MASTER_USER_ID, label=_sb_lbl
                 )) if cfg else ''
             except Exception as exc:
                 _log_ignored(protocol + '_status_uri', exc)
@@ -22432,6 +23107,7 @@ def _make_http_transport(*, _is_self_signed_cert):
 def _make_http_dispatch(
     *, accounts, data, data_lock, save_data, regenerate_page, session_epoch, verify_session,
     global_ip_deny, ip_tracker, live_online_ips, reality_live_ips,
+    refresh_download_artifacts=None,
 ):
     """在完成请求校验后将 GET 和 POST 分发到对应的业务处理组。"""
     class HTTPDispatch:
@@ -22643,7 +23319,9 @@ def _make_http_dispatch(
                 now_ts = int(time.time())
 
                 server = getattr(self, 'server', None)
-                if (sub in ('users/create', 'users/update', 'users/renew', 'users/delete', 'users/set_status')
+                if (sub in ('users/create', 'users/update', 'users/renew', 'users/delete',
+                            'users/set_status', 'proxy-services/add', 'proxy-services/delete',
+                            'node/suspend')
                         and hasattr(server, 'claim_write') and not server.claim_write(self.connection)):
                     return self.reply_json(409, {'ok': False, 'committed': False, 'error': 'Portal maintenance in progress'})
                 # 动态开户 (支持 duration_days, ip_limit, traffic_gb)
@@ -22714,6 +23392,9 @@ def _make_http_dispatch(
                 return self._h_post_do_upgrade(prefix)
 
             if self.path == prefix + 'manage-proxy':
+                server = getattr(self, 'server', None)
+                if hasattr(server, 'claim_write') and not server.claim_write(self.connection):
+                    return self.reply_json(409, {'ok': False, 'error': '门户正在维护，未修改代理服务'})
                 return self._h_post_manage_proxy(prefix)
 
             if self.path == prefix + 'install-gost':
@@ -22762,6 +23443,9 @@ def _make_http_dispatch(
                 return self._h_post_uninstall_core(prefix)
 
             if self.path == prefix + 'set-bbr':
+                server = getattr(self, 'server', None)
+                if hasattr(server, 'claim_write') and not server.claim_write(self.connection):
+                    return self.reply_json(409, {'ok': False, 'error': '门户正在维护，未修改 BBR 配置'})
                 return self._h_post_set_bbr(prefix)
 
             if self.path == prefix + 'reboot-server':
@@ -22835,6 +23519,9 @@ def _make_http_dispatch(
                 return self._ob_probe()
 
             if self.path == prefix + 'node-traffic-quota':
+                server = getattr(self, 'server', None)
+                if hasattr(server, 'claim_write') and not server.claim_write(self.connection):
+                    return self.reply_json(409, {'ok': False, 'error': '门户正在维护，未修改节点流量限额'})
                 return self._h_post_node_traffic_quota(prefix)
 
             return self.reply(404, b'Not found')
@@ -22998,10 +23685,10 @@ def _make_http_dispatch(
                 page = login_html(portal_token)
                 return self.reply(200, page.encode('utf-8'), 'text/html; charset=utf-8')
 
+            rendered_index = None
             if subpath == '':
-                # 先刷新产物快照（clash/sing/qr 与 page_digest），
-                # 再由路由分支直接渲染页面。
-                regenerate_page()
+                # 单次刷新产物快照并复用刚渲染出的首页 HTML，消除打开首页时的双渲染开销。
+                rendered_index = regenerate_page()
 
             routes = {'': ('page', 'text/html; charset=utf-8'), 'qr.svg': ('qr', 'image/svg+xml'),
                       'clash.yaml': ('clash', 'application/yaml'), 'sing-box.json': ('sing', 'application/json')}
@@ -23009,24 +23696,9 @@ def _make_http_dispatch(
             if route is None:
                 return self.reply(404, b'Not found')
             key, mime = route
-            # 🔴 2026-10-09 修（真机演练发现）：clash.yaml / sing-box.json / qr.svg
-            # 必须**每次都重生成**，不能直接吐内存里的 data[key]。
-            #
-            # 原因：selfheal 是在**另一个短命进程**里跑的（systemd timer/path unit
-            # 调 `portal.py selfheal`），它把修好的产物写进了 portal.json；而本门户
-            # 进程持有的 data 是**启动时的内存快照**，对这些磁盘写入一无所知。
-            # 于是磁盘上是新的、端点发出去的是旧的 —— 实测（容器内真机演练）：
-            #   meta / portal.json / 页面直链  = round2.example.com  ✅
-            #   clash.yaml 端点              = newnode.example.com  ❌
-            # 用户扫二维码/导入订阅就是旧节点，直接 CRYPTO_ERROR 0x150。
-            #
-            # 🔴 2026-10-31：''' 首页不能再从 data['page'] 取 —— portal.json
-            # 已经不再保存整页 HTML（见 regenerate_page 的说明，改为只存
-            # page_digest）。改成在这里**直接渲染**：regenerate_page() 已经把
-            # meta/产物快照刷新过了，page_html 本身是纯函数，约 27 ms/2000 用户，
-            # 而且这条路径本来就只在浏览器打开首页时走一次。
             if key == 'page':
-                index_html = self._render_index_page()
+                index_html = (rendered_index if isinstance(rendered_index, str) and rendered_index
+                              else self._render_index_page())
                 if index_html is None:
                     # 渲染失败不能回空 200（浏览器白屏、日志无痕）。
                     # 退回登录页 + 503，至少让人看出「面板自己有问题」。
@@ -23034,7 +23706,15 @@ def _make_http_dispatch(
                                       'text/plain')
                 return self.reply(200, index_html.encode('utf-8'), 'text/html; charset=utf-8')
             if key in ('clash', 'sing', 'qr'):
-                regenerate_page()
+                # 机主订阅与二维码下载仅轻量刷新下载产物与按需二维码，不触发整页 page_html 重建与 portal-access.json 读盘。
+                try:
+                    _dl_refresh = refresh_download_artifacts
+                except NameError:
+                    _dl_refresh = None
+                if callable(_dl_refresh):
+                    _dl_refresh(include_qr=(key == 'qr'))
+                else:
+                    regenerate_page()
             with data_lock:
                 # 用 .get：qrencode 从未成功时 data 里可能根本没有 'qr'
                 # （例如从旧备份恢复的 portal.json），旧实现会 KeyError 并
@@ -23356,40 +24036,24 @@ def serve(path):
                          if not user_access_allowed(u))
 
     def apply_access(force_ids=(), core_lock_fd=None):
-        # access_apply_lock 串行化收回流程；data_lock 只在拍快照和写回结果时短暂持有。
-        # 🔴 不能在持有 data_lock 时做 HTTP / systemctl：/auth 每个请求都要拿 data_lock，
-        # 收回期间（最长 4s 查询 + 12s 重启）会卡住所有 Hy2 新连接的鉴权。
-        # 快照过期也安全：账号变更后调用方会再调 apply_access，被 access_apply_lock
-        # 排在本轮之后，用新快照重新生效。
+        # 严格全局锁序：core_operation_file_lock -> access_apply_lock -> 协议锁，
+        # 与 reality_iplimit_worker 及 _h_post_install_xray 完全同向，彻底消除反向抢锁与 AB-BA 死锁。
+        # data_lock 仅在拍快照和写回结果时短暂持有，绝不包住 HTTP / systemctl 子进程。
         nonlocal last_enforced_blocked, last_enforce_error
-        with access_apply_lock:
-            clean_force = (
-                {uid for uid in force_ids if isinstance(uid, str) and USER_ID_RE.match(uid)}
-                if isinstance(force_ids, (list, tuple, set, frozenset))
-                else set()
-            )
-            # 只同步已经完成保存或回滚的账户，不能把随后写盘失败的用户发给协议进程。
-            with state_write_lock, data_lock:
-                _pk_fn = globals().get('pending_password_kicks')
-                _cur_pw_kicks = _pk_fn(data) if callable(_pk_fn) else set()
-                pending=pending_revocations(data) | _cur_pw_kicks | clean_force
-                snapshot=copy.deepcopy(data)
-                blocked=blocked_user_ids()
-            acquired_core_lock = False
+        clean_force = (
+            {uid for uid in force_ids if isinstance(uid, str) and USER_ID_RE.match(uid)}
+            if isinstance(force_ids, (list, tuple, set, frozenset))
+            else set()
+        )
+        acquired_core_lock = False
+        if core_lock_fd is None:
             try:
-                # All protocol revocation uses the core lock. A caller that already
-                # holds it passes the descriptor to avoid self-deadlocking flock.
-                if core_lock_fd is None:
-                    core_lock_fd = acquire_core_operation_lock()
-                    acquired_core_lock = True
-                enforce_node_access(portal_path.parent,snapshot,pending,reality_apply_lock,
-                                    skip_anytls=False, skip_tuic=False)
+                core_lock_fd = acquire_core_operation_lock()
+                acquired_core_lock = True
             except Exception as exc:
                 need_save_pending = False
                 with data_lock:
-                    queued = sorted(pending_revocations(data) | pending)
-                    # 队列没变就不重写：旧实现每次失败都整份重写 portal.json 并 fsync，
-                    # 只有到期用户、队列为空时也写一个空列表，等于每 5 秒落盘一次（2026-11-12 修）。
+                    queued = sorted(pending_revocations(data) | clean_force)
                     if queued and data.get('_pending_revocations') != queued:
                         data['_pending_revocations'] = queued
                         need_save_pending = True
@@ -23404,63 +24068,95 @@ def serve(path):
                     print('[expiry] access enforcement failed: ' + reason, file=sys.stderr)
                     last_enforce_error = (reason, now)
                 return False
-            finally:
-                if acquired_core_lock:
-                    try:
-                        os.close(core_lock_fd)
-                    except OSError:
-                        pass
-            need_save_clear = False
-            with data_lock:
-                # 收回期间新排进来的待撤销项要保留，只清掉本轮已确认的；无待撤权变更时跳过冗余落盘。
-                had_pending_key = '_pending_revocations' in data
-                previous_pending = pending_revocations(data)
-                remaining = previous_pending - pending
-                if remaining:
-                    if remaining != previous_pending:
-                        data['_pending_revocations'] = sorted(remaining)
-                        need_save_clear = True
-                elif had_pending_key:
-                    data.pop('_pending_revocations', None)
-                    need_save_clear = True
-                # 同步清理已确认完成踢断的改密待踢记录（无此键时不触发额外落盘）。
-                _pk_fn = globals().get('pending_password_kicks')
-                had_pk_key = '_pending_password_kicks' in data
-                previous_pk = _pk_fn(data) if callable(_pk_fn) else set()
-                remaining_pk = previous_pk - pending
-                if remaining_pk:
-                    if remaining_pk != previous_pk:
-                        data['_pending_password_kicks'] = sorted(remaining_pk)
-                        need_save_clear = True
-                elif had_pk_key:
-                    data.pop('_pending_password_kicks', None)
-                    need_save_clear = True
-            if need_save_clear:
+        try:
+            with access_apply_lock:
+                # 只同步已经完成保存或回滚的账户，不能把随后写盘失败的用户发给协议进程。
+                with state_write_lock, data_lock:
+                    _pk_fn = globals().get('pending_password_kicks')
+                    _cur_pw_kicks = _pk_fn(data) if callable(_pk_fn) else set()
+                    pending=pending_revocations(data) | _cur_pw_kicks | clean_force
+                    snapshot=copy.deepcopy(data)
+                    blocked=blocked_user_ids()
                 try:
-                    save_data()
-                except AtomicWriteDurabilityError as save_exc:
-                    # 文件已原子替换且节点撤权已确认：不恢复待撤权标记，先更新已生效封禁集防后台高频重试，
-                    # 记录日志并返回 False 使接口统一落入可重试 503 而非穿透 500。
-                    last_enforced_blocked = blocked
-                    _log_ignored('apply_access.save_clear_durability', save_exc)
-                    return False
-                except OSError:
-                    # 保留撤权重试记录并尽力重新落盘；合并锁外期间并发新增的待撤销用户，避免覆盖丢失。
+                    enforce_node_access(portal_path.parent,snapshot,pending,reality_apply_lock,
+                                        skip_anytls=False, skip_tuic=False)
+                except Exception as exc:
+                    need_save_pending = False
                     with data_lock:
-                        data['_pending_revocations'] = sorted(pending_revocations(data) | previous_pending | pending)
-                        if previous_pk:
-                            _pk_now = _pk_fn(data) if callable(_pk_fn) else set()
-                            data['_pending_password_kicks'] = sorted(_pk_now | previous_pk)
+                        queued = sorted(pending_revocations(data) | pending)
+                        # 队列没变就不重写：旧实现每次失败都整份重写 portal.json 并 fsync，
+                        # 只有到期用户、队列为空时也写一个空列表，等于每 5 秒落盘一次（2026-11-12 修）。
+                        if queued and data.get('_pending_revocations') != queued:
+                            data['_pending_revocations'] = queued
+                            need_save_pending = True
+                    if need_save_pending:
+                        try:
+                            save_data()
+                        except Exception as save_exc:
+                            _log_ignored('apply_access.save_pending', save_exc)
+                    reason = type(exc).__name__ + ': ' + ' '.join(str(exc).split())[:300]
+                    now = time.monotonic()
+                    if reason != last_enforce_error[0] or now - last_enforce_error[1] >= 3600:
+                        print('[expiry] access enforcement failed: ' + reason, file=sys.stderr)
+                        last_enforce_error = (reason, now)
+                    return False
+                need_save_clear = False
+                with data_lock:
+                    # 收回期间新排进来的待撤销项要保留，只清掉本轮已确认的；无待撤权变更时跳过冗余落盘。
+                    had_pending_key = '_pending_revocations' in data
+                    previous_pending = pending_revocations(data)
+                    remaining = previous_pending - pending
+                    if remaining:
+                        if remaining != previous_pending:
+                            data['_pending_revocations'] = sorted(remaining)
+                            need_save_clear = True
+                    elif had_pending_key:
+                        data.pop('_pending_revocations', None)
+                        need_save_clear = True
+                    # 同步清理已确认完成踢断的改密待踢记录（无此键时不触发额外落盘）。
+                    _pk_fn = globals().get('pending_password_kicks')
+                    had_pk_key = '_pending_password_kicks' in data
+                    previous_pk = _pk_fn(data) if callable(_pk_fn) else set()
+                    remaining_pk = previous_pk - pending
+                    if remaining_pk:
+                        if remaining_pk != previous_pk:
+                            data['_pending_password_kicks'] = sorted(remaining_pk)
+                            need_save_clear = True
+                    elif had_pk_key:
+                        data.pop('_pending_password_kicks', None)
+                        need_save_clear = True
+                if need_save_clear:
                     try:
                         save_data()
+                    except AtomicWriteDurabilityError as save_exc:
+                        # 文件已原子替换且节点撤权已确认：不恢复待撤权标记，先更新已生效封禁集防后台高频重试，
+                        # 记录日志并返回 False 使接口统一落入可重试 503 而非穿透 500。
+                        last_enforced_blocked = blocked
+                        _log_ignored('apply_access.save_clear_durability', save_exc)
+                        return False
                     except OSError:
-                        pass
-                    return False
-            last_enforced_blocked=blocked
-            if last_enforce_error[0]:
-                print('[expiry] access enforcement recovered', file=sys.stderr)
-                last_enforce_error = ('', 0.0)
-            return True
+                        # 保留撤权重试记录并尽力重新落盘；合并锁外期间并发新增的待撤销用户，避免覆盖丢失。
+                        with data_lock:
+                            data['_pending_revocations'] = sorted(pending_revocations(data) | previous_pending | pending)
+                            if previous_pk:
+                                _pk_now = _pk_fn(data) if callable(_pk_fn) else set()
+                                data['_pending_password_kicks'] = sorted(_pk_now | previous_pk)
+                        try:
+                            save_data()
+                        except OSError:
+                            pass
+                        return False
+                last_enforced_blocked=blocked
+                if last_enforce_error[0]:
+                    print('[expiry] access enforcement recovered', file=sys.stderr)
+                    last_enforce_error = ('', 0.0)
+                return True
+        finally:
+            if acquired_core_lock:
+                try:
+                    os.close(core_lock_fd)
+                except OSError:
+                    pass
 
     def expiry_access_worker():
         while True:
@@ -23582,8 +24278,21 @@ def serve(path):
     _unit_suspended = unit_suspended
 
     def set_traffic_suspension(suspend, reason='controller', *, quota=None, recheck=False):
-        # 与单协议启停和后台账户同步互斥。锁内复查，避免巡检把刚恢复的主机重新停掉。
-        with traffic_suspend_lock, anytls_apply_lock, tuic_apply_lock:
+        # 与全部单协议启停（Sing-box / Xray / GOST / AWG）和后台账户同步互斥，严守全局单向锁序：
+        # traffic_suspend_lock -> anytls_apply_lock -> tuic_apply_lock -> reality_apply_lock -> gost_operation_lock -> awg_operation_lock
+        try:
+            _rel_lock = reality_apply_lock
+        except NameError:
+            _rel_lock = contextlib.nullcontext()
+        try:
+            _gost_lock = gost_operation_lock
+        except NameError:
+            _gost_lock = contextlib.nullcontext()
+        try:
+            _awg_lock = awg_operation_lock
+        except NameError:
+            _awg_lock = contextlib.nullcontext()
+        with traffic_suspend_lock, anytls_apply_lock, tuic_apply_lock, _rel_lock, _gost_lock, _awg_lock:
             if recheck:
                 with data_lock:
                     latest = suspend_state(data)
@@ -23946,15 +24655,35 @@ def serve(path):
         enable_retry_at = 0.0
         last_error = ''
         binary = address = ''
+        _cfg_cache_sig = None
+        _cfg_cache_raw = {}
+        # 初始视为可能有历史残留规则，首轮清零确认后，空载（无任何限额与跨节点封禁）即免轮询 xray api 子进程。
+        had_active_rules = True
         while True:
             try:
                 try:
-                    if cfg_path.is_symlink() or not cfg_path.is_file() or cfg_path.lstat().st_size > 1024 * 1024:
+                    if cfg_path.is_symlink() or not cfg_path.is_file():
                         _raw_cfg = {}
+                        _cfg_cache_sig = None
+                        _cfg_cache_raw = {}
                     else:
-                        _raw_cfg = json.loads(cfg_path.read_bytes().decode('utf-8', errors='replace'))
+                        _cfg_st = cfg_path.lstat()
+                        if _cfg_st.st_size > 1024 * 1024:
+                            _raw_cfg = {}
+                            _cfg_cache_sig = None
+                            _cfg_cache_raw = {}
+                        else:
+                            _cur_sig = (_cfg_st.st_mtime_ns, _cfg_st.st_size)
+                            if _cur_sig == _cfg_cache_sig:
+                                _raw_cfg = _cfg_cache_raw
+                            else:
+                                _raw_cfg = json.loads(cfg_path.read_bytes().decode('utf-8', errors='replace'))
+                                _cfg_cache_sig = _cur_sig
+                                _cfg_cache_raw = _raw_cfg
                 except (OSError, ValueError):
                     _raw_cfg = {}
+                    _cfg_cache_sig = None
+                    _cfg_cache_raw = {}
                 rcfg = _raw_cfg.get('reality') if isinstance(_raw_cfg, dict) else {}
                 rcfg = rcfg if isinstance(rcfg, dict) else {}
                 binary = rcfg.get('binary', '') if isinstance(rcfg.get('binary'), str) else ''
@@ -24015,10 +24744,18 @@ def serve(path):
                                     _skip_suspended = True
                                 else:
                                     enable_retry_at = time.monotonic() + 600
-                                    spec = importlib.util.spec_from_file_location('portal_iplimit_cfg', stats_path)
-                                    if spec is None or spec.loader is None:
-                                        raise RuntimeError('missing_iplimit_module')
-                                    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+                                    _mod_loader = globals().get('_load_meter_xray_module')
+                                    _def_spec_fn = globals().get('_DEFAULT_SPEC_FROM_FILE_LOCATION')
+                                    _cur_spec_fn = getattr(getattr(importlib, 'util', None), 'spec_from_file_location', None)
+                                    if callable(_mod_loader) and _def_spec_fn is not None and _cur_spec_fn is _def_spec_fn:
+                                        mod = _mod_loader(stats_path, 'portal_iplimit_cfg')
+                                        if mod is None:
+                                            raise RuntimeError('missing_iplimit_module')
+                                    else:
+                                        spec = importlib.util.spec_from_file_location('portal_iplimit_cfg', stats_path)
+                                        if spec is None or spec.loader is None:
+                                            raise RuntimeError('missing_iplimit_module')
+                                        mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
                                     outcome = mod.enable_iplimit_routing(str(xray_path), binary, address)
                         finally:
                             os.close(_core_fd)
@@ -24034,12 +24771,27 @@ def serve(path):
                 with data_lock:
                     limits = active_ip_limits(accounts.users())
                     now_ts = time.time()
-                    hy2 = {}
-                    for uid in limits:
-                        hy2[uid] = set(recent_ip_entries(ip_tracker.get(uid), now_ts, IP_TIMEOUT_SECONDS))
+                    _denied_pre = {}
+                    for _uid in list(global_ip_deny):
+                        _ips = active_ip_deny(global_ip_deny, _uid, now_ts)
+                        if _ips:
+                            _denied_pre[_uid] = _ips
+                    if not limits and not _denied_pre and not had_active_rules:
+                        reality_ip_snapshot.update(ips={}, at=time.monotonic())
+                        reality_iplimit_state.clear()
+                        _idle_skip = True
+                    else:
+                        _idle_skip = False
+                        hy2 = {}
+                        for uid in limits:
+                            hy2[uid] = set(recent_ip_entries(ip_tracker.get(uid), now_ts, IP_TIMEOUT_SECONDS))
+                if _idle_skip:
+                    last_error = ''
+                    time.sleep(15)
+                    continue
                 for uid in limits:
                     hy2[uid] |= live_online_ips(uid)
-                reality = read_reality_online_ips(binary, address, limits)
+                reality = read_reality_online_ips(binary, address, limits) if limits else {}
                 with data_lock:
                     now_plan = time.time()
                     # 先汇集当前生效的跨节点封禁地址，在名额规划前剔除，防止被封地址挤占合法设备名额
@@ -24055,7 +24807,9 @@ def serve(path):
                     for _uid, _ips in _denied_map.items():
                         blocked.setdefault(_uid, set()).update(_ips)
                     reality_ip_snapshot.update(ips=reality, at=time.monotonic())
-                added, removed = apply_reality_iplimit(binary, address, reality_iplimit_rules(blocked))
+                _rules_now = reality_iplimit_rules(blocked)
+                added, removed = apply_reality_iplimit(binary, address, _rules_now)
+                had_active_rules = bool(_rules_now)
                 if added or removed:
                     print('[iplimit] Reality 拦截规则更新: +%d -%d，当前拦截 %d 个用户'
                           % (added, removed, len(blocked)), file=sys.stderr)
@@ -24065,6 +24819,7 @@ def serve(path):
                 with data_lock:
                     reality_ip_snapshot.update(ips={}, at=0.0)
                     reality_iplimit_state.clear()
+                had_active_rules = True
                 msg = type(exc).__name__ + ': ' + str(exc)[:120]
                 if msg != last_error:
                     print('[iplimit] Reality 设备上限本轮跳过（已放行）: ' + msg, file=sys.stderr)
@@ -24083,6 +24838,7 @@ def serve(path):
                 with data_lock:
                     reality_ip_snapshot.update(ips={}, at=0.0)
                     reality_iplimit_state.clear()
+                had_active_rules = True
                 print('[iplimit] Reality 设备上限线程收到 %s，继续下一轮' % type(exc).__name__,
                       file=sys.stderr)
                 ready = False
@@ -24295,33 +25051,39 @@ def serve(path):
                                   encoding='utf-8', errors='replace', timeout=timeout)
         return proc.returncode, proc.stdout, proc.stderr
 
-    def _active_xray_config(key, tag):
-        """仅在托管入站可用时为订阅提供配置，避免下发停用后残留的记录。"""
-        cfg = _read_xray_json('/etc/hysteria/xray.json')
+    def _active_xray_config(key, tag, *, xray_cfg=None, xray_state=None, tcp_ports=None, udp_ports=None, listen_probe_ok=None):
+        """仅在托管入站可用时为订阅提供配置，避免下发停用后残留的记录；支持复用单次读取的 xray.json 与监听快照。"""
+        cfg = _read_xray_json('/etc/hysteria/xray.json') if xray_cfg is None else xray_cfg
         if cfg is None:
             return None
         if unit_suspended('xray'):
             # 配额停用时保留现有订阅，能力和状态接口仍按实际运行态报告。
             if not Path('/usr/local/bin/xray').is_file() or not has_managed_inbound(cfg, tag):
                 return None
-        elif not managed_inbound_active(cfg, tag):
-            return None
+        else:
+            _check_snap = globals().get('_managed_inbound_active_with_snap')
+            if callable(_check_snap) and (xray_state is not None or tcp_ports is not None or udp_ports is not None):
+                _ok = _check_snap(cfg, tag, xray_state, tcp_ports, udp_ports, listen_probe_ok, fn=managed_inbound_active)
+            else:
+                _ok = managed_inbound_active(cfg, tag)
+            if not _ok:
+                return None
         with data_lock:
             section = config_section(data, key)
             return dict(section) if section and section.get('enabled') is not False else None
 
-    def _active_reality_config():
-        return _active_xray_config('reality_config', REALITY_INBOUND_TAG)
+    def _active_reality_config(**kw):
+        return _active_xray_config('reality_config', REALITY_INBOUND_TAG, **kw)
 
-    def _active_vmess_config():
-        return _active_xray_config('vmess_config', VMESS_INBOUND_TAG)
+    def _active_vmess_config(**kw):
+        return _active_xray_config('vmess_config', VMESS_INBOUND_TAG, **kw)
 
-    def _active_vlessenc_config():
-        return _active_xray_config('vlessenc_config', VLESSENC_INBOUND_TAG)
+    def _active_vlessenc_config(**kw):
+        return _active_xray_config('vlessenc_config', VLESSENC_INBOUND_TAG, **kw)
 
-    def _active_xhttp_config():
-        """返回启用且至少一条 XHTTP 入站活跃（或停服保留）的配置快照，附带 h2_active/h3_active。"""
-        cfg = _read_xray_json(Path('/etc/hysteria/xray.json'))
+    def _active_xhttp_config(*, xray_cfg=None, xray_state=None, tcp_ports=None, udp_ports=None, listen_probe_ok=None):
+        """返回启用且至少一条 XHTTP 入站活跃（或停服保留）的配置快照，单次读盘并复用监听快照。"""
+        cfg = _read_xray_json(Path('/etc/hysteria/xray.json')) if xray_cfg is None else xray_cfg
         if cfg is None:
             return None
         if unit_suspended('xray'):
@@ -24330,8 +25092,23 @@ def serve(path):
             h2_ok = has_managed_inbound(cfg, XHTTP_INBOUND_TAG)
             h3_ok = has_managed_inbound(cfg, XHTTP_H3_INBOUND_TAG)
         else:
-            h2_ok = managed_inbound_active(cfg, XHTTP_INBOUND_TAG)
-            h3_ok = managed_inbound_active(cfg, XHTTP_H3_INBOUND_TAG)
+            _probe_fn = globals().get('_probe_listen_snapshot')
+            _check_snap = globals().get('_managed_inbound_active_with_snap')
+            if callable(_check_snap):
+                _st = _systemd_state('xray') if xray_state is None else xray_state
+                if tcp_ports is None or udp_ports is None:
+                    if callable(_probe_fn):
+                        _tp, _up, _lok = _probe_fn()
+                    else:
+                        _tp = _up = None
+                        _lok = listen_probe_ok
+                else:
+                    _tp, _up, _lok = tcp_ports, udp_ports, listen_probe_ok
+                h2_ok = _check_snap(cfg, XHTTP_INBOUND_TAG, _st, _tp, _up, _lok, fn=managed_inbound_active)
+                h3_ok = _check_snap(cfg, XHTTP_H3_INBOUND_TAG, _st, _tp, _up, _lok, fn=managed_inbound_active)
+            else:
+                h2_ok = managed_inbound_active(cfg, XHTTP_INBOUND_TAG)
+                h3_ok = managed_inbound_active(cfg, XHTTP_H3_INBOUND_TAG)
         if not (h2_ok or h3_ok):
             return None
         with data_lock:
@@ -24442,6 +25219,20 @@ def serve(path):
             sync_download_artifacts(data, uri, clash, sing, qr=qr_svg)
             after_downloads = (data.get('clash'), data.get('sing'), data.get('qr'))
             changed = changed or before_downloads != after_downloads
+        if changed:
+            save_data()
+        return page
+
+    def refresh_download_artifacts(*, include_qr=True):
+        """轻量刷新机主订阅下载产物（clash/sing 与按需 qr），不渲染整页 HTML、不读 portal-access.json。"""
+        m = read_meta_file(meta_path)
+        uri, clash, sing = artifacts(m)
+        qr_svg = qr_svg_for(uri) if include_qr else _QR_UNSET
+        with data_lock:
+            before_downloads = (data.get('clash'), data.get('sing'), data.get('qr'))
+            sync_download_artifacts(data, uri, clash, sing, qr=qr_svg)
+            after_downloads = (data.get('clash'), data.get('sing'), data.get('qr'))
+            changed = before_downloads != after_downloads
         if changed:
             save_data()
 
@@ -24626,6 +25417,7 @@ def serve(path):
         data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
         meta_path=meta_path, regenerate_page=regenerate_page, unit_suspended=unit_suspended,
         close_protocol_port=close_protocol_port, reality_apply_lock=reality_apply_lock,
+        traffic_suspend_lock=traffic_suspend_lock,
     )
     SingBoxRoutes = _make_singbox_routes(
         accounts=accounts, traffic_suspend_lock=traffic_suspend_lock,
@@ -24645,6 +25437,7 @@ def serve(path):
         data=data, data_lock=data_lock, save_data=save_data, regenerate_page=regenerate_page,
         session_epoch=session_epoch, verify_session=verify_session, global_ip_deny=global_ip_deny,
         ip_tracker=ip_tracker, live_online_ips=live_online_ips, reality_live_ips=reality_live_ips,
+        refresh_download_artifacts=refresh_download_artifacts,
     )
 
     class Handler(

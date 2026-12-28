@@ -58,8 +58,11 @@ WAN_IF=${WAN_IF:-eth0}
 # 本机跑着 Docker，它会在任意时刻动态增删自己的 br-* / docker0 MASQUERADE 规则
 # —— 实测本测试就因此误报过两次（一次行数比较、一次全表比对），
 # 而被怀疑的"残留"其实是 Docker 新建的容器网桥。
-PRE_NAT_COUNT=$(iptables -t nat -S POSTROUTING 2>/dev/null | grep -c -- "-o ${WAN_IF} -j MASQUERADE" || true)
-PRE_FWD_COUNT=$(iptables -S FORWARD 2>/dev/null | grep -c -- "-i awg0 -j ACCEPT" || true)
+# 现行 AWG 规则采用按隧道网段匹配（-s 10.66.66.0/24 ! -o awg0 -j MASQUERADE）、
+# 双向 FORWARD 放行与隔离拦截，以及 INPUT 入站 NEW DROP 隔离。
+PRE_NAT_COUNT=$(iptables -t nat -S POSTROUTING 2>/dev/null | grep -cE -- "-s 10\.66\.66\.0/24 ! -o awg0 -j MASQUERADE" || true)
+PRE_FWD_COUNT=$(iptables -S FORWARD 2>/dev/null | grep -cE -- "(-i awg0|-o awg0)" || true)
+PRE_INPUT_COUNT=$(iptables -S INPUT 2>/dev/null | grep -c -- "-i awg0" || true)
 PRE_HY2=$(systemctl is-active hysteria-server 2>/dev/null)
 PUBLIC_IP=$(curl -4 -s --max-time 8 https://api.ipify.org || echo 127.0.0.1)
 
@@ -117,12 +120,13 @@ run_tunnel_test() {
     $CTL client-conf smoketest --endpoint 127.0.0.1 > "$TEST_CONF" 2>/tmp/cc.log
     if [[ ! -s "$TEST_CONF" ]]; then bad "导出客户端配置失败"; cat /tmp/cc.log; return 1; fi
 
-    # 🔴 安全 + 避免路由冲突：把 AllowedIPs 收窄成「只路由服务端隧道地址」的单主机路由。
-    #   - 不能保留 0.0.0.0/0：那会劫持默认路由、直接掐断 SSH
+    # 🔴 安全 + 避免路由冲突：把 AllowedIPs 整行收窄成「只路由服务端隧道地址」的单主机路由。
+    #   - 现行客户端配置为 `AllowedIPs = 0.0.0.0/0, ::/0`，必须整行替换，
+    #     否则残留 `::/0` 会劫持双栈测试机的 IPv6 默认路由
     #   - 也不能用 10.66.66.0/24：服务端的 awg0 已经占了这条 /24 路由，
     #     再加一条会报 "RTNETLINK answers: File exists" 而中断
     #   - /32 是更具体的前缀，两者可以共存，且 ping 时按最长前缀匹配走隧道
-    sed -i 's|^AllowedIPs = 0.0.0.0/0|AllowedIPs = 10.66.66.1/32|' "$TEST_CONF"
+    sed -i 's|^AllowedIPs = .*|AllowedIPs = 10.66.66.1/32|' "$TEST_CONF"
     # 去掉 DNS 行：awg-quick 会调 resolvconf，而本机（最小化 Debian 云镜像）没装它，
     # 会导致 set -e 中断、接口被拆，从而验不到隧道本身。
     # 真实客户端设备（手机/桌面）都有 resolvconf 等价物，不受影响。
@@ -130,11 +134,11 @@ run_tunnel_test() {
     sed -i "s|^Endpoint = .*|Endpoint = 127.0.0.1:${AWG_PORT}|" "$TEST_CONF"
     chmod 600 "$TEST_CONF"
 
-    if grep -q '^AllowedIPs = 0.0.0.0/0' "$TEST_CONF"; then
-        bad "客户端 AllowedIPs 仍是 0.0.0.0/0，为安全起见中止测试"
+    if grep -qE '^AllowedIPs = .*(0\.0\.0\.0/0|::/0)' "$TEST_CONF"; then
+        bad "客户端 AllowedIPs 仍含默认路由（0.0.0.0/0 或 ::/0），为安全起见中止测试"
         return 1
     fi
-    ok "客户端 AllowedIPs 已收窄为隧道网段（防止劫持默认路由）"
+    ok "客户端 AllowedIPs 已收窄为 10.66.66.1/32（已剥离 0.0.0.0/0 与 ::/0 防劫持路由）"
 
     echo "    ---- 客户端配置（隐去私钥）----"
     sed -E 's/^(PrivateKey|PresharedKey) = .*/\1 = <已隐去>/' "$TEST_CONF" | sed 's/^/      /'
@@ -168,9 +172,23 @@ run_tunnel_test() {
     ok "客户端接口已建立"
 
     sleep 3
-    echo "    ---- 隧道内 ping 服务端 10.66.66.1 ----"
+    # 现行 PostUp 默认注入 INPUT -i awg0 -m conntrack --ctstate NEW -j DROP 隔离宿主机端口：
+    # 先核验该隔离规则已生效，再临时插入仅限 ICMP echo-request 的探针放行完成双向隧道 ping 验证并立即撤销。
+    if iptables -C INPUT -i awg0 -m conntrack --ctstate NEW -j DROP 2>/dev/null; then
+        ok "服务端 INPUT 入站隔离规则已生效"
+    else
+        bad "服务端缺少预期的 INPUT -i awg0 NEW DROP 隔离规则"
+    fi
+    local _tmp_icmp_added=0
+    if iptables -I INPUT 1 -i awg0 -p icmp --icmp-type echo-request -j ACCEPT 2>/dev/null; then
+        _tmp_icmp_added=1
+    fi
+    echo "    ---- 隧道内 ping 服务端 10.66.66.1（临时放行 ICMP echo 探针）----"
     local pout
     pout=$(ping -c 3 -W 3 10.66.66.1 2>&1)
+    if [[ "$_tmp_icmp_added" == "1" ]]; then
+        iptables -D INPUT -i awg0 -p icmp --icmp-type echo-request -j ACCEPT 2>/dev/null || true
+    fi
     echo "$pout" | sed 's/^/      /'
     if echo "$pout" | grep -qE '[1-3] (packets )?received'; then
         ok "隧道内 ping 通（握手成功 + 参数一致 + 加密正常）"
@@ -203,6 +221,14 @@ chk "2.x 配置不含 HeaderProtectionKey" "$(grep -c '^HeaderProtectionKey = ' 
 chk "切换后服务仍 active" "$(systemctl is-active amneziawg-server 2>/dev/null)" "active"
 run_tunnel_test 2
 
+# 卸载前确认安装态确实存在 AWG 规则，防止后续清理断言退化为 0==0 假绿
+MID_NAT_COUNT=$(iptables -t nat -S POSTROUTING 2>/dev/null | grep -cE -- "-s 10\.66\.66\.0/24 ! -o awg0 -j MASQUERADE" || true)
+MID_FWD_COUNT=$(iptables -S FORWARD 2>/dev/null | grep -cE -- "(-i awg0|-o awg0)" || true)
+MID_INPUT_COUNT=$(iptables -S INPUT 2>/dev/null | grep -c -- "-i awg0" || true)
+if (( MID_NAT_COUNT > PRE_NAT_COUNT )); then ok "卸载前检测到 AWG MASQUERADE 规则(${MID_NAT_COUNT})"; else bad "卸载前未检测到 AWG MASQUERADE 规则"; fi
+if (( MID_FWD_COUNT > PRE_FWD_COUNT )); then ok "卸载前检测到 AWG FORWARD 规则(${MID_FWD_COUNT})"; else bad "卸载前未检测到 AWG FORWARD 规则"; fi
+if (( MID_INPUT_COUNT > PRE_INPUT_COUNT )); then ok "卸载前检测到 AWG INPUT 隔离规则(${MID_INPUT_COUNT})"; else bad "卸载前未检测到 AWG INPUT 隔离规则"; fi
+
 # ---------------------------------------------------------------- 7. 清理
 step "7. 卸载并确认不留垃圾"
 $CTL uninstall >/tmp/awguninstall.log 2>&1
@@ -216,14 +242,16 @@ chk "测试接口已清理"        "$(ip link show $TEST_IF >/dev/null 2>&1 && e
 sleep 4
 chk "控制工具已自移除"      "$([[ -f /usr/local/bin/hy2-awgctl ]] && echo no || echo yes)" "yes"
 
-POST_NAT_COUNT=$(iptables -t nat -S POSTROUTING 2>/dev/null | grep -c -- "-o ${WAN_IF} -j MASQUERADE" || true)
-POST_FWD_COUNT=$(iptables -S FORWARD 2>/dev/null | grep -c -- "-i awg0 -j ACCEPT" || true)
+POST_NAT_COUNT=$(iptables -t nat -S POSTROUTING 2>/dev/null | grep -cE -- "-s 10\.66\.66\.0/24 ! -o awg0 -j MASQUERADE" || true)
+POST_FWD_COUNT=$(iptables -S FORWARD 2>/dev/null | grep -cE -- "(-i awg0|-o awg0)" || true)
+POST_INPUT_COUNT=$(iptables -S INPUT 2>/dev/null | grep -c -- "-i awg0" || true)
 
 chk "AWG 的 MASQUERADE 规则已清理" "$POST_NAT_COUNT" "$PRE_NAT_COUNT"
-chk "AWG 的 FORWARD 放行规则已清理" "$POST_FWD_COUNT" "$PRE_FWD_COUNT"
+chk "AWG 的 FORWARD 放行/隔离规则已清理" "$POST_FWD_COUNT" "$PRE_FWD_COUNT"
+chk "AWG 的 INPUT 隔离规则已清理" "$POST_INPUT_COUNT" "$PRE_INPUT_COUNT"
 
 # 顺带确认没有残留的 AWG 专用规则（防御性）
-if iptables -t nat -S POSTROUTING 2>/dev/null | grep -q -- "-i awg0"; then
+if iptables -t nat -S POSTROUTING 2>/dev/null | grep -q -- "awg0"; then
     bad "POSTROUTING 仍含 awg0 相关规则"
 else
     ok "POSTROUTING 无任何 awg0 相关规则"

@@ -122,9 +122,10 @@ jobs:
           # 所以上一步直接改写 version.go 才是唯一的版本注入点。
           go build -trimpath -ldflags "-s -w" -o amneziawg-go .
           file amneziawg-go
-          # 确认是静态链接（无动态解释器）——这是跨发行版可用的前提
+          # 确认是静态链接（无动态解释器）——这是跨发行版可用的硬门禁，绝不发布带 glibc 依赖的产物
           if readelf -l amneziawg-go 2>/dev/null | grep -q 'INTERP'; then
-            echo "::warning::amneziawg-go 不是静态链接，可能存在 glibc 版本依赖"
+            echo "::error::amneziawg-go 不是静态链接，存在 glibc 版本依赖，已阻断发布" >&2
+            exit 1
           fi
           ./amneziawg-go --version 2>&1 | head -3 || true
 
@@ -187,18 +188,16 @@ jobs:
             arm64) CC=aarch64-linux-gnu-gcc ;;
             armv7) CC=arm-linux-gnueabihf-gcc ;;
           esac
-          # -static 是为了消除 glibc 版本依赖：CI 跑在较新的 Ubuntu 上，
-          # 动态链接产物在 Debian 12（glibc 2.36）上会因版本不足无法运行。
-          # 万一 -static 链接失败则回退为动态链接，避免整条流水线中断。
-          if make -j"$(nproc)" CC="$CC" LDFLAGS=-static; then
-            echo "静态链接成功"
-          else
-            echo "::warning::静态链接失败，回退为动态链接（将依赖目标机 glibc 版本）"
-            make clean >/dev/null 2>&1 || true
-            make -j"$(nproc)" CC="$CC"
-          fi
+          # -static 是硬门禁：CI 跑在较新 Ubuntu 上，动态链接产物在 Debian 12（glibc 2.36）
+          # 上会因版本不足无法运行，且发布说明承诺全部静态链接，因此禁止静默回退动态链接。
+          make -j"$(nproc)" CC="$CC" LDFLAGS=-static
           ls -la wg
           file wg
+          if readelf -l wg 2>/dev/null | grep -q 'INTERP'; then
+            echo "::error::awg 不是静态链接，存在 glibc 版本依赖，已阻断发布" >&2
+            exit 1
+          fi
+          echo "静态链接校验通过"
 
       - name: 整理产物（awg + awg-quick）
         working-directory: src
@@ -282,6 +281,7 @@ jobs:
         run: |
           set -euo pipefail
           NOTES_FILE="$(mktemp)"
+          trap 'rm -f -- "${NOTES_FILE:-}"' EXIT
           cat > "$NOTES_FILE" <<'EOF'
           hysteria2-installer 自建的 AmneziaWG 静态二进制。
 
@@ -305,5 +305,4 @@ jobs:
               --notes-file "$NOTES_FILE" \
               dist/*.tar.gz dist/SHA256SUMS
           fi
-          rm -f "$NOTES_FILE"
           gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name'

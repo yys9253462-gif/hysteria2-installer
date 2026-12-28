@@ -74,7 +74,13 @@ fi
 
 # ---------------------------------------------------------------- 3. 更新
 step "3. 点击「一键更新面板」"
-BEFORE_BAK=$([[ -f "$HY2/portal.py.bak" ]] && echo yes || echo no)
+count_portal_backups() {
+    local c1=0 c2=0
+    c1=$(compgen -G "$HY2/portal.py.bak-*" | wc -l || true)
+    c2=$(compgen -G "$HY2/backups/portal-bundle-*/portal.py" | wc -l || true)
+    echo $(( c1 + c2 ))
+}
+BEFORE_BAK_CNT="$(count_portal_backups)"
 code=$(post do-upgrade "target=portal")
 chk "POST do-upgrade target=portal → 200" "$code" "200"
 echo "  响应: $(head -c 200 /tmp/uc.out)"
@@ -111,18 +117,19 @@ if grep -q '__update_cycle_probe__' "$HY2/portal.py"; then
 else
     ok "  扰动标记已被清除（文件确实被替换了）"
 fi
-if [[ -f "$HY2/portal.py.bak" ]]; then
-    ok "  已留下 .bak 备份（可回滚）"
+AFTER_BAK_CNT="$(count_portal_backups)"
+if (( AFTER_BAK_CNT > BEFORE_BAK_CNT )) || compgen -G "$HY2/portal.py.bak-*" >/dev/null || compgen -G "$HY2/backups/portal-bundle-*/portal.py" >/dev/null; then
+    ok "  已留下门户时间戳/整包备份（可回滚，总数=${AFTER_BAK_CNT}）"
 else
-    bad "  未留下 .bak 备份"
+    bad "  未留下门户备份（既无 portal.py.bak-* 也无 backups/portal-bundle-*）"
 fi
 get check-version >/dev/null
 chk "  收敛后 portal_has_update" "$(jqv '.portal_has_update')" "false"
 echo "  portal_current=$(jqv '.portal_current')"
 
 # 更新后功能仍正常
-get awg-state >/dev/null
-chk "  更新后 awg-state 仍 200" "$?" "0"
+code=$(get awg-state)
+chk "  更新后 awg-state 仍 200" "$code" "200"
 
 # ---------------------------------------------------------------- 5. AWG 引擎更新
 step "5. 顺带验证 target=awg 的更新路径"

@@ -5,6 +5,7 @@
 # `bash: $'\r': command not found`（.py 则表现为 gofmt/py_compile 正常但行尾不一致）。
 *.sh  text eol=lf
 *.py  text eol=lf
+*.js  text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
 *.md  text eol=lf

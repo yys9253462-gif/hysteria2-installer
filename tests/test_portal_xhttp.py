@@ -42,13 +42,16 @@ class XhttpCoreLogicTests(unittest.TestCase):
         self.assertEqual([c['email'] for c in clients], ['alice'])
         self.assertEqual(clients[0]['id'], portal.reality_uuid_for_user('alice'))
         self.assertNotIn('flow', clients[0])
-        # 空用户表必须使用确定性占位 UUID，避免重复触发 Xray 重启
+        # 空用户表必须生成随机版本 4 占位 UUID（杜绝全球公开固定凭据），并由 _stable_xray_clients 原位复用保稳
         empty = {'users': {'off': dict(ACTIVE, status='disabled')}}
         ph1 = portal.xhttp_clients(empty)
         ph2 = portal.xhttp_clients(empty)
-        self.assertEqual(ph1, ph2)
+        self.assertEqual(len(ph1), 1)
         self.assertEqual(ph1[0]['email'], 'placeholder')
         self.assertNotIn('flow', ph1[0])
+        self.assertNotEqual(ph1[0]['id'], ph2[0]['id'])
+        self.assertRegex(ph1[0]['id'], r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
+        self.assertEqual(portal._stable_xray_clients(ph1, ph2), ph1)
 
     def test_uri_generation_tls_dual_cdn_and_reality(self):
         tls_cfg = {

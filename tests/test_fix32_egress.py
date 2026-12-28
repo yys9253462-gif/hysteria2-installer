@@ -27,7 +27,7 @@ class EgressResultTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.cfg = Path(folder.name) / 'config.yaml'
         self.cfg.write_text(portal.render_egress_config('listen: :8443\n', portal.routing_state({})),
-                            encoding='utf8')
+                            encoding='utf8', newline='\n')
 
     def queue(self, kind, fail=False):
         def create(target, **kw):
@@ -76,5 +76,5 @@ class EgressResultTests(unittest.TestCase):
     def test_old_single_view_error_is_ignored_only_for_verified_current_config(self):
         self.data['warp_apply_error'] = 'legacy'
         self.expect(True, '')
-        self.cfg.write_text('listen: :8443\n', encoding='utf8')
+        self.cfg.write_text('listen: :8443\n', encoding='utf8', newline='\n')
         self.expect(False, 'legacy')

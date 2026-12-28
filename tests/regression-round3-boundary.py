@@ -9,28 +9,20 @@
   - 重复名字（覆盖 vs 冲突）
   - 空值、None、非字符串类型
 """
-import json
 import sys
-import threading
+from pathlib import Path
 
-SRC = '/etc/hysteria/portal.py'
-import os
-if not os.path.exists(SRC):
-    SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'portal.py')
-    SRC = os.path.abspath(SRC)
+# 强制从当前仓库加载 portal.py，不再读宿主机 /etc/hysteria/portal.py 或按旧锚点切片 exec。
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+import portal
 
-src = open(SRC, encoding='utf-8').read()
-start = src.index('def strip_acl_block')
-end = src.index('# \U0001f534 必须是原始字符串')
-ns = {'re': __import__('re'), 'json': json, 'Path': __import__('pathlib').Path,
-      'data': {}, 'data_lock': threading.RLock()}
-exec('import re\n' + src[start:end], ns)
-
-validate_outbound = ns['validate_outbound']
-sanitize = ns['sanitize_outbound_name']
-build_acl = ns['build_acl_block']
-render = ns['render_outbound_yaml']
-upsert = ns['upsert_outbound_block']
+validate_outbound = portal.validate_outbound
+sanitize = portal.sanitize_outbound_name
+build_acl = portal.build_acl_block
+render = portal.render_outbound_yaml
+upsert = portal.upsert_outbound_block
 
 PASS = 0
 FAIL = 0
@@ -160,12 +152,13 @@ for mode, rules, desc in [
              '不存在(' not in acl, acl)
 
 print('\n=== 7) 渲染片段的 YAML 基本形状 ===')
+import re as _re_yaml
 for o in [{'name': 'a_b', 'type': 'socks5', 'addr': '1.2.3.4:1080'},
           {'name': 'c_d', 'type': 'http', 'url': 'http://h:8080'},
           {'name': 'e_f', 'type': 'direct'}]:
     frag = render(o)
-    has_name = 'name: ' + o['name'] in frag
-    has_type = 'type: ' + o['type'] in frag
+    has_name = bool(_re_yaml.search(rf"(?m)^\s*-\s+name:\s*['\"]?{_re_yaml.escape(o['name'])}['\"]?\s*$", frag))
+    has_type = bool(_re_yaml.search(rf"(?m)^\s*type:\s*['\"]?{_re_yaml.escape(o['type'])}['\"]?\s*$", frag))
     case('%s 渲染含 name/type' % o['name'], has_name and has_type, frag)
 
 print('\n=== 8) upsert 幂等（连续 5 次）===')
@@ -173,9 +166,9 @@ cur = BASE
 o = {'name': 'x_y', 'type': 'socks5', 'addr': '1.2.3.4:1080'}
 for _ in range(5):
     cur = upsert(cur, [o])
-n = cur.count('name: x_y')
+n = len(_re_yaml.findall(r"(?m)^\s*-\s+name:\s*['\"]?x_y['\"]?\s*$", cur))
 case('5 次 upsert 后只有 1 条（实际 %d）' % n, n == 1)
-case('内建direct_ipv4 未被删', 'name: direct_ipv4' in cur)
+case('内建direct_ipv4 未被删', bool(_re_yaml.search(r"(?m)^\s*-\s+name:\s*['\"]?direct_ipv4['\"]?\s*$", cur)))
 
 print('\n================ 第 3 轮结果 ================')
 print('  通过: %d   失败: %d' % (PASS, FAIL))

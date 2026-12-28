@@ -162,10 +162,22 @@ hy2_dgst_sha256() {
     printf '%s\n' "$found"
 }
 
-# 下载校验清单到 $2（仅取文本，不做任何执行）。
+# 下载校验清单到 $2（仅取文本，不做任何执行）；失败时向 stderr 输出精简诊断摘要。
 hy2_fetch_manifest() {
-    curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 30 --max-filesize 2097152 --retry 2 --retry-delay 2 \
-        -o "${2:-}" "${1:-}" 2>/dev/null
+    local _errf="" _rc=0 _msg=""
+    _errf="$(umask 077; mktemp 2>/dev/null)" || _errf=""
+    if [[ -n "$_errf" ]]; then
+        trap 'trap - RETURN; rm -f -- "${_errf:-}"' RETURN
+    fi
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 30 --max-filesize 2097152 --retry 2 --retry-delay 2 \
+            -o "${2:-}" "${1:-}" 2>"${_errf:-/dev/null}"; then
+        _rc=$?
+        if [[ -n "$_errf" && -s "$_errf" ]]; then
+            _msg="$(tr '\r\n' '  ' < "$_errf" | head -c 200 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        fi
+        printf '校验清单下载诊断(rc=%d%s)\n' "$_rc" "${_msg:+: $_msg}" >&2
+        return "$_rc"
+    fi
 }
 
 # 下载清单并解析出资产摘要：$1=清单 URL $2=精确资产名 $3=临时工作目录。
@@ -283,13 +295,18 @@ HY2_ACME_PIN_NAME=".hy2-pinned-commit"
 
 # 把校验所用 commit 写进 $1/.hy2-pinned-commit（原子替换，600）。
 hy2_acme_record_pin() {
-    local home="${1:-}" commit="${2:-}" tmp
+    local home="${1:-}" commit="${2:-}" tmp=""
+    trap 'trap - RETURN; rm -f -- "${tmp:-}"' RETURN
     [[ -n "$home" && -d "$home" ]] || return 1
     [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || return 1
     tmp="$(mktemp "${home}/${HY2_ACME_PIN_NAME}.XXXXXX")" || return 1
-    printf '%s
-' "$commit" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "${home}/${HY2_ACME_PIN_NAME}" || {
-        rm -f "$tmp"; return 1; }
+    if printf '%s\n' "$commit" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "${home}/${HY2_ACME_PIN_NAME}"; then
+        tmp=""
+        return 0
+    fi
+    rm -f -- "$tmp"
+    tmp=""
+    return 1
 }
 
 # 读 $1/.hy2-pinned-commit；文件不存在返回 2（旧安装），内容非法返回 1。
@@ -313,7 +330,7 @@ hy2_acme_path_safe() {
     [[ "$p" != *//* ]] || return 1
     [[ "/$p/" != *"/../"* ]] || return 1
     [[ "/$p/" != *"/./"* ]] || return 1
-    [[ "$p" =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
+    ( export LC_ALL=C; [[ "$p" =~ ^[A-Za-z0-9._/-]+$ ]] ) || return 1
     return 0
 }
 
@@ -433,9 +450,9 @@ hy2_acme_install_verified() {
     local clean_home="${home%/}"
     clean_home="${clean_home%"$_bs"}"
     if [[ -z "$clean_home" || "$clean_home" =~ [[:cntrl:]] \
-        || ( "$clean_home" != /*/* && ! "$clean_home" =~ ^[A-Za-z]:[/\\][^/\\]+[/\\].+ ) \
         || "$clean_home" == *"/../"* || "$clean_home" == *"/.." \
-        || "$clean_home" == *"${_bs}..${_bs}"* || "$clean_home" == *"${_bs}.." ]]; then
+        || "$clean_home" == *"${_bs}..${_bs}"* || "$clean_home" == *"${_bs}.." ]] \
+        || { [[ "$clean_home" != /*/* ]] && ! ( export LC_ALL=C; [[ "$clean_home" =~ ^[A-Za-z]:[/\\][^/\\]+[/\\].+ ]] ); }; then
         log_err "acme.sh 目标目录路径不安全（${home:-<empty>}），已放弃安装。"
         return 1
     fi
@@ -541,7 +558,7 @@ hy2_acme_shebang_safe() {
     [[ "$line" == '#!'* ]] || return 1
     interp="${line#\#\!}"
     [[ -n "$interp" ]] || return 1
-    if [[ "$interp" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+    if ( export LC_ALL=C; [[ "$interp" =~ ^[A-Za-z0-9._/-]+$ ]] ); then
         base="${interp##*/}"
         [[ "$base" == "sh" || "$base" == "bash" ]] || return 1
         # 🔴 必须是**标准系统目录**下的绝对路径。`#!/tmp/evil/bash`、
@@ -972,6 +989,8 @@ install_dependencies() {
     local _pm=() _pkg
     local _apt_wait=() _apt_lock_busy=0 _apt_etc="${HY2_APT_ETC_DIR:-/etc/apt}" _os_release="${HY2_OS_RELEASE_FILE:-/etc/os-release}"
     local _apt_os_id="" _apt_codename="" _apt_default_mirror="" _apt_cn_mirror=""
+    local _tmp_src="" _fb_list=""
+    trap 'trap - RETURN; rm -f -- "${_tmp_src:-}" "${_fb_list:-}"' RETURN
     if command -v apt-get >/dev/null 2>&1; then
         # 解析发行版代号并预生成对应官方在线镜像源（供空源自动补源与第三方坏源兜底共用）。
         # 注意：标准 Debian/Ubuntu 中 /etc/os-release 本身是指向 ../usr/lib/os-release 的官方符号链接，
@@ -1011,8 +1030,24 @@ install_dependencies() {
                         fi
                         ;;
                     ubuntu)
-                        _apt_default_mirror=$(printf 'deb http://archive.ubuntu.com/ubuntu %s main restricted universe multiverse\ndeb http://archive.ubuntu.com/ubuntu %s-updates main restricted universe multiverse\ndeb http://security.ubuntu.com/ubuntu %s-security main restricted universe multiverse\n' "$_apt_codename" "$_apt_codename" "$_apt_codename")
-                        _apt_cn_mirror=$(printf 'deb http://mirrors.aliyun.com/ubuntu %s main restricted universe multiverse\ndeb http://mirrors.aliyun.com/ubuntu %s-updates main restricted universe multiverse\ndeb http://mirrors.aliyun.com/ubuntu %s-security main restricted universe multiverse\n' "$_apt_codename" "$_apt_codename" "$_apt_codename")
+                        # ARM64 / ARMv7 等非 x86 架构的 Ubuntu 软件源位于 ports.ubuntu.com/ubuntu-ports，
+                        # 写入 x86 的 archive.ubuntu.com/ubuntu 会全部返回 404。
+                        local _ubu_arch="" _ubu_main_url="" _ubu_sec_url="" _ubu_cn_url=""
+                        _ubu_arch="$(uname -m 2>/dev/null || true)"
+                        case "$_ubu_arch" in
+                            ""|x86_64|amd64|i?86)
+                                _ubu_main_url="http://archive.ubuntu.com/ubuntu"
+                                _ubu_sec_url="http://security.ubuntu.com/ubuntu"
+                                _ubu_cn_url="http://mirrors.aliyun.com/ubuntu"
+                                ;;
+                            *)
+                                _ubu_main_url="http://ports.ubuntu.com/ubuntu-ports"
+                                _ubu_sec_url="http://ports.ubuntu.com/ubuntu-ports"
+                                _ubu_cn_url="http://mirrors.aliyun.com/ubuntu-ports"
+                                ;;
+                        esac
+                        _apt_default_mirror=$(printf 'deb %s %s main restricted universe multiverse\ndeb %s %s-updates main restricted universe multiverse\ndeb %s %s-security main restricted universe multiverse\n' "$_ubu_main_url" "$_apt_codename" "$_ubu_main_url" "$_apt_codename" "$_ubu_sec_url" "$_apt_codename")
+                        _apt_cn_mirror=$(printf 'deb %s %s main restricted universe multiverse\ndeb %s %s-updates main restricted universe multiverse\ndeb %s %s-security main restricted universe multiverse\n' "$_ubu_cn_url" "$_apt_codename" "$_ubu_cn_url" "$_apt_codename" "$_ubu_cn_url" "$_apt_codename")
                         ;;
                 esac
             fi
@@ -1023,7 +1058,7 @@ install_dependencies() {
         # 自动备份并禁用 cdrom:// 源；若禁用后整机缺少有效在线主发行源（含仅剩 security 源的 DVD 模板机），
         # 则按发行版自动补齐官方在线主源。
         if [[ -d "$_apt_etc" && -w "$_apt_etc" ]]; then
-            local _src_file _tmp_src
+            local _src_file
             for _src_file in "$_apt_etc/sources.list" "$_apt_etc/sources.list.d/"*.list; do
                 [[ -f "$_src_file" && ! -L "$_src_file" && -r "$_src_file" && -w "$_src_file" ]] || continue
                 if grep -Eq '^[[:space:]]*deb(-src)?[[:space:]].*cdrom:' "$_src_file" 2>/dev/null; then
@@ -1033,9 +1068,11 @@ install_dependencies() {
                         if awk '/^[[:space:]]*deb(-src)?[[:space:]].*cdrom:/ { print "# [hy2-auto-disabled cdrom] " $0; next } { print }' "$_src_file" > "$_tmp_src"; then
                             chmod 644 "$_tmp_src" 2>/dev/null || true
                             mv -f "$_tmp_src" "$_src_file"
+                            _tmp_src=""
                             log_warn "检测到残留光盘源 (cdrom://)，已自动禁用：${_src_file}"
                         else
-                            rm -f "$_tmp_src"
+                            rm -f -- "$_tmp_src"
+                            _tmp_src=""
                         fi
                     fi
                 fi
@@ -1085,9 +1122,11 @@ install_dependencies() {
                         ' "$_src_file" > "$_tmp_src"; then
                             chmod 644 "$_tmp_src" 2>/dev/null || true
                             mv -f "$_tmp_src" "$_src_file"
+                            _tmp_src=""
                             log_warn "检测到残留 DEB822 光盘源 (cdrom://)，已自动禁用：${_src_file}"
                         else
-                            rm -f "$_tmp_src"
+                            rm -f -- "$_tmp_src"
+                            _tmp_src=""
                         fi
                     fi
                 fi
@@ -1113,22 +1152,39 @@ install_dependencies() {
             if (( _has_online_repo == 0 )); then
                 for _src_file in "$_apt_etc/sources.list.d/"*.sources; do
                     [[ -f "$_src_file" && ! -L "$_src_file" && -r "$_src_file" ]] || continue
-                    if awk '
+                    # DEB822 同时要求 Types: 含 deb（排除仅含 deb-src 的源码仓），并兼容多行折叠字段值。
+                    if LC_ALL=C awk '
                         BEGIN { RS=""; found=0 }
                         {
-                            has_http=0; disabled=0; only_sec=0
+                            has_deb=0; has_http=0; disabled=0; only_sec=0; cur_key=""
                             n=split($0, lines, "\n")
                             for (i=1; i<=n; i++) {
                                 if (lines[i] ~ /^[[:space:]]*#/) continue
-                                low = tolower(lines[i])
-                                if (lines[i] ~ /^[[:space:]]*URIs:[[:space:]].*https?:\/\//) {
-                                    has_http=1
-                                    if (low ~ /debian-security/) only_sec=1
+                                line = lines[i]
+                                if (line ~ /^[[:space:]]+/) {
+                                    val = line
+                                } else if (match(line, /^[A-Za-z0-9-]+:/)) {
+                                    cur_key = tolower(substr(line, 1, RLENGTH - 1))
+                                    val = substr(line, RLENGTH + 1)
+                                } else {
+                                    cur_key = ""
+                                    val = ""
                                 }
-                                if (low ~ /^[[:space:]]*suites:[[:space:]]*[a-z0-9-]+-security[[:space:]]*$/) only_sec=1
-                                if (low ~ /^[[:space:]]*enabled:[[:space:]]*(no|false|0)[[:space:]]*$/) disabled=1
+                                low = tolower(val)
+                                if (cur_key == "types") {
+                                    if (low ~ /(^|[[:space:]])deb([[:space:]]|$)/) has_deb=1
+                                } else if (cur_key == "uris") {
+                                    if (val ~ /https?:\/\//) {
+                                        has_http=1
+                                        if (low ~ /debian-security/ || low ~ /security\.ubuntu\.com/) only_sec=1
+                                    }
+                                } else if (cur_key == "suites") {
+                                    if (low ~ /^[[:space:]]*[a-z0-9-]+-security[[:space:]]*$/) only_sec=1
+                                } else if (cur_key == "enabled") {
+                                    if (low ~ /^[[:space:]]*(no|false|0)[[:space:]]*$/) disabled=1
+                                }
                             }
-                            if (has_http && !disabled && !only_sec) found=1
+                            if (has_deb && has_http && !disabled && !only_sec) found=1
                         }
                         END { exit(found ? 0 : 1) }
                     ' "$_src_file" 2>/dev/null; then
@@ -1180,14 +1236,18 @@ install_dependencies() {
     fi
 
     # 若 apt 环境仍有关键依赖缺失且并非 dpkg 锁占死（如第三方失效源拖垮、原源仅含 security、或国内线路连官方 CDN 失败），
-    # 依次尝试临时纯净官方源与国内公共镜像源（不改动用户原有第三方源）无损兜底安装。
+    # 依次尝试临时纯净官方源与国内公共镜像源（不改动用户原有第三方源）无损兜底安装；同步补检 ca-certificates 与 tar。
     if [[ "${_pm[0]:-}" == apt-get && $_apt_lock_busy -eq 0 && -n "$_apt_default_mirror" ]]; then
         local _fb_idx _fb_name _fb_content
+        local _ca_bundle="${_HY2_CA_BUNDLE_FILE:-/etc/ssl/certs/ca-certificates.crt}"
         for _fb_idx in 1 2; do
             local _fallback_missing=() _fbin
-            for _fbin in curl jq openssl python3; do
+            for _fbin in curl jq openssl python3 tar; do
                 command -v "$_fbin" >/dev/null 2>&1 || _fallback_missing+=("$_fbin")
             done
+            if [[ ! -s "$_ca_bundle" ]]; then
+                _fallback_missing+=("ca-certificates")
+            fi
             (( ${#_fallback_missing[@]} == 0 )) && break
             if (( _fb_idx == 1 )); then
                 _fb_name="官方纯净镜像源"
@@ -1197,7 +1257,7 @@ install_dependencies() {
                 _fb_name="阿里云国内镜像源"
                 _fb_content="$_apt_cn_mirror"
             fi
-            local _fb_list=""
+            _fb_list=""
             _fb_list=$(mktemp /tmp/hy2-apt-fallback.XXXXXX.list 2>/dev/null) || _fb_list=""
             if [[ -n "$_fb_list" ]]; then
                 printf '%s\n' "$_fb_content" > "$_fb_list"
@@ -1206,7 +1266,8 @@ install_dependencies() {
                 DEBIAN_FRONTEND=noninteractive apt-get "${_apt_wait[@]}" "${_fb_opts[@]}" update -qq || true
                 DEBIAN_FRONTEND=noninteractive apt-get "${_apt_wait[@]}" "${_fb_opts[@]}" install -y -qq "${_fallback_missing[@]}" \
                     || for _pkg in "${_fallback_missing[@]}"; do DEBIAN_FRONTEND=noninteractive apt-get "${_apt_wait[@]}" "${_fb_opts[@]}" install -y -qq "$_pkg" || true; done
-                rm -f "$_fb_list"
+                rm -f -- "$_fb_list"
+                _fb_list=""
             fi
         done
     fi
@@ -1256,6 +1317,73 @@ install_dependencies() {
     return 0
 }
 
+# 统一解析 Hysteria 2 最新官方发布标签（三级回退：GitHub API → 官方下载站单跳 HEAD → GitHub 发布页重定向）。
+# 供 install_binary 与 _render_portal_upgrade 共用；正常路径输出单行合法 tag，仅在三路全败时向 stderr 输出精简诊断摘要。
+hy2_resolve_latest_tag() {
+    local ASSET="${1:-}" LATEST_TAG="" _resolved="" _web_resolved="" _web_tag=""
+    local _diag_dir="" _o1="" _o2="" _o3="" _e1="" _e2="" _e3="" _r1="" _r2="" _r3=""
+    local _c1="" _c2="" _c3="" _m1="" _m2="" _m3="" _rc=0
+    _diag_dir="$(umask 077; mktemp -d 2>/dev/null)" || _diag_dir=""
+    if [[ -n "$_diag_dir" ]]; then
+        trap 'trap - RETURN; rm -rf -- "${_diag_dir:-}"' RETURN
+        _o1="${_diag_dir}/o1"; _o2="${_diag_dir}/o2"; _o3="${_diag_dir}/o3"
+        _e1="${_diag_dir}/e1"; _e2="${_diag_dir}/e2"; _e3="${_diag_dir}/e3"
+        _r1="${_diag_dir}/r1"; _r2="${_diag_dir}/r2"; _r3="${_diag_dir}/r3"
+    else
+        _o1="/dev/null"; _o2="/dev/null"; _o3="/dev/null"
+        _e1="/dev/null"; _e2="/dev/null"; _e3="/dev/null"
+        _r1="/dev/null"; _r2="/dev/null"; _r3="/dev/null"
+    fi
+
+    # 1) GitHub Releases API（跟随上游仓库迁移 301 重定向）
+    LATEST_TAG=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-time 10 --max-redirs 5 --max-filesize 2097152 https://api.github.com/repos/HyNetworks/hysteria/releases/latest 2>"$_e1" >"$_o1" && _rc=0 || _rc=$?; printf '%d' "$_rc" >"$_r1"; [[ "$_rc" -eq 0 ]] && jq -r '.tag_name // empty' <"$_o1" 2>/dev/null) || LATEST_TAG=""
+    if [[ -n "$LATEST_TAG" && "$LATEST_TAG" != "null" && "$LATEST_TAG" != *".."* ]] \
+            && ( export LC_ALL=C; [[ "$LATEST_TAG" =~ ^(app/)?v[0-9A-Za-z._-]+$ ]] ); then
+        printf '%s\n' "$LATEST_TAG"
+        return 0
+    fi
+    LATEST_TAG=""
+
+    # 2) 官方下载站单跳 HEAD 探测（严禁加 -L，防止跟随至 25 MB 二进制触发 --max-filesize 退出码 63）
+    if [[ -n "$ASSET" ]]; then
+        local _dl_base="https://download.hysteria.network/app/latest"
+        _resolved=$(curl -fsSI --proto '=https' --proto-redir '=https' --max-time 20 --max-filesize 2097152 "${_dl_base}/${ASSET}" 2>"$_e2" >"$_o2" && _rc=0 || _rc=$?; printf '%d' "$_rc" >"$_r2"; [[ "$_rc" -eq 0 ]] && awk 'tolower($1)=="location:"{print $2}' <"$_o2" | tr -d '\r' | tail -n1) || _resolved=""
+        if [[ "$_resolved" =~ /app/(v[0-9][^/]*)/${ASSET}$ ]]; then
+            LATEST_TAG="app/${BASH_REMATCH[1]}"
+            if [[ "$LATEST_TAG" != *".."* ]] && ( export LC_ALL=C; [[ "$LATEST_TAG" =~ ^(app/)?v[0-9A-Za-z._-]+$ ]] ); then
+                printf '%s\n' "$LATEST_TAG"
+                return 0
+            fi
+            LATEST_TAG=""
+        fi
+    fi
+
+    # 3) GitHub 发布页重定向兜底（不消耗匿名 API 配额）
+    _web_resolved=$(curl -fsSIL --proto '=https' --proto-redir '=https' --max-time 15 --max-redirs 5 --max-filesize 2097152 "https://github.com/HyNetworks/hysteria/releases/latest" 2>"$_e3" >"$_o3" && _rc=0 || _rc=$?; printf '%d' "$_rc" >"$_r3"; [[ "$_rc" -eq 0 ]] && awk 'tolower($1)=="location:"{print $2}' <"$_o3" | tr -d '\r' | tail -n1) || _web_resolved=""
+    _web_resolved="${_web_resolved//%2F//}"
+    _web_resolved="${_web_resolved//%2f//}"
+    if [[ "$_web_resolved" =~ /releases/tag/((app/)?v[0-9][^/?#]*)([?#].*)?$ ]]; then
+        _web_tag="${BASH_REMATCH[1]}"
+        if [[ "$_web_tag" != *".."* ]] && ( export LC_ALL=C; [[ "$_web_tag" =~ ^(app/)?v[0-9A-Za-z._-]+$ ]] ); then
+            printf '%s\n' "$_web_tag"
+            return 0
+        fi
+    fi
+
+    # 三级来源均失败时输出精简诊断摘要（每源上限 200 字节），便于定位 DNS / TLS / 403 / 63 根因。
+    [[ -f "$_r1" ]] && _c1="$(cat "$_r1" 2>/dev/null || true)"
+    [[ -f "$_r2" ]] && _c2="$(cat "$_r2" 2>/dev/null || true)"
+    [[ -f "$_r3" ]] && _c3="$(cat "$_r3" 2>/dev/null || true)"
+    [[ -s "$_e1" ]] && _m1="$(tr '\r\n' '  ' < "$_e1" | head -c 200 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [[ -s "$_e2" ]] && _m2="$(tr '\r\n' '  ' < "$_e2" | head -c 200 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [[ -s "$_e3" ]] && _m3="$(tr '\r\n' '  ' < "$_e3" | head -c 200 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    printf '版本探测三源均失败诊断: API(rc=%s%s) | 下载站(rc=%s%s) | 发布页(rc=%s%s)\n' \
+        "${_c1:-?}" "${_m1:+: $_m1}" \
+        "${_c2:-?}" "${_m2:+: $_m2}" \
+        "${_c3:-?}" "${_m3:+: $_m3}" >&2
+    return 1
+}
+
 # 2. 安装与更新官方核心二进制
 #
 # 顺序固定为「先定版本 → 取官方摘要 → 下载 → 校验 → 才替换」。
@@ -1267,14 +1395,6 @@ install_binary() {
         return 1
     fi
     log_step "获取 Hysteria 2 官方最新版本..."
-    # ⚠️ 必须 `|| LATEST_TAG=""`（2026-10-09 修）：命令替换里的 curl 失败会因
-    # `set -eo pipefail` 让整个赋值语句失败退出，于是下面那个 fallback 分支
-    # 永远执行不到 —— 实测 api.github.com 不可达时 exit=6 直接死掉。
-    # 而「api.github.com 被墙/限流」恰恰是本工具用户最常见的处境，
-    # 为此专门写的官方下载站与发布页回退不能失效；同时必须带 `-fsSL --max-redirs 5`
-    # 跟随仓库迁移 301 重定向（上游已由 apernet/hysteria 迁至 HyNetworks/hysteria）。
-    LATEST_TAG=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-time 10 --max-redirs 5 --max-filesize 2097152 https://api.github.com/repos/HyNetworks/hysteria/releases/latest 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null) || LATEST_TAG=""
-
     local asset_arch asset tmpdir="" staged="" expected got
     trap 'trap - RETURN; rm -rf -- "${tmpdir:-}" "${staged:-}"' RETURN
     if ! asset_arch="$(hy2_core_asset_arch "$HY2_ARCH")"; then
@@ -1283,39 +1403,39 @@ install_binary() {
     fi
     asset="hysteria-linux-${asset_arch}"
 
-    if [[ -z "$LATEST_TAG" || "$LATEST_TAG" == "null" ]]; then
-        log_warn "从 GitHub API 获取版本失败，尝试从官方下载站解析最新版本..."
-        # 用固定版本目录而不是 `latest/`：`latest` 是浮动指针，下载与取摘要之间
-        # 可能已经切换版本，导致摘要与资产对不上（或更糟：对上了另一个版本）。
-        # ⚠️ 必须仅做单跳 HEAD 探测（-fsSI，不带 -L）：若跟随重定向到 25 MB 最终
-        # 二进制文件，即使发 HEAD，curl 仍会拿响应头 Content-Length 与 --max-filesize
-        # 比对并触发退出码 63（第 76 号议题根因），导致回退恒失败。
-        local resolved
-        resolved="$(curl -fsSI --proto '=https' --proto-redir '=https' --max-time 20 --max-filesize 2097152 "https://download.hysteria.network/app/latest/${asset}" 2>/dev/null |
-            awk 'tolower($1)=="location:"{print $2}' | tr -d '\r' | tail -n1)" || resolved=""
-        if [[ "$resolved" =~ /app/(v[0-9][^/]*)/${asset}$ ]]; then
-            # 下载站只给出裸版本号（v2.13.0），而 GitHub 的 release tag 是
-            # `app/v2.13.0`。用裸版本号拼 GitHub URL 实测 404（hashes.txt 与资产
-            # 都是），回退路径会因此永远失败，必须补回 app/ 前缀。
-            LATEST_TAG="app/${BASH_REMATCH[1]}"
-        fi
-        if [[ -z "$LATEST_TAG" || "$LATEST_TAG" == "null" ]]; then
-            log_warn "从官方下载站解析版本失败，尝试从 GitHub 发布页重定向获取最新版本..."
-            # 第三级免接口配额兜底：探测官方发布页重定向头（目标为网页而非大体积二进制），
-            # 随后仍走下方严格版本号白名单与 hashes.txt 闭环校验，绝不做无校验下载。
-            local web_resolved web_tag
-            web_resolved="$(curl -fsSIL --proto '=https' --proto-redir '=https' --max-time 15 --max-redirs 5 --max-filesize 2097152 "https://github.com/HyNetworks/hysteria/releases/latest" 2>/dev/null |
-                awk 'tolower($1)=="location:"{print $2}' | tr -d '\r' | tail -n1)" || web_resolved=""
-            web_resolved="${web_resolved//%2F//}"
-            web_resolved="${web_resolved//%2f//}"
-            if [[ "$web_resolved" =~ /releases/tag/((app/)?v[0-9][^/?#]*)([?#].*)?$ ]]; then
-                web_tag="${BASH_REMATCH[1]}"
-                LATEST_TAG="$web_tag"
-            fi
-        fi
+    if declare -F hy2_resolve_latest_tag >/dev/null 2>&1; then
+        LATEST_TAG="$(hy2_resolve_latest_tag "$asset")" || LATEST_TAG=""
         if [[ -z "$LATEST_TAG" || "$LATEST_TAG" == "null" ]]; then
             log_err "无法确定 Hysteria 2 版本，已放弃安装（不做无校验下载）。"
             return 1
+        fi
+    else
+        # 独立抽函数单测兼容兜底（仅在未加载 hy2_resolve_latest_tag 时执行）
+        LATEST_TAG=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-time 10 --max-redirs 5 --max-filesize 2097152 https://api.github.com/repos/HyNetworks/hysteria/releases/latest 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null) || LATEST_TAG=""
+        if [[ -z "$LATEST_TAG" || "$LATEST_TAG" == "null" ]]; then
+            log_warn "从 GitHub API 获取版本失败，尝试从官方下载站解析最新版本..."
+            local resolved
+            resolved="$(curl -fsSI --proto '=https' --proto-redir '=https' --max-time 20 --max-filesize 2097152 "https://download.hysteria.network/app/latest/${asset}" 2>/dev/null |
+                awk 'tolower($1)=="location:"{print $2}' | tr -d '\r' | tail -n1)" || resolved=""
+            if [[ "$resolved" =~ /app/(v[0-9][^/]*)/${asset}$ ]]; then
+                LATEST_TAG="app/${BASH_REMATCH[1]}"
+            fi
+            if [[ -z "$LATEST_TAG" || "$LATEST_TAG" == "null" ]]; then
+                log_warn "从官方下载站解析版本失败，尝试从 GitHub 发布页重定向获取最新版本..."
+                local web_resolved web_tag
+                web_resolved="$(curl -fsSIL --proto '=https' --proto-redir '=https' --max-time 15 --max-redirs 5 --max-filesize 2097152 "https://github.com/HyNetworks/hysteria/releases/latest" 2>/dev/null |
+                    awk 'tolower($1)=="location:"{print $2}' | tr -d '\r' | tail -n1)" || web_resolved=""
+                web_resolved="${web_resolved//%2F//}"
+                web_resolved="${web_resolved//%2f//}"
+                if [[ "$web_resolved" =~ /releases/tag/((app/)?v[0-9][^/?#]*)([?#].*)?$ ]]; then
+                    web_tag="${BASH_REMATCH[1]}"
+                    LATEST_TAG="$web_tag"
+                fi
+            fi
+            if [[ -z "$LATEST_TAG" || "$LATEST_TAG" == "null" ]]; then
+                log_err "无法确定 Hysteria 2 版本，已放弃安装（不做无校验下载）。"
+                return 1
+            fi
         fi
     fi
     if [[ "$LATEST_TAG" == *".."* ]] || ! ( export LC_ALL=C; [[ "$LATEST_TAG" =~ ^(app/)?v?[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]] ); then
@@ -1811,7 +1931,7 @@ select_local_certificate() {
     if [[ -z "${SERVER_NAME:-}" ]]; then
         # 跳过通配符名字（2026-11-04 修）：*.example.com 不能当 SNI，写进订阅后客户端
         # 发出非法主机名、TLS 校验失败。只有通配符时走下面的提问。
-        SERVER_NAME="$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null | grep -oE 'DNS:[A-Za-z0-9*._-]+' | sed 's/^DNS://' | grep -v '^\*' | head -1 || true)"
+        SERVER_NAME="$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null | LC_ALL=C grep -oE 'DNS:[A-Za-z0-9*._-]+' | sed 's/^DNS://' | grep -v '^\*' | head -1 || true)"
         [[ -z "$SERVER_NAME" ]] && SERVER_NAME="$(openssl x509 -in "$cert" -noout -subject -nameopt multiline 2>/dev/null | sed -n 's/^[[:space:]]*commonName[[:space:]]*=[[:space:]]*//p' | grep -v '^\*' | head -1 || true)"
     fi
     if [[ -z "${SERVER_NAME:-}" ]]; then
@@ -2035,7 +2155,7 @@ _cert_matches_domain() {
 # ------------------------------------------------------------------------------
 caddy_decoy_directives() {
     local domain
-    domain="$(printf '%s' "${1:-}" | tr -cd 'A-Za-z0-9.:_-')"
+    domain="$(printf '%s' "${1:-}" | LC_ALL=C tr -cd 'A-Za-z0-9.:_-')"
     [[ -n "$domain" ]] || domain="localhost"
     # Caddyfile 的反引号字符串可以多行、不做转义；正文里不能出现反引号。
     cat <<DEOF
@@ -3375,11 +3495,11 @@ setup_system_firewall() {
     # 直连会超时（面板测试 -1 / 客户端连不上）。
     # 只在确有一条 hook input + policy drop 的 base chain 时才动它，
     # 避免误伤默认放行的机器。
-    local _nft_handled=0
+    local _nft_handled_v4=0 _nft_handled_v6=0
     if command -v nft >/dev/null 2>&1 && ! { command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; } \
        && ! { command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; }; then
         # 用 list ruleset 的层级结构解析（格式在所有 nft 版本间稳定）：
-        # 先记下当前所在的 table（"table <family> <name>"）/ chain，
+        # 先记下当前所在的 table（仅收录 ip / ip6 / inet 三族，避开 bridge / arp / netdev 表），
         # 遇到 "hook input ... policy drop" 或无条件末端 drop/reject（含 counter/log/limit 修饰前缀）就输出 "<family> <table> <chain>"。
         # 收集**所有**会拦截的 input 链（2026-11-06 修）：旧实现只取第一条 policy drop 链就 exit，
         # 双栈主机上 ip6 的 INPUT 链没放行，IPv6 客户端连不上；以「policy accept + 末尾 drop」
@@ -3419,11 +3539,15 @@ setup_system_firewall() {
                     } while (s != prev)
                     return (s ~ /^(drop|reject)([[:space:]]|$)/)
                 }
-                /^table /                 { flush(); tbl=$2" "$3; inchain=0; hooked=0 }
+                /^table / {
+                    flush()
+                    if ($2 ~ /^(ip|ip6|inet)$/) { tbl=$2" "$3 } else { tbl="" }
+                    inchain=0; hooked=0
+                }
                 /^[[:space:]]*chain /     { flush(); chain=$2; sub(/\{.*/,"",chain); sub(/:$/,"",chain); inchain=1; hooked=0 }
                 /^[[:space:]]*\}[[:space:]]*$/ { if (inchain) { flush(); inchain=0; hooked=0 } }
-                inchain && /hook input/   { hooked=1; cur=tbl " " chain; if (/policy drop/) pdrop=1 }
-                inchain && hooked && is_unconditional_drop($0) { tdrop=1 }
+                inchain && tbl != "" && /hook input/ { hooked=1; cur=tbl " " chain; if (/policy drop/) pdrop=1 }
+                inchain && hooked && tbl != "" && is_unconditional_drop($0) { tdrop=1 }
                 END { flush() }
             ' <<<"$_nft_ruleset" || true)"
         else
@@ -3435,20 +3559,20 @@ setup_system_firewall() {
             # 用 read 拆分而不是 set --，避免覆盖函数自身的位置参数（$1/$2/$3）。
             local nft_fam nft_tbl nft_chain
             read -r nft_fam nft_tbl nft_chain <<<"$nft_input"
-            if ! ( export LC_ALL=C; [[ "$nft_fam" =~ ^[A-Za-z0-9_.][A-Za-z0-9_.-]*$ && "$nft_tbl" =~ ^[A-Za-z0-9_.][A-Za-z0-9_.-]*$ && "$nft_chain" =~ ^[A-Za-z0-9_.][A-Za-z0-9_.-]*$ ]] ); then
+            if ! ( export LC_ALL=C; [[ "$nft_fam" =~ ^(ip|ip6|inet)$ && "$nft_tbl" =~ ^[A-Za-z0-9_.][A-Za-z0-9_.-]*$ && "$nft_chain" =~ ^[A-Za-z0-9_.][A-Za-z0-9_.-]*$ ]] ); then
                 continue
             fi
             # 幂等判据必须**逐条规则**判断。旧实现只在「主 UDP 端口已放行」时
             # 整体跳过，于是 TCP 订阅端口、端口跳跃区间、ACME 的 80 都不会补 ——
             # 重装后订阅端口重新随机时面板公网打不开，日志却写着「已跳过」
-            # （2026-10-29 修）。用「数字边界」正则避免 14617 命中 146170，
-            # 且必须匹配含 accept 的放行规则，防止把已有的 drop/reject 误判为已放行。
+            # （2026-10-29 修）。仅匹配无来源/接口限定的纯放行规则，防止将内网/回环限定规则
+            # 或已有的 drop/reject 误判为公网已放行。
             local _nft_rules="" _changed=0
             if ! _nft_rules="$(nft list chain "$nft_fam" "$nft_tbl" "$nft_chain" 2>/dev/null)"; then
                 log_warn "无法读取 nftables 链 ${nft_fam} ${nft_tbl}/${nft_chain}，已跳过该链。"
                 continue
             fi
-            _nft_has() { grep -qE "(^|[[:space:]])$1[[:space:]]+dport[[:space:]]+$2[[:space:]].*accept([[:space:]]|;|$)" <<<"$3"; }
+            _nft_has() { grep -qE "^[[:space:]]*$1[[:space:]]+dport[[:space:]]+$2[[:space:]]+(counter([[:space:]]+packets[[:space:]]+[0-9]+[[:space:]]+bytes[[:space:]]+[0-9]+)?[[:space:]]+)?accept([[:space:]]|;|$)" <<<"$3"; }
             _nft_ensure() {   # $1=proto $2=dport 表达式 $3=规则列表
                 _nft_has "$1" "$2" "$3" && return 0
                 # 插入在链首：位于末端拒绝规则之前，避免追加到末尾导致端口仍被拦截。
@@ -3466,7 +3590,11 @@ setup_system_firewall() {
             if [[ "$CERT_TYPE" == "acme" ]]; then
                 if ! _nft_ensure tcp 80 "$_nft_rules"; then unset -f _nft_has _nft_ensure; return 1; fi
             fi
-            _nft_handled=1
+            case "$nft_fam" in
+                inet) _nft_handled_v4=1; _nft_handled_v6=1 ;;
+                ip)   _nft_handled_v4=1 ;;
+                ip6)  _nft_handled_v6=1 ;;
+            esac
             if [[ "$_changed" == "1" ]]; then
                 log_info "nftables ($nft_fam $nft_tbl/$nft_chain) 已放行 tcp ${HY2_SUB_PORT} + udp ${port}$([[ -n "$s_port" ]] && echo " + udp ${s_port}-${e_port}")。"
                 log_warn "注意：nft 规则默认不持久化。若本机有 /etc/nftables.conf 或自建加载服务，请同步写入以防重启丢失。"
@@ -3476,15 +3604,17 @@ setup_system_firewall() {
             unset -f _nft_has _nft_ensure
         done <<<"$nft_inputs"
     fi
-    # 裸 iptables / ip6tables 兜底（既无 ufw/firewalld，且 nft 未命中任何有效入站拦截链的情况，
-    # 兼容装有 nft 命令但实际启用传统 iptables 或未加载 nf_tables 的宿主机）。
+    # 裸 iptables / ip6tables 兜底（既无 ufw/firewalld，且对应地址族未由 nft 入站拦截链覆盖的情况，
+    # 按 IPv4 / IPv6 分族判定，防止仅存在 ip 表时误跳过 ip6tables 兜底）。
     # 同时覆盖 IPv4 与 IPv6，并识别「policy DROP/REJECT」以及「policy ACCEPT + 链内 DROP/REJECT 规则」。
     if { command -v iptables >/dev/null 2>&1 || command -v ip6tables >/dev/null 2>&1; } \
        && ! { command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; } \
        && ! { command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; } \
-       && [[ "$_nft_handled" == "0" ]]; then
+       && [[ "$_nft_handled_v4" == "0" || "$_nft_handled_v6" == "0" ]]; then
         local _ipt _ipt_list _ipt_policy _ipt_saved=0
         for _ipt in iptables ip6tables; do
+            [[ "$_ipt" == "iptables" && "$_nft_handled_v4" == "1" ]] && continue
+            [[ "$_ipt" == "ip6tables" && "$_nft_handled_v6" == "1" ]] && continue
             command -v "$_ipt" >/dev/null 2>&1 || continue
             _ipt_list="$("$_ipt" -L INPUT -n 2>/dev/null || true)"
             [[ -n "$_ipt_list" ]] || continue
@@ -4022,8 +4152,8 @@ generate_server_config() {
         METER_SECRET="$(openssl rand -hex 16)"
     fi
 
-    local _cfg_tmp=""
-    trap 'rm -f "${_cfg_tmp:-}"; trap - RETURN' RETURN
+    local _cfg_tmp="" _meta_tmp=""
+    trap 'trap - RETURN; rm -f -- "${_cfg_tmp:-}" "${_meta_tmp:-}"' RETURN
     _cfg_tmp="$(umask 077; mktemp "${HY2_CONFIG}.XXXXXX")" || {
         log_err "无法为 ${HY2_CONFIG} 创建临时文件，原配置未改动。"
         return 1
@@ -4162,7 +4292,6 @@ EOF
     elif [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]]; then
         _meta_node_name="$(jq -r '.node_name // empty' "$HY2_META_FILE" 2>/dev/null || true)"
     fi
-    local _meta_tmp=""
     _meta_tmp="$(umask 077; mktemp "${HY2_META_FILE}.XXXXXX")" || {
         log_err "无法为 ${HY2_META_FILE} 创建临时文件。"
         return 1
@@ -4176,10 +4305,12 @@ EOF
         '($ARGS.named | del(.node_name)) + (if $node_name != "" then {node_name: $node_name} else {} end)' > "$_meta_tmp" \
         || ! chmod 600 "$_meta_tmp" \
         || ! mv -f "$_meta_tmp" "$HY2_META_FILE"; then
-        rm -f "$_meta_tmp"
+        rm -f -- "$_meta_tmp"
+        _meta_tmp=""
         log_err "原子写入 ${HY2_META_FILE} 失败。"
         return 1
     fi
+    _meta_tmp=""
     # PORTAL_BUNDLE_PLACED 只给这一次 setup_portal 用；菜单循环里下一次操作要重新取包。
     local _portal_rc=0
     setup_portal || _portal_rc=$?
@@ -4617,7 +4748,7 @@ _write_portal_upgrade_script() {
 # 仅在安装时把本脚本已定义的配置、自愈函数写入独立工具，不序列化变量或凭据。
 # 写入任一段失败时让发布器丢弃临时文件，保留旧工具。
 _render_portal_upgrade() {
-    cat <<'EOUG' || return 1
+    cat <<'EOUG_HEAD' || return 1
 #!/usr/bin/env bash
 # 与 install.sh 相同的 umask（2026-11-03 修）：本脚本由门户服务或手工 shell 调用，
 # 继承的 umask 通常是 022，自愈重写 client_meta.json（含 auth_password /
@@ -4626,6 +4757,96 @@ umask 077
 TARGET="${1:-}" # 'core' or 'portal'
 HY2_DIR="/etc/hysteria"
 HY2_BIN="/usr/local/bin/hysteria"
+HY2_GITHUB_TOKEN_FILE="${HY2_DIR}/github-token"
+if ! declare -F curl >/dev/null 2>&1; then
+EOUG_HEAD
+    if declare -F curl >/dev/null 2>&1; then
+        declare -f curl | sed 's/^/    /' || return 1
+    else
+        cat <<'EOUG_CURL' || return 1
+    curl() {
+        local _a _tok=""
+        for _a in "$@"; do
+            case "$_a" in
+                https://api.github.com/*)
+                    if [[ -v HY2_GITHUB_TOKEN_FILE && -n "$HY2_GITHUB_TOKEN_FILE" && ! -L "$HY2_GITHUB_TOKEN_FILE" ]] && [[ -f "$HY2_GITHUB_TOKEN_FILE" && -r "$HY2_GITHUB_TOKEN_FILE" ]]; then
+                        _tok="$(tr -d '[:space:]' < "$HY2_GITHUB_TOKEN_FILE")"
+                    fi
+                    break ;;
+            esac
+        done
+        if ( export LC_ALL=C; [[ "$_tok" =~ ^[A-Za-z0-9_]{20,255}$ ]] ); then
+            command curl -H @<(printf 'Authorization: Bearer %s\n' "$_tok") "$@"
+        else
+            command curl "$@"
+        fi
+    }
+EOUG_CURL
+    fi
+    printf 'fi\nif ! declare -F hy2_resolve_latest_tag >/dev/null 2>&1; then\n' || return 1
+    if declare -F hy2_resolve_latest_tag >/dev/null 2>&1; then
+        declare -f hy2_resolve_latest_tag | sed 's/^/    /' || return 1
+    else
+        cat <<'EOUG_RESOLVE' || return 1
+    hy2_resolve_latest_tag() {
+        local ASSET="${1:-}" LATEST_TAG="" _resolved="" _web_resolved="" _web_tag=""
+        local _diag_dir="" _o1="" _o2="" _o3="" _e1="" _e2="" _e3="" _r1="" _r2="" _r3=""
+        local _c1="" _c2="" _c3="" _m1="" _m2="" _m3="" _rc=0
+        _diag_dir="$(umask 077; mktemp -d 2>/dev/null)" || _diag_dir=""
+        if [[ -n "$_diag_dir" ]]; then
+            trap 'trap - RETURN; rm -rf -- "${_diag_dir:-}"' RETURN
+            _o1="${_diag_dir}/o1"; _o2="${_diag_dir}/o2"; _o3="${_diag_dir}/o3"
+            _e1="${_diag_dir}/e1"; _e2="${_diag_dir}/e2"; _e3="${_diag_dir}/e3"
+            _r1="${_diag_dir}/r1"; _r2="${_diag_dir}/r2"; _r3="${_diag_dir}/r3"
+        else
+            _o1="/dev/null"; _o2="/dev/null"; _o3="/dev/null"
+            _e1="/dev/null"; _e2="/dev/null"; _e3="/dev/null"
+            _r1="/dev/null"; _r2="/dev/null"; _r3="/dev/null"
+        fi
+        LATEST_TAG=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-time 10 --max-redirs 5 --max-filesize 2097152 https://api.github.com/repos/HyNetworks/hysteria/releases/latest 2>"$_e1" >"$_o1" && _rc=0 || _rc=$?; printf '%d' "$_rc" >"$_r1"; [[ "$_rc" -eq 0 ]] && jq -r '.tag_name // empty' <"$_o1" 2>/dev/null) || LATEST_TAG=""
+        if [[ -n "$LATEST_TAG" && "$LATEST_TAG" != "null" && "$LATEST_TAG" != *".."* ]] \
+                && ( export LC_ALL=C; [[ "$LATEST_TAG" =~ ^(app/)?v[0-9A-Za-z._-]+$ ]] ); then
+            printf '%s\n' "$LATEST_TAG"
+            return 0
+        fi
+        LATEST_TAG=""
+        if [[ -n "$ASSET" ]]; then
+            _resolved=$(curl -fsSI --proto '=https' --proto-redir '=https' --max-time 20 --max-filesize 2097152 "https://download.hysteria.network/app/latest/${ASSET}" 2>"$_e2" >"$_o2" && _rc=0 || _rc=$?; printf '%d' "$_rc" >"$_r2"; [[ "$_rc" -eq 0 ]] && awk 'tolower($1)=="location:"{print $2}' <"$_o2" | tr -d '\r' | tail -n1) || _resolved=""
+            if [[ "$_resolved" =~ /app/(v[0-9][^/]*)/${ASSET}$ ]]; then
+                LATEST_TAG="app/${BASH_REMATCH[1]}"
+                if [[ "$LATEST_TAG" != *".."* ]] && ( export LC_ALL=C; [[ "$LATEST_TAG" =~ ^(app/)?v[0-9A-Za-z._-]+$ ]] ); then
+                    printf '%s\n' "$LATEST_TAG"
+                    return 0
+                fi
+                LATEST_TAG=""
+            fi
+        fi
+        _web_resolved=$(curl -fsSIL --proto '=https' --proto-redir '=https' --max-time 15 --max-redirs 5 --max-filesize 2097152 "https://github.com/HyNetworks/hysteria/releases/latest" 2>"$_e3" >"$_o3" && _rc=0 || _rc=$?; printf '%d' "$_rc" >"$_r3"; [[ "$_rc" -eq 0 ]] && awk 'tolower($1)=="location:"{print $2}' <"$_o3" | tr -d '\r' | tail -n1) || _web_resolved=""
+        _web_resolved="${_web_resolved//%2F//}"
+        _web_resolved="${_web_resolved//%2f//}"
+        if [[ "$_web_resolved" =~ /releases/tag/((app/)?v[0-9][^/?#]*)([?#].*)?$ ]]; then
+            _web_tag="${BASH_REMATCH[1]}"
+            if [[ "$_web_tag" != *".."* ]] && ( export LC_ALL=C; [[ "$_web_tag" =~ ^(app/)?v[0-9A-Za-z._-]+$ ]] ); then
+                printf '%s\n' "$_web_tag"
+                return 0
+            fi
+        fi
+        [[ -f "$_r1" ]] && _c1="$(cat "$_r1" 2>/dev/null || true)"
+        [[ -f "$_r2" ]] && _c2="$(cat "$_r2" 2>/dev/null || true)"
+        [[ -f "$_r3" ]] && _c3="$(cat "$_r3" 2>/dev/null || true)"
+        [[ -s "$_e1" ]] && _m1="$(tr '\r\n' '  ' < "$_e1" | head -c 200 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [[ -s "$_e2" ]] && _m2="$(tr '\r\n' '  ' < "$_e2" | head -c 200 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [[ -s "$_e3" ]] && _m3="$(tr '\r\n' '  ' < "$_e3" | head -c 200 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        printf '版本探测三源均失败诊断: API(rc=%s%s) | 下载站(rc=%s%s) | 发布页(rc=%s%s)\n' \
+            "${_c1:-?}" "${_m1:+: $_m1}" \
+            "${_c2:-?}" "${_m2:+: $_m2}" \
+            "${_c3:-?}" "${_m3:+: $_m3}" >&2
+        return 1
+    }
+EOUG_RESOLVE
+    fi
+    printf 'fi\n' || return 1
+    cat <<'EOUG' || return 1
 
 if [[ "$TARGET" == "core" ]]; then
     if [[ -L "$HY2_BIN" ]]; then
@@ -4660,31 +4881,9 @@ if [[ "$TARGET" == "core" ]]; then
     esac
     ASSET="hysteria-linux-${HY_ARCH}"
 
-    # 先定版本，再取该版本的官方 hashes.txt —— 绝不拿浮动 latest 的字节当依据。
-    # 主渠道开启重定向跟随（上限 5 跳），应对上游仓库迁移 301。
-    TAG=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-time 10 --max-redirs 5 --max-filesize 2097152 https://api.github.com/repos/HyNetworks/hysteria/releases/latest 2>/dev/null \
-          | jq -r '.tag_name // empty' 2>/dev/null) || TAG=""
-    if [[ -z "$TAG" || "$TAG" == "null" ]]; then
-        # 官方下载站仅做单跳 HEAD 探测（不带 -L），避免跟到 25 MB 最终二进制触发 --max-filesize 退出码 63。
-        _loc=$(curl -fsSI --proto '=https' --proto-redir '=https' --max-time 20 --max-filesize 2097152 "https://download.hysteria.network/app/latest/${ASSET}" 2>/dev/null \
-               | awk 'tolower($1)=="location:"{print $2}' | tr -d '\r' | tail -n1) || _loc=""
-        if [[ "$_loc" =~ /app/(v[0-9][^/]*)/${ASSET}$ ]]; then
-            # 下载站给的是裸版本号，GitHub 的 tag 是 `app/vX.Y.Z`；不补前缀会 404。
-            TAG="app/${BASH_REMATCH[1]}"
-        fi
-    fi
-    if [[ -z "$TAG" || "$TAG" == "null" ]]; then
-        # 第三级免接口配额兜底：经官方发布页重定向头提取固定版本标签，随后仍走严格校验。
-        _web_loc=$(curl -fsSIL --proto '=https' --proto-redir '=https' --max-time 15 --max-redirs 5 --max-filesize 2097152 "https://github.com/HyNetworks/hysteria/releases/latest" 2>/dev/null \
-                   | awk 'tolower($1)=="location:"{print $2}' | tr -d '\r' | tail -n1) || _web_loc=""
-        _web_loc="${_web_loc//%2F//}"
-        _web_loc="${_web_loc//%2f//}"
-        if [[ "$_web_loc" =~ /releases/tag/((app/)?v[0-9][^/?#]*)([?#].*)?$ ]]; then
-            _web_tag="${BASH_REMATCH[1]}"
-            TAG="$_web_tag"
-        fi
-    fi
-    if [[ -z "$TAG" || "$TAG" == "null" || ! "$TAG" =~ ^(app/)?v[0-9A-Za-z._-]+$ || "$TAG" == *".."* ]]; then
+    # 先定版本，再取该版本的官方 hashes.txt —— 统一调用 hy2_resolve_latest_tag 三级解析。
+    TAG="$(hy2_resolve_latest_tag "$ASSET")" || TAG=""
+    if [[ -z "$TAG" || "$TAG" == "null" || "$TAG" == *".."* ]] || ! ( export LC_ALL=C; [[ "$TAG" =~ ^(app/)?v[0-9A-Za-z._-]+$ ]] ); then
         echo "无法确定合法的 Hysteria 版本，已放弃更新（不做无校验下载）" >&2
         exit 1
     fi
@@ -4693,10 +4892,15 @@ if [[ "$TARGET" == "core" ]]; then
     [[ -n "$SUMDIR" && -d "$SUMDIR" ]] || { echo "临时校验目录无效，已放弃更新" >&2; exit 1; }
     TMP_FILE=""
     trap 'rm -rf "${SUMDIR:-}"; rm -f "${TMP_FILE:-}"' EXIT
+    _hash_err="${SUMDIR}/hashes.err"
+    _hash_rc=0
     if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 30 --max-filesize 2097152 --retry 2 \
             "https://github.com/HyNetworks/hysteria/releases/download/${TAG}/hashes.txt" \
-            -o "${SUMDIR}/hashes.txt" 2>/dev/null; then
-        echo "取不到 ${TAG} 的官方 hashes.txt，已放弃更新，现有核心未改动" >&2
+            -o "${SUMDIR}/hashes.txt" 2>"$_hash_err"; then
+        _hash_rc=$?
+        _hash_msg=""
+        [[ -s "$_hash_err" ]] && _hash_msg="$(tr '\r\n' '  ' < "$_hash_err" | head -c 200 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        echo "取不到 ${TAG} 的官方 hashes.txt（rc=${_hash_rc}${_hash_msg:+: $_hash_msg}），已放弃更新，现有核心未改动" >&2
         exit 1
     fi
     # 精确资产名解析唯一 SHA256；忽略注释行、要求严格双列且循环剥离多层 ./，空/重复/畸形一律失败。
@@ -4842,6 +5046,7 @@ EOUG
         "$AWG_REPO" "$PORTAL_FILES" "$METER_FILES" || return 1
     declare -f portal_resolve_main portal_remote_blob_shas hy2_git_blob_sha portal_files_ok || return 1
     cat <<'EOUGFETCH' || return 1
+    PORTAL_FETCH_BRANCH=""
     _bundle_ref="$(portal_resolve_main)" || _bundle_ref=""
     [[ "$_bundle_ref" =~ ^[0-9a-f]{40}$ ]] || { echo "无法固定门户版本，保留全部旧文件" >&2; exit 1; }
     _bundle_dir="$(mktemp -d)" || { echo "创建门户暂存目录失败，保留全部旧文件" >&2; exit 1; }
@@ -5147,25 +5352,25 @@ EOF
 # 口径与门户一致：Xray 系看 xray.json 里的托管入站，sing-box 系看已启用且配置文件在。
 enabled_protocol_ports() {
     local xray="$HY2_DIR/xray.json" portal="$HY2_DIR/portal.json" awg_port
-    if [[ -f "$xray" ]]; then
+    if [[ ! -L "$xray" && -f "$xray" ]]; then
         jq -r '{"vless-reality-in": "TCP", "vmess-ws-in": "TCP", "vless-enc-in": "TCP", "vless-xhttp-in": "TCP", "vless-xhttp-h3-in": "UDP"} as $proto
             | {"vless-reality-in": "VLESS-Reality", "vmess-ws-in": "VMess", "vless-enc-in": "VLESS-Enc", "vless-xhttp-in": "VLESS-XHTTP (HTTP/2)", "vless-xhttp-h3-in": "VLESS-XHTTP (HTTP/3)"} as $n
             | .inbounds[]? | select(type == "object" and (.tag | type) == "string" and $n[.tag] != null)
             | select((.port | type) == "number" and (.port | floor) == .port and .port >= 1 and .port <= 65535) | "\($proto[.tag]) \(.port) \($n[.tag])"' "$xray" 2>/dev/null || true
     fi
-    if [[ -f "$portal" ]]; then
-        if [[ -f "$HY2_DIR/anytls.json" ]]; then
+    if [[ ! -L "$portal" && -f "$portal" ]]; then
+        if [[ ! -L "$HY2_DIR/anytls.json" && -f "$HY2_DIR/anytls.json" ]]; then
             jq -r '.anytls_config | select(type == "object" and .enabled == true) | .port | numbers | select(floor == . and . >= 1 and . <= 65535) | "TCP \(.) AnyTLS"' \
                 "$portal" 2>/dev/null || true
         fi
-        if [[ -f "$HY2_DIR/tuic.json" ]]; then
+        if [[ ! -L "$HY2_DIR/tuic.json" && -f "$HY2_DIR/tuic.json" ]]; then
             jq -r '.tuic_config | select(type == "object" and .enabled == true) | .port | numbers | select(floor == . and . >= 1 and . <= 65535) | "UDP \(.) TUIC"' \
                 "$portal" 2>/dev/null || true
         fi
         jq -r '(.proxy_services // []) | if type == "array" then .[] else empty end | select(type == "object")
             | (.port | numbers | select(floor == . and . >= 1 and . <= 65535)) as $p | "TCP \($p) 入站代理（\(.type // "proxy")）"' "$portal" 2>/dev/null || true
     fi
-    if [[ -f "$AWG_CONFIG" ]]; then
+    if [[ ! -L "$AWG_CONFIG" && -f "$AWG_CONFIG" ]]; then
         awg_port="$(sed -n 's/^[[:space:]]*ListenPort[[:space:]]*=[[:space:]]*\([0-9]\{1,5\}\)[[:space:]]*$/\1/p' "$AWG_CONFIG" | head -n 1 || true)"
         if [[ "$awg_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$awg_port <= 65535 )); then echo "UDP ${awg_port} AmneziaWG"; fi
     fi
@@ -5398,16 +5603,21 @@ portal_fetch_files() {
 }
 
 # 只向官方主站回退。必须拿到完整提交，正文不能从浮动分支拉取。
+# 默认解析 main；CI 测试可通过 PORTAL_FETCH_BRANCH 指定受控分支名（严格白名单校验）。
 portal_resolve_main() {
-    local ref="" repo="$AWG_REPO"
-    ref="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${repo}/commits/main" 2>/dev/null |
+    local ref="" repo="$AWG_REPO" branch="${PORTAL_FETCH_BRANCH:-main}"
+    if ! ( export LC_ALL=C; [[ "$branch" =~ ^[A-Za-z0-9._/-]{1,128}$ ]] ) \
+            || [[ "$branch" == *..* || "$branch" == /* || "$branch" == */ || "$branch" == *//* ]]; then
+        return 1
+    fi
+    ref="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 "https://api.github.com/repos/${repo}/commits/${branch}" 2>/dev/null |
         python3 -I -c 'import json, sys
 obj = json.load(sys.stdin)
 sha = obj.get("sha") if isinstance(obj, dict) else None
 if isinstance(sha, str):
     print(sha)' 2>/dev/null)" || ref=""
     if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
-        ref="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 "https://github.com/${repo}/commits/main.atom" 2>/dev/null |
+        ref="$(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 15 --max-filesize 2097152 "https://github.com/${repo}/commits/${branch}.atom" 2>/dev/null |
             python3 -I -c 'import re, sys
 m = re.search(r"/commit/([0-9a-f]{40})(?![0-9a-fA-F])", sys.stdin.read())
 if m:
@@ -5801,7 +6011,7 @@ portal_write_meter_config() {
         if [[ -z "$_meter_secret_cand" ]]; then
             _meter_secret_cand="$(openssl rand -hex 16)" || return 1
         fi
-        if [[ ! "$_meter_secret_cand" =~ ^[A-Za-z0-9._-]{8,128}$ && -z "$_meter_secret" ]]; then
+        if [[ -z "$_meter_secret" ]] && ( export LC_ALL=C; [[ ! "$_meter_secret_cand" =~ ^[A-Za-z0-9._-]{8,128}$ ]] ); then
             log_err "METER_SECRET 包含非法字符或长度不合法，已中止写入 config.yaml。"
             return 1
         fi
@@ -6134,7 +6344,7 @@ sync_cert_meta() {
         [[ "$context" == upgrade ]] && return 0
         return 1
     fi
-    if [[ -n "$cert_file" && "$cert_file" != /* && ! "$cert_file" =~ ^[A-Za-z]:[/\\] ]]; then
+    if [[ -n "$cert_file" && "$cert_file" != /* ]] && ! ( export LC_ALL=C; [[ "$cert_file" =~ ^[A-Za-z]:[/\\] ]] ); then
         case "/${cert_file}/" in
             */../*|*\\*)
                 log_err "tls.cert 相对路径包含非法上级穿越段或反斜杠，已拒绝解析: ${cert_file}"
@@ -6706,7 +6916,7 @@ install_warp_local_proxy() {
             WGCF_TAG=$(printf '%s' "$RAW" | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4)
         fi
         WGCF_VER="${WGCF_TAG#v}"
-        if [[ -z "$WGCF_VER" || "$WGCF_VER" == "null" || "$WGCF_VER" == *..* || ! "$WGCF_VER" =~ ^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]]; then
+        if [[ -z "$WGCF_VER" || "$WGCF_VER" == "null" || "$WGCF_VER" == *..* ]] || ! ( export LC_ALL=C; [[ "$WGCF_VER" =~ ^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]] ); then
             WGCF_VER="2.3.0"
         fi
         WGCF_DL="wgcf_${WGCF_VER}_linux_${WGCF_ARCH}"
@@ -6771,7 +6981,7 @@ install_warp_local_proxy() {
         if [[ -z "$WP_TAG" || "$WP_TAG" == "null" ]]; then
             WP_TAG="v1.1.3"
         fi
-        if [[ "$WP_TAG" == *..* || ! "$WP_TAG" =~ ^v?[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]]; then
+        if [[ "$WP_TAG" == *..* ]] || ! ( export LC_ALL=C; [[ "$WP_TAG" =~ ^v?[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]] ); then
             WP_TAG="v1.1.3"
         fi
         WP_ASSET="wireproxy_linux_${WP_ARCH}.tar.gz"
@@ -7124,7 +7334,7 @@ install_gost() {
     # set -e 直接终止，下面的兜底版本号永远用不上（与 install_binary 同一个坑）。
     # 带 `-fsSL --max-redirs 5` 防止上游仓库迁移 301 时静默回落旧版。
     GOST_LATEST=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-time 15 --max-redirs 5 --max-filesize 2097152 https://api.github.com/repos/go-gost/gost/releases/latest 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null) || GOST_LATEST=""
-    if [[ -z "$GOST_LATEST" || "$GOST_LATEST" == "null" || "$GOST_LATEST" == *..* || ! "$GOST_LATEST" =~ ^v?[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]]; then
+    if [[ -z "$GOST_LATEST" || "$GOST_LATEST" == "null" || "$GOST_LATEST" == *..* ]] || ! ( export LC_ALL=C; [[ "$GOST_LATEST" =~ ^v?[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]] ); then
         GOST_LATEST="v3.3.0"
     fi
     GOST_VER="${GOST_LATEST#v}"
@@ -8711,8 +8921,8 @@ uninstall_all() {
         local _hy2_clean="$HY2_DIR"
         while [[ "$_hy2_clean" == */ && "$_hy2_clean" != "/" ]]; do _hy2_clean="${_hy2_clean%/}"; done
         if [[ -z "$_hy2_clean" || "$_hy2_clean" == "/" || "$_hy2_clean" == */.. || "$_hy2_clean" == */../* \
-                || "$_hy2_clean" == *"${_bs}..${_bs}"* || "$_hy2_clean" == *"${_bs}.." \
-                || ! ( "$_hy2_clean" =~ ^/[^/]+/[^/]+ || "$_hy2_clean" =~ ^[A-Za-z]:[/\\][^/\\]+[/\\].+ ) ]]; then
+                || "$_hy2_clean" == *"${_bs}..${_bs}"* || "$_hy2_clean" == *"${_bs}.." ]] \
+                || ! ( export LC_ALL=C; [[ "$_hy2_clean" =~ ^/[^/]+/[^/]+ || "$_hy2_clean" =~ ^[A-Za-z]:[/\\][^/\\]+[/\\].+ ]] ); then
             log_err "拒绝清理非法目录 HY2_DIR='$HY2_DIR'。"
             return 1
         fi
@@ -8771,8 +8981,8 @@ uninstall_all() {
                     local _awg_norm="${_awg_clean//"$_awg_bs"//}"
                     if [[ ! -L "$AWG_DIR" && -n "$_awg_clean" && "$_awg_clean" != "/" \
                             && "$_awg_norm" != ".." && "$_awg_norm" != ../* \
-                            && "$_awg_norm" != */.. && "$_awg_norm" != */../* \
-                            && ( "$_awg_clean" =~ ^/[^/]+/[^/]+ || "$_awg_clean" =~ ^[A-Za-z]:[/\\][^/\\]+[/\\].+ ) ]]; then
+                            && "$_awg_norm" != */.. && "$_awg_norm" != */../* ]] \
+                            && ( export LC_ALL=C; [[ "$_awg_clean" =~ ^/[^/]+/[^/]+ || "$_awg_clean" =~ ^[A-Za-z]:[/\\][^/\\]+[/\\].+ ]] ); then
                         rm -rf -- "$AWG_DIR"
                     else
                         log_err "拒绝清理非法目录 AWG_DIR='${AWG_DIR:-}'。"
@@ -9185,9 +9395,95 @@ flow_reconfigure() {
     _run_server_setup reconfigure
 }
 
+# 统一在 ufw / firewalld / nftables / iptables / ip6tables 中收回指定端口或端口区间的放行规则。
+# 用法：_fw_close_port_backends <端口或起-止> <tcp|udp> [noreload]
+# 执行结果写入 _FW_LAST_CLOSED / _FW_LAST_FAILED / _FW_LAST_IPT_CHANGED，供 close_replaced_ports 与 close_installer_ports 共用。
+_fw_close_port_backends() {
+    local _spec="${1:-}" _proto="${2:-}" _mode="${3:-}"
+    local _ufw_on=0 _fwd_on=0 _nft_rs="" _nft_hits="" _nft_hit=""
+    local _nft_fam="" _nft_tbl="" _nft_chain="" _nft_hdl="" _ipt="" _del_try=0
+    _FW_LAST_CLOSED=0
+    _FW_LAST_FAILED=0
+    _FW_LAST_IPT_CHANGED=0
+    [[ "$_proto" == "tcp" || "$_proto" == "udp" ]] || return 0
+    [[ -n "$_spec" ]] || return 0
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        _ufw_on=1
+        if ufw delete allow "${_spec/-/:}/${_proto}" >/dev/null 2>&1; then
+            _FW_LAST_CLOSED=$(( _FW_LAST_CLOSED + 1 ))
+        else
+            _FW_LAST_FAILED=$(( _FW_LAST_FAILED + 1 ))
+        fi
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
+        _fwd_on=1
+        if [[ "$_mode" == "noreload" ]]; then
+            if firewall-cmd --remove-port="${_spec}/${_proto}" --permanent >/dev/null 2>&1; then
+                _FW_LAST_CLOSED=$(( _FW_LAST_CLOSED + 1 ))
+            else
+                _FW_LAST_FAILED=$(( _FW_LAST_FAILED + 1 ))
+            fi
+        else
+            if firewall-cmd --remove-port="${_spec}/${_proto}" --permanent >/dev/null 2>&1 \
+                    && firewall-cmd --reload >/dev/null 2>&1; then
+                _FW_LAST_CLOSED=$(( _FW_LAST_CLOSED + 1 ))
+            else
+                _FW_LAST_FAILED=$(( _FW_LAST_FAILED + 1 ))
+            fi
+        fi
+    fi
+    if [[ "$_ufw_on" == "0" && "$_fwd_on" == "0" ]]; then
+        if command -v nft >/dev/null 2>&1 && _nft_rs="$(nft -a list ruleset 2>/dev/null)"; then
+            _nft_hits="$(awk -v proto="$_proto" -v spec="$_spec" '
+                /^table / {
+                    inchain=0; hooked=0
+                    if ($2 ~ /^(ip|ip6|inet)$/) { tbl=$2" "$3 } else { tbl="" }
+                }
+                /^[[:space:]]*chain / { chain=$2; sub(/\{.*/,"",chain); sub(/:$/,"",chain); inchain=1; hooked=0 }
+                /^[[:space:]]*\}[[:space:]]*$/ { if (inchain) { inchain=0; hooked=0 } }
+                inchain && tbl != "" && /hook input/ { hooked=1 }
+                inchain && hooked && tbl != "" {
+                    line = $0
+                    sub(/^[[:space:]]+/, "", line)
+                    if (line ~ ("^" proto "[[:space:]]+dport[[:space:]]+" spec "[[:space:]]+(counter([[:space:]]+packets[[:space:]]+[0-9]+[[:space:]]+bytes[[:space:]]+[0-9]+)?[[:space:]]+)?accept([[:space:]]|;|$)")) {
+                        if (match($0, /#[[:space:]]*handle[[:space:]]+[0-9]+/)) {
+                            h = substr($0, RSTART, RLENGTH)
+                            sub(/^#[[:space:]]*handle[[:space:]]+/, "", h)
+                            print tbl " " chain " " h
+                        }
+                    }
+                }
+            ' <<<"$_nft_rs" || true)"
+            while IFS= read -r _nft_hit; do
+                [[ -n "$_nft_hit" ]] || continue
+                read -r _nft_fam _nft_tbl _nft_chain _nft_hdl <<<"$_nft_hit"
+                if ( export LC_ALL=C; [[ "$_nft_fam" =~ ^(ip|ip6|inet)$ && "$_nft_tbl" =~ ^[A-Za-z0-9_.][A-Za-z0-9_.-]*$ && "$_nft_chain" =~ ^[A-Za-z0-9_.][A-Za-z0-9_.-]*$ && "$_nft_hdl" =~ ^[0-9]+$ ]] ); then
+                    if nft delete rule "$_nft_fam" "$_nft_tbl" "$_nft_chain" handle "$_nft_hdl" >/dev/null 2>&1; then
+                        _FW_LAST_CLOSED=$(( _FW_LAST_CLOSED + 1 ))
+                    else
+                        _FW_LAST_FAILED=$(( _FW_LAST_FAILED + 1 ))
+                    fi
+                fi
+            done <<<"$_nft_hits"
+        fi
+        for _ipt in iptables ip6tables; do
+            command -v "$_ipt" >/dev/null 2>&1 || continue
+            _del_try=0
+            while (( _del_try < 8 )) && "$_ipt" -D INPUT -p "$_proto" --dport "${_spec/-/:}" -j ACCEPT >/dev/null 2>&1; do
+                _FW_LAST_CLOSED=$(( _FW_LAST_CLOSED + 1 ))
+                _FW_LAST_IPT_CHANGED=1
+                _del_try=$(( _del_try + 1 ))
+            done
+        done
+        if [[ "$_FW_LAST_IPT_CHANGED" == "1" && "$_mode" != "noreload" ]] && command -v netfilter-persistent >/dev/null 2>&1; then
+            netfilter-persistent save >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
 # 改端口后收回旧端口的放行（2026-11-04 修）：setup_system_firewall 只加不删，
-# 旧的 UDP 主端口 / TCP 订阅端口永久留在 ufw / firewalld 里，之后谁绑上去谁就暴露。
-# 只收回本次确实被换掉、且没有托管协议仍在用的端口；nft 规则不动（无法证明归属）。
+# 旧的 UDP 主端口 / TCP 订阅端口永久留在防火墙里，之后谁绑上去谁就暴露。
+# 只收回本次确实被换掉、且没有托管协议仍在用的端口；统一经 _fw_close_port_backends 覆盖四大后端。
 close_replaced_ports() {
     local old_udp="${1:-}" old_tcp="${2:-}" old_hop="${3:-}" in_use awg_meta _awg_p
     # gost 代理服务、其余托管协议及 AmneziaWG 的端口均按 proto:port 计入在用表，避免跨协议误判或误删。
@@ -9199,7 +9495,7 @@ close_replaced_ports() {
             + ([.xhttp_config] | map(select(type == "object" and (.enabled != false) and ((.security // "tls") == "reality" or (.http_version // "both") != "h3")) | "tcp:\(.port | pnum)"))
             + ((.proxy_services // []) | if type == "array" then map(select(type == "object") | "tcp:\(.port | pnum)") else [] end)
             + ([.tuic_config] | map(select(type == "object" and (.enabled != false)) | "udp:\(.port | pnum)"))
-            + ([.xhttp_config] | map(select(type == "object" and (.enabled != false) and (.security // "") == "tls" and ((.http_version // "both") == "both" or (.http_version // "") == "h3")) | "udp:\(.port | pnum)"))
+            + ([.xhttp_config] | map(select(type == "object" and (.enabled != false) and (.security // "tls") == "tls" and ((.http_version // "both") == "both" or (.http_version // "") == "h3")) | "udp:\(.port | pnum)"))
             | .[]' "$HY2_DIR/portal.json" 2>/dev/null || true)"
     fi
     awg_meta="${AWG_META_FILE:-/etc/amnezia/amneziawg/awg_meta.json}"
@@ -9218,19 +9514,17 @@ close_replaced_ports() {
         [[ "$2" == "tcp" && ( "$1" == 22 || "$1" == 80 || "$1" == 443 ) ]] && return 0
         _in_use_port "$2:$1" && return 0
         local _closed=0 _failed=0
-        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-            if ufw delete allow "$1/$2" >/dev/null 2>&1; then
-                _closed=1
-            else
-                _failed=1
+        if declare -F _fw_close_port_backends >/dev/null 2>&1; then
+            _fw_close_port_backends "$1" "$2"
+            _closed="${_FW_LAST_CLOSED:-0}"
+            _failed="${_FW_LAST_FAILED:-0}"
+        else
+            if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+                if ufw delete allow "$1/$2" >/dev/null 2>&1; then _closed=1; else _failed=1; fi
             fi
-        fi
-        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
-            if firewall-cmd --remove-port="$1/$2" --permanent >/dev/null 2>&1 \
-                    && firewall-cmd --reload >/dev/null 2>&1; then
-                _closed=1
-            else
-                _failed=1
+            if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
+                if firewall-cmd --remove-port="$1/$2" --permanent >/dev/null 2>&1 \
+                        && firewall-cmd --reload >/dev/null 2>&1; then _closed=1; else _failed=1; fi
             fi
         fi
         if (( _failed > 0 )); then
@@ -9248,19 +9542,17 @@ close_replaced_ports() {
         [[ "$_rng" =~ ^([0-9]+)-([0-9]+)$ ]] || return 0
         _lo="${BASH_REMATCH[1]}"; _hi="${BASH_REMATCH[2]}"
         is_valid_port "$_lo" && is_valid_port "$_hi" && (( 10#$_lo <= 10#$_hi )) || return 0
-        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-            if ufw delete allow "${_lo}:${_hi}/udp" >/dev/null 2>&1; then
-                _closed=1
-            else
-                _failed=1
+        if declare -F _fw_close_port_backends >/dev/null 2>&1; then
+            _fw_close_port_backends "${_lo}-${_hi}" udp
+            _closed="${_FW_LAST_CLOSED:-0}"
+            _failed="${_FW_LAST_FAILED:-0}"
+        else
+            if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+                if ufw delete allow "${_lo}:${_hi}/udp" >/dev/null 2>&1; then _closed=1; else _failed=1; fi
             fi
-        fi
-        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
-            if firewall-cmd --remove-port="${_lo}-${_hi}/udp" --permanent >/dev/null 2>&1 \
-                    && firewall-cmd --reload >/dev/null 2>&1; then
-                _closed=1
-            else
-                _failed=1
+            if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
+                if firewall-cmd --remove-port="${_lo}-${_hi}/udp" --permanent >/dev/null 2>&1 \
+                        && firewall-cmd --reload >/dev/null 2>&1; then _closed=1; else _failed=1; fi
             fi
         fi
         if (( _failed > 0 )); then
@@ -9282,16 +9574,29 @@ close_replaced_ports() {
 
 # 卸载时收回本工具放行过的防火墙端口（2026-11-12 修）：此前只有「改端口」会收回旧端口，
 # 卸载后 UDP 主端口、跳跃区间、TCP 订阅端口与各协议 / 代理端口一直开着，之后谁绑上去谁就暴露。
-# TCP 22 / 80 / 443 不收：远程登录与宿主网站端口绝不可误关；nft / 裸 iptables 规则同样不动（无法证明归属）。
+# TCP 22 / 80 / 443 不收：远程登录与宿主网站端口绝不可误关；统一经 _fw_close_port_backends 覆盖 ufw / firewalld / nft / iptables。
 # 用法：close_installer_ports <收代理端口 1/0> [收Xray 1/0] [收AnyTLS 1/0] [收TUIC 1/0] [保留AWG端口]；
 # 读 meta 与 portal.json，须在删除配置目录前调用。
 close_installer_ports() {
     local with_proxies="${1:-1}" managed_xray="${2:-1}" managed_anytls="${3:-1}" managed_tuic="${4:-1}" keep_awg_port="${5:-}"
-    local ufw_on=0 fwd_on=0 listen="" range="" lo="" hi="" p="" tcp_ports="" _fw_failed=0 _fw_closed=0
+    local ufw_on=0 fwd_on=0 raw_fw_on=0 listen="" range="" lo="" hi="" p="" tcp_ports="" udp_ports="" _portal_entries="" _entry=""
+    local _fw_failed=0 _fw_closed=0 _fw_ipt_changed=0
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then ufw_on=1; fi
     if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then fwd_on=1; fi
-    [[ "$ufw_on" == 1 || "$fwd_on" == 1 ]] || return 0
+    if [[ "$ufw_on" == 0 && "$fwd_on" == 0 ]] && declare -F _fw_close_port_backends >/dev/null 2>&1; then
+        if command -v nft >/dev/null 2>&1 || command -v iptables >/dev/null 2>&1 || command -v ip6tables >/dev/null 2>&1; then
+            raw_fw_on=1
+        fi
+    fi
+    [[ "$ufw_on" == 1 || "$fwd_on" == 1 || "$raw_fw_on" == 1 ]] || return 0
     _fw_close() {   # $1=端口或「起-止」 $2=协议
+        if declare -F _fw_close_port_backends >/dev/null 2>&1; then
+            _fw_close_port_backends "$1" "$2" noreload
+            _fw_closed=$(( _fw_closed + ${_FW_LAST_CLOSED:-0} ))
+            _fw_failed=$(( _fw_failed + ${_FW_LAST_FAILED:-0} ))
+            [[ "${_FW_LAST_IPT_CHANGED:-0}" == "1" ]] && _fw_ipt_changed=1
+            return 0
+        fi
         if [[ "$ufw_on" == 1 ]]; then
             if ufw delete allow "${1/-/:}/$2" >/dev/null 2>&1; then
                 _fw_closed=$(( _fw_closed + 1 ))
@@ -9312,8 +9617,8 @@ close_installer_ports() {
         range="$(jq -r '.hop_port_range // empty' "$HY2_META_FILE" 2>/dev/null || true)"
         tcp_ports="$(jq -r '.subscription_port // empty' "$HY2_META_FILE" 2>/dev/null || true)"
     fi
-    if is_valid_port "$listen" && [[ "$listen" != "$keep_awg_port" ]]; then
-        _fw_close "$listen" udp
+    if is_valid_port "$listen"; then
+        udp_ports="$listen"
     fi
     # 先存下捕获组：is_valid_port 自己也用 =~，会覆盖 BASH_REMATCH。
     if [[ "$range" =~ ^([0-9]+)-([0-9]+)$ ]]; then
@@ -9321,32 +9626,42 @@ close_installer_ports() {
         if is_valid_port "$lo" && is_valid_port "$hi" && (( 10#$lo <= 10#$hi )); then _fw_close "$range" udp; fi
     fi
     if [[ ! -L "$HY2_DIR/portal.json" && -f "$HY2_DIR/portal.json" ]]; then
-        tcp_ports+=$'\n'"$(jq -r --argjson px "$with_proxies" --argjson mx "$managed_xray" --argjson ma "$managed_anytls" '
+        # 单次 jq 一次提取全部待回收的 TCP/UDP 端口（按 tcp:<port> / udp:<port> 行输出），避免 3 次启动 jq。
+        _portal_entries="$(jq -r --argjson px "$with_proxies" --argjson mx "$managed_xray" --argjson ma "$managed_anytls" --argjson mt "$managed_tuic" '
             def pnum: if type=="number" and floor == . and . >= 1 and . <= 65535 then . elif type=="string" and test("^[1-9][0-9]{0,4}$") then (tonumber | select(. >= 1 and . <= 65535)) else empty end;
-            (if $mx == 1 then ([.reality_config, .vmess_config, .vlessenc_config] | map(select(type == "object" and (.enabled != false)) | .port | pnum)) + ([.xhttp_config] | map(select(type == "object" and (.enabled != false) and ((.security // "tls") == "reality" or (.http_version // "both") != "h3")) | .port | pnum)) else [] end)
-            + (if $ma == 1 then ([.anytls_config] | map(select(type == "object" and (.enabled != false)) | .port | pnum)) else [] end)
-            + (if $px == 1 then ((.proxy_services // []) | if type == "array" then map(select(type == "object") | .port | pnum) else [] end) else [] end)
+            (if $mx == 1 then
+                ([.reality_config, .vmess_config, .vlessenc_config] | map(select(type == "object" and (.enabled != false)) | "tcp:\(.port | pnum)"))
+                + ([.xhttp_config] | map(select(type == "object" and (.enabled != false) and ((.security // "tls") == "reality" or (.http_version // "both") != "h3")) | "tcp:\(.port | pnum)"))
+                + ([.xhttp_config] | map(select(type == "object" and (.enabled != false) and (.security // "tls") == "tls" and ((.http_version // "both") == "both" or (.http_version // "") == "h3")) | "udp:\(.port | pnum)"))
+            else [] end)
+            + (if $ma == 1 then ([.anytls_config] | map(select(type == "object" and (.enabled != false)) | "tcp:\(.port | pnum)")) else [] end)
+            + (if $mt == 1 then ([.tuic_config] | map(select(type == "object" and (.enabled != false)) | "udp:\(.port | pnum)")) else [] end)
+            + (if $px == 1 then ((.proxy_services // []) | if type == "array" then map(select(type == "object") | "tcp:\(.port | pnum)") else [] end) else [] end)
             | .[]' "$HY2_DIR/portal.json" 2>/dev/null || true)"
+        while IFS= read -r _entry; do
+            case "$_entry" in
+                tcp:*) tcp_ports+=$'\n'"${_entry#tcp:}" ;;
+                udp:*) udp_ports+=$'\n'"${_entry#udp:}" ;;
+            esac
+        done <<<"$_portal_entries"
     fi
     while IFS= read -r p; do
         is_valid_port "$p" || continue
         [[ "$p" == 22 || "$p" == 80 || "$p" == 443 ]] && continue
         _fw_close "$p" tcp
     done < <(printf '%s\n' "$tcp_ports" | sort -u)
-    if [[ "$managed_tuic" == 1 && ! -L "$HY2_DIR/portal.json" && -f "$HY2_DIR/portal.json" ]]; then
-        p="$(jq -r 'def pnum: if type=="number" and floor == . and . >= 1 and . <= 65535 then . elif type=="string" and test("^[1-9][0-9]{0,4}$") then (tonumber | select(. >= 1 and . <= 65535)) else empty end;
-            .tuic_config | if type == "object" and (.enabled != false) then (.port | pnum) else empty end' "$HY2_DIR/portal.json" 2>/dev/null || true)"
-        if is_valid_port "$p" && [[ "$p" != "$keep_awg_port" ]]; then _fw_close "$p" udp; fi
-    fi
-    if [[ "$managed_xray" == 1 && ! -L "$HY2_DIR/portal.json" && -f "$HY2_DIR/portal.json" ]]; then
-        p="$(jq -r 'def pnum: if type=="number" and floor == . and . >= 1 and . <= 65535 then . elif type=="string" and test("^[1-9][0-9]{0,4}$") then (tonumber | select(. >= 1 and . <= 65535)) else empty end;
-            .xhttp_config | if type == "object" and (.enabled != false) and (.security // "") == "tls" and ((.http_version // "both") == "both" or (.http_version // "") == "h3") then (.port | pnum) else empty end' "$HY2_DIR/portal.json" 2>/dev/null || true)"
-        if is_valid_port "$p" && [[ "$p" != "$keep_awg_port" ]]; then _fw_close "$p" udp; fi
-    fi
+    while IFS= read -r p; do
+        is_valid_port "$p" || continue
+        [[ "$p" == "$keep_awg_port" ]] && continue
+        _fw_close "$p" udp
+    done < <(printf '%s\n' "$udp_ports" | sort -u)
     if [[ "$fwd_on" == 1 ]]; then
         if ! firewall-cmd --reload >/dev/null 2>&1; then
             _fw_failed=$(( _fw_failed + 1 ))
         fi
+    fi
+    if [[ "$_fw_ipt_changed" == 1 ]] && command -v netfilter-persistent >/dev/null 2>&1; then
+        netfilter-persistent save >/dev/null 2>&1 || true
     fi
     unset -f _fw_close
     if (( _fw_failed > 0 )); then
@@ -9355,7 +9670,7 @@ close_installer_ports() {
         else
             log_info "收回防火墙端口时存在 ${_fw_failed} 项失败，请手工核查防火墙规则（TCP 22 / 80 / 443 保留）。"
         fi
-    else
+    elif (( _fw_closed > 0 )); then
         log_info "已收回本工具放行的防火墙端口（TCP 22 / 80 / 443 保留）。"
     fi
 }
@@ -9411,9 +9726,9 @@ show_menu_status() {
         echo -e "流量限额: ${RED}已因流量超额被 Teyir 停用${PLAIN}（控制台恢复前不要手动启动服务）"
     fi
     local extra=""
-    # Xray 现在承载三种协议（Reality / VMess / VLESS Encryption），
-    # 状态行不能只写 Reality，否则用户会以为只有 Reality 在跑。
-    [[ -f /etc/systemd/system/xray.service ]] && extra+="Xray(Reality/VMess/VLESS-Enc): $(unit_state_text xray)  "
+    # Xray 现在承载四种协议（Reality / VMess / VLESS Encryption / XHTTP），
+    # 状态行不能遗漏 XHTTP，否则用户会误以为 XHTTP 未由 Xray 托管。
+    [[ -f /etc/systemd/system/xray.service ]] && extra+="Xray(Reality/VMess/VLESS-Enc/XHTTP): $(unit_state_text xray)  "
     [[ -f /etc/systemd/system/hy2-anytls.service ]] && extra+="AnyTLS: $(unit_state_text hy2-anytls)  "
     [[ -f /etc/systemd/system/hy2-tuic.service ]] && extra+="TUIC: $(unit_state_text hy2-tuic)  "
     [[ -f /usr/local/bin/gost ]] && extra+="GOST: $(unit_state_text gost)  "
