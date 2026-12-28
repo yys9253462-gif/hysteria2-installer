@@ -80,6 +80,8 @@ class TestPortalCoreOpsObClDosCoreUsersAndWarpStatusGuards(unittest.TestCase):
                 'REALITY_INBOUND_TAG': portal.REALITY_INBOUND_TAG,
                 'VMESS_INBOUND_TAG': portal.VMESS_INBOUND_TAG,
                 'VLESSENC_INBOUND_TAG': portal.VLESSENC_INBOUND_TAG,
+                'XHTTP_INBOUND_TAG': portal.XHTTP_INBOUND_TAG,
+                'XHTTP_H3_INBOUND_TAG': portal.XHTTP_H3_INBOUND_TAG,
                 'MANAGED_INBOUND_TAGS': portal.MANAGED_INBOUND_TAGS,
                 'has_managed_inbound': portal.has_managed_inbound,
             }

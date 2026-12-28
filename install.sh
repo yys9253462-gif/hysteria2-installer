@@ -771,7 +771,7 @@ if [[ -n "${HY2_NODE_NAME:-}" ]]; then
     _hy2_nn_trim="$(printf '%s' "${HY2_NODE_NAME}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
     _hy2_nn_len="${#_hy2_nn_trim}"
     if command -v python3 >/dev/null 2>&1; then
-        _hy2_nn_len="$(HY2_NN_CHECK="$_hy2_nn_trim" python3 -c 'import os; print(len(os.environ.get("HY2_NN_CHECK", "")))' 2>/dev/null || printf '%s' "$_hy2_nn_len")"
+        _hy2_nn_len="$(HY2_NN_CHECK="$_hy2_nn_trim" python3 -I -c 'import os; print(len(os.environ.get("HY2_NN_CHECK", "")))' 2>/dev/null || printf '%s' "$_hy2_nn_len")"
     fi
     if (( _hy2_nn_len > 64 )); then
         log_err "环境变量 HY2_NODE_NAME 长度不能超过 64 个字符。"

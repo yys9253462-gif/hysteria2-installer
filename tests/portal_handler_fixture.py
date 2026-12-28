@@ -87,7 +87,11 @@ def request_helpers():
 
     return {name: getattr(portal, name) for name in
             ('_parse_request_body_length', '_read_admin_body', '_reject_admin_request',
-             '_user_meter_rollback', '_restore_user_fields', '_refresh_user_page')}
+             '_user_meter_rollback', '_restore_user_fields', '_refresh_user_page',
+             'clean_custom_node_name', 'validate_custom_node_name',
+             'resolve_node_name', 'resolve_protocol_label',
+             '_xhttp_public_params', 'xhttp_uri_for_user', 'xhttp_uris_for_user',
+             'XHTTP_INBOUND_TAG', 'XHTTP_H3_INBOUND_TAG')}
 
 
 def bind_account_views(namespace):

@@ -58,6 +58,7 @@ def _extract_method(name, extra_ns):
                 'pending_revocations': portal.pending_revocations,
                 'user_table': portal.user_table,
                 'drop_meter_totals': portal.drop_meter_totals,
+                'validate_custom_node_name': portal.validate_custom_node_name,
                 'AtomicWriteDurabilityError': portal.AtomicWriteDurabilityError,
                 '_log_ignored': lambda *a, **kw: None,
             }

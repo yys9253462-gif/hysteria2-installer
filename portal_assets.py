@@ -6620,10 +6620,13 @@ document.querySelectorAll('.btn-user-connect').forEach(btn => {
         });
       });
 
-      const umNodeInput = document.getElementById('um-node-name');
-      const umNodeSave = document.getElementById('um-save-node-name');
-      const umNodeReset = document.getElementById('um-reset-node-name');
-      const umNodeHint = document.getElementById('um-node-name-hint');
+      const _getById = (id) => (typeof document !== 'undefined' && typeof document.getElementById === 'function')
+        ? document.getElementById(id)
+        : null;
+      const umNodeInput = _getById('um-node-name');
+      const umNodeSave = _getById('um-save-node-name');
+      const umNodeReset = _getById('um-reset-node-name');
+      const umNodeHint = _getById('um-node-name-hint');
       if (umNodeInput && umNodeSave && umNodeReset) {
         let umNodeBusy = false;
         const submitUserNodeName = async (nextName) => {
