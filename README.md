@@ -12,6 +12,7 @@
 - **备用通道（可选，网页一键启停）**：
   - **VLESS-Reality**（TCP）：借用大厂证书握手，无需域名；
   - **VMess-WS-TLS**、**VLESS Encryption**（后量子密钥交换）、**AnyTLS**：需要域名与可信证书；
+  - **VLESS-XHTTP**（支持 HTTP/2 与 HTTP/3 QUIC，双模切换）：TLS 模式同端口并行监听 TCP（HTTP/2）与 UDP（HTTP/3），优先选用 Cloudflare 兼容端口并避开跳跃区间，支持过 CDN；Reality 模式免域名免证书支持 HTTP/2 直连。原生计入用户已用流量，Clash（Mihomo）订阅自动纳入；官方原版 sing-box 暂未原生支持，不下发至 `sing-box.json`；
   - **TUIC v5**（QUIC / UDP，sing-box 承载）：需要域名与可信证书，端口自动从 41000-49999 选取（避开端口跳跃区间），云安全组需放行该 UDP 端口。
   - 订阅里与 Hy2 一起下发，Clash / sing-box 用 url-test 自动择优，UDP 被限时自动走 TCP。
   - ⚠️ **AnyTLS 和 TUIC v5 都不计入用户已用流量，也不占用「同时在线 IP」名额**。两者由独立的 sing-box 服务承载，目前不提供所需的逐用户统计。停用、到期或超额时仍会收回登录凭据。仅使用这两种协议不会触发按用户流量计算的限额，计费场景请优先使用 Hy2 或 Xray 协议。
@@ -41,6 +42,7 @@ HY2_CERT_TYPE=3 HY2_DOMAIN=hy2.example.com HY2_EMAIL=me@example.com bash install
 | :--- | :--- |
 | `HY2_PORT` | UDP 监听端口，留空自动选取 |
 | `HY2_PASSWORD` | 机主账号密码，留空自动生成 |
+| `HY2_NODE_NAME` | 订阅节点自定义名称（可选，例如 `HK\香港`、`JP\日本`，最多 64 字符；留空沿用已有设置或使用默认名称） |
 | `HY2_CERT_TYPE` | `1` 自签 / `2` 指定证书文件（交互选择；免交互用下面的 `HY2_CUSTOM_CERT_FILE`）/ `3` 域名申请 Let's Encrypt / `4` 扫描本机已有证书 |
 | `HY2_DOMAIN` | 域名（SNI），`HY2_CERT_TYPE=3` 时必填 |
 | `HY2_EMAIL` | Let's Encrypt 通知邮箱 |
@@ -144,7 +146,7 @@ python3 panel-join.py    # 在私有终端查看登记信息，输出包含节�
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
 | POST | `/api/v1/users/create` | 开户（同名则更新） |
-| POST | `/api/v1/users/update` | 改密码 / 到期 / IP 限制 / 状态 |
+| POST | `/api/v1/users/update` | 改密码 / 到期 / IP 限制 / 状态 / 专属节点名称 |
 | POST | `/api/v1/users/renew` | 续期、加流量 |
 | POST | `/api/v1/users/set_status` | 启用 / 停用 |
 | POST | `/api/v1/users/delete` | 注销 |
@@ -158,7 +160,7 @@ python3 panel-join.py    # 在私有终端查看登记信息，输出包含节�
 | GET | `/api/v1/unlock-check` | 节点本机检测流媒体 / AI 服务解锁情况 |
 | GET | `/api/health` | 存活探针（无需鉴权） |
 
-> 各协议的启停（Reality / VMess / VLESS Encryption / AnyTLS / TUIC v5）与核心安装都在**网页控制台**里，
+> 各协议的启停（Reality / VMess / VLESS Encryption / XHTTP / AnyTLS / TUIC v5）与核心安装都在**网页控制台**里，
 > 走 Basic / 会话鉴权，不在上表的 Bearer 通道内。`capabilities` 会返回各协议是否安装、是否启用。
 
 撤销类操作要确认旧连接已断开才返回成功，做不到时返回 503 并在后台重试。
@@ -172,7 +174,7 @@ python3 panel-join.py    # 在私有终端查看登记信息，输出包含节�
 | `/etc/hysteria/portal*.py`、`usage-meter-*.py` | 门户程序（6 个文件，面板可自更新） |
 | `/etc/hysteria/portal.json` | 用户、协议配置、计量数据（0600） |
 | `/etc/hysteria/portal-access.json` | 门户地址、登录凭据、API Key |
-| `/etc/hysteria/xray.json` | Reality / VMess / VLESS Encryption |
+| `/etc/hysteria/xray.json` | Reality / VMess / VLESS Encryption / VLESS-XHTTP（HTTP/2 与 HTTP/3） |
 | `/etc/hysteria/anytls.json` | AnyTLS（sing-box） |
 | `/etc/hysteria/tuic.json` | TUIC v5（sing-box） |
 | `/etc/hysteria/gost.yml` | GOST 代理 |

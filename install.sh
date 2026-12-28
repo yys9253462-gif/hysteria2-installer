@@ -763,6 +763,29 @@ if [[ -n "${HY2_EMAIL:-}" ]] && ! is_valid_email "$HY2_EMAIL"; then
     log_err "环境变量 HY2_EMAIL='${HY2_EMAIL}' 不是合法邮箱。"
     exit 1
 fi
+if [[ -n "${HY2_NODE_NAME:-}" ]]; then
+    if [[ "${HY2_NODE_NAME}" =~ [[:cntrl:]] ]]; then
+        log_err "环境变量 HY2_NODE_NAME 不能包含换行或控制字符。"
+        exit 1
+    fi
+    _hy2_nn_trim="$(printf '%s' "${HY2_NODE_NAME}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    _hy2_nn_len="${#_hy2_nn_trim}"
+    if command -v python3 >/dev/null 2>&1; then
+        _hy2_nn_len="$(HY2_NN_CHECK="$_hy2_nn_trim" python3 -c 'import os; print(len(os.environ.get("HY2_NN_CHECK", "")))' 2>/dev/null || printf '%s' "$_hy2_nn_len")"
+    fi
+    if (( _hy2_nn_len > 64 )); then
+        log_err "环境变量 HY2_NODE_NAME 长度不能超过 64 个字符。"
+        exit 1
+    fi
+    _hy2_nn_lower="$(printf '%s' "$_hy2_nn_trim" | tr 'A-Z' 'a-z')"
+    case "$_hy2_nn_lower" in
+        proxy|direct|reject|dns-out|block)
+            log_err "环境变量 HY2_NODE_NAME='${_hy2_nn_trim}' 不能使用客户端保留词（proxy / direct / reject / dns-out / block）。"
+            exit 1
+            ;;
+    esac
+    unset _hy2_nn_trim _hy2_nn_len _hy2_nn_lower
+fi
 
 # 中断保护：Ctrl+C 时明确告知状态，别让用户对着半成品不知所措
 on_interrupt() {
@@ -3620,7 +3643,7 @@ try:
 except (OSError, ValueError):
     _data = {}
 if isinstance(_data, dict):
-    for _key in ('reality_config', 'vmess_config', 'vlessenc_config', 'anytls_config', 'tuic_config'):
+    for _key in ('reality_config', 'vmess_config', 'vlessenc_config', 'xhttp_config', 'anytls_config', 'tuic_config'):
         _sec = _data.get(_key)
         if isinstance(_sec, dict):
             _p = _sec.get('port')
@@ -3695,7 +3718,7 @@ if len(sys.argv) > 2:
                     _pi = int(_s)
                     if 1 <= _pi <= 65535:
                         avoid.add(_pi)
-        for _key in ('reality_config', 'vmess_config', 'vlessenc_config', 'anytls_config', 'tuic_config'):
+        for _key in ('reality_config', 'vmess_config', 'vlessenc_config', 'xhttp_config', 'anytls_config', 'tuic_config'):
             _sec = _data.get(_key)
             if isinstance(_sec, dict):
                 _add_avoid(_sec.get('port'))
@@ -4133,6 +4156,12 @@ EOF
         ( export LC_ALL=C; [[ "$PIN_SHA256" =~ ^[0-9a-f]{64}$ ]] ) || PIN_SHA256=""
     fi
 
+    local _meta_node_name=""
+    if [[ -n "${HY2_NODE_NAME+x}" ]]; then
+        _meta_node_name="$(printf '%s' "${HY2_NODE_NAME}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    elif [[ ! -L "$HY2_META_FILE" && -f "$HY2_META_FILE" ]]; then
+        _meta_node_name="$(jq -r '.node_name // empty' "$HY2_META_FILE" 2>/dev/null || true)"
+    fi
     local _meta_tmp=""
     _meta_tmp="$(umask 077; mktemp "${HY2_META_FILE}.XXXXXX")" || {
         log_err "无法为 ${HY2_META_FILE} 创建临时文件。"
@@ -4141,10 +4170,10 @@ EOF
     if ! jq -n --arg public_ip "$PUBLIC_IP" --arg server_name "$SERVER_NAME" \
         --arg auth_password "$AUTH_PASSWORD" --arg obfs_password "$OBFS_PASSWORD" \
         --arg hop_port_range "$HOP_PORT_RANGE" --arg cert_type "$CERT_TYPE" \
-        --arg pin_sha256 "$PIN_SHA256" \
+        --arg pin_sha256 "$PIN_SHA256" --arg node_name "$_meta_node_name" \
         --argjson listen_port "$LISTEN_PORT" --argjson is_insecure "$IS_INSECURE" \
         --argjson subscription_port "$HY2_SUB_PORT" \
-        '$ARGS.named' > "$_meta_tmp" \
+        '($ARGS.named | del(.node_name)) + (if $node_name != "" then {node_name: $node_name} else {} end)' > "$_meta_tmp" \
         || ! chmod 600 "$_meta_tmp" \
         || ! mv -f "$_meta_tmp" "$HY2_META_FILE"; then
         rm -f "$_meta_tmp"
@@ -5119,9 +5148,10 @@ EOF
 enabled_protocol_ports() {
     local xray="$HY2_DIR/xray.json" portal="$HY2_DIR/portal.json" awg_port
     if [[ -f "$xray" ]]; then
-        jq -r '{"vless-reality-in": "VLESS-Reality", "vmess-ws-in": "VMess", "vless-enc-in": "VLESS-Enc"} as $n
+        jq -r '{"vless-reality-in": "TCP", "vmess-ws-in": "TCP", "vless-enc-in": "TCP", "vless-xhttp-in": "TCP", "vless-xhttp-h3-in": "UDP"} as $proto
+            | {"vless-reality-in": "VLESS-Reality", "vmess-ws-in": "VMess", "vless-enc-in": "VLESS-Enc", "vless-xhttp-in": "VLESS-XHTTP (HTTP/2)", "vless-xhttp-h3-in": "VLESS-XHTTP (HTTP/3)"} as $n
             | .inbounds[]? | select(type == "object" and (.tag | type) == "string" and $n[.tag] != null)
-            | select((.port | type) == "number" and (.port | floor) == .port and .port >= 1 and .port <= 65535) | "TCP \(.port) \($n[.tag])"' "$xray" 2>/dev/null || true
+            | select((.port | type) == "number" and (.port | floor) == .port and .port >= 1 and .port <= 65535) | "\($proto[.tag]) \(.port) \($n[.tag])"' "$xray" 2>/dev/null || true
     fi
     if [[ -f "$portal" ]]; then
         if [[ -f "$HY2_DIR/anytls.json" ]]; then
@@ -9166,8 +9196,10 @@ close_replaced_ports() {
         in_use="$(jq -r 'def pnum: if type=="number" and floor == . and . >= 1 and . <= 65535 then . elif type=="string" and test("^[1-9][0-9]{0,4}$") then (tonumber | select(. >= 1 and . <= 65535)) else empty end;
             ([.reality_config, .vmess_config, .vlessenc_config, .anytls_config]
             | map(select(type == "object" and (.enabled != false)) | "tcp:\(.port | pnum)"))
+            + ([.xhttp_config] | map(select(type == "object" and (.enabled != false) and ((.security // "tls") == "reality" or (.http_version // "both") != "h3")) | "tcp:\(.port | pnum)"))
             + ((.proxy_services // []) | if type == "array" then map(select(type == "object") | "tcp:\(.port | pnum)") else [] end)
             + ([.tuic_config] | map(select(type == "object" and (.enabled != false)) | "udp:\(.port | pnum)"))
+            + ([.xhttp_config] | map(select(type == "object" and (.enabled != false) and (.security // "") == "tls" and ((.http_version // "both") == "both" or (.http_version // "") == "h3")) | "udp:\(.port | pnum)"))
             | .[]' "$HY2_DIR/portal.json" 2>/dev/null || true)"
     fi
     awg_meta="${AWG_META_FILE:-/etc/amnezia/amneziawg/awg_meta.json}"
@@ -9291,7 +9323,7 @@ close_installer_ports() {
     if [[ ! -L "$HY2_DIR/portal.json" && -f "$HY2_DIR/portal.json" ]]; then
         tcp_ports+=$'\n'"$(jq -r --argjson px "$with_proxies" --argjson mx "$managed_xray" --argjson ma "$managed_anytls" '
             def pnum: if type=="number" and floor == . and . >= 1 and . <= 65535 then . elif type=="string" and test("^[1-9][0-9]{0,4}$") then (tonumber | select(. >= 1 and . <= 65535)) else empty end;
-            (if $mx == 1 then ([.reality_config, .vmess_config, .vlessenc_config] | map(select(type == "object" and (.enabled != false)) | .port | pnum)) else [] end)
+            (if $mx == 1 then ([.reality_config, .vmess_config, .vlessenc_config] | map(select(type == "object" and (.enabled != false)) | .port | pnum)) + ([.xhttp_config] | map(select(type == "object" and (.enabled != false) and ((.security // "tls") == "reality" or (.http_version // "both") != "h3")) | .port | pnum)) else [] end)
             + (if $ma == 1 then ([.anytls_config] | map(select(type == "object" and (.enabled != false)) | .port | pnum)) else [] end)
             + (if $px == 1 then ((.proxy_services // []) | if type == "array" then map(select(type == "object") | .port | pnum) else [] end) else [] end)
             | .[]' "$HY2_DIR/portal.json" 2>/dev/null || true)"
@@ -9304,6 +9336,11 @@ close_installer_ports() {
     if [[ "$managed_tuic" == 1 && ! -L "$HY2_DIR/portal.json" && -f "$HY2_DIR/portal.json" ]]; then
         p="$(jq -r 'def pnum: if type=="number" and floor == . and . >= 1 and . <= 65535 then . elif type=="string" and test("^[1-9][0-9]{0,4}$") then (tonumber | select(. >= 1 and . <= 65535)) else empty end;
             .tuic_config | if type == "object" and (.enabled != false) then (.port | pnum) else empty end' "$HY2_DIR/portal.json" 2>/dev/null || true)"
+        if is_valid_port "$p" && [[ "$p" != "$keep_awg_port" ]]; then _fw_close "$p" udp; fi
+    fi
+    if [[ "$managed_xray" == 1 && ! -L "$HY2_DIR/portal.json" && -f "$HY2_DIR/portal.json" ]]; then
+        p="$(jq -r 'def pnum: if type=="number" and floor == . and . >= 1 and . <= 65535 then . elif type=="string" and test("^[1-9][0-9]{0,4}$") then (tonumber | select(. >= 1 and . <= 65535)) else empty end;
+            .xhttp_config | if type == "object" and (.enabled != false) and (.security // "") == "tls" and ((.http_version // "both") == "both" or (.http_version // "") == "h3") then (.port | pnum) else empty end' "$HY2_DIR/portal.json" 2>/dev/null || true)"
         if is_valid_port "$p" && [[ "$p" != "$keep_awg_port" ]]; then _fw_close "$p" udp; fi
     fi
     if [[ "$fwd_on" == 1 ]]; then

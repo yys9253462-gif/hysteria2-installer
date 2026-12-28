@@ -2510,6 +2510,7 @@ function refreshPanel(tabId, subId) {
   if (tabId !== 'reality') return;
   if (subId === 'vmess') return readPanel(checkVmessStatus);
   if (subId === 'vlessenc') return readPanel(checkVlessencStatus);
+  if (subId === 'xhttp') return readPanel(checkXhttpStatus);
   if (subId === 'anytls') return readPanel(checkAnytlsStatus);
   if (subId === 'tuic') return readPanel(checkTuicStatus);
   if (subId === 'reality-node') return readPanel(checkRealityStatus);
@@ -4534,6 +4535,271 @@ if (btnCopyVlessencUri) {
   });
 }
 
+// VLESS-XHTTP 卡片：支持 TLS（HTTP/2 + HTTP/3 双栈 / 过 CDN）与 Reality（免域名 HTTP/2 直连）双模切换。
+const xhttpBadge = document.getElementById('xhttp-badge');
+const btnToggleXhttp = document.getElementById('btn-toggle-xhttp');
+const btnApplyXhttp = document.getElementById('btn-apply-xhttp');
+const btnResetXhttpKeys = document.getElementById('btn-reset-xhttp-keys');
+const xhttpConfigBar = document.getElementById('xhttp-config-bar');
+const xhttpSecurityEl = document.getElementById('xhttp-security');
+const xhttpVersionEl = document.getElementById('xhttp-http-version');
+const xhttpModeEl = document.getElementById('xhttp-transfer-mode');
+const xhttpCdnWrap = document.getElementById('xhttp-cdn-wrap');
+const xhttpCdnHostEl = document.getElementById('xhttp-cdn-host');
+const xhttpSniWrap = document.getElementById('xhttp-sni-wrap');
+const xhttpDestSniEl = document.getElementById('xhttp-dest-sni');
+const xhttpModeHint = document.getElementById('xhttp-mode-hint');
+const xhttpContentBox = document.getElementById('xhttp-content-box');
+const xhttpQrBox = document.getElementById('xhttp-qr-box');
+const xhttpQrTabs = document.getElementById('xhttp-qr-tabs');
+const btnXhttpQrH2 = document.getElementById('btn-xhttp-qr-h2');
+const btnXhttpQrH3 = document.getElementById('btn-xhttp-qr-h3');
+const xhttpH2Box = document.getElementById('xhttp-h2-box');
+const xhttpH2UriVal = document.getElementById('xhttp-h2-uri-val');
+const btnCopyXhttpH2 = document.getElementById('btn-copy-xhttp-h2');
+const xhttpH3Box = document.getElementById('xhttp-h3-box');
+const xhttpH3UriVal = document.getElementById('xhttp-h3-uri-val');
+const btnCopyXhttpH3 = document.getElementById('btn-copy-xhttp-h3');
+const xhttpHostVal = document.getElementById('xhttp-host-val');
+const xhttpUuidVal = document.getElementById('xhttp-uuid-val');
+const xhttpPathVal = document.getElementById('xhttp-path-val');
+const xhttpExtraLabel = document.getElementById('xhttp-extra-label');
+const xhttpExtraVal = document.getElementById('xhttp-extra-val');
+
+let xhttpStatusSeq = 0;
+let xhttpBusy = false;
+let xhttpActiveState = false;
+let xhttpTlsReady = false;
+let xhttpTlsReason = '';
+let xhttpQrCache = { h2: '', h3: '', current: 'h2' };
+
+function sanitizeXhttpQr(raw) {
+  const safeRaw = (typeof raw === 'string' && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(raw.trim()) && !/<script\b/i.test(raw) && !/<foreignObject\b/i.test(raw) && !/javascript\s*:/i.test(raw) && !/\bon[a-z]+\s*=/i.test(raw)) ? raw : '';
+  return (typeof renderSafeQrHtml === 'function')
+    ? renderSafeQrHtml(safeRaw, '')
+    : ((safeRaw && !/<\?(?!xml\s)/i.test(safeRaw) && !/<\/svg>\s*\S/i.test(safeRaw) && !/<!\s*(?:doctype|entity|\[cdata\[)/i.test(safeRaw) && !/<(?:style|iframe|form|a|set|animate|image|object|embed)\b/i.test(safeRaw) && !/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i.test(safeRaw)) ? safeRaw : '');
+}
+
+function renderXhttpQr(kind) {
+  xhttpQrCache.current = kind;
+  if (xhttpQrBox) {
+    const svg = kind === 'h3' ? xhttpQrCache.h3 : xhttpQrCache.h2;
+    xhttpQrBox.innerHTML = sanitizeXhttpQr(svg);
+  }
+  if (btnXhttpQrH2) btnXhttpQrH2.classList.toggle('primary', kind !== 'h3');
+  if (btnXhttpQrH3) btnXhttpQrH3.classList.toggle('primary', kind === 'h3');
+}
+
+function syncXhttpFormControls() {
+  const sec = xhttpSecurityEl ? xhttpSecurityEl.value : 'tls';
+  const isTls = sec === 'tls';
+  if (xhttpCdnWrap) xhttpCdnWrap.hidden = !isTls;
+  if (xhttpSniWrap) xhttpSniWrap.hidden = isTls;
+  if (xhttpVersionEl) {
+    Array.from(xhttpVersionEl.options).forEach(opt => {
+      if (opt.value === 'both' || opt.value === 'h3') {
+        opt.disabled = !isTls;
+      }
+    });
+    if (!isTls) xhttpVersionEl.value = 'h2';
+  }
+  if (xhttpModeHint) {
+    if (isTls) {
+      xhttpModeHint.textContent = xhttpTlsReady
+        ? 'TLS 模式将同端口并行开放 HTTP/2（TCP）与 HTTP/3（UDP/QUIC），原生兼容 Cloudflare CDN 与主流客户端。'
+        : ('提示：' + (xhttpTlsReason || '当前节点暂未满足域名可信证书要求，建议先选 Reality 模式，或配置域名证书后再用 TLS。'));
+    } else {
+      xhttpModeHint.textContent = 'Reality 模式免域名、免证书直接伪装大站握手，支持 HTTP/2（TCP）；如需 HTTP/3（QUIC）请切回 TLS 模式。';
+    }
+  }
+}
+
+if (xhttpSecurityEl) {
+  xhttpSecurityEl.addEventListener('change', syncXhttpFormControls);
+}
+if (btnXhttpQrH2) btnXhttpQrH2.addEventListener('click', () => renderXhttpQr('h2'));
+if (btnXhttpQrH3) btnXhttpQrH3.addEventListener('click', () => renderXhttpQr('h3'));
+
+function setXhttpBusy(busy) {
+  xhttpBusy = busy;
+  [btnToggleXhttp, btnApplyXhttp, btnResetXhttpKeys].forEach(btn => {
+    if (btn) btn.disabled = busy;
+  });
+}
+
+async function checkXhttpStatus() {
+  if (typeof portalSessionExpired !== 'undefined' && portalSessionExpired) return;
+  if (!xhttpBadge) return;
+  const seq = ++xhttpStatusSeq;
+  try {
+    const res = await fetch(location.pathname + 'xhttp-status', { credentials: 'same-origin' });
+    if (res.status === 401) { portalSessionExpired = true; if (seq === xhttpStatusSeq) markStatusUnknown(xhttpBadge, '登录已过期，请刷新页面重新登录'); return; }
+    if (!res.ok) { if (seq === xhttpStatusSeq) markStatusUnknown(xhttpBadge); return; }
+    const json = await res.json();
+    if (seq !== xhttpStatusSeq) return;
+    if (!json || !json.ok) { markStatusUnknown(xhttpBadge, json && json.error); return; }
+    xhttpTlsReady = !!json.tls_ready;
+    xhttpTlsReason = json.tls_reason || '';
+    if (!json.installed) {
+      xhttpActiveState = false;
+      xhttpBadge.textContent = '● 未安装 Xray 核心';
+      const gotoEl = document.getElementById('xhttp-goto-cores');
+      if (gotoEl) gotoEl.style.display = 'inline-flex';
+      xhttpBadge.style.background = '#fff1f0';
+      xhttpBadge.style.color = '#cf3c3c';
+      if (btnToggleXhttp) btnToggleXhttp.style.display = 'none';
+      if (xhttpConfigBar) xhttpConfigBar.style.display = 'none';
+      if (xhttpContentBox) xhttpContentBox.style.display = 'none';
+      return;
+    }
+    const gotoOk = document.getElementById('xhttp-goto-cores');
+    if (gotoOk) gotoOk.style.display = 'none';
+    if (btnToggleXhttp) btnToggleXhttp.style.display = 'inline-flex';
+    if (xhttpConfigBar) xhttpConfigBar.style.display = 'block';
+    const cfg = json.config || {};
+    if (xhttpSecurityEl && cfg.security) xhttpSecurityEl.value = cfg.security;
+    if (xhttpVersionEl && cfg.http_version) xhttpVersionEl.value = cfg.http_version;
+    if (xhttpModeEl && cfg.mode) xhttpModeEl.value = cfg.mode;
+    if (xhttpCdnHostEl) xhttpCdnHostEl.value = cfg.cdn_host || '';
+    if (xhttpDestSniEl) xhttpDestSniEl.value = cfg.dest_sni || 'www.apple.com';
+    syncXhttpFormControls();
+    xhttpActiveState = !!json.active;
+    if (json.active) {
+      const protoLabel = (json.h2_active && json.h3_active) ? 'H2+H3' : (json.h3_active ? 'H3' : 'H2');
+      const secLabel = cfg.security === 'reality' ? 'Reality' : 'TLS';
+      const netLabel = (json.h2_active && json.h3_active) ? 'TCP+UDP' : (json.h3_active ? 'UDP' : 'TCP');
+      xhttpBadge.textContent = '● 运行中 (' + secLabel + ' · ' + protoLabel + ' · ' + (cfg.port || '--') + ')';
+      xhttpBadge.style.background = 'var(--good-bg)';
+      xhttpBadge.style.color = 'var(--good)';
+      if (btnToggleXhttp) { btnToggleXhttp.textContent = '已开启 (点击关闭)'; btnToggleXhttp.className = 'toggle-btn on'; }
+      if (btnApplyXhttp) btnApplyXhttp.textContent = '保存并热更新配置';
+      if (btnResetXhttpKeys) btnResetXhttpKeys.style.display = cfg.security === 'reality' ? 'inline-flex' : 'none';
+      if (xhttpContentBox) xhttpContentBox.style.display = 'block';
+      const hasH2 = !!json.h2_active && !!cfg.h2_uri;
+      const hasH3 = !!json.h3_active && !!cfg.h3_uri;
+      if (xhttpH2Box) xhttpH2Box.style.display = hasH2 ? 'block' : 'none';
+      if (xhttpH2UriVal) xhttpH2UriVal.value = cfg.h2_uri || '';
+      if (xhttpH3Box) xhttpH3Box.style.display = hasH3 ? 'block' : 'none';
+      if (xhttpH3UriVal) xhttpH3UriVal.value = cfg.h3_uri || '';
+      xhttpQrCache.h2 = cfg.h2_qr_svg || '';
+      xhttpQrCache.h3 = cfg.h3_qr_svg || '';
+      if (xhttpQrTabs) xhttpQrTabs.style.display = (hasH2 && hasH3) ? 'flex' : 'none';
+      renderXhttpQr(hasH2 ? 'h2' : 'h3');
+      const secTag = document.getElementById('xhttp-sec-tag');
+      const verTag = document.getElementById('xhttp-ver-tag');
+      const portTag = document.getElementById('xhttp-port-tag');
+      if (secTag) secTag.textContent = secLabel;
+      if (verTag) verTag.textContent = protoLabel;
+      if (portTag) portTag.textContent = netLabel + ' ' + (cfg.port || '--');
+      if (xhttpHostVal) {
+        xhttpHostVal.textContent = cfg.security === 'reality'
+          ? ((cfg.dest_sni || 'www.apple.com') + ':443')
+          : ((cfg.domain || '-') + (cfg.cdn_host ? (' · CDN: ' + cfg.cdn_host) : ''));
+      }
+      if (xhttpUuidVal) xhttpUuidVal.textContent = cfg.uuid || '-';
+      if (xhttpPathVal) xhttpPathVal.textContent = (cfg.xhttp_path || '/') + ' (' + (cfg.mode || 'auto') + ')';
+      if (xhttpExtraLabel) xhttpExtraLabel.textContent = cfg.security === 'reality' ? '公钥 / Short ID' : '监听端口与协议栈';
+      if (xhttpExtraVal) {
+        xhttpExtraVal.textContent = cfg.security === 'reality'
+          ? ((cfg.pub_key || '-') + ' / ' + (cfg.short_id || '-'))
+          : (netLabel + ' ' + (cfg.port || '--') + ' · ' + protoLabel);
+      }
+    } else {
+      xhttpBadge.textContent = '○ 已关闭';
+      xhttpBadge.style.background = '#f1efe8';
+      xhttpBadge.style.color = '#5f5e5a';
+      if (btnToggleXhttp) { btnToggleXhttp.textContent = '已关闭 (点击开启)'; btnToggleXhttp.className = 'toggle-btn off'; }
+      if (btnApplyXhttp) btnApplyXhttp.textContent = '按上方参数开启 XHTTP';
+      if (btnResetXhttpKeys) btnResetXhttpKeys.style.display = 'none';
+      if (xhttpContentBox) xhttpContentBox.style.display = 'none';
+    }
+  } catch (_) { if (seq === xhttpStatusSeq) markStatusUnknown(xhttpBadge); }
+}
+
+async function submitXhttpAction(action) {
+  if (xhttpBusy) return;
+  const params = new URLSearchParams();
+  params.set('action', action);
+  if (action === 'enable' || action === 'apply' || action === 'reset') {
+    if (xhttpSecurityEl) params.set('security', action === 'reset' ? 'reality' : xhttpSecurityEl.value);
+    if (xhttpVersionEl) params.set('http_version', action === 'reset' ? 'h2' : xhttpVersionEl.value);
+    if (xhttpModeEl) params.set('mode', xhttpModeEl.value);
+    if (xhttpCdnHostEl) params.set('cdn_host', xhttpCdnHostEl.value.trim());
+    if (xhttpDestSniEl) params.set('dest_sni', xhttpDestSniEl.value.trim());
+  }
+  const prevToggleText = btnToggleXhttp ? btnToggleXhttp.textContent : '';
+  const prevApplyText = btnApplyXhttp ? btnApplyXhttp.textContent : '';
+  setXhttpBusy(true);
+  if (btnToggleXhttp && (action === 'enable' || action === 'disable')) btnToggleXhttp.textContent = '处理中...';
+  if (btnApplyXhttp && action === 'apply') btnApplyXhttp.textContent = '应用中...';
+  try {
+    const res = await fetch(location.pathname + 'manage-xhttp', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: params.toString()
+    });
+    if (res.status === 401) { portalSessionExpired = true; alert('登录已过期，请刷新页面重新登录'); return; }
+    let json = null;
+    try { json = await res.json(); } catch (_) { json = null; }
+    if (res.ok === false || !json || !json.ok) {
+      alert((json && json.error) || ('操作失败（HTTP ' + res.status + '）'));
+    } else if (typeof showToast === 'function') {
+      showToast(action === 'disable' ? 'VLESS-XHTTP 已关闭' : 'VLESS-XHTTP 配置已生效', 'ok');
+    }
+    await checkXhttpStatus();
+  } catch (e) {
+    alert('请求异常: ' + e.message);
+  } finally {
+    if (btnToggleXhttp && btnToggleXhttp.textContent === '处理中...') btnToggleXhttp.textContent = prevToggleText;
+    if (btnApplyXhttp && btnApplyXhttp.textContent === '应用中...') btnApplyXhttp.textContent = prevApplyText;
+    setXhttpBusy(false);
+  }
+}
+
+if (btnToggleXhttp) {
+  btnToggleXhttp.addEventListener('click', async () => {
+    if (xhttpBusy) return;
+    const action = await protocolSwitchAction(btnToggleXhttp, 'VLESS-XHTTP');
+    if (!action || xhttpBusy) return;
+    await submitXhttpAction(action);
+  });
+}
+
+if (btnApplyXhttp) {
+  btnApplyXhttp.addEventListener('click', async () => {
+    if (xhttpBusy) return;
+    await submitXhttpAction(xhttpActiveState ? 'apply' : 'enable');
+  });
+}
+
+if (btnResetXhttpKeys) {
+  btnResetXhttpKeys.addEventListener('click', async () => {
+    if (xhttpBusy) return;
+    const ok = typeof showConfirm === 'function'
+      ? await showConfirm('重新生成 XHTTP Reality 密钥对？', '重置后公钥与 Short ID 将更换，原有 XHTTP Reality 直链需重新导入（用户 UUID 不变）。')
+      : confirm('确认重新生成 XHTTP Reality 密钥对？');
+    if (!ok || xhttpBusy) return;
+    await submitXhttpAction('reset');
+  });
+}
+
+if (btnCopyXhttpH2) {
+  btnCopyXhttpH2.addEventListener('click', () => {
+    if (xhttpH2UriVal && xhttpH2UriVal.value) {
+      copyWithFeedback(xhttpH2UriVal.value, btnCopyXhttpH2, '✓ 已复制 HTTP/2 直链');
+    }
+  });
+}
+
+if (btnCopyXhttpH3) {
+  btnCopyXhttpH3.addEventListener('click', () => {
+    if (xhttpH3UriVal && xhttpH3UriVal.value) {
+      copyWithFeedback(xhttpH3UriVal.value, btnCopyXhttpH3, '✓ 已复制 HTTP/3 直链');
+    }
+  });
+}
+
 // AnyTLS 与 TUIC 共用 sing-box 卡片行为。每张卡的 DOM 引用与请求序号只在各自闭包内使用。
 function createSingBoxCard({id, label, transport, statusPath, managePath}) {
   const element = suffix => document.getElementById(id + '-' + suffix);
@@ -6185,7 +6451,7 @@ function userStatusBanner(statusText) {
 }
 
 document.querySelectorAll('.btn-user-connect').forEach(btn => {
-  btn.addEventListener('click', async () => {
+  const openUserModal = async () => {
     const mySeq = ++userModalSeq;
     const uid = btn.dataset.uid;
     const token = btn.dataset.token;
@@ -6257,6 +6523,14 @@ document.querySelectorAll('.btn-user-connect').forEach(btn => {
       }
       const hasIpLimit = typeof json.ip_limit === 'number' && Number.isFinite(json.ip_limit) && json.ip_limit > 0;
       let ipText = hasIpLimit ? (json.ip_limit + ' IP') : '不限';
+      const userNodeName = typeof json.node_name === 'string' ? json.node_name : '';
+      const nodeDefaultName = typeof json.node_default_name === 'string' ? json.node_default_name : '';
+      const effectiveNodeName = typeof json.effective_node_name === 'string' && json.effective_node_name
+        ? json.effective_node_name
+        : (userNodeName || nodeDefaultName || ('Hy2-' + uid));
+      const userNodeHint = nodeDefaultName
+        ? ('当前生效：' + effectiveNodeName + '（留空将沿用节点名称：' + nodeDefaultName + '）')
+        : ('当前生效：' + effectiveNodeName + '（留空将使用默认名称：Hy2-' + uid + '）');
       
       const _umQrFallback = '<p style="color:var(--muted)">二维码生成失败（服务器可能未安装 qrencode），请复制节点直链导入</p>';
       const _umQrPre = (typeof json.qr_svg === 'string' && json.qr_svg.includes('<svg') && /^(?:(?:<\?xml[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<svg\b/i.test(json.qr_svg.trim()) && !/<script/i.test(json.qr_svg) && !/<foreignObject\b/i.test(json.qr_svg) && !/\bon[a-z]+\s*=/i.test(json.qr_svg) && !/javascript\s*:/i.test(json.qr_svg)) ? json.qr_svg : '';
@@ -6278,6 +6552,16 @@ document.querySelectorAll('.btn-user-connect').forEach(btn => {
             <button class="button primary" style="padding:0 12px;height:38px;font-size:12px" type="button" data-modal-copy="um-share-url">复制页面链接</button>
             <a class="button" style="padding:0 12px;height:38px;font-size:12px" href="${obEsc(shareUrl)}" target="_blank" rel="noopener noreferrer">打开页面 ↗</a>
           </div>
+        </div>
+
+        <div class="user-share-panel">
+          <div style="font-size:12px;font-weight:700;color:var(--ink);margin-bottom:6px">专属订阅节点名称（支持中文与 HK\\香港 等分组前缀）</div>
+          <div class="input-with-action">
+            <input type="text" id="um-node-name" aria-label="该用户专属订阅节点名称" value="${obEsc(userNodeName)}" placeholder="留空沿用节点名称，例如：HK\\香港 或 JP\\日本" maxlength="64" autocomplete="off" spellcheck="false" style="font-size:12px;height:38px">
+            <button class="button primary" id="um-save-node-name" style="padding:0 12px;height:38px;font-size:12px" type="button">保存名称</button>
+            <button class="button" id="um-reset-node-name" style="padding:0 12px;height:38px;font-size:12px" type="button">恢复默认</button>
+          </div>
+          <div id="um-node-name-hint" style="font-size:11px;color:var(--muted);margin-top:6px">${obEsc(userNodeHint)}</div>
         </div>
 
         <div class="user-connect-grid">
@@ -6335,12 +6619,66 @@ document.querySelectorAll('.btn-user-connect').forEach(btn => {
           copyWithFeedback(text, b, '已复制 ✓');
         });
       });
+
+      const umNodeInput = document.getElementById('um-node-name');
+      const umNodeSave = document.getElementById('um-save-node-name');
+      const umNodeReset = document.getElementById('um-reset-node-name');
+      const umNodeHint = document.getElementById('um-node-name-hint');
+      if (umNodeInput && umNodeSave && umNodeReset) {
+        let umNodeBusy = false;
+        const submitUserNodeName = async (nextName) => {
+          if (umNodeBusy) return;
+          umNodeBusy = true;
+          umNodeSave.disabled = true;
+          umNodeReset.disabled = true;
+          if (umNodeHint) umNodeHint.textContent = '正在保存专属节点名称...';
+          try {
+            const resp = await fetch('/' + token + '/user-node-name', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ user_id: uid, node_name: nextName }),
+            });
+            const data = await resp.json().catch(() => null);
+            if (mySeq !== userModalSeq) return;
+            if (resp.status === 401) {
+              if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
+              throw new Error('登录已失效，请刷新页面重新登录');
+            }
+            if (!resp.ok || !data || !data.ok) {
+              throw new Error((data && data.error) || ('保存失败 (HTTP ' + resp.status + ')'));
+            }
+            if (typeof showToast === 'function') {
+              showToast(data.node_name ? ('已更新专属节点名：' + data.node_name) : '已恢复默认节点名称', 'success');
+            }
+            await openUserModal();
+          } catch (err) {
+            if (mySeq !== userModalSeq) return;
+            if (umNodeHint) umNodeHint.textContent = '保存失败：' + (err && err.message ? err.message : '未知错误');
+            if (typeof showToast === 'function') {
+              showToast(err && err.message ? err.message : '保存失败', 'error');
+            }
+            umNodeSave.disabled = false;
+            umNodeReset.disabled = false;
+            umNodeBusy = false;
+          }
+        };
+        umNodeSave.addEventListener('click', () => submitUserNodeName(umNodeInput.value));
+        umNodeReset.addEventListener('click', () => submitUserNodeName(''));
+        umNodeInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            submitUserNodeName(umNodeInput.value);
+          }
+        });
+      }
       
     } catch (err) {
       if (mySeq !== userModalSeq) return;
       uModalBody.innerHTML = `<div style="text-align:center;padding:24px;color:var(--danger)">加载失败: ${obEsc(err.message)}</div>`;
     }
-  });
+  };
+  btn.addEventListener('click', openUserModal);
 });
 
 /* ==================== AmneziaWG 抗 DPI 协议管理 ==================== */
@@ -7432,7 +7770,8 @@ function updateOverviewValue(key, value, tone = '') {
   const terms = {
     connect:'导入 链接 扫码 二维码 订阅 直链 clash mihomo uri hy2', users:'账号 流量 限额 到期 用量 quota',
     ingress:'代理 入站 gost http socks', warp:'分流 cloudflare', outbound:'路由 出站 规则', awg:'amneziawg',
-    'reality-node':'vless reality', vmess:'vmess ws tls', vlessenc:'vless encryption', tuic:'tuic v5',
+    'reality-node':'vless reality', vmess:'vmess ws tls', vlessenc:'vless encryption',
+    xhttp:'vless xhttp xhttp2 http2 http3 h2 h3 quic cdn splithttp', tuic:'tuic v5',
     cert:'域名 证书 tls acme', bbr:'加速 tcp', cores:'内核 xray sing-box 安装', cluster:'集群 teyir api key',
     configs:'检测 升级 更新 系统 版本 配置 下载 yaml json'
   };
@@ -7514,6 +7853,69 @@ function updateOverviewValue(key, value, tone = '') {
         (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
       event.preventDefault();
       if (panel.open) panel.close(); else openJump();
+    }
+  });
+})();
+
+// ==================== 自定义订阅节点名称（节点级默认） ====================
+(() => {
+  const input = document.getElementById('node-name-input');
+  const btnSave = document.getElementById('btn-save-node-name');
+  const btnReset = document.getElementById('btn-reset-node-name');
+  const badge = document.getElementById('node-name-effective');
+  if (!input || !btnSave || !btnReset) return;
+  let nodeNameBusy = false;
+  const saveNodeName = async (nextName) => {
+    if (nodeNameBusy) return;
+    nodeNameBusy = true;
+    btnSave.disabled = true;
+    btnReset.disabled = true;
+    try {
+      const res = await fetch(location.pathname + 'node-name', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ node_name: nextName }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.status === 401) {
+        if (typeof portalSessionExpired !== 'undefined') portalSessionExpired = true;
+        throw new Error('登录已失效，请刷新页面重新登录');
+      }
+      if (!res.ok || !json || !json.ok) {
+        throw new Error((json && json.error) || ('保存失败 (HTTP ' + res.status + ')'));
+      }
+      input.value = typeof json.node_name === 'string' ? json.node_name : '';
+      if (badge && typeof json.effective_name === 'string' && json.effective_name) {
+        badge.textContent = json.effective_name;
+      }
+      const hy2Field = document.getElementById('hy2-link');
+      if (hy2Field && typeof json.uri === 'string') hy2Field.value = json.uri;
+      const clashField = document.getElementById('clash-config');
+      if (clashField && typeof json.clash === 'string') clashField.value = json.clash;
+      const singField = document.getElementById('sing-config');
+      if (singField && typeof json.sing_box === 'string') singField.value = json.sing_box;
+      const qrImg = document.querySelector('#pane-connect .qr-frame img');
+      if (qrImg) qrImg.src = 'qr.svg?t=' + Date.now();
+      if (typeof showToast === 'function') {
+        showToast(json.node_name ? ('订阅节点名称已更新：' + json.node_name) : '已恢复默认节点名称', 'success');
+      }
+    } catch (err) {
+      if (typeof showToast === 'function') {
+        showToast(err && err.message ? err.message : '保存节点名称失败', 'error');
+      }
+    } finally {
+      btnSave.disabled = false;
+      btnReset.disabled = false;
+      nodeNameBusy = false;
+    }
+  };
+  btnSave.addEventListener('click', () => saveNodeName(input.value));
+  btnReset.addEventListener('click', () => saveNodeName(''));
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveNodeName(input.value);
     }
   });
 })();
@@ -7695,7 +8097,10 @@ def admin_header(version, user_count, token_attr):
 
 def admin_connect(host, listen_port, obfs_badge, fake_sni_hint,
                   active_count, user_count, used_text,
-                  field_hy2, copy_hy2, field_sub, copy_sub):
+                  field_hy2, copy_hy2, field_sub, copy_sub,
+                  node_name="", effective_node_name=""):
+    node_name_str = node_name if isinstance(node_name, str) else ""
+    eff_name_str = effective_node_name if isinstance(effective_node_name, str) and effective_node_name else (node_name_str or ("Hy2-" + str(host)))
     return f"""<div class="tab-pane active" id="pane-connect">
   <section class="node-overview" aria-label="节点概览">
     <header class="node-hero">
@@ -7745,6 +8150,17 @@ def admin_connect(host, listen_port, obfs_badge, fake_sni_hint,
       <a class="button" href="qr.svg" download="hysteria2.svg">{portal_icon("download")}下载二维码</a>
     </section>
     <div class="stack">
+      <section class="card" id="node-name-card">
+        <div class="method-head"><span class="method-icon">{portal_icon("server")}</span><h3>订阅节点名称</h3>
+          <span class="badge-count" id="node-name-effective" title="当前生效的默认订阅节点名">{html.escape(eff_name_str)}</span>
+        </div>
+        <div class="input-with-action">
+          <input type="text" id="node-name-input" aria-label="自定义订阅节点名称" value="{html.escape(node_name_str, quote=True)}" placeholder="例如：HK\\香港 或 JP\\日本（留空恢复默认）" maxlength="64" autocomplete="off" spellcheck="false">
+          <button class="button primary" type="button" id="btn-save-node-name">保存名称</button>
+          <button class="button" type="button" id="btn-reset-node-name">恢复默认</button>
+        </div>
+        <p class="hint">支持中文与 <code>HK\\香港</code>、<code>JP\\日本</code> 等分组前缀；保存后自动更新直链、二维码、Clash 与 Sing-box 配置（单个用户可在「用户管理 → 专属连接」中单独覆盖）。</p>
+      </section>
       <section class="card">
         <div class="method-head"><span class="method-icon">{portal_icon("link")}</span><h3>节点直链 <small>URI</small></h3>
           <div class="method-actions">{copy_hy2}</div>
@@ -8011,6 +8427,12 @@ def admin_user_table(token_attr, users_table_html):
           <label for="f_note">备注信息 <span>选填</span></label>
           <input id="f_note" name="note" placeholder="例如订单号或账号用途" maxlength="200">
           <small>可在用户列表中按备注搜索。</small>
+        </div>
+
+        <div class="form-field">
+          <label for="f_node_name">专属订阅节点名称 <span>选填</span></label>
+          <input id="f_node_name" name="node_name" placeholder="例如：HK\\香港（留空沿用节点名称）" maxlength="64" autocomplete="off" spellcheck="false">
+          <small>仅覆盖该用户的订阅与备用协议节点名，方便 Clash 按前缀分组。</small>
         </div>
 
         <div class="form-field-full create-actions">
@@ -8383,6 +8805,7 @@ CHANNELS_NAV = r"""<!-- Tab 4: 备用通道与网络加速（Reality / 证书 / 
     <button class="subtab-btn active" data-subtab="reality-node" type="button" aria-pressed="true" aria-controls="sub-reality-node"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16v6H4zM4 14h16v6H4zM8 7h.1M8 17h.1M11 7h3M11 17h3"/></svg>Reality</button>
     <button class="subtab-btn" data-subtab="vmess" type="button" aria-pressed="false" aria-controls="sub-vmess"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18v14H3zM3 9h18M10 12l-2 2 2 2m4-4 2 2-2 2"/></svg>VMess</button>
     <button class="subtab-btn" data-subtab="vlessenc" type="button" aria-pressed="false" aria-controls="sub-vlessenc"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>VLESS Encryption</button>
+    <button class="subtab-btn" data-subtab="xhttp" type="button" aria-pressed="false" aria-controls="sub-xhttp"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 17h16M8 4l-4 3 4 3M16 14l4 3-4 3"/></svg>XHTTP</button>
     <button class="subtab-btn" data-subtab="anytls" type="button" aria-pressed="false" aria-controls="sub-anytls"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4-4 7-8 9-4-2-8-5-8-9V6zM9 12l2 2 4-4"/></svg>AnyTLS</button>
     <button class="subtab-btn" data-subtab="tuic" type="button" aria-pressed="false" aria-controls="sub-tuic"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h17l-4-4m4 12H3l4 4M3 12h2m4 0h2m4 0h2m3 0h1"/></svg>TUIC</button>
     <button class="subtab-btn" data-subtab="cert" type="button" aria-pressed="false" aria-controls="sub-cert"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 20H5V3h13v5M8 7h6M8 11h3M14 16v6l3-2 3 2v-6M13 13.5a4 4 0 1 0 8 0 4 4 0 1 0-8 0"/></svg>证书状态</button>
@@ -8545,6 +8968,117 @@ VLESSENC_PANEL = r"""  <div class="subtab-pane" id="sub-vlessenc">
             <div class="svc-field">
               <div>监听端口</div>
               <div id="vlessenc-tcp-val">-</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+  </div>
+
+"""
+
+
+XHTTP_PANEL = r"""  <div class="subtab-pane" id="sub-xhttp">
+  <!-- VLESS-XHTTP（支持 HTTP/2 与 HTTP/3，TLS/Reality 双模）：复用共享 Xray 进程与流量计量。 -->
+  <section class="card" style="margin-bottom:22px">
+    <div class="user-header">
+      <div class="svc-title"><span class="svc-emblem"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 17h16M8 4l-4 3 4 3M16 14l4 3-4 3"/></svg></span><div><h2>VLESS-XHTTP</h2><p>Xray · HTTP/2 &amp; HTTP/3 (QUIC)</p></div></div>
+      <div class="svc-controls">
+        <span class="status-pill" role="status" id="xhttp-badge" style="background:var(--inset);color:var(--muted)">检测中...</span>
+        <button class="button primary js-goto" data-goto="cores" id="xhttp-goto-cores" type="button" style="padding:6px 14px;font-size:12px;display:none">前往核心管理安装</button>
+        <button class="toggle-btn off" id="btn-toggle-xhttp" type="button" style="display:none">切换中...</button>
+      </div>
+    </div>
+    <div class="svc-condition"><div>新一代抗封锁 HTTP 传输，支持 <strong>TLS（HTTP/2 + HTTP/3 双开，可过 Cloudflare CDN）</strong> 与 <strong>Reality（免域名免证书 HTTP/2 直连）</strong>，流量与限额原生计入用户统计。</div><details><summary>使用说明</summary><p>TLS 模式会在同一空闲端口上并行监听 TCP（HTTP/2）与 UDP（HTTP/3 QUIC），优先选用 Cloudflare 支持端口并自动避开 20000–40000 跳跃区间；若云主机开启了安全组，请同时放行该端口的 TCP 与 UDP。Reality 模式仅支持 HTTP/2（TCP）。客户端支持 v2rayN / v2rayNG / Shadowrocket / Happ / Mihomo（Clash 订阅已自动写入；官方原版 sing-box 暂未原生支持 xhttp，因此不下发到 sing-box.json）。</p></details></div>
+
+    <div id="xhttp-config-bar" style="display:none;margin:14px 0 10px;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--soft)">
+      <div class="ob-form-grid ob-form-grid-3">
+        <label class="ob-field">
+          <span>安全模式</span>
+          <select id="xhttp-security" class="ob-select">
+            <option value="tls">TLS 域名证书（支持 H2 + H3 / CDN）</option>
+            <option value="reality">Reality 免域名直连（仅 H2）</option>
+          </select>
+        </label>
+        <label class="ob-field">
+          <span>HTTP 协议版本</span>
+          <select id="xhttp-http-version" class="ob-select">
+            <option value="both">HTTP/2 + HTTP/3 双开（推荐）</option>
+            <option value="h2">仅 HTTP/2 (TCP)</option>
+            <option value="h3">仅 HTTP/3 (UDP/QUIC)</option>
+          </select>
+        </label>
+        <label class="ob-field">
+          <span>传输模式 (mode)</span>
+          <select id="xhttp-transfer-mode" class="ob-select">
+            <option value="auto">auto（自动协商，推荐）</option>
+            <option value="packet-up">packet-up（分包上行，CDN 兼容强）</option>
+            <option value="stream-up">stream-up（流式上行）</option>
+            <option value="stream-one">stream-one（单流双向，直连高效）</option>
+          </select>
+        </label>
+      </div>
+      <div class="ob-form-grid ob-form-grid-2" style="margin-top:10px">
+        <label class="ob-field" id="xhttp-cdn-wrap">
+          <span>CDN 优选连接地址（选填）</span>
+          <input type="text" id="xhttp-cdn-host" class="ob-input" autocomplete="off" spellcheck="false" placeholder="留空直连域名；过 Cloudflare 可填优选域名或 IP">
+        </label>
+        <label class="ob-field" id="xhttp-sni-wrap" hidden>
+          <span>Reality 伪装目标域名（选填）</span>
+          <input type="text" id="xhttp-dest-sni" class="ob-input" autocomplete="off" spellcheck="false" placeholder="默认 www.apple.com">
+        </label>
+      </div>
+      <p class="hint" id="xhttp-mode-hint" style="margin:8px 0 10px"></p>
+      <div class="actions">
+        <button class="button primary" id="btn-apply-xhttp" type="button">保存并热更新配置</button>
+        <button class="button" id="btn-reset-xhttp-keys" type="button" style="display:none" title="仅重置 XHTTP 自己的 Reality 密钥对（用户 UUID 不变）">重新生成密钥对</button>
+      </div>
+    </div>
+
+    <div id="xhttp-content-box" style="display:none">
+      <div class="layout" style="margin-top:10px">
+        <section class="card qr-card" style="background:var(--soft);border-color:var(--line)">
+          <h2>扫码导入</h2>
+          <p class="hint">适用于 v2rayN / v2rayNG / Shadowrocket / Happ</p>
+          <div class="actions" id="xhttp-qr-tabs" style="display:none;justify-content:center;margin-top:8px">
+            <button class="button primary" id="btn-xhttp-qr-h2" type="button" style="padding:4px 12px;font-size:12px">HTTP/2 二维码</button>
+            <button class="button" id="btn-xhttp-qr-h3" type="button" style="padding:4px 12px;font-size:12px">HTTP/3 二维码</button>
+          </div>
+          <div class="qr-frame" style="max-width:220px;margin:16px auto;padding:10px"><div id="xhttp-qr-box" style="width:100%;height:auto"></div></div>
+          <div class="tags"><span class="tag">VLESS</span><span class="tag">XHTTP</span><span class="tag" id="xhttp-sec-tag">TLS</span><span class="tag" id="xhttp-ver-tag">H2+H3</span><span class="tag" id="xhttp-port-tag">TCP+UDP --</span></div>
+        </section>
+        <div class="stack">
+          <section class="card" id="xhttp-h2-box" style="border-color:var(--line)">
+            <div class="card-head"><span class="svc-link-icon"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 15l6-6M8 10 6 12a4 4 0 0 0 6 6l2-2M10 8l2-2a4 4 0 1 1 6 6l-2 2"/></svg></span><div><h2>VLESS-XHTTP 直链 (HTTP/2 · TCP)</h2><p>支持直连与 CDN，导入即用</p></div></div>
+            <textarea class="link" id="xhttp-h2-uri-val" aria-label="VLESS-XHTTP HTTP/2 直链" readonly spellcheck="false"></textarea>
+            <div class="actions">
+              <button class="button primary" id="btn-copy-xhttp-h2" type="button">复制 HTTP/2 直链</button>
+            </div>
+          </section>
+          <section class="card" id="xhttp-h3-box" style="border-color:var(--line);display:none">
+            <div class="card-head"><span class="svc-link-icon"><svg class="svc-glyph" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 15l6-6M8 10 6 12a4 4 0 0 0 6 6l2-2M10 8l2-2a4 4 0 1 1 6 6l-2 2"/></svg></span><div><h2>VLESS-XHTTP 直链 (HTTP/3 · QUIC/UDP)</h2><p>低延迟抗丢包，支持过 Cloudflare HTTP/3</p></div></div>
+            <textarea class="link" id="xhttp-h3-uri-val" aria-label="VLESS-XHTTP HTTP/3 直链" readonly spellcheck="false"></textarea>
+            <div class="actions">
+              <button class="button primary" id="btn-copy-xhttp-h3" type="button">复制 HTTP/3 直链</button>
+            </div>
+          </section>
+          <div class="svc-fields">
+            <div class="svc-field">
+              <div>域名 / 伪装目标</div>
+              <div id="xhttp-host-val">-</div>
+            </div>
+            <div class="svc-field">
+              <div>用户 UUID</div>
+              <div id="xhttp-uuid-val">-</div>
+            </div>
+            <div class="svc-field">
+              <div>XHTTP 路径 / 模式</div>
+              <div id="xhttp-path-val">-</div>
+            </div>
+            <div class="svc-field">
+              <div id="xhttp-extra-label">监听端口与协议栈</div>
+              <div id="xhttp-extra-val">-</div>
             </div>
           </div>
         </div>
@@ -8997,5 +9531,5 @@ def admin_dialogs():
 
 # 纯静态分区在模块加载时组合一次，不随每次用户列表刷新反复格式化。
 ADMIN_SERVICES = ''.join((PROXIES_NAV, INGRESS_PANEL, WARP_PANEL, OUTBOUND_PANEL, AWG_PANEL))
-ADMIN_CHANNELS = ''.join((CHANNELS_NAV, REALITY_PANEL, VMESS_PANEL, VLESSENC_PANEL,
+ADMIN_CHANNELS = ''.join((CHANNELS_NAV, REALITY_PANEL, VMESS_PANEL, VLESSENC_PANEL, XHTTP_PANEL,
                           ANYTLS_PANEL, TUIC_PANEL, CERT_PANEL, BBR_PANEL))

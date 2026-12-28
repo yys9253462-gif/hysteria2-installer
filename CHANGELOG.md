@@ -1,3 +1,16 @@
+## 门户 3.0 — 新增 VLESS-XHTTP 备用通道（TLS/Reality 双模，全面支持 HTTP/2 与 HTTP/3 QUIC）
+
+- 门户「备用通道与网络加速」新增独立 `XHTTP` 子页（管理写接口 `POST /<token>/manage-xhttp`、状态读接口 `GET /<token>/xhttp-status`），复用共享 `xray.service` 单进程与用户真实流量计量：
+  - **TLS 模式（支持 HTTP/2 + HTTP/3 双开与 Cloudflare CDN）**：复用节点域名完整可信证书链，在同一空闲端口上以托管双入站 `vless-xhttp-in`（TCP，`alpn: ["h2", "http/1.1"]`）与 `vless-xhttp-h3-in`（UDP，`alpn: ["h3"]`）并行承载 HTTP/2 与 HTTP/3 QUIC，支持选择 `both`/`h2`/`h3`、传输模式 `auto`/`packet-up`/`stream-up`/`stream-one` 与可选 CDN 优选连接地址；选口优先 Cloudflare 兼容 HTTPS 端口并硬拦 `20000-40000` 及自定义跳跃区间，防火墙自动同步放行与精准回收 TCP/UDP 规则。
+  - **Reality 模式（免域名免证书 HTTP/2 直连）**：无域名或自签证书节点一键可用，独立维护 X25519 密钥对与 `short_id`（支持面板重置且不连坐原有 Reality 配置），明确提示 Reality 仅支持 HTTP/2（TCP），杜绝空头配置。
+- 订阅与生态全链路接入：直链支持 HTTP/2 与 HTTP/3 双直链与双二维码预览，自动并入 `clash.yaml`（Mihomo `network: xhttp` + `xhttp-opts`，不叠 `smux`）的 `url-test` 组、个人分享页、专属连接弹窗与 `/api/v1/users/create` 回包；为防止原版 `sing-box` 报未知传输字段导致整份订阅加载失败，`sing-box.json` 默认不下发 `xhttp` 节点；`/api/v1/capabilities` 白名单暴露公开参数（绝不外泄 Reality 私钥）；同步接入用户撤权同步、启动恢复、核心卸载占用守卫、整机超额停用/恢复及 `install.sh` 端口避让与卸载清理。
+
+## 门户 2.99 — 自定义订阅节点名称（支持节点默认与按用户覆盖）
+
+- 控制中心「节点导入」页新增「订阅节点名称」卡片（对应认证写接口 `POST /<token>/node-name`），支持中文与 `HK\香港`、`JP\日本` 等分组前缀，保存后自动同步 `hysteria2://` 直链、二维码、`clash.yaml`、`sing-box.json` 及客户端订阅标题头 `profile-title`，留空即可一键恢复默认命名。
+- 用户管理支持按用户单独设置专属节点名称（创建用户表单、「专属连接」弹窗实时修改接口 `POST /<token>/user-node-name` 以及集群接口 `/api/v1/users/create`、`/api/v1/users/update`），按「用户专属名称 > 节点默认自定义名称 > 原有默认名称」优先级生效，且统一同步至全部五类备用协议（Reality、VMess、VLESS-Enc、AnyTLS、TUIC）直链与订阅组，不额外拼接用户名，方便 Clash / Mihomo / Sing-box 按地区前缀分组。
+- 安装脚本新增可选环境变量 `HY2_NODE_NAME`（安装前完成控制字符、64 字符长度与客户端保留词校验），并在重装或重新修改配置重写 `client_meta.json` 时自动保留已配置的节点名称；同步在 `/api/v1/capabilities` 与 `/api/v1/node/meta` 公开元数据中暴露清洗后的自定义节点名称。
+
 ## 门户 2.98 — 节点概览、快速查找与移动端改版
 
 - 节点导入页增加四个可点击指标与二维码大图。所有页面使用内嵌的雪山湖面插图、统一的颜色和表单样式，适配深色模式与减少动态效果的偏好。

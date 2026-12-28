@@ -92,7 +92,7 @@ class InformationArchitectureTest(unittest.TestCase):
     def test_reality_group_separates_cert_and_bbr(self):
         pane = _pane(self.page, 'reality')
         self.assertEqual(re.findall(r'data-subtab="([a-z-]+)"', pane),
-                         ['reality-node', 'vmess', 'vlessenc', 'anytls', 'tuic', 'cert', 'bbr'])
+                         ['reality-node', 'vmess', 'vlessenc', 'xhttp', 'anytls', 'tuic', 'cert', 'bbr'])
         self.assertIn('cert-badge', _sub(pane, 'cert'))
         self.assertIn('bbr-current-text', _sub(pane, 'bbr'))
         self.assertNotIn('cert-badge', _sub(pane, 'reality-node'))
@@ -102,6 +102,8 @@ class InformationArchitectureTest(unittest.TestCase):
         self.assertNotIn('vmess-badge', _sub(pane, 'reality-node'))
         self.assertIn('vlessenc-badge', _sub(pane, 'vlessenc'))
         self.assertNotIn('vlessenc-badge', _sub(pane, 'vmess'))
+        self.assertIn('xhttp-badge', _sub(pane, 'xhttp'))
+        self.assertNotIn('xhttp-badge', _sub(pane, 'vlessenc'))
 
     def test_subtab_ids_are_unique(self):
         ids = re.findall(r'id="(sub-[a-z-]+)"', self.page)

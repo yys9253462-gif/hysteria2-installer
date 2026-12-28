@@ -539,7 +539,7 @@ AWG_REPO = 'yys9253462-gif/hysteria2-installer'
 #
 # ⚠️ 改动 portal.py 的**能力**时记得同步 +1，否则主面板会按旧能力显示。
 # 格式固定 `PORTAL_VERSION = 'x.y'`（capabilities 端点按行首匹配解析它）。
-PORTAL_VERSION = '2.98'
+PORTAL_VERSION = '3.0'
 
 
 def _read_regular_file_bytes(path, max_bytes=4 * 1024 * 1024, follow_symlinks=False):
@@ -4560,12 +4560,17 @@ def _admin_user_rows(users, token_attr, session_secret):
             traffic_display = f"""<div><span data-user-usage="{html.escape(uid)}">{format_bytes(used_bytes)}</span> <span style="font-size:11px;color:var(--muted)">(不限)</span></div>"""
 
         note = user_note_text(u.get("note"))
+        u_node_name = clean_custom_node_name(u.get("node_name"))
         user_key = user_view_key(session_secret, uid, u.get('view_nonce', '')) if session_secret else ""
 
         row_state = "active" if is_active else "inactive"
-        row_search = html.escape((uid + " " + ("-" if note == "-" else note)).lower())
+        row_search = html.escape((uid + " " + ("-" if note == "-" else note) + (" " + u_node_name if u_node_name else "")).lower())
+        node_name_badge = (
+            f'<div class="uid-note" style="color:var(--accent)" title="专属节点名: {html.escape(u_node_name)}">'
+            f'节点名: {html.escape(u_node_name)}</div>'
+        ) if u_node_name else ''
         user_rows.append(f"""<tr data-user-row data-state="{row_state}" data-search="{row_search}">
-          <td class="uid-cell"><div class="identity" data-initial="{html.escape(uid[:1].upper(), quote=True)}"><strong title="{html.escape(uid)}">{html.escape(uid)}</strong><div class="uid-note" title="{html.escape(note)}">{html.escape(note)}</div></div></td>
+          <td class="uid-cell"><div class="identity" data-initial="{html.escape(uid[:1].upper(), quote=True)}"><strong title="{html.escape(uid)}">{html.escape(uid)}</strong><div class="uid-note" title="{html.escape(note)}">{html.escape(note)}</div>{node_name_badge}</div></td>
           <td>{status_html}</td>
           <td><span class="ip-count">{ip_limit_str}</span><span class="ip-online">{online_str}</span></td>
           <td>
@@ -4700,10 +4705,13 @@ def page_html(m, uri, subscription, clash, sing, users=None, api_key=None, token
 
     count = len(users)
     used_text = format_bytes(total_used_bytes)
+    node_custom_name = clean_custom_node_name(m.get("node_name"))
+    effective_node_name = node_custom_name if node_custom_name else ("Hy2-" + str(host))
     return ''.join((
         admin_header(PORTAL_VERSION, count, token_attr),
         admin_connect(host, listen_port, obfs_badge, fake_sni_hint, active_count, count, used_text,
-                      field_hy2, copy_hy2, field_sub, copy_sub),
+                      field_hy2, copy_hy2, field_sub, copy_sub,
+                      node_name=node_custom_name, effective_node_name=effective_node_name),
         admin_user_metrics(active_count, count, used_text),
         admin_quota(nq_tz_options, nq_day_options, nq_hour_options, nq_minute_options),
         admin_user_table(token_attr, users_table_html),
@@ -4826,16 +4834,24 @@ def subscription_userinfo(user):
         _num(user.get('used_bytes')), _num(user.get('limit_bytes')), _num(user.get('expires_at')))
 
 
-def subscription_profile_headers(meta, user_id, ext):
+def subscription_profile_headers(meta, user_id, ext, *, user=None):
     """用户订阅的配置名与自动更新间隔（2026-11-12 加）。
 
     没有文件名时 Clash Verge 等只能用网址或「Remote File」命名，买家同时导入几份订阅时
     分不清；24 小时自动更新让节点改端口 / 换协议后客户端自己跟上。文件名只留安全字符。
+    当节点或用户配置了自定义订阅节点名称时，额外附加标准 base64 编码的 profile-title 头。
     """
     name = re.sub(r'[^A-Za-z0-9._-]', '_', '%s-%s' % (clean_node_identity(meta)[3], user_id)).strip('._')
     safe_ext = re.sub(r'[^A-Za-z0-9]', '', str(ext or ''))[:16] or 'txt'
-    return (('profile-update-interval', '24'),
-            ('Content-Disposition', 'attachment; filename="%s.%s"' % ((name or 'subscription')[:80], safe_ext)))
+    headers = [
+        ('profile-update-interval', '24'),
+        ('Content-Disposition', 'attachment; filename="%s.%s"' % ((name or 'subscription')[:80], safe_ext)),
+    ]
+    custom_title, has_custom = resolve_node_name(meta, user=user, default_name='')
+    if has_custom and custom_title:
+        b64_title = base64.b64encode(custom_title.encode('utf-8')).decode('ascii')
+        headers.append(('profile-title', 'base64:' + b64_title))
+    return tuple(headers)
 
 
 def _extra_link_boxes(extra_links):
@@ -7145,6 +7161,7 @@ def users_list_entry(uid, info, tracker, now_ts, summary, ip_timeout):
         # 缺 created_at 时报 0（未知）而不是「此刻」（2026-11-04 修）：旧实现每次轮询都给一个
         # 新时间戳，控制台按它比对 / 排序时，这些用户每轮都像刚变过、年龄永远是 0。
         'created_at': clean_created,
+        'node_name': clean_custom_node_name(info.get('node_name')),
     }
 
 
@@ -7204,7 +7221,18 @@ VMESS_INBOUND_TAG = 'vmess-ws-in'
 # 证书握手** —— 它自己用 ML-KEM-768 做后量子密钥交换，走普通 TLS。
 # 这是 VMess 被上游标记弃用后的官方替代路线（2026-10-24 加）。
 VLESSENC_INBOUND_TAG = 'vless-enc-in'
-MANAGED_INBOUND_TAGS = (REALITY_INBOUND_TAG, VMESS_INBOUND_TAG, VLESSENC_INBOUND_TAG)
+# XHTTP（原 SplitHTTP，支持 HTTP/2 与 HTTP/3）：同端口双入站承载 TLS 下的 TCP(H2) 与 UDP(H3)，
+# 以及免域名 Reality 下的 TCP(H2)，复用共享 Xray 进程与流量计量。
+XHTTP_INBOUND_TAG = 'vless-xhttp-in'
+XHTTP_H3_INBOUND_TAG = 'vless-xhttp-h3-in'
+XHTTP_INBOUND_TAGS = (XHTTP_INBOUND_TAG, XHTTP_H3_INBOUND_TAG)
+XHTTP_SECURITY_MODES = ('tls', 'reality')
+XHTTP_HTTP_VERSIONS = ('both', 'h2', 'h3')
+XHTTP_TRANSFER_MODES = ('auto', 'packet-up', 'stream-up', 'stream-one')
+MANAGED_INBOUND_TAGS = (
+    REALITY_INBOUND_TAG, VMESS_INBOUND_TAG, VLESSENC_INBOUND_TAG,
+    XHTTP_INBOUND_TAG, XHTTP_H3_INBOUND_TAG,
+)
 
 
 def managed_inbound_index(config, tag):
@@ -7519,7 +7547,7 @@ def anytls_uri_for_user(acfg, user_id, label=None):
     params = urlencode({'sni': _sni})
     raw_tag = label if isinstance(label, str) and label else ('AnyTLS-' + user_id)
     tag = re.sub(r'[\x00-\x1f\x7f]', '', raw_tag) or ('AnyTLS-' + re.sub(r'[\x00-\x1f\x7f]', '', user_id))
-    return f"anytls://{pwd}@{_host_for_url(host)}:{int(port)}/?{params}#{quote(tag)}"
+    return f"anytls://{pwd}@{_host_for_url(host)}:{int(port)}/?{params}#{quote(tag, safe='')}"
 
 
 def _restore_config_atomically(config_path, original):
@@ -7840,7 +7868,7 @@ def tuic_uri_for_user(tcfg, user_id, label=None):
                         'congestion_control': 'bbr', 'udp_relay_mode': 'native'})
     raw_tag = label if isinstance(label, str) and label else ('TUIC-' + user_id)
     tag = re.sub(r'[\x00-\x1f\x7f]', '', raw_tag) or ('TUIC-' + re.sub(r'[\x00-\x1f\x7f]', '', user_id))
-    return f"tuic://{u}:{pwd}@{_host_for_url(host)}:{int(port)}?{params}#{quote(tag)}"
+    return f"tuic://{u}:{pwd}@{_host_for_url(host)}:{int(port)}?{params}#{quote(tag, safe='')}"
 
 
 def pick_tuic_port(preferred, blocked, listening=None, own_port_active=False, hop_range=None):
@@ -8084,7 +8112,7 @@ def disabled_traffic_units(data):
 
     retired = {name for name, key in ((ANYTLS_SERVICE, 'anytls_config'),
                                      (TUIC_SERVICE, 'tuic_config')) if not enabled(key)}
-    xray_keys = ('reality_config', 'vmess_config', 'vlessenc_config')
+    xray_keys = ('reality_config', 'vmess_config', 'vlessenc_config', 'xhttp_config')
     if any(k in data for k in xray_keys) and not any(
             isinstance(data.get(k), dict) and data[k].get('enabled') is not False for k in xray_keys):
         retired.add('xray')
@@ -8505,7 +8533,210 @@ def vlessenc_uri_for_user(vcfg, user_id, public_ip, label=None):
     params = {'encryption': enc, 'security': 'tls', 'sni': _sni,
               'type': 'tcp', 'headerType': 'none', 'fp': 'chrome'}
     return (f"vless://{reality_uuid_for_user(user_id)}@{_host_for_url(host)}:{port}"
-            f"?{urlencode(params, safe='')}#{quote(tag)}")
+            f"?{urlencode(params, safe='')}#{quote(tag, safe='')}")
+
+
+def _clean_xhttp_path(raw_path):
+    """校验并返回合法的 XHTTP 路径，防止控制字符、查询串或空白注入。"""
+    if not isinstance(raw_path, str):
+        return ''
+    path = raw_path.strip()
+    if (not path or len(path) > 128 or not path.startswith('/')
+            or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f
+                   or ch in '?#\\\'"' for ch in path)):
+        return ''
+    return path
+
+
+def _normalize_xhttp_options(security, http_version=None, mode=None):
+    """规范化 XHTTP 安全层、HTTP 版本与传输模式，不兼容组合直接抛出明确中文错误。"""
+    sec = (security or '').strip().lower() if isinstance(security, str) else ''
+    if sec not in XHTTP_SECURITY_MODES:
+        raise ValueError('XHTTP 安全模式仅支持 tls（域名证书）或 reality（免域名直连）')
+    raw_hv = (http_version or '').strip().lower() if isinstance(http_version, str) else ''
+    if not raw_hv:
+        hv = 'both' if sec == 'tls' else 'h2'
+    elif raw_hv not in XHTTP_HTTP_VERSIONS:
+        raise ValueError('HTTP 协议版本仅支持 both（HTTP/2 + HTTP/3）、h2 或 h3')
+    elif sec == 'reality' and raw_hv != 'h2':
+        raise ValueError('Reality 模式仅支持 HTTP/2（TCP）；如需 HTTP/3（QUIC/UDP），请切换到 TLS 模式')
+    else:
+        hv = raw_hv
+    raw_mode = (mode or '').strip().lower() if isinstance(mode, str) else ''
+    if not raw_mode:
+        xm = 'auto'
+    elif raw_mode not in XHTTP_TRANSFER_MODES:
+        raise ValueError('XHTTP 传输模式仅支持 auto、packet-up、stream-up 或 stream-one')
+    else:
+        xm = raw_mode
+    return sec, hv, xm
+
+
+def _xhttp_effective_versions(xcfg):
+    """返回 (是否启用 H2, 是否启用 H3)，按安全层与实时入站状态收口。"""
+    if not isinstance(xcfg, dict):
+        return False, False
+    sec = str(xcfg.get('security') or '').strip().lower()
+    if sec not in XHTTP_SECURITY_MODES:
+        return False, False
+    hv = str(xcfg.get('http_version') or ('both' if sec == 'tls' else 'h2')).strip().lower()
+    if sec == 'reality':
+        h2 = True if 'h2_active' not in xcfg else bool(xcfg.get('h2_active'))
+        return h2, False
+    want_h2 = hv in ('both', 'h2')
+    want_h3 = hv in ('both', 'h3')
+    if 'h2_active' in xcfg:
+        want_h2 = want_h2 and bool(xcfg.get('h2_active'))
+    if 'h3_active' in xcfg:
+        want_h3 = want_h3 and bool(xcfg.get('h3_active'))
+    return want_h2, want_h3
+
+
+def xhttp_clients(data):
+    """XHTTP 入站的 clients：复用每用户稳定 UUID 且绝不带 flow（XHTTP 禁止 Vision 流控）。"""
+    users = user_table(data)
+    clients = []
+    for uid in sorted(users):
+        if not user_access_allowed(users.get(uid)):
+            continue
+        clients.append({'id': reality_uuid_for_user(uid), 'email': uid})
+    if not clients:
+        clients = [{'id': str(uuid.uuid5(uuid.NAMESPACE_URL, 'hy2-portal-xhttp-placeholder')),
+                    'email': 'placeholder'}]
+    return clients
+
+
+def _xhttp_public_params(xcfg):
+    """白名单提取 XHTTP 客户端公开参数，绝不外泄 Reality private_key。"""
+    if not isinstance(xcfg, dict):
+        return {}
+    sec = str(xcfg.get('security') or '').strip().lower()
+    if sec not in XHTTP_SECURITY_MODES:
+        return {}
+    hv = str(xcfg.get('http_version') or ('both' if sec == 'tls' else 'h2')).strip().lower()
+    if sec == 'reality' or hv not in XHTTP_HTTP_VERSIONS:
+        hv = 'h2' if sec == 'reality' else 'both'
+    xm = str(xcfg.get('mode') or 'auto').strip().lower()
+    if xm not in XHTTP_TRANSFER_MODES:
+        xm = 'auto'
+    out = {'security': sec, 'http_version': hv, 'mode': xm}
+    path = _clean_xhttp_path(xcfg.get('xhttp_path'))
+    if path:
+        out['path'] = path
+    if sec == 'tls':
+        dom = _clean_host_scalar(xcfg.get('domain'))
+        sni = _clean_host_scalar(xcfg.get('sni')) or dom
+        cdn = _clean_host_scalar(xcfg.get('cdn_host'))
+        if dom:
+            out['domain'] = dom
+        if sni:
+            out['sni'] = sni
+        if cdn:
+            out['cdn_host'] = cdn
+    else:
+        dest_sni = _clean_host_scalar(xcfg.get('dest_sni'))
+        pbk = _clean_host_scalar(xcfg.get('public_key'))
+        sid = _clean_host_scalar(xcfg.get('short_id'))
+        if dest_sni:
+            out['dest_sni'] = dest_sni
+        if pbk:
+            out['public_key'] = pbk
+        if sid:
+            out['short_id'] = sid
+    return out
+
+
+def xhttp_uri_for_user(xcfg, user_id, public_ip, label=None, variant=None):
+    """拼一条 VLESS-XHTTP 直链（variant 可选 'h2' / 'h3'；默认自动选择主可用版本）。"""
+    if not isinstance(xcfg, dict) or not isinstance(user_id, str) or not user_id:
+        return ''
+    sec = str(xcfg.get('security') or '').strip().lower()
+    if sec not in XHTTP_SECURITY_MODES:
+        return ''
+    port = _valid_port(xcfg.get('port'))
+    path = _clean_xhttp_path(xcfg.get('xhttp_path')) or '/'
+    xm = str(xcfg.get('mode') or 'auto').strip().lower()
+    if xm not in XHTTP_TRANSFER_MODES:
+        xm = 'auto'
+    if not port:
+        return ''
+    h2_on, h3_on = _xhttp_effective_versions(xcfg)
+    chosen = (variant or '').strip().lower()
+    if chosen == 'h3':
+        if not (sec == 'tls' and h3_on):
+            return ''
+    elif chosen == 'h2':
+        if not h2_on:
+            return ''
+    else:
+        if h2_on:
+            chosen = 'h2'
+        elif sec == 'tls' and h3_on:
+            chosen = 'h3'
+        else:
+            return ''
+    uid_str = reality_uuid_for_user(user_id)
+    default_suffix = 'XHTTP-H3' if chosen == 'h3' else ('XHTTP-H2' if (sec == 'tls' and h2_on and h3_on) else 'XHTTP')
+    raw_tag = label if isinstance(label, str) and label else (f'{default_suffix}-{user_id}')
+    clean_uid_tag = re.sub(r'[\x00-\x1f\x7f]', '', user_id)
+    tag = re.sub(r'[\x00-\x1f\x7f]', '', raw_tag) or f'{default_suffix}-{clean_uid_tag}'
+    if sec == 'tls':
+        domain, sni = protocol_host_sni(xcfg, public_ip)
+        connect_host = _clean_host_scalar(xcfg.get('cdn_host')) or domain
+        if not (connect_host and sni):
+            return ''
+        alpn_val = 'h3' if chosen == 'h3' else 'h2,http/1.1'
+        params = {
+            'encryption': 'none',
+            'security': 'tls',
+            'sni': sni,
+            'alpn': alpn_val,
+            'fp': 'chrome',
+            'type': 'xhttp',
+            'path': path,
+            'host': sni,
+            'mode': xm,
+        }
+        return f"vless://{uid_str}@{_host_for_url(connect_host)}:{port}?{urlencode(params, safe='/,')}#{quote(tag, safe='')}"
+    # Reality + XHTTP（仅 HTTP/2）
+    host = _clean_host_scalar(public_ip)
+    dest_sni = _clean_host_scalar(xcfg.get('dest_sni'))
+    pbk = _clean_host_scalar(xcfg.get('public_key'))
+    sid = _clean_host_scalar(xcfg.get('short_id'))
+    if not (host and dest_sni and pbk and sid):
+        return ''
+    params = {
+        'encryption': 'none',
+        'security': 'reality',
+        'sni': dest_sni,
+        'fp': 'chrome',
+        'pbk': pbk,
+        'sid': sid,
+        'type': 'xhttp',
+        'path': path,
+        'mode': xm,
+    }
+    return f"vless://{uid_str}@{_host_for_url(host)}:{port}?{urlencode(params, safe='/')}#{quote(tag, safe='')}"
+
+
+def xhttp_uris_for_user(xcfg, user_id, public_ip, label_fn=None):
+    """返回该用户在 XHTTP 上的全部有效直链 [(展示名, 直链)]（TLS 双开时含 H2 与 H3）。"""
+    if not isinstance(xcfg, dict):
+        return []
+    h2_on, h3_on = _xhttp_effective_versions(xcfg)
+    result = []
+    if h2_on:
+        suffix = 'XHTTP-H2' if h3_on else 'XHTTP'
+        lbl = label_fn(suffix) if callable(label_fn) else f'{suffix}-{user_id}'
+        uri = xhttp_uri_for_user(xcfg, user_id, public_ip, label=lbl, variant='h2')
+        if uri:
+            result.append(('XHTTP (H2)' if h3_on else 'XHTTP', uri))
+    if h3_on:
+        lbl = label_fn('XHTTP-H3') if callable(label_fn) else f'XHTTP-H3-{user_id}'
+        uri = xhttp_uri_for_user(xcfg, user_id, public_ip, label=lbl, variant='h3')
+        if uri:
+            result.append(('XHTTP (H3)', uri))
+    return result
 
 
 # WARP 出口 IP 探测结果缓存：前端每 10 秒轮询，而每次探测都要走一次外网。
@@ -9387,7 +9618,7 @@ def protocol_port_in_use(port, proto, data, xray_config=None, exclude_key=None):
     if not port:
         return False
     data = data if isinstance(data, dict) else {}
-    keys = ('reality_config', 'vmess_config', 'vlessenc_config', 'anytls_config', 'tuic_config')
+    keys = ('reality_config', 'vmess_config', 'vlessenc_config', 'xhttp_config', 'anytls_config', 'tuic_config')
     for key in keys:
         if key == exclude_key:
             continue
@@ -9396,18 +9627,30 @@ def protocol_port_in_use(port, proto, data, xray_config=None, exclude_key=None):
         if isinstance(section, dict) and section.get('enabled') is False:
             continue
         if isinstance(section, dict) and (key not in ('anytls_config', 'tuic_config') or section.get('enabled')):
+            if key == 'xhttp_config':
+                h2_on, h3_on = _xhttp_effective_versions(section)
+                if (proto == 'tcp' and not h2_on) or (proto == 'udp' and not h3_on):
+                    continue
             if _strict_port(section.get('port')) == port:
                 return True
-    tags = {REALITY_INBOUND_TAG, VMESS_INBOUND_TAG, VLESSENC_INBOUND_TAG}
+    tags = {REALITY_INBOUND_TAG, VMESS_INBOUND_TAG, VLESSENC_INBOUND_TAG,
+            XHTTP_INBOUND_TAG, XHTTP_H3_INBOUND_TAG}
     if isinstance(xray_config, dict):
         inbounds = xray_config.get('inbounds')
         for inbound in (inbounds if isinstance(inbounds, list) else []):
             if not isinstance(inbound, dict) or inbound.get('tag') not in tags:
                 continue
+            tag = inbound['tag']
+            if tag == XHTTP_H3_INBOUND_TAG and proto == 'tcp':
+                continue
+            if tag in (REALITY_INBOUND_TAG, VMESS_INBOUND_TAG, VLESSENC_INBOUND_TAG, XHTTP_INBOUND_TAG) and proto == 'udp':
+                continue
             if _strict_port(inbound.get('port')) == port:
                 section_key = {REALITY_INBOUND_TAG: 'reality_config',
                                VMESS_INBOUND_TAG: 'vmess_config',
-                               VLESSENC_INBOUND_TAG: 'vlessenc_config'}[inbound['tag']]
+                               VLESSENC_INBOUND_TAG: 'vlessenc_config',
+                               XHTTP_INBOUND_TAG: 'xhttp_config',
+                               XHTTP_H3_INBOUND_TAG: 'xhttp_config'}[tag]
                 if section_key != exclude_key:
                     return True
     for service, cfg_key in ((ANYTLS_SERVICE, 'anytls_config'), (TUIC_SERVICE, 'tuic_config')):
@@ -9668,7 +9911,9 @@ def _enforce_node_access_xray_hy2(root, snapshot, force_ids=(), apply_lock=None)
     # 停用/到期/超额的用户会继续用 VMess 连（2026-10-24 接入 VMess 时的关键缺口）。
     _client_builders={REALITY_INBOUND_TAG:reality_clients,
                       VMESS_INBOUND_TAG:vmess_clients,
-                      VLESSENC_INBOUND_TAG:vlessenc_clients}
+                      VLESSENC_INBOUND_TAG:vlessenc_clients,
+                      XHTTP_INBOUND_TAG:xhttp_clients,
+                      XHTTP_H3_INBOUND_TAG:xhttp_clients}
     wanted_by_tag={}
     for tag in MANAGED_INBOUND_TAGS:
         idx,_inbound=managed_inbound_index(xcfg,tag)
@@ -9831,7 +10076,7 @@ def managed_reserved_ports(meta, data, config=None, exclude_key=None, keep_disab
 
     for value in (meta.get('listen_port'), meta.get('subscription_port'), data.get('port')):
         _add_port(value)
-    for key in ('reality_config', 'vmess_config', 'vlessenc_config', 'anytls_config', 'tuic_config'):
+    for key in ('reality_config', 'vmess_config', 'vlessenc_config', 'xhttp_config', 'anytls_config', 'tuic_config'):
         # 托管协议停用后保留端口、再启用沿用：选新端口传 keep_disabled=True 时全部避让；
         # 只问「此刻谁占着」时停用段不算。
         section = data.get(key)
@@ -9870,7 +10115,9 @@ def managed_reserved_ports(meta, data, config=None, exclude_key=None, keep_disab
             pass
     own_tags = {REALITY_INBOUND_TAG: 'reality_config',
                 VMESS_INBOUND_TAG: 'vmess_config',
-                VLESSENC_INBOUND_TAG: 'vlessenc_config'}
+                VLESSENC_INBOUND_TAG: 'vlessenc_config',
+                XHTTP_INBOUND_TAG: 'xhttp_config',
+                XHTTP_H3_INBOUND_TAG: 'xhttp_config'}
     inbounds = config.get('inbounds') if isinstance(config, dict) else None
     if isinstance(inbounds, list):
         for inbound in inbounds:
@@ -10258,6 +10505,66 @@ def _pick_reality_port(preferred=None, extra_blocked=None, default=None, own_act
                '当前监听 %s）' % (_REALITY_PORT_CANDIDATES, sorted(listening)[:12]))
 
 
+# XHTTP 候选端口：优先 Cloudflare 支持的 HTTPS 端口（全部在 20000 以下，天然避开 Hy2 UDP 跳跃段）
+_XHTTP_PORT_CANDIDATES = [2096, 2053, 2083, 2087, 8443, 9443, 5443, 8444]
+
+
+def _pick_xhttp_port(preferred=None, extra_blocked=None, need_udp=False, hop_range=None, own_active=False):
+    """挑一个 XHTTP 端口：启用 HTTP/3（UDP）时强制避让 20000-40000 及自定义跳跃区间。"""
+    listening = _listening_ports()
+    reserved = set(_REALITY_RESERVED_PORTS)
+    blocked = set()
+    for p in (extra_blocked or ()):
+        vp = _valid_port(p)
+        if vp:
+            blocked.add(vp)
+    hop = None
+    if isinstance(hop_range, (tuple, list)) and len(hop_range) == 2:
+        hlo, hhi = _valid_port(hop_range[0]), _valid_port(hop_range[1])
+        if hlo and hhi and hlo <= hhi:
+            hop = (hlo, hhi)
+    elif isinstance(hop_range, str):
+        hop = clean_hop_range(hop_range)
+
+    pref = _valid_port(preferred)
+
+    def _in_hop(p):
+        if 20000 <= p <= 40000:
+            return True
+        return hop is not None and hop[0] <= p <= hop[1]
+
+    def usable(p):
+        if not (1 <= p <= 65535) or p in (22, 80) or p in blocked:
+            return False
+        if need_udp and _in_hop(p):
+            return False
+        if p == pref and own_active:
+            return True
+        if p in reserved and p != pref:
+            return False
+        return p not in listening
+
+    if pref and usable(pref):
+        return pref, '沿用已配置端口 %d（空闲）' % pref
+
+    for cand in _XHTTP_PORT_CANDIDATES:
+        if usable(cand):
+            if pref:
+                return cand, '原端口 %d 不可用或冲突，自动改用 %d' % (pref, cand)
+            return cand, '自动选择空闲端口 %d' % cand
+
+    # 候选全忙时从 40001-49999 高位区间随机挑空闲端口（天然避开 20000-40000）
+    fallback_pool = list(range(40001, 50000))
+    random.shuffle(fallback_pool)
+    for cand in fallback_pool[:256]:
+        if usable(cand):
+            if pref:
+                return cand, '原端口 %d 不可用或冲突，自动改用高位端口 %d' % (pref, cand)
+            return cand, '自动选择高位空闲端口 %d' % cand
+
+    return 0, '未找到可用的 XHTTP 端口（候选端口与高位随机探测均被占用或落入跳跃区间）'
+
+
 _REALITY_SID_RE = re.compile(r'^[0-9A-Za-z]{1,16}$')
 _REALITY_SNI_RE = re.compile(r'^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$')
 # 只拦会破坏直链 / 配置的值（数字、含 & # 空白），不卡长度：密钥由 xray x25519 生成。
@@ -10287,6 +10594,69 @@ def reality_client_params(rcfg):
 _HOST_FORBIDDEN_CHARS = frozenset('@/?#&=%\\\'"<>[],;!')
 _WS_PATH_FORBIDDEN_CHARS = frozenset('?#\\\'"')
 _RESERVED_SUB_NODE_NAMES = frozenset({'proxy', 'direct', 'reject', 'dns-out', 'block'})
+MAX_CUSTOM_NODE_NAME_LEN = 64
+
+
+def clean_custom_node_name(value):
+    """只读清洗自定义订阅节点名称，损坏值一律回退空串，绝不抛异常。
+
+    保留中文、反斜杠（例如 HK\\香港、JP\\日本）、斜杠与常规符号，便于 Clash / Sing-box 按前缀分组；
+    剥除控制字符、首尾空白与客户端保留策略组名，确保不会污染配置或触发解析失败。
+    """
+    if not isinstance(value, str):
+        return ''
+    if not _utf8_encodable(value):
+        return ''
+    cleaned = ''.join(ch for ch in value if ord(ch) >= 32 and ord(ch) != 127).strip()
+    if len(cleaned) > MAX_CUSTOM_NODE_NAME_LEN:
+        cleaned = cleaned[:MAX_CUSTOM_NODE_NAME_LEN].strip()
+    if not cleaned or cleaned.lower() in _RESERVED_SUB_NODE_NAMES:
+        return ''
+    return cleaned
+
+
+def validate_custom_node_name(value):
+    """写入口严格校验自定义订阅节点名称，返回 (是否合法, 清洗后名称, 中文报错)。"""
+    if value is None:
+        return True, '', ''
+    if not isinstance(value, str):
+        return False, '', '订阅节点名称必须是文本字符串'
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return False, '', '订阅节点名称不能包含换行或控制字符'
+    if not _utf8_encodable(value):
+        return False, '', '订阅节点名称包含无效字符编码'
+    cleaned = value.strip()
+    if not cleaned:
+        return True, '', ''
+    if len(cleaned) > MAX_CUSTOM_NODE_NAME_LEN:
+        return False, '', f'订阅节点名称长度不能超过 {MAX_CUSTOM_NODE_NAME_LEN} 个字符'
+    if cleaned.lower() in _RESERVED_SUB_NODE_NAMES:
+        return False, '', '订阅节点名称不能使用客户端保留词（proxy / direct / reject / dns-out / block）'
+    return True, cleaned, ''
+
+
+def resolve_node_name(meta, *, user=None, default_name=''):
+    """按「用户专属自定义名 > 节点默认自定义名 > 原有默认名」解析订阅节点名称。
+
+    返回 (生效节点名, 是否使用了自定义名称)。用于统一主订阅、用户订阅及所有备用协议命名。
+    """
+    if isinstance(user, dict):
+        user_custom = clean_custom_node_name(user.get('node_name'))
+        if user_custom:
+            return user_custom, True
+    if isinstance(meta, dict):
+        node_custom = clean_custom_node_name(meta.get('node_name'))
+        if node_custom:
+            return node_custom, True
+    return default_name, False
+
+
+def resolve_protocol_label(meta, protocol_suffix, legacy_label, *, user=None):
+    """解析备用协议直链名称：有自定义节点名时拼接协议后缀，否则保留原有默认命名。"""
+    base_name, has_custom = resolve_node_name(meta, user=user, default_name='')
+    if has_custom and base_name:
+        return f'{base_name}-{protocol_suffix}'
+    return legacy_label
 
 
 def _clean_host_scalar(value):
@@ -10362,7 +10732,7 @@ def reality_uri_for_user(rcfg, user_id, public_ip, label=None):
         ('sni', dest_sni),
         ('sid', short_id),
     ])
-    return f"vless://{uid_uuid}@{_host_for_url(clean_ip)}:{port}?{qs}#{quote(tag)}"
+    return f"vless://{uid_uuid}@{_host_for_url(clean_ip)}:{port}?{qs}#{quote(tag, safe='')}"
 
 
 
@@ -10445,7 +10815,7 @@ def clean_hop_range(value):
 
 
 def artifacts(m, auth_override=None, name_override=None, reality=None, user_id=None,
-              vmess=None, vlessenc=None, anytls=None, tuic=None):
+              vmess=None, vlessenc=None, anytls=None, tuic=None, xhttp=None):
     """生成 hy2:// 直链 + Clash / Sing-box 配置。
 
     reality（可选）—— 传 rcfg 时会**额外产出一条 VLESS-Reality 节点**，
@@ -10463,6 +10833,8 @@ def artifacts(m, auth_override=None, name_override=None, reality=None, user_id=N
     # 会抛 TypeError，把整页渲染和订阅下载一起打断；同时剥除控制/换行字符防污染配置。
     _strip_ctrl = lambda s: ''.join(c for c in s if ord(c) >= 32 and ord(c) != 127)
     _clean_name = _strip_ctrl(name_override).strip() if isinstance(name_override, str) else ''
+    if not _clean_name:
+        _clean_name = clean_custom_node_name(m.get('node_name'))
     name = _clean_name if _clean_name else ('Hy2-' + str(host))
     if name.lower() in _RESERVED_SUB_NODE_NAMES:
         name = name + '-node'
@@ -10506,7 +10878,7 @@ def artifacts(m, auth_override=None, name_override=None, reality=None, user_id=N
         params.update({'obfs': 'salamander', 'obfs-password': obfs_password})
     if hop_port_range:
         params['mport'] = hop_port_range
-    uri = f"hysteria2://{quote(password, safe='')}@{_host_for_url(host)}:{listen_port}?{urlencode(params)}#{quote(name)}"
+    uri = f"hysteria2://{quote(password, safe='')}@{_host_for_url(host)}:{listen_port}?{urlencode(params)}#{quote(name, safe='')}"
     
     proxy = dict(name=name, type='hysteria2', server=host, port=listen_port,
                  password=password, sni=server_name, **{'skip-cert-verify': is_insecure})
@@ -10619,6 +10991,54 @@ def artifacts(m, auth_override=None, name_override=None, reality=None, user_id=N
             # 订阅里不下发这一条（2026-11-03 修，SE 上用真 sing-box check 确认）。
             vlessenc_sing = None
 
+    # ---- VLESS-XHTTP（可选，支持 HTTP/2 与 HTTP/3）----
+    # Mihomo 原生支持 network: xhttp + xhttp-opts（不叠加全局 smux）；
+    # 官方原版 sing-box 尚未原生支持 xhttp 传输，为防止整份 sing-box.json 加载失败，
+    # 与 VLESS Encryption 同理不下发至 sing-box 订阅。
+    xhttp_proxies = []
+    if isinstance(xhttp, dict) and clean_uid:
+        x_sec = str(xhttp.get('security') or '').strip().lower()
+        x_port = _valid_port(xhttp.get('port'))
+        x_path = _clean_xhttp_path(xhttp.get('xhttp_path')) or '/'
+        x_mode = str(xhttp.get('mode') or 'auto').strip().lower()
+        if x_mode not in XHTTP_TRANSFER_MODES:
+            x_mode = 'auto'
+        x_h2, x_h3 = _xhttp_effective_versions(xhttp)
+        x_uuid = reality_uuid_for_user(clean_uid)
+        if x_port and x_sec == 'tls':
+            x_domain = _clean_host_scalar(xhttp.get('domain'))
+            x_sni = _clean_host_scalar(xhttp.get('sni')) or x_domain
+            x_connect = _clean_host_scalar(xhttp.get('cdn_host')) or x_domain
+            if x_connect and x_sni:
+                if x_h2:
+                    xhttp_proxies.append(dict(
+                        name=name + ('-XHTTP-H2' if x_h3 else '-XHTTP'),
+                        type='vless', server=x_connect, port=x_port, uuid=x_uuid,
+                        udp=True, tls=True, servername=x_sni, network='xhttp',
+                        alpn=['h2', 'http/1.1'],
+                        **{'client-fingerprint': 'chrome',
+                           'xhttp-opts': {'path': x_path, 'mode': x_mode, 'host': x_sni}}))
+                if x_h3:
+                    xhttp_proxies.append(dict(
+                        name=name + '-XHTTP-H3',
+                        type='vless', server=x_connect, port=x_port, uuid=x_uuid,
+                        udp=True, tls=True, servername=x_sni, network='xhttp',
+                        alpn=['h3'],
+                        **{'client-fingerprint': 'chrome',
+                           'xhttp-opts': {'path': x_path, 'mode': x_mode, 'host': x_sni}}))
+        elif x_port and x_sec == 'reality' and x_h2:
+            x_sni = _clean_host_scalar(xhttp.get('dest_sni'))
+            x_pbk = _clean_host_scalar(xhttp.get('public_key'))
+            x_sid = _clean_host_scalar(xhttp.get('short_id'))
+            if public_ip and x_sni and x_pbk and x_sid:
+                xhttp_proxies.append(dict(
+                    name=name + '-XHTTP',
+                    type='vless', server=public_ip, port=x_port, uuid=x_uuid,
+                    udp=True, tls=True, servername=x_sni, network='xhttp',
+                    **{'reality-opts': {'public-key': x_pbk, 'short-id': x_sid},
+                       'client-fingerprint': 'chrome',
+                       'xhttp-opts': {'path': x_path, 'mode': x_mode}}))
+
     # ---- AnyTLS（可选，2026-10-28 加）----
     # TCP + 自有证书，由 sing-box 承载；UDP 走客户端的 UDP-over-TCP。
     anytls_proxy = None
@@ -10665,6 +11085,7 @@ def artifacts(m, auth_override=None, name_override=None, reality=None, user_id=N
     proxies = [proxy] + ([reality_proxy] if reality_proxy else []) + \
               ([vmess_proxy] if vmess_proxy else []) + \
               ([vlessenc_proxy] if vlessenc_proxy else []) + \
+              xhttp_proxies + \
               ([anytls_proxy] if anytls_proxy else []) + \
               ([tuic_proxy] if tuic_proxy else [])
     sing_outbounds = [sing] + ([reality_sing] if reality_sing else []) + \
@@ -10672,8 +11093,9 @@ def artifacts(m, auth_override=None, name_override=None, reality=None, user_id=N
                      ([vlessenc_sing] if vlessenc_sing else []) + \
                      ([anytls_sing] if anytls_sing else []) + \
                      ([tuic_sing] if tuic_sing else [])
-    alternates = [p['name'] for p in (reality_proxy, vmess_proxy, vlessenc_proxy, anytls_proxy,
-                                      tuic_proxy) if p]
+    alternates = ([p['name'] for p in (reality_proxy, vmess_proxy, vlessenc_proxy) if p]
+                  + [p['name'] for p in xhttp_proxies]
+                  + [p['name'] for p in (anytls_proxy, tuic_proxy) if p])
     sing_alternates = [o['tag'] for o in (reality_sing, vmess_sing, vlessenc_sing, anytls_sing,
                                           tuic_sing) if o]
 
@@ -11510,7 +11932,9 @@ def recover_xray_service_on_start(data, data_lock, apply_access, suspended,
     with data_lock:
         wanted = {REALITY_INBOUND_TAG: reality_clients(data),
                   VMESS_INBOUND_TAG: vmess_clients(data),
-                  VLESSENC_INBOUND_TAG: vlessenc_clients(data)}
+                  VLESSENC_INBOUND_TAG: vlessenc_clients(data),
+                  XHTTP_INBOUND_TAG: xhttp_clients(data),
+                  XHTTP_H3_INBOUND_TAG: xhttp_clients(data)}
     current = {}
     try:
         if path.is_symlink():
@@ -13462,7 +13886,7 @@ def _make_user_access_routes(
 def _make_user_create_routes(
     *, accounts, data, data_lock, save_data, meta_path, regenerate_page, VALID_USER_ID_RE,
     _active_anytls_config, _active_reality_config, _active_tuic_config, _active_vlessenc_config,
-    _active_vmess_config, _served_singbox_config,
+    _active_vmess_config, _served_singbox_config, _active_xhttp_config=None,
 ):
     """账户创建与已有账户合并，构造各协议的接入信息。"""
     class UserCreateRoutes:
@@ -13548,6 +13972,12 @@ def _make_user_create_routes(
             want_active = params.get('active', True)
             _raw_note = params.get('note')
             note = ('' if _raw_note is None else re.sub(r'[\x00-\x1f\x7f]', ' ', str(_raw_note))).strip()[:200]
+            has_node_name_param = 'node_name' in params
+            clean_user_node_name = ''
+            if has_node_name_param:
+                _ok_nn, clean_user_node_name, _err_nn = validate_custom_node_name(params.get('node_name'))
+                if not _ok_nn:
+                    return self.reply_json(400, {'ok': False, 'error': _err_nn})
 
             # 🔴 判定必须在锁内、回包必须在锁外：data_lock 是全局锁，
             # /auth 每个新连接都要拿它；在锁内写 socket（慢客户端/缓冲区满
@@ -13636,6 +14066,15 @@ def _make_user_create_routes(
                                         record['limit_bytes'] = 0
                             if 'duration_days' not in params and 'expires_at' not in params:
                                 record['expires_at'] = existing.get('expires_at', record['expires_at'])
+                            if not has_node_name_param:
+                                _old_nn = clean_custom_node_name(existing.get('node_name'))
+                                if _old_nn:
+                                    record['node_name'] = _old_nn
+                        if has_node_name_param:
+                            if clean_user_node_name:
+                                record['node_name'] = clean_user_node_name
+                            else:
+                                record.pop('node_name', None)
                         if existing is not None:
                             rotate_user_view_key_on_change(existing, record)
                             password_changed = (isinstance(existing, dict)
@@ -13740,28 +14179,45 @@ def _make_user_create_routes(
             rcfg = _active_reality_config()
             vcfg_active = _active_vmess_config()
             ecfg_active = _active_vlessenc_config()
+            try:
+                _xhttp_cfg_fn = _active_xhttp_config
+            except NameError:
+                _xhttp_cfg_fn = None
+            xcfg_active = _xhttp_cfg_fn() if callable(_xhttp_cfg_fn) else None
             acfg_active = _served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE)
             tcfg_active = _served_singbox_config(_active_tuic_config(), TUIC_SERVICE)
             m = read_meta_file(meta_path)
+            resolved_name, _ = resolve_node_name(m, user=record, default_name=f"Teyir-Hy2-{user_id}")
             # artifacts 传入 reality + user_id ⇒ 输出「Hy2 + Reality」双节点
             # 且 Clash / Sing-box 的策略组变成 url-test（自动择优）。
             uri, clash_yaml, sing_json = artifacts(
-                m, auth_override=pwd, name_override=f"Teyir-Hy2-{user_id}",
+                m, auth_override=pwd, name_override=resolved_name,
                 reality=rcfg, user_id=user_id, vmess=vcfg_active,
-                vlessenc=ecfg_active, anytls=acfg_active, tuic=tcfg_active)
+                vlessenc=ecfg_active, anytls=acfg_active, tuic=tcfg_active,
+                xhttp=xcfg_active)
             public_ip = _resolve_node_public_host(m)
             reality_uri = reality_uri_for_user(
-                rcfg, user_id, public_ip, label=f"Teyir-Reality-{user_id}")
+                rcfg, user_id, public_ip,
+                label=resolve_protocol_label(m, 'Reality', f"Teyir-Reality-{user_id}", user=record))
             vmess_uri = vmess_uri_for_user(
                 vcfg_active, user_id, public_ip,
-                label=f"Teyir-VMess-{user_id}") if vcfg_active else ''
+                label=resolve_protocol_label(m, 'VMess', f"Teyir-VMess-{user_id}", user=record)) if vcfg_active else ''
             vlessenc_uri = vlessenc_uri_for_user(
                 ecfg_active, user_id, public_ip,
-                label=f"Teyir-VLESS-Enc-{user_id}") if ecfg_active else ''
+                label=resolve_protocol_label(m, 'VLESS-Enc', f"Teyir-VLESS-Enc-{user_id}", user=record)) if ecfg_active else ''
+            xhttp_uri = xhttp_uri_for_user(
+                xcfg_active, user_id, public_ip,
+                label=resolve_protocol_label(m, 'XHTTP', f"Teyir-XHTTP-{user_id}", user=record)) if xcfg_active else ''
+            xhttp_h3_uri = xhttp_uri_for_user(
+                xcfg_active, user_id, public_ip,
+                label=resolve_protocol_label(m, 'XHTTP-H3', f"Teyir-XHTTP-H3-{user_id}", user=record),
+                variant='h3') if xcfg_active else ''
             anytls_uri = anytls_uri_for_user(
-                acfg_active, user_id, label=f"Teyir-AnyTLS-{user_id}") if acfg_active else ''
+                acfg_active, user_id,
+                label=resolve_protocol_label(m, 'AnyTLS', f"Teyir-AnyTLS-{user_id}", user=record)) if acfg_active else ''
             tuic_uri = tuic_uri_for_user(
-                tcfg_active, user_id, label=f"Teyir-TUIC-{user_id}") if tcfg_active else ''
+                tcfg_active, user_id,
+                label=resolve_protocol_label(m, 'TUIC', f"Teyir-TUIC-{user_id}", user=record)) if tcfg_active else ''
             return self.reply_json(200, {
                 'ok': True,
                 'user_id': user_id,
@@ -13774,6 +14230,8 @@ def _make_user_create_routes(
                 'limit_bytes': limit_bytes,
                 'status': status_after,
                 'expires_at': expires,
+                'node_name': clean_custom_node_name(record.get('node_name')),
+                'effective_node_name': resolved_name,
                 'uri': uri,
                 'reality_uri': reality_uri,
                 'reality_uuid': reality_uuid_for_user(user_id),
@@ -13781,6 +14239,9 @@ def _make_user_create_routes(
                 'vmess_uuid': vmess_uuid_for_user(user_id) if vcfg_active else '',
                 'vlessenc_uri': vlessenc_uri,
                 'vlessenc_uuid': reality_uuid_for_user(user_id) if ecfg_active else '',
+                'xhttp_uri': xhttp_uri,
+                'xhttp_h3_uri': xhttp_h3_uri,
+                'xhttp_uuid': reality_uuid_for_user(user_id) if xcfg_active else '',
                 'anytls_uri': anytls_uri,
                 'tuic_uri': tuic_uri,
                 'clash': clash_yaml,
@@ -13832,9 +14293,10 @@ def _make_user_change_routes(
             if user_id in RESERVED_USER_IDS:
                 return self.reply_json(400, {'ok': False, 'error':
                     'user_id 是保留名称，不能用于修改'})
-            allowed = {'user_id', 'password', 'expires_at', 'ip_limit', 'status'}
+            allowed = {'user_id', 'password', 'expires_at', 'ip_limit', 'status', 'node_name'}
             if set(params) - allowed:
                 return self.reply_json(400, {'ok': False, 'error': 'Unsupported attribute'})
+            node_name_error = ''
             try:
                 changes = {}
                 if 'password' in params:
@@ -13865,8 +14327,14 @@ def _make_user_change_routes(
                 if 'status' in params:
                     if params['status'] not in ('active', 'disabled'): raise ValueError()
                     changes['status'] = params['status']
+                if 'node_name' in params:
+                    ok_nn, clean_nn, err_nn = validate_custom_node_name(params['node_name'])
+                    if not ok_nn:
+                        node_name_error = err_nn
+                        raise ValueError()
+                    changes['node_name'] = clean_nn
             except (ValueError, TypeError, OverflowError):
-                return self.reply_json(400, {'ok': False, 'error': 'Invalid attribute'})
+                return self.reply_json(400, {'ok': False, 'error': node_name_error or 'Invalid attribute'})
             conflict = None
             durability_uncertain = False
             password_changed = False
@@ -13885,7 +14353,11 @@ def _make_user_change_routes(
                         conflict = (409, 'Password already in use by another user')
                     else:
                         previous = copy.deepcopy(u)
-                        u.update(changes)
+                        for _ck, _cv in changes.items():
+                            if _ck == 'node_name' and not _cv:
+                                u.pop('node_name', None)
+                            else:
+                                u[_ck] = _cv
                         password_changed = previous.get('password') != u.get('password')
                         status_disabled = u.get('status') == 'disabled'
                         now_ts = int(time.time())
@@ -13893,6 +14365,7 @@ def _make_user_change_routes(
                         rotate_user_view_key_on_change(previous, u)
                         result = {k: copy.deepcopy(v) for k, v in u.items() if k not in (
                             'password', 'view_nonce', '_renew_sync_pending', '_renew_retry', '_renew_receipts')}
+                        result['node_name'] = clean_custom_node_name(u.get('node_name'))
                         # 与 users/list 对齐：同时给 traffic_* 与原始名，任一套都能读到。
                         result.setdefault('traffic_limit_bytes', result.get('limit_bytes', 0))
                         result.setdefault('traffic_used_bytes', result.get('used_bytes', 0))
@@ -14331,6 +14804,7 @@ def _make_user_query_routes(
                 if not missing_user:
                     result = {k: copy.deepcopy(v) for k, v in u.items() if k not in (
                             'password', 'view_nonce', '_renew_sync_pending', '_renew_retry', '_renew_receipts')}
+                    result['node_name'] = clean_custom_node_name(u.get('node_name'))
                     # 与 users/list 对齐：同时给 traffic_* 与原始名，任一套都能读到。
                     result.setdefault('traffic_limit_bytes', result.get('limit_bytes', 0))
                     result.setdefault('traffic_used_bytes', result.get('used_bytes', 0))
@@ -14344,7 +14818,7 @@ def _make_user_query_routes(
 
 def _make_user_form_routes(
     *, accounts, data, data_lock, save_data, regenerate_page, VALID_USER_ID_RE, global_ip_deny,
-    ip_tracker, speed_tracker,
+    ip_tracker, speed_tracker, meta_path=None,
 ):
     """管理面板表单处理，保留网页响应与同步失败时的补偿流程。"""
     class UserFormRoutes:
@@ -14415,6 +14889,9 @@ def _make_user_form_routes(
                         return self.reply(400, QUOTA_RANGE_ERROR)
                     limit_bytes = int(traffic_gb * (1024**3)) if traffic_gb > 0 else 0
                     note = re.sub(r'[\x00-\x1f\x7f]', ' ', form.get('note', [''])[0]).strip()[:200]
+                    ok_nn, user_node_name, err_nn = validate_custom_node_name(form.get('node_name', [''])[0])
+                    if not ok_nn:
+                        return self.reply(400, err_nn.encode('utf-8'))
                 elif action == 'delete' and user_id:
                     # 🔴 admin_master 不能被注销：它的 password 就是 Hysteria 的
                     # auth_password（机主本人的主密码）。/auth 是遍历 data['users']
@@ -14471,6 +14948,8 @@ def _make_user_form_routes(
                                     'note': note,
                                     'view_nonce': secrets.token_hex(8),
                                 }
+                                if user_node_name:
+                                    data['users'][user_id]['node_name'] = user_node_name
                                 restore_meter_user(data, user_id)
                                 created_user = data['users'][user_id]
                                 submitted = dict(created_user)
@@ -14584,6 +15063,88 @@ def _make_user_form_routes(
                 return self.reply(500, ('用户操作未能完成（%s），请检查服务器磁盘与日志后刷新页面确认'
                                         % type(exc).__name__).encode('utf-8'))
 
+        def _h_post_user_node_name(self, prefix):
+            """POST <prefix>user-node-name：设置或清空指定用户的专属订阅节点名称（仅网页会话）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                raw_body, code, message = _read_admin_body(self, over_limit_code=413, over_limit_msg='请求体过大')
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+            except Exception:
+                return self.reply_json(400, {'ok': False, 'error': '读取请求内容失败'})
+
+            ctype = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+            if ctype == 'application/json':
+                try:
+                    parsed = json.loads(raw_body) if raw_body.strip() else {}
+                except ValueError:
+                    return self.reply_json(400, {'ok': False, 'error': '请求体 JSON 格式无效'})
+                if not isinstance(parsed, dict):
+                    return self.reply_json(400, {'ok': False, 'error': '请求体必须是 JSON 对象'})
+                params = parsed
+            else:
+                form = parse_qs(raw_body, keep_blank_values=True)
+                params = {k: (v[0] if v else '') for k, v in form.items()}
+
+            raw_uid = params.get('user_id', '')
+            user_id = raw_uid.strip() if isinstance(raw_uid, str) else ''
+            if not VALID_USER_ID_RE.match(user_id):
+                return self.reply_json(400, {'ok': False, 'error': '用户标识格式不合法'})
+            if user_id == MASTER_USER_ID:
+                return self.reply_json(400, {'ok': False, 'error': '机主账号请直接在「节点导入」页修改节点默认名称'})
+            if user_id in RESERVED_USER_IDS:
+                return self.reply_json(400, {'ok': False, 'error': '保留用户标识不支持修改节点名称'})
+
+            ok_nn, clean_nn, err_nn = validate_custom_node_name(params.get('node_name', ''))
+            if not ok_nn:
+                return self.reply_json(400, {'ok': False, 'error': err_nn})
+
+            conflict = None
+            durability_uncertain = False
+            previous = None
+            u_ref = None
+            with accounts.changing(user_id):
+                with data_lock:
+                    _raw_users = data.get('users')
+                    users_map = _raw_users if isinstance(_raw_users, dict) else {}
+                    u_ref = users_map.get(user_id)
+                    if not isinstance(u_ref, dict):
+                        conflict = (404, '该用户不存在（可能已被删除），请刷新页面')
+                    else:
+                        previous = copy.deepcopy(u_ref)
+                        if clean_nn:
+                            u_ref['node_name'] = clean_nn
+                        else:
+                            u_ref.pop('node_name', None)
+                if conflict is None:
+                    try:
+                        save_data()
+                    except AtomicWriteDurabilityError:
+                        durability_uncertain = True
+                    except Exception:
+                        with data_lock:
+                            _restore_user_fields(u_ref, previous, ('node_name',))
+                        conflict = (503, '保存用户专属节点名称失败，请检查磁盘后重试')
+            if conflict is not None:
+                return self.reply_json(conflict[0], {'ok': False, 'error': conflict[1]})
+            page_ok = durability_uncertain or _refresh_user_page(regenerate_page)
+            if durability_uncertain:
+                return self.reply_json(503, {'ok': False, 'error': '节点名称已写入但磁盘同步不确定，请刷新确认'})
+            if not page_ok:
+                return self.reply_json(503, {'ok': False, 'error': '节点名称已保存，但页面刷新失败，请稍后刷新'})
+            m = read_meta_file(meta_path) if meta_path is not None else {}
+            node_default = clean_custom_node_name(m.get('node_name'))
+            effective_name, _ = resolve_node_name(
+                m, user={'node_name': clean_nn} if clean_nn else {}, default_name=f'Hy2-{user_id}')
+            return self.reply_json(200, {
+                'ok': True,
+                'user_id': user_id,
+                'node_name': clean_nn,
+                'node_default_name': node_default,
+                'effective_node_name': effective_name,
+            })
+
     return UserFormRoutes
 
 
@@ -14591,7 +15152,7 @@ def _make_user_routes(
     *, accounts, data, data_lock, save_data, portal_path, meta_path, regenerate_page, apply_access,
     VALID_USER_ID_RE, _active_anytls_config, _active_reality_config, _active_tuic_config,
     _active_vlessenc_config, _active_vmess_config, _served_singbox_config, global_ip_deny, ip_tracker,
-    live_online_ips, speed_tracker, usage_list_summaries,
+    live_online_ips, speed_tracker, usage_list_summaries, _active_xhttp_config=None,
 ):
     """账户创建、修改、续期、撤销与跨节点设备限制。"""
     # 每个门户实例的账户写请求串行完成内存变更、落盘和失败复原。
@@ -14606,6 +15167,7 @@ def _make_user_routes(
         _active_anytls_config=_active_anytls_config, _active_reality_config=_active_reality_config,
         _active_tuic_config=_active_tuic_config, _active_vlessenc_config=_active_vlessenc_config,
         _active_vmess_config=_active_vmess_config, _served_singbox_config=_served_singbox_config,
+        _active_xhttp_config=_active_xhttp_config,
     )
     UserChangeRoutes = _make_user_change_routes(
         accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
@@ -14624,6 +15186,7 @@ def _make_user_routes(
         accounts=accounts, data=data, data_lock=data_lock, save_data=save_data,
         regenerate_page=regenerate_page, VALID_USER_ID_RE=VALID_USER_ID_RE,
         global_ip_deny=global_ip_deny, ip_tracker=ip_tracker, speed_tracker=speed_tracker,
+        meta_path=meta_path,
     )
 
     class UserRoutes(
@@ -14638,7 +15201,7 @@ def _make_user_routes(
 def _make_subscription_routes(
     *, accounts, data, data_lock, portal_path, meta_path, VALID_USER_ID_RE, _active_anytls_config,
     _active_reality_config, _active_tuic_config, _active_vlessenc_config, _active_vmess_config,
-    _served_singbox_config, current_session_secret, ip_tracker,
+    _served_singbox_config, current_session_secret, ip_tracker, _active_xhttp_config=None,
 ):
     """管理员首页、用户分享和订阅配置。"""
     class SubscriptionRoutes:
@@ -14729,21 +15292,27 @@ def _make_subscription_routes(
                 return self.reply(503, share_unavailable_html(
                     '该账号的密码为空或已损坏，请联系管理员重置密码').encode('utf-8'),
                     'text/html; charset=utf-8')
+            try:
+                _xhttp_cfg_fn = _active_xhttp_config
+            except NameError:
+                _xhttp_cfg_fn = None
             protocols = dict(
                 reality=_active_reality_config(), vmess=_active_vmess_config(),
                 vlessenc=_active_vlessenc_config(),
+                xhttp=(_xhttp_cfg_fn() if callable(_xhttp_cfg_fn) else None),
                 anytls=_served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE),
                 tuic=_served_singbox_config(_active_tuic_config(), TUIC_SERVICE))
+            resolved_name, has_custom_name = resolve_node_name(m, user=u_copy, default_name=f"Hy2-{target_uid}")
             uri, clash_yaml, sing_json = artifacts(
-                m, auth_override=pwd, name_override=f"Hy2-{target_uid}", user_id=target_uid, **protocols)
+                m, auth_override=pwd, name_override=resolved_name, user_id=target_uid, **protocols)
 
             userinfo = (('subscription-userinfo', subscription_userinfo(u_copy)),)
             if action_file == 'clash.yaml':
                 return self.reply(200, clash_yaml.encode('utf-8'), 'application/yaml',
-                                  extra_headers=userinfo + subscription_profile_headers(m, target_uid, 'yaml'))
+                                  extra_headers=userinfo + subscription_profile_headers(m, target_uid, 'yaml', user=u_copy))
             elif action_file == 'sing-box.json':
                 return self.reply(200, sing_json.encode('utf-8'), 'application/json',
-                                  extra_headers=userinfo + subscription_profile_headers(m, target_uid, 'json'))
+                                  extra_headers=userinfo + subscription_profile_headers(m, target_uid, 'json', user=u_copy))
             elif action_file == 'qr.svg':
                 _qr_text, _qr_status = _render_qr_svg_cached(
                     uri, timeout=10, acquire_timeout=0.2, log_tag='share_qr_svg', run_fn=subprocess.run)
@@ -14765,8 +15334,14 @@ def _make_subscription_routes(
                 _insecure, server_name, _pub_clean, host = clean_node_identity(m)
                 listen_port = _valid_port(m.get('listen_port')) or 19984
                 obfs_badge = "Salamander" if m.get('obfs_password') else "QUIC"
+                _share_extra = (
+                    self._user_extra_links(target_uid, _pub_clean, with_qr=True, protocols=protocols,
+                                           custom_name=resolved_name)
+                    if has_custom_name
+                    else self._user_extra_links(target_uid, _pub_clean, with_qr=True, protocols=protocols)
+                )
                 page = user_page_html(server_name, host, listen_port, obfs_badge, target_uid, u_copy, uri, clash_yaml, sing_json, qr_svg, _portal_tok, expected_k, resolve_subscription_port(m)[0],
-                                      extra_links=self._user_extra_links(target_uid, _pub_clean, with_qr=True, protocols=protocols),
+                                      extra_links=_share_extra,
                                       qr_busy=_qr_busy)
                 # 客户专属只读分享页不含写表单且地址含分享密钥参数，显式维持最严 no-referrer 防外链泄露
                 return self.reply(
@@ -14805,13 +15380,19 @@ def _make_subscription_routes(
                     'error': '该账号的密码为空或已损坏，请先重置密码再导出配置'})
             if hasattr(self, '_extend_deadline'):
                 self._extend_deadline(30)
+            try:
+                _xhttp_cfg_fn = _active_xhttp_config
+            except NameError:
+                _xhttp_cfg_fn = None
             protocols = dict(
                 reality=_active_reality_config(), vmess=_active_vmess_config(),
                 vlessenc=_active_vlessenc_config(),
+                xhttp=(_xhttp_cfg_fn() if callable(_xhttp_cfg_fn) else None),
                 anytls=_served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE),
                 tuic=_served_singbox_config(_active_tuic_config(), TUIC_SERVICE))
+            resolved_name, has_custom_name = resolve_node_name(m, user=u_copy, default_name=f"Hy2-{target_uid}")
             uri, clash_yaml, sing_json = artifacts(
-                m, auth_override=pwd, name_override=f"Hy2-{target_uid}", user_id=target_uid, **protocols)
+                m, auth_override=pwd, name_override=resolved_name, user_id=target_uid, **protocols)
             qr_svg, _ = _render_qr_svg_cached(
                 uri, timeout=10, acquire_timeout=0.2, log_tag='qr_svg', run_fn=subprocess.run)
 
@@ -14841,15 +15422,23 @@ def _make_subscription_routes(
                                             else str(globals().get('session_secret') or ''))
             _uc_share_key = (user_view_key(_uc_share_secret, target_uid, u_copy.get('view_nonce', ''))
                              if _uc_share_secret else '')
+            _uc_extra = (
+                self._user_extra_links(target_uid, _raw_ip or _raw_sn, protocols=protocols,
+                                       custom_name=resolved_name)
+                if has_custom_name
+                else self._user_extra_links(target_uid, _raw_ip or _raw_sn, protocols=protocols)
+            )
             return self.reply_json(200, {
                 'ok': True,
                 'user_id': target_uid,
                 'share_key': _uc_share_key,
                 'note': _clean_note,
+                'node_name': clean_custom_node_name(u_copy.get('node_name')),
+                'node_default_name': clean_custom_node_name(m.get('node_name')),
+                'effective_node_name': resolved_name,
                 'uri': uri,
                 # 其它已启用协议的直链，与客户分享页一致（2026-11-13 加；缺公网地址时回落域名）
-                'extra_links': [{'label': label, 'uri': link} for label, link
-                                in self._user_extra_links(target_uid, _raw_ip or _raw_sn, protocols=protocols)],
+                'extra_links': [{'label': label, 'uri': link} for label, link in _uc_extra],
                 'clash': clash_yaml,
                 'sing_box': sing_json,
                 'qr_svg': qr_svg,
@@ -14869,7 +15458,7 @@ def _make_subscription_routes(
                                 else _STATUS_PILL_TEXT.get(denial, ('不可用', ''))[0]),
             })
 
-        def _user_extra_links(self, user_id, public_ip, with_qr=False, *, protocols=None):
+        def _user_extra_links(self, user_id, public_ip, with_qr=False, *, protocols=None, custom_name=None):
             """该用户在其它已启用协议上的直链 [(名称, 直链)]，与 users/create 的回包同一组生成器。
 
             分享页（2026-11-04 加）与管理员的「专属连接」弹窗（2026-11-13 加）共用：UDP 被封的
@@ -14878,17 +15467,38 @@ def _make_subscription_routes(
             """
             if protocols is None:
                 _r, _v, _e = _active_reality_config(), _active_vmess_config(), _active_vlessenc_config()
+                try:
+                    _xhttp_cfg_fn = _active_xhttp_config
+                except NameError:
+                    _xhttp_cfg_fn = None
+                _x = _xhttp_cfg_fn() if callable(_xhttp_cfg_fn) else None
                 _a = _served_singbox_config(_active_anytls_config(), ANYTLS_SERVICE)
                 _t = _served_singbox_config(_active_tuic_config(), TUIC_SERVICE)
             else:
                 _r, _v, _e, _a, _t = (protocols[k] for k in ('reality', 'vmess', 'vlessenc', 'anytls', 'tuic'))
+                _x = protocols.get('xhttp')
+            _base_custom = clean_custom_node_name(custom_name)
+            def _proto_label(suffix, legacy):
+                return f'{_base_custom}-{suffix}' if _base_custom else legacy
             links = []
-            for label, make in (
-                    ('Reality', lambda: reality_uri_for_user(_r, user_id, public_ip, label=f"Reality-{user_id}") if _r else ''),
-                    ('VMess', lambda: vmess_uri_for_user(_v, user_id, public_ip, label=f"VMess-{user_id}") if _v else ''),
-                    ('VLESS-Enc', lambda: vlessenc_uri_for_user(_e, user_id, public_ip, label=f"VLESS-Enc-{user_id}") if _e else ''),
-                    ('AnyTLS', lambda: anytls_uri_for_user(_a, user_id, label=f"AnyTLS-{user_id}") if _a else ''),
-                    ('TUIC', lambda: tuic_uri_for_user(_t, user_id, label=f"TUIC-{user_id}") if _t else '')):
+            extra_items = [
+                ('Reality', lambda: reality_uri_for_user(_r, user_id, public_ip, label=_proto_label('Reality', f"Reality-{user_id}")) if _r else ''),
+                ('VMess', lambda: vmess_uri_for_user(_v, user_id, public_ip, label=_proto_label('VMess', f"VMess-{user_id}")) if _v else ''),
+                ('VLESS-Enc', lambda: vlessenc_uri_for_user(_e, user_id, public_ip, label=_proto_label('VLESS-Enc', f"VLESS-Enc-{user_id}")) if _e else ''),
+            ]
+            if _x:
+                try:
+                    for _x_label, _x_uri in xhttp_uris_for_user(
+                            _x, user_id, public_ip,
+                            label_fn=lambda suf: _proto_label(suf, f'{suf}-{user_id}')):
+                        extra_items.append((_x_label, (lambda u=_x_uri: u)))
+                except Exception as exc:
+                    _log_ignored('share_extra_uri', exc)
+            extra_items.extend([
+                ('AnyTLS', lambda: anytls_uri_for_user(_a, user_id, label=_proto_label('AnyTLS', f"AnyTLS-{user_id}")) if _a else ''),
+                ('TUIC', lambda: tuic_uri_for_user(_t, user_id, label=_proto_label('TUIC', f"TUIC-{user_id}")) if _t else ''),
+            ])
+            for label, make in extra_items:
                 try:
                     link = make()
                 except Exception as exc:
@@ -14951,9 +15561,82 @@ def _make_subscription_routes(
 
 def _make_node_info_routes(
     *, accounts, data, data_lock, meta_path, _active_anytls_config, _active_tuic_config,
+    regenerate_page=None, meta_write_lock=None,
 ):
-    """节点能力与公开元数据，供控制台只读查询。"""
+    """节点能力、公开元数据与自定义订阅节点名称管理。"""
+    _meta_lock = meta_write_lock if meta_write_lock is not None else threading.Lock()
     class NodeInfoRoutes:
+        def _current_node_name(self):
+            return clean_custom_node_name(read_meta_file(meta_path).get('node_name'))
+
+        def _h_post_node_name(self, prefix):
+            """POST <prefix>node-name：设置或清空节点级自定义订阅节点名称（仅网页会话可访问）。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                raw_body, code, message = _read_admin_body(self, over_limit_code=413, over_limit_msg='请求体过大')
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+            except Exception:
+                return self.reply_json(400, {'ok': False, 'error': '读取请求内容失败'})
+
+            ctype = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+            if ctype == 'application/json':
+                try:
+                    parsed = json.loads(raw_body) if raw_body.strip() else {}
+                except ValueError:
+                    return self.reply_json(400, {'ok': False, 'error': '请求体 JSON 格式无效'})
+                if not isinstance(parsed, dict):
+                    return self.reply_json(400, {'ok': False, 'error': '请求体必须是 JSON 对象'})
+                params = parsed
+            else:
+                form = parse_qs(raw_body, keep_blank_values=True)
+                params = {k: (v[0] if v else '') for k, v in form.items()}
+
+            ok_nn, clean_nn, err_nn = validate_custom_node_name(params.get('node_name', ''))
+            if not ok_nn:
+                return self.reply_json(400, {'ok': False, 'error': err_nn})
+
+            mp = Path(meta_path)
+            with _meta_lock:
+                try:
+                    if mp.parent.is_symlink() or mp.is_symlink():
+                        return self.reply_json(503, {'ok': False, 'error': '拒绝通过符号链接写入节点元信息'})
+                    if not mp.is_file():
+                        return self.reply_json(503, {'ok': False, 'error': '节点元信息文件不存在'})
+                    if mp.lstat().st_size > 1024 * 1024:
+                        return self.reply_json(503, {'ok': False, 'error': '节点元信息文件异常过大，拒绝覆写'})
+                    raw_meta = mp.read_bytes().decode('utf-8')
+                    m = json.loads(raw_meta)
+                except Exception:
+                    return self.reply_json(503, {'ok': False, 'error': '读取节点元信息失败，请检查 client_meta.json'})
+                if not isinstance(m, dict) or not (_clean_host_scalar(m.get('server_name')) or _clean_host_scalar(m.get('public_ip'))):
+                    return self.reply_json(503, {'ok': False, 'error': '节点元信息缺失或损坏，拒绝覆写'})
+                if clean_nn:
+                    m['node_name'] = clean_nn
+                else:
+                    m.pop('node_name', None)
+                try:
+                    atomic_write_private(mp, json.dumps(m, ensure_ascii=False, indent=2, allow_nan=False).encode('utf-8'))
+                except AtomicWriteDurabilityError:
+                    return self.reply_json(503, {'ok': False, 'error': '节点名称已写入但磁盘同步不确定，请刷新确认'})
+                except Exception:
+                    return self.reply_json(503, {'ok': False, 'error': '保存节点名称失败，请检查磁盘权限与空间'})
+
+            if callable(regenerate_page):
+                if not _refresh_user_page(regenerate_page):
+                    return self.reply_json(503, {'ok': False, 'error': '节点名称已保存，但刷新订阅缓存失败，请刷新页面'})
+            uri, clash_yaml, sing_json = artifacts(m)
+            host = clean_node_identity(m)[3]
+            effective_name = clean_nn if clean_nn else ('Hy2-' + str(host))
+            return self.reply_json(200, {
+                'ok': True,
+                'node_name': clean_nn,
+                'effective_name': effective_name,
+                'uri': uri,
+                'clash': clash_yaml,
+                'sing_box': sing_json,
+            })
         def _route_capabilities(self):
             # 节点能力总览（2026-10-04 加）。
             # 续期连接死线，避免多个 systemctl/sysctl/sing-box 子进程串行探测触顶超时。
@@ -14982,6 +15665,7 @@ def _make_node_info_routes(
                     'reality': dict(config_section(data, 'reality_config')),
                     'vmess': dict(config_section(data, 'vmess_config')),
                     'vlessenc': dict(config_section(data, 'vlessenc_config')),
+                    'xhttp': dict(config_section(data, 'xhttp_config')),
                     'anytls': dict(config_section(data, 'anytls_config')),
                     'tuic': dict(config_section(data, 'tuic_config')),
                     'warp_enabled': bool(data.get('warp_enabled')),
@@ -15001,10 +15685,14 @@ def _make_node_info_routes(
                 d_snap['vmess_inbound'] = managed_inbound_active(_xcfg, VMESS_INBOUND_TAG)
                 d_snap['reality_inbound'] = managed_inbound_active(_xcfg, REALITY_INBOUND_TAG)
                 d_snap['vlessenc_inbound'] = managed_inbound_active(_xcfg, VLESSENC_INBOUND_TAG)
+                d_snap['xhttp_h2_inbound'] = managed_inbound_active(_xcfg, XHTTP_INBOUND_TAG)
+                d_snap['xhttp_h3_inbound'] = managed_inbound_active(_xcfg, XHTTP_H3_INBOUND_TAG)
             except Exception:
                 d_snap['vmess_inbound'] = False
                 d_snap['reality_inbound'] = False
                 d_snap['vlessenc_inbound'] = False
+                d_snap['xhttp_h2_inbound'] = False
+                d_snap['xhttp_h3_inbound'] = False
 
             def _svc_active(unit):
                 try:
@@ -15146,6 +15834,21 @@ def _make_node_info_routes(
                         **({'domain': vlessenc_domain} if vlessenc_domain else {}),
                         **({'sni': vlessenc_sni} if vlessenc_sni else {}),
                     ),
+                    # VLESS-XHTTP（支持 HTTP/2 与 HTTP/3，TLS/Reality 双模）：白名单暴露公开字段，
+                    # Reality 模式的 private_key 绝不外泄。
+                    'xhttp': dict(
+                        {
+                            'installed': _bin('xray'),
+                            'active': bool(d_snap['xhttp_h2_inbound'] or d_snap['xhttp_h3_inbound']),
+                            'h2_active': d_snap['xhttp_h2_inbound'],
+                            'h3_active': d_snap['xhttp_h3_inbound'],
+                            'configured': bool(_valid_port(d_snap['xhttp'].get('port'))
+                                               and str(d_snap['xhttp'].get('security') or '').strip().lower() in XHTTP_SECURITY_MODES),
+                        },
+                        **({'port': _valid_port(d_snap['xhttp'].get('port'))}
+                           if _valid_port(d_snap['xhttp'].get('port')) else {}),
+                        **_xhttp_public_params(d_snap['xhttp']),
+                    ),
                     # AnyTLS（2026-10-29 补）：由独立的 sing-box 进程承载，
                     # 所以 installed 看 sing-box、active 看 hy2-anytls 服务。
                     # 同样只给客户端公开参数，secret（服务端派生密钥）不外泄。
@@ -15197,6 +15900,7 @@ def _make_node_info_routes(
                 'node': {
                     'public_ip': _clean_host_scalar(m.get('public_ip')),
                     'server_name': _clean_host_scalar(m.get('server_name')),
+                    'node_name': clean_custom_node_name(m.get('node_name')),
                     'is_insecure': clean_node_identity(m)[0],
                     'hop_port_range': _hop_text,
                     'users_count': d_snap['users_count'],
@@ -15221,6 +15925,9 @@ def _make_node_info_routes(
             _public_keys = ('public_ip', 'server_name', 'listen_port', 'subscription_port',
                             'hop_port_range', 'cert_type', 'is_insecure')
             public_meta = {k: m[k] for k in _public_keys if k in m}
+            _clean_meta_nn = clean_custom_node_name(m.get('node_name'))
+            if _clean_meta_nn:
+                public_meta['node_name'] = _clean_meta_nn
             return self.reply_json(200, {'ok': True, 'meta': public_meta, 'users_count': users_count, 'time': int(time.time())})
 
     return NodeInfoRoutes
@@ -15706,12 +16413,13 @@ def _make_quota_control_routes(
 def _make_node_routes(
     *, accounts, data, data_lock, save_data, meta_path, SPEED_WINDOW_SECONDS, _active_anytls_config,
     _active_tuic_config, quota_saves, node_quota_lock, state_write_lock, set_traffic_suspension,
-    speed_tracker, usage_hot_summary, usage_meter,
+    speed_tracker, usage_hot_summary, usage_meter, regenerate_page=None, meta_write_lock=None,
 ):
     """节点能力、累计流量、配额和停用。"""
     NodeInfoRoutes = _make_node_info_routes(
         accounts=accounts, data=data, data_lock=data_lock, meta_path=meta_path,
         _active_anytls_config=_active_anytls_config, _active_tuic_config=_active_tuic_config,
+        regenerate_page=regenerate_page, meta_write_lock=meta_write_lock,
     )
     TrafficQueryRoutes = _make_traffic_query_routes(
         accounts=accounts, data=data, data_lock=data_lock, SPEED_WINDOW_SECONDS=SPEED_WINDOW_SECONDS,
@@ -16145,11 +16853,13 @@ def _make_core_admin_routes(
                         in_use.append('%s（%s 无法解析，请先修复）' % (label, cfg_name))
                 return in_use
             labels = {REALITY_INBOUND_TAG: 'VLESS-Reality', VMESS_INBOUND_TAG: 'VMess',
-                      VLESSENC_INBOUND_TAG: 'VLESS Encryption'}
+                      VLESSENC_INBOUND_TAG: 'VLESS Encryption',
+                      XHTTP_INBOUND_TAG: 'VLESS-XHTTP',
+                      XHTTP_H3_INBOUND_TAG: 'VLESS-XHTTP'}
             with data_lock:
                 in_use = [labels[tag] for tag, field in (
                     (REALITY_INBOUND_TAG, 'reality_config'), (VMESS_INBOUND_TAG, 'vmess_config'),
-                    (VLESSENC_INBOUND_TAG, 'vlessenc_config'))
+                    (VLESSENC_INBOUND_TAG, 'vlessenc_config'), (XHTTP_INBOUND_TAG, 'xhttp_config'))
                     if config_section(data, field).get('enabled') is True]
             try:
                 xp = portal_path.parent / 'xray.json'
@@ -16605,7 +17315,7 @@ def _make_proxy_config_routes(
                     _meta_now = read_meta_file(meta_path)
                     _cfg_now = _read_xray_json('/etc/hysteria/xray.json')
                     _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
-                                       'anytls_config', 'tuic_config', 'warp_config', 'port')
+                                       'xhttp_config', 'anytls_config', 'tuic_config', 'warp_config', 'port')
                     with data_lock:
                         _data_now = {k: copy.deepcopy(data.get(k)) for k in _port_snap_keys if k in data}
                     _avoid = managed_reserved_ports(_meta_now, _data_now, _cfg_now, keep_disabled=True)
@@ -19791,6 +20501,336 @@ def _make_xray_tls_config_routes(
                 close_protocol_port(_old_port, 'tcp', 'vlessenc_config')
             return new_cfg
 
+        def _xhttp_path(self):
+            """随机且持久的 XHTTP 路径：防固定路径主动扫描，且订阅稳定不漂移。"""
+            with data_lock:
+                existing = config_section(data, 'xhttp_config').get('xhttp_path')
+            if isinstance(existing, str) and re.fullmatch(r'/[A-Za-z0-9_\-]{8,48}', existing):
+                return existing
+            return '/' + secrets.token_urlsafe(18).replace('=', '')
+
+        def _xhttp_tls_probe(self, m=None):
+            """只读检测本节点是否满足 XHTTP TLS 模式条件（绑定域名 + 可信完整证书链）。"""
+            try:
+                meta = m if isinstance(m, dict) else read_meta_file(meta_path)
+            except Exception:
+                return False, '', '无法读取节点元信息'
+            raw_sn = meta.get('server_name')
+            domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
+            if not domain or not _is_dns_name(domain):
+                return False, '', '当前节点未绑定域名（仅可直接使用 Reality 模式；配置域名证书后可切 TLS 支持 HTTP/3 与 CDN）'
+            try:
+                self._vmess_certificate(domain, 'XHTTP')
+                return True, domain, ''
+            except Exception as exc:
+                return False, domain, str(exc)
+
+        def _apply_xhttp_enable(self, security=None, http_version=None, mode=None,
+                                cdn_host=None, dest_sni=None, force_keys=False):
+            """启用或热更新 VLESS-XHTTP（支持 TLS H2+H3 双入站与 Reality H2 直连）。"""
+            if not Path('/usr/local/bin/xray').exists():
+                raise RuntimeError('Xray 核心未安装')
+            m = read_meta_file(meta_path)
+            public_ip = _resolve_node_public_host(m)
+            raw_sn = m.get('server_name')
+            domain = raw_sn.strip() if isinstance(raw_sn, str) else ''
+
+            with data_lock:
+                old_preview = dict(config_section(data, 'xhttp_config'))
+
+            # 未显式指定安全模式时：优先沿用历史配置；首次启用则按证书就绪情况自动推荐
+            chosen_sec = (security or '').strip().lower() if isinstance(security, str) else ''
+            if not chosen_sec:
+                prev_sec = str(old_preview.get('security') or '').strip().lower()
+                if prev_sec in XHTTP_SECURITY_MODES:
+                    chosen_sec = prev_sec
+                else:
+                    tls_ok, _, _ = self._xhttp_tls_probe(m)
+                    chosen_sec = 'tls' if tls_ok else 'reality'
+
+            chosen_hv = http_version
+            if chosen_hv is None or (isinstance(chosen_hv, str) and not chosen_hv.strip()):
+                prev_hv = str(old_preview.get('http_version') or '').strip().lower()
+                if chosen_sec == 'reality':
+                    chosen_hv = 'h2'
+                elif prev_hv in XHTTP_HTTP_VERSIONS:
+                    chosen_hv = prev_hv
+                else:
+                    chosen_hv = 'both'
+
+            chosen_mode = mode
+            if chosen_mode is None or (isinstance(chosen_mode, str) and not chosen_mode.strip()):
+                prev_mode = str(old_preview.get('mode') or '').strip().lower()
+                chosen_mode = prev_mode if prev_mode in XHTTP_TRANSFER_MODES else 'auto'
+
+            sec, hv, xhttp_mode = _normalize_xhttp_options(chosen_sec, chosen_hv, chosen_mode)
+
+            # 校验模式专属前置参数（在拿重锁之前尽早拒绝无效输入）
+            cert_file = key_file = sni = ''
+            clean_cdn_host = _clean_host_scalar(old_preview.get('cdn_host'))
+            if cdn_host is not None:
+                raw_cdn = cdn_host.strip() if isinstance(cdn_host, str) else ''
+                if not raw_cdn:
+                    clean_cdn_host = ''
+                else:
+                    cand_cdn = _clean_host_scalar(raw_cdn)
+                    is_ip = False
+                    if cand_cdn:
+                        try:
+                            ipaddress.ip_address(cand_cdn.strip('[]'))
+                            is_ip = True
+                        except ValueError:
+                            is_ip = False
+                    if not cand_cdn or (not _is_dns_name(cand_cdn) and not is_ip):
+                        raise ValueError('CDN 优选连接地址必须是合法域名或 IP，请勿包含协议头或端口')
+                    clean_cdn_host = cand_cdn.strip('[]')
+
+            clean_dest_sni = _clean_host_scalar(old_preview.get('dest_sni')) or 'www.apple.com'
+            if dest_sni is not None and isinstance(dest_sni, str) and dest_sni.strip():
+                cand_sni = dest_sni.strip()
+                if not _REALITY_SNI_RE.match(cand_sni):
+                    raise ValueError('Reality 伪装目标域名格式不合法（示例：www.apple.com）')
+                clean_dest_sni = cand_sni
+
+            if sec == 'tls':
+                if not domain or not _is_dns_name(domain):
+                    raise RuntimeError('XHTTP 的 TLS 模式（HTTP/3 与 CDN）需要先绑定域名，或请改选 Reality 模式')
+                cert_file, key_file, sni = self._vmess_certificate(domain, 'XHTTP')
+
+            xray_path = Path('/etc/hysteria/xray.json')
+            need_h2 = (sec == 'reality') or (hv in ('both', 'h2'))
+            need_h3 = (sec == 'tls') and (hv in ('both', 'h3'))
+
+            def _valid_x_key(val):
+                return (isinstance(val, str) and bool(val) and len(val) <= 128
+                        and all(('A' <= ch <= 'Z') or ('a' <= ch <= 'z') or ('0' <= ch <= '9') or ch in '+/_=-'
+                                for ch in val))
+
+            def _valid_x_sid(val):
+                return (isinstance(val, str) and bool(val) and len(val) <= 16
+                        and (len(val) % 2 == 0)
+                        and all(ch in '0123456789abcdefABCDEF' for ch in val))
+
+            with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                _require_owned_xray_unit()
+                try:
+                    _xhttp_susp = unit_suspended('xray')
+                except NameError:
+                    _xhttp_susp = False
+                if _xhttp_susp:
+                    raise _UnitSuspendedError('节点因流量超额停用中，XHTTP 将在控制台恢复节点时一并恢复')
+                if xray_path.is_symlink():
+                    raise RuntimeError('xray.json 不允许为符号链接')
+                if xray_path.exists():
+                    if xray_path.lstat().st_size > 4 * 1024 * 1024:
+                        raise RuntimeError('xray.json 超过 4 MiB 上限')
+                    original_config = json.loads(xray_path.read_bytes().decode('utf-8', errors='replace'))
+                    if not isinstance(original_config, dict):
+                        raise ValueError('xray.json 顶层必须为 JSON 对象')
+                else:
+                    original_config = None
+                _cfg_now = original_config
+                with data_lock:
+                    old = dict(config_section(data, 'xhttp_config'))
+                    _data_now = dict(data)
+
+                _, _prev_h2_raw = (managed_inbound_index(original_config, XHTTP_INBOUND_TAG)
+                                   if original_config is not None else (-1, None))
+                _, _prev_h3_raw = (managed_inbound_index(original_config, XHTTP_H3_INBOUND_TAG)
+                                   if original_config is not None else (-1, None))
+                prev_h2 = copy.deepcopy(_prev_h2_raw) if isinstance(_prev_h2_raw, dict) else None
+                prev_h3 = copy.deepcopy(_prev_h3_raw) if isinstance(_prev_h3_raw, dict) else None
+                old_tcp_port = _valid_port(prev_h2.get('port')) if prev_h2 else 0
+                old_udp_port = _valid_port(prev_h3.get('port')) if prev_h3 else 0
+
+                blocked = managed_reserved_ports(m, _data_now, _cfg_now, exclude_key='xhttp_config', keep_disabled=True)
+                listen_port, reason = _pick_xhttp_port(
+                    preferred=old.get('port'),
+                    extra_blocked=blocked,
+                    need_udp=need_h3,
+                    hop_range=m.get('hop_port_range'),
+                    own_active=bool(prev_h2 or prev_h3),
+                )
+                if not listen_port:
+                    raise RuntimeError(reason)
+
+                xhttp_path = self._xhttp_path()
+                priv_key = '' if force_keys else old.get('private_key', '')
+                pub_key = '' if force_keys else old.get('public_key', '')
+                short_id = '' if force_keys else old.get('short_id', '')
+                if not _valid_x_key(priv_key) or not _valid_x_key(pub_key):
+                    priv_key = pub_key = ''
+                if not _valid_x_sid(short_id):
+                    short_id = ''
+                if sec == 'reality' and not (priv_key and pub_key):
+                    p = None
+                    try:
+                        p = subprocess.run(['/usr/local/bin/xray', 'x25519'],
+                                           capture_output=True, text=True, errors='replace', timeout=5)
+                        for line in p.stdout.splitlines():
+                            if 'PrivateKey:' in line:
+                                priv_key = line.split('PrivateKey:', 1)[1].strip()
+                            elif 'Password (PublicKey):' in line or 'PublicKey:' in line:
+                                pub_key = line.split(':', 1)[1].strip()
+                    except Exception:
+                        priv_key = pub_key = ''
+                    if not (_valid_x_key(priv_key) and _valid_x_key(pub_key) and p is not None and p.returncode == 0):
+                        raise RuntimeError('X25519 密钥生成失败，原 XHTTP 配置未修改')
+                if sec == 'reality' and not short_id:
+                    short_id = secrets.token_hex(4)
+
+                previous_service_state = _systemd_service_snapshot('xray')
+                with data_lock:
+                    clients = xhttp_clients(accounts.protocol_state())
+
+                config = (copy.deepcopy(original_config) if original_config is not None else
+                          {'log': {'loglevel': 'warning'},
+                           'outbounds': [{'protocol': 'freedom', 'tag': 'direct'}]})
+
+                if need_h2:
+                    if sec == 'tls':
+                        h2_stream = {
+                            'network': 'xhttp',
+                            'security': 'tls',
+                            'tlsSettings': {
+                                'serverName': sni,
+                                'alpn': ['h2', 'http/1.1'],
+                                'certificates': [{'certificateFile': cert_file, 'keyFile': key_file}],
+                            },
+                            'xhttpSettings': {'path': xhttp_path, 'mode': xhttp_mode},
+                        }
+                    else:
+                        h2_stream = {
+                            'network': 'xhttp',
+                            'security': 'reality',
+                            'realitySettings': {
+                                'show': False,
+                                'dest': f'{clean_dest_sni}:443',
+                                'xver': 0,
+                                'serverNames': [clean_dest_sni],
+                                'privateKey': priv_key,
+                                'shortIds': [short_id],
+                            },
+                            'xhttpSettings': {'path': xhttp_path, 'mode': xhttp_mode},
+                        }
+                    inbound_h2 = {
+                        'tag': XHTTP_INBOUND_TAG,
+                        'port': listen_port,
+                        'protocol': 'vless',
+                        'settings': {'clients': copy.deepcopy(clients), 'decryption': 'none'},
+                        'streamSettings': h2_stream,
+                        'sniffing': {'enabled': True, 'destOverride': ['http', 'tls', 'quic']},
+                    }
+                    config = upsert_managed_inbound(config, XHTTP_INBOUND_TAG, inbound_h2)
+                else:
+                    remove_managed_inbound(config, XHTTP_INBOUND_TAG)
+
+                if need_h3:
+                    inbound_h3 = {
+                        'tag': XHTTP_H3_INBOUND_TAG,
+                        'port': listen_port,
+                        'protocol': 'vless',
+                        'settings': {'clients': copy.deepcopy(clients), 'decryption': 'none'},
+                        'streamSettings': {
+                            'network': 'xhttp',
+                            'security': 'tls',
+                            'tlsSettings': {
+                                'serverName': sni,
+                                'alpn': ['h3'],
+                                'certificates': [{'certificateFile': cert_file, 'keyFile': key_file}],
+                            },
+                            'xhttpSettings': {'path': xhttp_path, 'mode': xhttp_mode},
+                        },
+                        'sniffing': {'enabled': True, 'destOverride': ['http', 'tls', 'quic']},
+                    }
+                    config = upsert_managed_inbound(config, XHTTP_H3_INBOUND_TAG, inbound_h3)
+                else:
+                    remove_managed_inbound(config, XHTTP_H3_INBOUND_TAG)
+
+                apply_xray_config_with_meter(
+                    config, xray_path, portal_path.parent / 'usage-meter-config.json',
+                    Path(__file__).parent)
+
+                new_cfg = {
+                    'enabled': True,
+                    'security': sec,
+                    'http_version': hv,
+                    'mode': xhttp_mode,
+                    'port': listen_port,
+                    'xhttp_path': xhttp_path,
+                    'uuid': reality_uuid_for_user(MASTER_USER_ID),
+                    'domain': domain if sec == 'tls' else _clean_host_scalar(old.get('domain')),
+                    'sni': sni if sec == 'tls' else _clean_host_scalar(old.get('sni')),
+                    'cdn_host': clean_cdn_host,
+                    'dest_sni': clean_dest_sni,
+                    'private_key': priv_key,
+                    'public_key': pub_key,
+                    'short_id': short_id,
+                }
+                base_lbl = ('XHTTP-' + (domain or public_ip or 'node'))
+                h2_uri = xhttp_uri_for_user(new_cfg, MASTER_USER_ID, public_ip,
+                                            label=(base_lbl + '-H2' if need_h3 else base_lbl),
+                                            variant='h2') if need_h2 else ''
+                h3_uri = xhttp_uri_for_user(new_cfg, MASTER_USER_ID, public_ip,
+                                            label=base_lbl + '-H3',
+                                            variant='h3') if need_h3 else ''
+                new_cfg['h2_uri'] = h2_uri
+                new_cfg['h3_uri'] = h3_uri
+                new_cfg['uri'] = h2_uri or h3_uri
+
+                with data_lock:
+                    old_state = data.get('xhttp_config')
+                    data['xhttp_config'] = new_cfg
+                try:
+                    save_data()
+                except AtomicWriteDurabilityError:
+                    raise
+                except OSError:
+                    try:
+                        restore_state = previous_service_state
+                        if restore_state.get('active') == 'active' and unit_suspended('xray'):
+                            restore_state = dict(restore_state, active='inactive')
+                        with _restore_xray_after_rollback('XHTTP', restore_state, _restore_systemd_service_state):
+                            if original_config is None:
+                                xray_path.unlink(missing_ok=True)
+                            else:
+                                with data_lock:
+                                    _latest_clients = xhttp_clients(accounts.protocol_state())
+                                rb_cfg = _build_xray_inbound_rollback_config(
+                                    xray_path, XHTTP_INBOUND_TAG, prev_h2,
+                                    original_config, latest_clients=_latest_clients)
+                                if rb_cfg is not None:
+                                    if prev_h3 is not None:
+                                        restored_h3 = copy.deepcopy(prev_h3)
+                                        if isinstance(restored_h3.get('settings'), dict):
+                                            restored_h3['settings']['clients'] = _stable_xray_clients(
+                                                restored_h3['settings'].get('clients'), _latest_clients)
+                                        rb_cfg = upsert_managed_inbound(rb_cfg, XHTTP_H3_INBOUND_TAG, restored_h3)
+                                    else:
+                                        remove_managed_inbound(rb_cfg, XHTTP_H3_INBOUND_TAG)
+                                    apply_xray_config_transaction(
+                                        rb_cfg, config_path=str(xray_path),
+                                        binary='/usr/local/bin/xray', restart=False, enable=False)
+                    finally:
+                        with data_lock:
+                            if old_state is None:
+                                data.pop('xhttp_config', None)
+                            else:
+                                data['xhttp_config'] = old_state
+                    raise
+
+            regenerate_page()
+            if need_h2 and not firewall_port(listen_port, 'tcp', open_=True):
+                raise RuntimeError('XHTTP 配置已保存，但 TCP 防火墙放行端口失败')
+            if need_h3 and not firewall_port(listen_port, 'udp', open_=True):
+                raise RuntimeError('XHTTP 配置已保存，但 UDP（HTTP/3）防火墙放行端口失败')
+            # 换端口或关闭某传输协议时，及时回收旧放行规则
+            if old_tcp_port and (old_tcp_port != listen_port or not need_h2):
+                close_protocol_port(old_tcp_port, 'tcp', None)
+            if old_udp_port and (old_udp_port != listen_port or not need_h3):
+                close_protocol_port(old_udp_port, 'udp', None)
+            return new_cfg
+
     return XrayTLSConfigRoutes
 
 
@@ -19805,6 +20845,149 @@ def _make_xray_tls_routes(
 
         def _h_post_manage_vlessenc(self, prefix):
             return self._route_manage_xray_tls('vlessenc')
+
+        def _h_post_manage_xhttp(self, prefix):
+            """POST <prefix>manage-xhttp —— 启停、切换双模（TLS/Reality、H2/H3、mode）与重置 Reality 密钥。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            try:
+                body, code, message = _read_admin_body(self)
+                if code is not None:
+                    return self.reply_json(code, {'ok': False, 'error': message})
+                form = parse_qs(body)
+                action = (form.get('action', ['toggle'])[0] or 'toggle').strip().lower()
+                if action not in ('toggle', 'enable', 'disable', 'apply', 'reset'):
+                    return self.reply_json(400, {'ok': False, 'error': '未知的 XHTTP 操作类型，请刷新页面后重试'})
+                if hasattr(self, '_extend_deadline') and not self._extend_deadline(120, heavy=True):
+                    return self.reply_json(409, {'ok': False, 'error': '维护任务正在进行，请稍后再试'})
+                xray_path = Path('/etc/hysteria/xray.json')
+                try:
+                    config = _read_xray_json(xray_path, strict=True)
+                except (OSError, ValueError) as exc:
+                    return self.reply_json(500, {'ok': False, 'error':
+                        str(exc) if '未做任何修改' in str(exc) else 'xray.json 不是合法 JSON，未做任何修改'})
+                if config is not None and not isinstance(config, dict):
+                    return self.reply_json(500, {'ok': False, 'error':
+                        'xray.json 不是合法 JSON 对象，未做任何修改'})
+                enabled = bool(config) and (
+                    has_managed_inbound(config, XHTTP_INBOUND_TAG)
+                    or has_managed_inbound(config, XHTTP_H3_INBOUND_TAG)
+                )
+                if action == 'toggle':
+                    action = 'disable' if enabled else 'enable'
+                if action in ('enable', 'apply', 'reset'):
+                    if unit_suspended('xray'):
+                        return self.reply_json(409, {'ok': False, 'error':
+                            '节点因流量超额停用中，XHTTP 将在控制台恢复节点时一并恢复'})
+                    security = form.get('security', [None])[0]
+                    http_version = form.get('http_version', [None])[0]
+                    mode = form.get('mode', [None])[0]
+                    cdn_host = form.get('cdn_host', [None])[0] if 'cdn_host' in form else None
+                    dest_sni = form.get('dest_sni', [None])[0] if 'dest_sni' in form else None
+                    if action == 'reset':
+                        security = 'reality'
+                        http_version = 'h2'
+                    cfg = self._apply_xhttp_enable(
+                        security=security,
+                        http_version=http_version,
+                        mode=mode,
+                        cdn_host=cdn_host,
+                        dest_sni=dest_sni,
+                        force_keys=(action == 'reset'),
+                    )
+                    return self.reply_json(200, {
+                        'ok': True,
+                        'active': True,
+                        'port': cfg['port'],
+                        'security': cfg['security'],
+                        'http_version': cfg['http_version'],
+                        'mode': cfg['mode'],
+                        'uri': cfg['uri'],
+                        'h2_uri': cfg.get('h2_uri', ''),
+                        'h3_uri': cfg.get('h3_uri', ''),
+                    })
+                if not enabled:
+                    return self.reply_json(200, {'ok': True, 'active': False, 'message': 'XHTTP 本来就没有启用'})
+                closed_tcp, closed_udp = self._route_disable_xhttp(xray_path)
+                regenerate_page()
+                fw_ok = True
+                if closed_tcp and not close_protocol_port(closed_tcp, 'tcp', 'xhttp_config'):
+                    fw_ok = False
+                if closed_udp and not close_protocol_port(closed_udp, 'udp', 'xhttp_config'):
+                    fw_ok = False
+                if not fw_ok:
+                    return self.reply_json(500, {'ok': False, 'active': False,
+                        'error': 'XHTTP 已停用，但部分端口防火墙规则未能回收'})
+                return self.reply_json(200, {'ok': True, 'active': False})
+            except ValueError as exc:
+                return self.reply_json(400, {'ok': False, 'error': str(exc)})
+            except (_UnitSuspendedError, _ForeignUnitError) as exc:
+                return self.reply_json(409, {'ok': False, 'error': str(exc)[:160]})
+            except AtomicWriteDurabilityError as exc:
+                return self.reply_json(503, {'ok': False, 'error': str(exc)})
+            except Exception as exc:
+                return self.reply_json(500, {'ok': False, 'error': str(exc)})
+
+        def _route_disable_xhttp(self, xray_path):
+            """同时移除 XHTTP 的 H2 与 H3 托管入站并安全重载 Xray，失败双入站原子回滚。"""
+            with core_operation_lock, core_operation_file_lock(), reality_apply_lock:
+                _require_owned_xray_unit()
+                current = _read_xray_json(xray_path, strict=True)
+                if not isinstance(current, dict) or not isinstance(current.get('inbounds'), list):
+                    raise ValueError('xray.json 已丢失或损坏，未做任何修改')
+                _, in_h2 = managed_inbound_index(current, XHTTP_INBOUND_TAG)
+                _, in_h3 = managed_inbound_index(current, XHTTP_H3_INBOUND_TAG)
+                prev_h2 = copy.deepcopy(in_h2) if isinstance(in_h2, dict) else None
+                prev_h3 = copy.deepcopy(in_h3) if isinstance(in_h3, dict) else None
+                with data_lock:
+                    old_state = copy.deepcopy(data.get('xhttp_config'))
+                    section = dict(config_section(data, 'xhttp_config'))
+                closed_tcp = _valid_port(prev_h2.get('port')) if prev_h2 else 0
+                closed_udp = _valid_port(prev_h3.get('port')) if prev_h3 else 0
+                had_any = (prev_h2 is not None) or (prev_h3 is not None)
+                if had_any:
+                    original_config = copy.deepcopy(current)
+                    remove_managed_inbound(current, XHTTP_INBOUND_TAG)
+                    remove_managed_inbound(current, XHTTP_H3_INBOUND_TAG)
+                    apply_xray_config_transaction(
+                        current, config_path=str(xray_path), binary='/usr/local/bin/xray',
+                        restart=False if unit_suspended('xray') else None, enable=False)
+                if had_any or (section and section.get('enabled') is not False):
+                    with data_lock:
+                        section['enabled'] = False
+                        data['xhttp_config'] = section
+                    try:
+                        save_data()
+                    except AtomicWriteDurabilityError:
+                        raise
+                    except OSError:
+                        try:
+                            if had_any:
+                                with data_lock:
+                                    latest_clients = xhttp_clients(accounts.protocol_state())
+                                rb_cfg = _build_xray_inbound_rollback_config(
+                                    xray_path, XHTTP_INBOUND_TAG, prev_h2,
+                                    original_config, latest_clients=latest_clients)
+                                if rb_cfg is not None:
+                                    if prev_h3 is not None:
+                                        restored_h3 = copy.deepcopy(prev_h3)
+                                        if isinstance(restored_h3.get('settings'), dict):
+                                            restored_h3['settings']['clients'] = _stable_xray_clients(
+                                                restored_h3['settings'].get('clients'), latest_clients)
+                                        rb_cfg = upsert_managed_inbound(rb_cfg, XHTTP_H3_INBOUND_TAG, restored_h3)
+                                    else:
+                                        remove_managed_inbound(rb_cfg, XHTTP_H3_INBOUND_TAG)
+                                    apply_xray_config_transaction(
+                                        rb_cfg, config_path=str(xray_path), binary='/usr/local/bin/xray',
+                                        restart=False if unit_suspended('xray') else None, enable=False)
+                        finally:
+                            with data_lock:
+                                if old_state is not None:
+                                    data['xhttp_config'] = old_state
+                                else:
+                                    data.pop('xhttp_config', None)
+                        raise
+            return closed_tcp, closed_udp
 
         def _route_manage_xray_tls(self, protocol):
             """VMess 和 VLESS Encryption 共用请求校验与停用流程，各自处理启用。"""
@@ -19914,10 +21097,85 @@ def _make_xray_tls_routes(
 
 
 def _make_xray_status_routes(
-    *, data, data_lock,
+    *, data, data_lock, meta_path=None,
 ):
-    """读取三种托管协议的状态，不持有账户或配置写入接口。"""
+    """读取四种托管协议的状态，不持有账户或配置写入接口。"""
     class XrayStatusRoutes:
+        def _h_get_xhttp_status(self, subpath):
+            """GET /xhttp-status —— 分别核验 H2 与 H3 实际入站并返回双直链与双二维码。"""
+            if not self.is_authenticated():
+                return _reject_admin_request(self)
+            self._extend_deadline(30)
+            installed = Path('/usr/local/bin/xray').exists()
+            xray_path = Path('/etc/hysteria/xray.json')
+            cfg_disk = _read_xray_json(xray_path)
+            h2_active = cfg_disk is not None and managed_inbound_active(cfg_disk, XHTTP_INBOUND_TAG)
+            h3_active = cfg_disk is not None and managed_inbound_active(cfg_disk, XHTTP_H3_INBOUND_TAG)
+            active = h2_active or h3_active
+            with data_lock:
+                _x = data.get('xhttp_config')
+                xcfg = dict(_x) if isinstance(_x, dict) else {}
+            _clean_text = lambda v, default='': (
+                v.strip()
+                if isinstance(v, str) and not any(ord(c) < 32 or ord(c) == 127 for c in v)
+                else default
+            )
+            tls_ready = False
+            tls_domain = ''
+            tls_reason = ''
+            if meta_path is not None and hasattr(self, '_xhttp_tls_probe'):
+                tls_ready, tls_domain, tls_reason = self._xhttp_tls_probe()
+            sec = _clean_text(xcfg.get('security')).lower()
+            if sec not in XHTTP_SECURITY_MODES:
+                sec = 'tls' if tls_ready else 'reality'
+            hv = _clean_text(xcfg.get('http_version')).lower()
+            if sec == 'reality' or hv not in XHTTP_HTTP_VERSIONS:
+                hv = 'h2' if sec == 'reality' else 'both'
+            xm = _clean_text(xcfg.get('mode'), 'auto').lower()
+            if xm not in XHTTP_TRANSFER_MODES:
+                xm = 'auto'
+            h2_uri = _clean_text(xcfg.get('h2_uri')) if h2_active else ''
+            h3_uri = _clean_text(xcfg.get('h3_uri')) if h3_active else ''
+            main_uri = h2_uri or h3_uri or (_clean_text(xcfg.get('uri')) if active else '')
+            h2_qr_svg = ''
+            h3_qr_svg = ''
+            if h2_active and h2_uri:
+                h2_qr_svg, _ = _render_qr_svg_cached(
+                    h2_uri, timeout=3, acquire_timeout=0.2, log_tag='xhttp_h2_qr', run_fn=subprocess.run)
+            if h3_active and h3_uri:
+                h3_qr_svg, _ = _render_qr_svg_cached(
+                    h3_uri, timeout=3, acquire_timeout=0.2, log_tag='xhttp_h3_qr', run_fn=subprocess.run)
+            return self.reply_json(200, {
+                'ok': True,
+                'installed': installed,
+                'active': active,
+                'h2_active': h2_active,
+                'h3_active': h3_active,
+                'tls_ready': tls_ready,
+                'tls_domain': tls_domain,
+                'tls_reason': tls_reason,
+                'config': {
+                    'security': sec,
+                    'http_version': hv,
+                    'mode': xm,
+                    'uri': main_uri,
+                    'h2_uri': h2_uri,
+                    'h3_uri': h3_uri,
+                    'uuid': reality_uuid_for_user(MASTER_USER_ID) if active else '',
+                    'domain': _clean_text(xcfg.get('domain')) or tls_domain,
+                    'sni': _clean_text(xcfg.get('sni')) or _clean_text(xcfg.get('domain')) or tls_domain,
+                    'cdn_host': _clean_text(xcfg.get('cdn_host')),
+                    'dest_sni': _clean_text(xcfg.get('dest_sni'), 'www.apple.com') or 'www.apple.com',
+                    'pub_key': _clean_text(xcfg.get('public_key')),
+                    'short_id': _clean_text(xcfg.get('short_id')),
+                    'xhttp_path': _clean_xhttp_path(xcfg.get('xhttp_path')),
+                    'port': (_valid_port(xcfg.get('port')) or 0) if active else 0,
+                    'qr_svg': h2_qr_svg or h3_qr_svg,
+                    'h2_qr_svg': h2_qr_svg,
+                    'h3_qr_svg': h3_qr_svg,
+                },
+            })
+
         def _h_get_vmess_status(self, subpath):
             """GET /vmess-status —— 状态以**实际入站**为准，不看 data 里的残留配置。"""
             if not self.is_authenticated():
@@ -20072,7 +21330,7 @@ def _make_xray_routes(
         close_protocol_port=close_protocol_port, reality_apply_lock=reality_apply_lock,
     )
     XrayStatusRoutes = _make_xray_status_routes(
-        data=data, data_lock=data_lock,
+        data=data, data_lock=data_lock, meta_path=meta_path,
     )
 
     class XrayRoutes(
@@ -20104,7 +21362,7 @@ def _make_singbox_routes(
             if not version or version < ANYTLS_MIN_SINGBOX:
                 raise RuntimeError('sing-box 核心未安装或版本低于 1.12，请先在「核心管理」中安装')
             _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
-                               'anytls_config', 'tuic_config', 'warp_config', 'port')
+                               'xhttp_config', 'anytls_config', 'tuic_config', 'warp_config', 'port')
             unit_path = Path('/etc/systemd/system/%s.service' % ANYTLS_SERVICE)
             with anytls_apply_lock:
                 # 临界区内只核验本协议的独立单元。
@@ -20252,7 +21510,7 @@ def _make_singbox_routes(
             if not version or version < ANYTLS_MIN_SINGBOX:
                 raise RuntimeError('sing-box 核心未安装或版本低于 1.12，请先在「核心管理」中安装')
             _port_snap_keys = ('proxy_services', 'reality_config', 'vmess_config', 'vlessenc_config',
-                               'anytls_config', 'tuic_config', 'warp_config', 'port')
+                               'xhttp_config', 'anytls_config', 'tuic_config', 'warp_config', 'port')
             with tuic_apply_lock:
                 # 临界区内只核验本协议的独立单元。
                 _require_owned_singbox_units(TUIC_SERVICE)
@@ -21488,6 +22746,9 @@ def _make_http_dispatch(
             if self.path == prefix + 'manage-vlessenc':
                 return self._h_post_manage_vlessenc(prefix)
 
+            if self.path == prefix + 'manage-xhttp':
+                return self._h_post_manage_xhttp(prefix)
+
             if self.path == prefix + 'manage-anytls':
                 return self._h_post_manage_anytls(prefix)
 
@@ -21511,6 +22772,18 @@ def _make_http_dispatch(
                 if hasattr(server, 'claim_write') and not server.claim_write(self.connection):
                     return self.reply_json(409, {'ok': False, 'error': '门户正在维护，未提交用户变更'})
                 return self._h_post_manage_user(prefix)
+
+            if self.path == prefix + 'node-name':
+                server = getattr(self, 'server', None)
+                if hasattr(server, 'claim_write') and not server.claim_write(self.connection):
+                    return self.reply_json(409, {'ok': False, 'error': '门户正在维护，未修改节点名称'})
+                return self._h_post_node_name(prefix)
+
+            if self.path == prefix + 'user-node-name':
+                server = getattr(self, 'server', None)
+                if hasattr(server, 'claim_write') and not server.claim_write(self.connection):
+                    return self.reply_json(409, {'ok': False, 'error': '门户正在维护，未修改用户节点名称'})
+                return self._h_post_user_node_name(prefix)
 
             # 4. Web 表单登录 / 退出
             if self.path == prefix + 'login':
@@ -21665,6 +22938,9 @@ def _make_http_dispatch(
             if subpath == 'vlessenc-status':
                 return self._h_get_vlessenc_status(subpath)
 
+            if subpath == 'xhttp-status':
+                return self._h_get_xhttp_status(subpath)
+
             if subpath == 'anytls-status':
                 return self._h_get_anytls_status(subpath)
 
@@ -21770,6 +23046,14 @@ def _make_http_dispatch(
             if key == 'qr' and not _is_safe_svg_payload(content):
                 # 生成不出二维码或内容异常时给一张说明图（2026-11-13 修）：旧实现回空内容，页面上是一个裂开的图片。
                 content = QR_UNAVAILABLE_SVG.encode('utf-8')
+            if key in ('clash', 'sing'):
+                _get_nn = getattr(self, '_current_node_name', None)
+                _admin_nn = _get_nn() if callable(_get_nn) else ''
+                if _admin_nn:
+                    return self.reply(
+                        200, content, mime,
+                        extra_headers=(('profile-title', 'base64:' + base64.b64encode(_admin_nn.encode('utf-8')).decode('ascii')),),
+                    )
             self.reply(200, content, mime)
 
         # 默认带 charset（2026-11-04 修）：网页表单的错误回复是中文 UTF-8，旧默认值没写
@@ -21825,16 +23109,20 @@ def _sync_startup_protocols(data, data_lock, portal_path, apply_access, unit_sus
         with data_lock:
             _enabled = {k: bool(config_section(data, k).get('enabled'))
                         for k in ('reality_config', 'vmess_config',
-                                  'vlessenc_config', 'anytls_config', 'tuic_config')}
+                                  'vlessenc_config', 'xhttp_config', 'anytls_config', 'tuic_config')}
         _missing = []
         if _enabled['reality_config'] and not Path('/etc/hysteria/xray.json').exists():
             _missing.append('Reality')
-        if _enabled['vmess_config'] or _enabled['vlessenc_config']:
+        if _enabled['vmess_config'] or _enabled['vlessenc_config'] or _enabled['xhttp_config']:
             _cfg = _read_xray_json('/etc/hysteria/xray.json') or {'inbounds': []}
             if _enabled['vmess_config'] and not has_managed_inbound(_cfg, VMESS_INBOUND_TAG):
                 _missing.append('VMess')
             if _enabled['vlessenc_config'] and not has_managed_inbound(_cfg, VLESSENC_INBOUND_TAG):
                 _missing.append('VLESS Encryption')
+            if _enabled['xhttp_config'] and not (
+                    has_managed_inbound(_cfg, XHTTP_INBOUND_TAG)
+                    or has_managed_inbound(_cfg, XHTTP_H3_INBOUND_TAG)):
+                _missing.append('VLESS-XHTTP')
         if _enabled['anytls_config'] and not (portal_path.parent / ANYTLS_CONFIG_NAME).exists():
             _missing.append('AnyTLS')
         if _enabled['tuic_config'] and not (portal_path.parent / TUIC_CONFIG_NAME).exists():
@@ -22012,7 +23300,7 @@ def serve(path):
         with data_lock:
             snap = {
                 k: copy.deepcopy(data.get(k))
-                for k in ('reality_config', 'vmess_config', 'vlessenc_config',
+                for k in ('reality_config', 'vmess_config', 'vlessenc_config', 'xhttp_config',
                           'anytls_config', 'tuic_config', 'proxy_services', 'port')
                 if k in data
             }
@@ -23031,6 +24319,30 @@ def serve(path):
     def _active_vlessenc_config():
         return _active_xray_config('vlessenc_config', VLESSENC_INBOUND_TAG)
 
+    def _active_xhttp_config():
+        """返回启用且至少一条 XHTTP 入站活跃（或停服保留）的配置快照，附带 h2_active/h3_active。"""
+        cfg = _read_xray_json(Path('/etc/hysteria/xray.json'))
+        if cfg is None:
+            return None
+        if unit_suspended('xray'):
+            if not Path('/usr/local/bin/xray').is_file():
+                return None
+            h2_ok = has_managed_inbound(cfg, XHTTP_INBOUND_TAG)
+            h3_ok = has_managed_inbound(cfg, XHTTP_H3_INBOUND_TAG)
+        else:
+            h2_ok = managed_inbound_active(cfg, XHTTP_INBOUND_TAG)
+            h3_ok = managed_inbound_active(cfg, XHTTP_H3_INBOUND_TAG)
+        if not (h2_ok or h3_ok):
+            return None
+        with data_lock:
+            section = config_section(data, 'xhttp_config')
+            if not (section and section.get('enabled') is not False):
+                return None
+            out = dict(section)
+        out['h2_active'] = h2_ok
+        out['h3_active'] = h3_ok
+        return out
+
     def _active_singbox_config(key, filename):
         """停用后仍保留参数。只有显式启用且配置文件存在才返回快照。"""
         with data_lock:
@@ -23262,6 +24574,7 @@ def serve(path):
         VALID_USER_ID_RE=VALID_USER_ID_RE, _active_anytls_config=_active_anytls_config,
         _active_reality_config=_active_reality_config, _active_tuic_config=_active_tuic_config,
         _active_vlessenc_config=_active_vlessenc_config, _active_vmess_config=_active_vmess_config,
+        _active_xhttp_config=_active_xhttp_config,
         _served_singbox_config=_served_singbox_config, global_ip_deny=global_ip_deny,
         ip_tracker=ip_tracker, live_online_ips=live_online_ips, speed_tracker=speed_tracker,
         usage_list_summaries=usage_list_summaries,
@@ -23272,9 +24585,11 @@ def serve(path):
         VALID_USER_ID_RE=VALID_USER_ID_RE, _active_anytls_config=_active_anytls_config,
         _active_reality_config=_active_reality_config, _active_tuic_config=_active_tuic_config,
         _active_vlessenc_config=_active_vlessenc_config, _active_vmess_config=_active_vmess_config,
+        _active_xhttp_config=_active_xhttp_config,
         _served_singbox_config=_served_singbox_config, current_session_secret=current_session_secret,
         ip_tracker=ip_tracker,
     )
+    meta_write_lock = threading.Lock()
     NodeRoutes = _make_node_routes(
         accounts=accounts,
         data=data, data_lock=data_lock, save_data=save_data, meta_path=meta_path,
@@ -23282,6 +24597,7 @@ def serve(path):
         _active_tuic_config=_active_tuic_config, quota_saves=quota_saves, state_write_lock=state_write_lock,
         node_quota_lock=node_quota_lock, set_traffic_suspension=set_traffic_suspension,
         speed_tracker=speed_tracker, usage_hot_summary=usage_hot_summary, usage_meter=usage_meter,
+        regenerate_page=regenerate_page, meta_write_lock=meta_write_lock,
     )
     MaintenanceRoutes = _make_maintenance_routes(
         data=data, data_lock=data_lock, save_data=save_data, portal_path=portal_path,
